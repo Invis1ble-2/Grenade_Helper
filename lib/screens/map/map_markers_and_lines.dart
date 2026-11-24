@@ -93,6 +93,7 @@ class MapImpactAreaOverlay extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    if (grenade.type == GrenadeType.wallbang) return const SizedBox.shrink();
     final strokes = parseImpactStrokes(grenade.impactAreaStrokes);
     if (strokes.isEmpty) return const SizedBox.shrink();
 
@@ -129,6 +130,7 @@ class MapImpactClusterMarker extends StatelessWidget {
   final bool isSelected;
   final bool isDragging;
   final bool isJoystickMoving;
+  final bool ignorePointer;
   final VoidCallback onTap;
   final GestureLongPressStartCallback? onLongPressStart;
   final GestureLongPressMoveUpdateCallback? onLongPressMoveUpdate;
@@ -145,6 +147,7 @@ class MapImpactClusterMarker extends StatelessWidget {
     required this.isSelected,
     required this.isDragging,
     required this.isJoystickMoving,
+    this.ignorePointer = false,
     required this.onTap,
     this.onLongPressStart,
     this.onLongPressMoveUpdate,
@@ -175,60 +178,65 @@ class MapImpactClusterMarker extends StatelessWidget {
     return Positioned(
       left: left,
       top: top,
-      child: Transform.scale(
-        scale: markerScale,
-        alignment: Alignment.center,
-        child: GestureDetector(
-          onTap: onTap,
-          onLongPressStart: onLongPressStart,
-          onLongPressMoveUpdate: onLongPressMoveUpdate,
-          onLongPressEnd: onLongPressEnd,
-          child: Container(
-            width: size,
-            height: size,
-            decoration: BoxDecoration(
-              color: (isDragging || isJoystickMoving)
-                  ? Colors.cyan.withValues(alpha: 0.6)
-                  : Colors.black.withValues(alpha: denseStyle ? 0.28 : 0.4),
-              shape: BoxShape.circle,
-              border: Border.all(
+      child: IgnorePointer(
+        ignoring: ignorePointer,
+        child: Transform.scale(
+          scale: markerScale,
+          alignment: Alignment.center,
+          child: GestureDetector(
+            onTap: onTap,
+            onLongPressStart: onLongPressStart,
+            onLongPressMoveUpdate: onLongPressMoveUpdate,
+            onLongPressEnd: onLongPressEnd,
+            child: Container(
+              width: size,
+              height: size,
+              decoration: BoxDecoration(
                 color: (isDragging || isJoystickMoving)
-                    ? Colors.cyan
-                    : (isSelected ? Colors.white : impactColor),
-                width: (isDragging || isJoystickMoving) ? 3 : 2,
+                    ? Colors.cyan.withValues(alpha: 0.6)
+                    : Colors.black.withValues(alpha: denseStyle ? 0.28 : 0.4),
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: (isDragging || isJoystickMoving)
+                      ? Colors.cyan
+                      : (isSelected ? Colors.white : impactColor),
+                  width: (isDragging || isJoystickMoving) ? 3 : 2,
+                ),
+                boxShadow: useGlowEffects
+                    ? (isDragging || isJoystickMoving)
+                        ? [
+                            BoxShadow(
+                              color: Colors.cyan.withValues(alpha: 0.5),
+                              blurRadius: 8,
+                              spreadRadius: 3,
+                            ),
+                          ]
+                        : isSelected
+                            ? [
+                                BoxShadow(
+                                  color: Colors.white.withValues(alpha: 0.6),
+                                  blurRadius: 6,
+                                  spreadRadius: 2,
+                                ),
+                              ]
+                            : [
+                                BoxShadow(
+                                  color: impactColor.withValues(alpha: 0.3),
+                                  blurRadius: 4,
+                                  spreadRadius: 1,
+                                ),
+                              ]
+                    : null,
               ),
-              boxShadow: useGlowEffects
-                  ? (isDragging || isJoystickMoving)
-                      ? [
-                          BoxShadow(
-                            color: Colors.cyan.withValues(alpha: 0.5),
-                            blurRadius: 8,
-                            spreadRadius: 3,
-                          ),
-                        ]
-                      : isSelected
-                          ? [
-                              BoxShadow(
-                                color: Colors.white.withValues(alpha: 0.6),
-                                blurRadius: 6,
-                                spreadRadius: 2,
-                              ),
-                            ]
-                          : [
-                              BoxShadow(
-                                color: impactColor.withValues(alpha: 0.3),
-                                blurRadius: 4,
-                                spreadRadius: 1,
-                              ),
-                            ]
-                  : null,
-            ),
-            child: Icon(
-              (isDragging || isJoystickMoving) ? Icons.open_with : Icons.close,
-              size: size * 0.6,
-              color: (isDragging || isJoystickMoving)
-                  ? Colors.white
-                  : (isSelected ? Colors.white : impactColor),
+              child: Icon(
+                (isDragging || isJoystickMoving)
+                    ? Icons.open_with
+                    : Icons.close,
+                size: size * 0.6,
+                color: (isDragging || isJoystickMoving)
+                    ? Colors.white
+                    : (isSelected ? Colors.white : impactColor),
+              ),
             ),
           ),
         ),
@@ -245,6 +253,7 @@ class MapThrowClusterMarker extends StatelessWidget {
   final bool useLegacyMarkers;
   final double? overrideX;
   final double? overrideY;
+  final bool ignorePointer;
   final VoidCallback onTap;
   final GestureLongPressStartCallback? onLongPressStart;
   final GestureLongPressMoveUpdateCallback? onLongPressMoveUpdate;
@@ -259,6 +268,7 @@ class MapThrowClusterMarker extends StatelessWidget {
     required this.useLegacyMarkers,
     this.overrideX,
     this.overrideY,
+    this.ignorePointer = false,
     required this.onTap,
     this.onLongPressStart,
     this.onLongPressMoveUpdate,
@@ -283,84 +293,87 @@ class MapThrowClusterMarker extends StatelessWidget {
     return Positioned(
       left: left,
       top: top,
-      child: Transform.scale(
-        scale: markerScale,
-        alignment: Alignment.center,
-        child: GestureDetector(
-          onTap: onTap,
-          onLongPressStart: onLongPressStart,
-          onLongPressMoveUpdate: onLongPressMoveUpdate,
-          onLongPressEnd: onLongPressEnd,
-          child: Stack(
-            clipBehavior: Clip.none,
-            children: [
-              Container(
-                width: 20,
-                height: 20,
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.3),
-                  shape: BoxShape.circle,
-                  border: Border.all(
-                    color: color.withValues(alpha: 0.5),
-                    width: 2,
+      child: IgnorePointer(
+        ignoring: ignorePointer,
+        child: Transform.scale(
+          scale: markerScale,
+          alignment: Alignment.center,
+          child: GestureDetector(
+            onTap: onTap,
+            onLongPressStart: onLongPressStart,
+            onLongPressMoveUpdate: onLongPressMoveUpdate,
+            onLongPressEnd: onLongPressEnd,
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Container(
+                  width: 20,
+                  height: 20,
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.3),
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: color.withValues(alpha: 0.5),
+                      width: 2,
+                    ),
+                    boxShadow: denseStyle
+                        ? null
+                        : [
+                            if (cluster.hasFavorite)
+                              BoxShadow(
+                                color: color.withValues(alpha: 0.4),
+                                blurRadius: 4,
+                                spreadRadius: 1,
+                              ),
+                          ],
                   ),
-                  boxShadow: denseStyle
-                      ? null
-                      : [
-                          if (cluster.hasFavorite)
-                            BoxShadow(
-                              color: color.withValues(alpha: 0.4),
-                              blurRadius: 4,
-                              spreadRadius: 1,
-                            ),
-                        ],
+                  child: cluster.hasMultipleTypes
+                      ? Icon(
+                          Icons.layers,
+                          size: 10,
+                          color: Colors.purpleAccent.withValues(alpha: 0.9),
+                        )
+                      : GrenadeTypeIcon(
+                          type: cluster.primaryType,
+                          size: useLegacyMarkers ? 11 : 12.5,
+                          color: mapTypeColor(cluster.primaryType),
+                        ),
                 ),
-                child: cluster.hasMultipleTypes
-                    ? Icon(
-                        Icons.layers,
-                        size: 10,
-                        color: Colors.purpleAccent.withValues(alpha: 0.9),
-                      )
-                    : GrenadeTypeIcon(
-                        type: cluster.primaryType,
-                        size: useLegacyMarkers ? 11 : 12.5,
-                        color: mapTypeColor(cluster.primaryType),
+                if (showCountText)
+                  Positioned(
+                    right: -3,
+                    top: -3,
+                    child: Container(
+                      padding: const EdgeInsets.all(3),
+                      decoration: const BoxDecoration(
+                        color: Colors.orange,
+                        shape: BoxShape.circle,
                       ),
-              ),
-              if (showCountText)
-                Positioned(
-                  right: -3,
-                  top: -3,
-                  child: Container(
-                    padding: const EdgeInsets.all(3),
-                    decoration: const BoxDecoration(
-                      color: Colors.orange,
-                      shape: BoxShape.circle,
-                    ),
-                    child: Text(
-                      '$count',
-                      style: const TextStyle(
-                        fontSize: 8,
-                        color: Colors.white,
-                        fontWeight: FontWeight.bold,
+                      child: Text(
+                        '$count',
+                        style: const TextStyle(
+                          fontSize: 8,
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
                     ),
                   ),
-                ),
-              if (cluster.hasNewImport && !denseStyle)
-                Positioned(
-                  left: -2,
-                  top: -2,
-                  child: Container(
-                    width: 6,
-                    height: 6,
-                    decoration: const BoxDecoration(
-                      color: Colors.red,
-                      shape: BoxShape.circle,
+                if (cluster.hasNewImport && !denseStyle)
+                  Positioned(
+                    left: -2,
+                    top: -2,
+                    child: Container(
+                      width: 6,
+                      height: 6,
+                      decoration: const BoxDecoration(
+                        color: Colors.red,
+                        shape: BoxShape.circle,
+                      ),
                     ),
                   ),
-                ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

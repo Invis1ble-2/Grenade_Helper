@@ -76,9 +76,11 @@ List<Widget> buildMapMarkerOverlayWidgets({
     );
   }
 
-  final filteredIds = list.map((g) => g.id).toSet();
+  // 映射到流中的最新实例，避免复用旧快照
+  final latestById = {for (final g in list) g.id: g};
   final filteredSelectedGrenades = selectedClusterForImpact?.grenades
-          .where((g) => filteredIds.contains(g.id))
+          .map((g) => latestById[g.id])
+          .whereType<Grenade>()
           .toList() ??
       [];
 
@@ -99,6 +101,7 @@ List<Widget> buildMapMarkerOverlayWidgets({
     // 去重避免同一爆点区域笔画重复叠加导致透明度加深
     final visitedStrokes = <String>{};
     for (final g in filteredSelectedGrenades.where(matchesSelectedFilters)) {
+      if (g.type == GrenadeType.wallbang) continue;
       if (g.impactAreaStrokes != null &&
           g.impactAreaStrokes!.isNotEmpty &&
           !visitedStrokes.contains(g.impactAreaStrokes)) {
@@ -284,8 +287,9 @@ List<Widget> buildMapMarkerOverlayWidgets({
     widgets.addAll(filteredSelectedGrenades
         .where(matchesSelectedFilters)
         .where((g) =>
-            g.impactXRatio != null &&
-            g.impactYRatio != null &&
+            (g.type == GrenadeType.wallbang
+                ? hasValidWallbangLine(g)
+                : hasValidImpactPoint(g)) &&
             isRatioSegmentVisible(
               g.xRatio,
               g.yRatio,
@@ -339,11 +343,7 @@ List<Widget> buildMapMarkerOverlayWidgets({
           ));
     }
     widgets.addAll(filteredSelectedGrenades
-        .where((g) =>
-            g.impactXRatio != null &&
-            g.impactYRatio != null &&
-            isImpactPointVisible(g) &&
-            g.type != GrenadeType.wallbang)
+        .where((g) => hasValidImpactPoint(g) && isImpactPointVisible(g))
         .map((g) => MapImpactMarker(
               grenade: g,
               markerScale: markerScale,

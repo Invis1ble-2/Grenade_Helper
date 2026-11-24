@@ -12,6 +12,8 @@ import 'package:uuid/uuid.dart';
 
 import '../main.dart';
 import '../models.dart';
+import '../models/grenade_tag.dart';
+import '../models/tag.dart';
 import '../providers.dart';
 import '../services/data_service.dart';
 import '../services/favorite_folder_service.dart';
@@ -19,6 +21,7 @@ import '../services/tag_service.dart';
 import '../spawn_point_data.dart';
 import '../theme/app_design_system.dart';
 import '../widgets/app_svg_icon.dart';
+import '../widgets/grenade_tag_editor.dart';
 import '../widgets/grenade_type_icon.dart';
 import '../widgets/joystick_widget.dart';
 import '../widgets/path_image_provider.dart';
@@ -104,6 +107,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   bool _isLoadingGrenadeTypePictures = false;
 
   bool get _useLegacyMapMarkers => GrenadeTypeIcon.useLegacy;
+  bool get _isPickingWallbangLine =>
+      _movingSingleImpactGrenade?.type == GrenadeType.wallbang;
 
   bool get _supportsOverlayWindow =>
       Platform.isWindows || Platform.isLinux || Platform.isMacOS;
@@ -588,11 +593,10 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         if (isImpact) {
           target.impactXRatio = x;
           target.impactYRatio = y;
+          target.updatedAt = now;
         } else {
-          target.xRatio = x;
-          target.yRatio = y;
+          _applyThrowPosition(target, x, y);
         }
-        target.updatedAt = now;
         isar.grenades.putSync(target);
       }
     });
@@ -613,11 +617,10 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         if (isImpact) {
           freshG.impactXRatio = x;
           freshG.impactYRatio = y;
+          freshG.updatedAt = now;
         } else {
-          freshG.xRatio = x;
-          freshG.yRatio = y;
+          _applyThrowPosition(freshG, x, y);
         }
-        freshG.updatedAt = now;
         await isar.grenades.put(freshG);
       }
     });
@@ -707,6 +710,36 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     _tryCreateGrenadeAtGlobalPosition(details.globalPosition, layerId);
   }
 
+  void _applyThrowPosition(Grenade grenade, double targetX, double targetY) {
+    grenade.xRatio = targetX;
+    grenade.yRatio = targetY;
+    if (grenade.type == GrenadeType.wallbang &&
+        grenade.impactXRatio != null &&
+        grenade.impactYRatio != null &&
+        isZeroLengthPointPair(
+            targetX, targetY, grenade.impactXRatio!, grenade.impactYRatio!)) {
+      grenade.impactXRatio = null;
+      grenade.impactYRatio = null;
+    }
+    grenade.updatedAt = DateTime.now();
+  }
+
+  Future<void> _bindDefaultRoleTagInTxn(
+    Isar isar,
+    int grenadeId,
+    int mapId,
+  ) async {
+    final mapTags = await isar.tags.filter().mapIdEqualTo(mapId).findAll();
+    for (final tag in mapTags) {
+      if (roleTagToTeamType(tag) == TeamType.all) {
+        await isar.grenadeTags.put(
+          GrenadeTag(grenadeId: grenadeId, tagId: tag.id),
+        );
+        break;
+      }
+    }
+  }
+
   void _createGrenade(int layerId) async {
     final isar = ref.read(isarProvider);
     final layer = await isar.mapLayers.get(layerId);
@@ -725,6 +758,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       id = await isar.grenades.put(grenade);
       grenade.layer.value = layer;
       await grenade.layer.save();
+      await _bindDefaultRoleTagInTxn(isar, id, widget.gameMap.id);
     });
     setState(() {
       _tempTapPosition = null;
@@ -803,7 +837,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       return;
     }
 
-    if (_movingSingleImpactGrenade != null) {
+    // 处理单个爆点移动
+    if (_movingSingleImpactGrenade != null && !_isPickingWallbangLine) {
       await _saveSingleImpactPosition(
         _movingSingleImpactGrenade!,
         cluster.xRatio,
@@ -903,6 +938,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       id = await isar.grenades.put(grenade);
       grenade.layer.value = layer;
       await grenade.layer.save();
+      await _bindDefaultRoleTagInTxn(isar, id, widget.gameMap.id);
     });
     if (!mounted) return;
     Navigator.push(
@@ -1023,14 +1059,20 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     Grenade grenade, {
     double? x,
     double? y,
+    bool clearImpactAreaStrokes = false,
   }) async {
     final now = DateTime.now();
     final isar = ref.read(isarProvider);
+    final shouldClearStrokes =
+        clearImpactAreaStrokes || grenade.type == GrenadeType.wallbang;
     await isar.writeTxn(() async {
       final g = await isar.grenades.get(grenade.id);
       if (g != null) {
         g.impactXRatio = x;
         g.impactYRatio = y;
+        if (shouldClearStrokes || g.type == GrenadeType.wallbang) {
+          g.impactAreaStrokes = null;
+        }
         g.hasLocalEdits = true;
         g.updatedAt = now;
         await isar.grenades.put(g);
@@ -1038,6 +1080,9 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     });
     grenade.impactXRatio = x;
     grenade.impactYRatio = y;
+    if (shouldClearStrokes) {
+      grenade.impactAreaStrokes = null;
+    }
     grenade.hasLocalEdits = true;
     grenade.updatedAt = now;
     sendOverlayCommand('reload_data');
@@ -1050,7 +1095,23 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     required int layerId,
   }) async {
     final isWallbang = grenade.type == GrenadeType.wallbang;
-    await _updateGrenadeImpactPoint(grenade, x: targetX, y: targetY);
+    if (isWallbang &&
+        isZeroLengthPointPair(
+            grenade.xRatio, grenade.yRatio, targetX, targetY)) {
+      if (!mounted) return;
+      _showStatusSnackBar(
+        '穿线终点不能与穿点重合，请选择其他方位',
+        Colors.orange,
+        duration: const Duration(seconds: 2),
+      );
+      return;
+    }
+    await _updateGrenadeImpactPoint(
+      grenade,
+      x: targetX,
+      y: targetY,
+      clearImpactAreaStrokes: isWallbang,
+    );
     if (!mounted) return;
     _showStatusSnackBar(
       isWallbang ? '✓ 穿线方位已更新' : '✓ 爆点位置已更新',
@@ -1066,7 +1127,12 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     Grenade grenade,
     void Function(void Function()) setPanelState,
   ) async {
-    await _updateGrenadeImpactPoint(grenade, x: null, y: null);
+    await _updateGrenadeImpactPoint(
+      grenade,
+      x: null,
+      y: null,
+      clearImpactAreaStrokes: true,
+    );
     if (!mounted) return;
     setPanelState(() {});
     setState(() {});
@@ -1210,6 +1276,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       _dragOffset!.dx,
       _dragOffset!.dy,
       isImpact: false,
+      reloadFromDb: true,
     );
     setState(() {
       _draggingCluster = null;
@@ -1310,6 +1377,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       _dragOffset!.dx,
       _dragOffset!.dy,
       isImpact: false,
+      reloadFromDb: true,
     );
     _showStatusSnackBar("✓ 点位已移动", Colors.green, hideCurrent: false);
     setState(() {
@@ -1464,6 +1532,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       isSelected: isSameCluster(_selectedClusterForImpact, cluster),
       isDragging: isDragging,
       isJoystickMoving: isJoystickMoving,
+      ignorePointer: _isPickingWallbangLine,
       onTap: () => _handleClusterTap(cluster, layerId),
       onLongPressStart: isEditMode
           ? (details) =>
@@ -1512,6 +1581,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       useLegacyMarkers: _useLegacyMapMarkers,
       overrideX: overrideX,
       overrideY: overrideY,
+      ignorePointer: _isPickingWallbangLine,
       onTap: () => _handleClusterTap(cluster, layerId),
       onLongPressStart: isEditMode
           ? (details) =>
@@ -1849,7 +1919,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
 
                             return GestureDetector(
                               onTapUp: (d) {
-                                if (enableBatchedClusterHitTest) {
+                                if (enableBatchedClusterHitTest &&
+                                    !_isPickingWallbangLine) {
                                   final hitCluster =
                                       _hitTestClusterAtGlobalPosition(
                                     d.globalPosition,
@@ -1959,13 +2030,15 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                                   ...markerOverlayWidgets,
                                   if (_movingSingleImpactGrenade != null) ...[
                                     if (_movingSingleImpactGrenade!.type ==
-                                        GrenadeType.wallbang)
-                                      MapWallbangLine(
-                                        grenade: _movingSingleImpactGrenade!,
-                                        scale: markerScale,
-                                        imageBounds: imageBounds,
-                                      )
-                                    else ...[
+                                        GrenadeType.wallbang) ...[
+                                      if (hasValidWallbangLine(
+                                          _movingSingleImpactGrenade!))
+                                        MapWallbangLine(
+                                          grenade: _movingSingleImpactGrenade!,
+                                          scale: markerScale,
+                                          imageBounds: imageBounds,
+                                        ),
+                                    ] else ...[
                                       MapConnectionLine(
                                         grenade: _movingSingleImpactGrenade!,
                                         scale: markerScale,
@@ -2081,7 +2154,17 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                         setState(() {
                           _isImpactMode = !_isImpactMode;
                           _selectedClusterForImpact = null;
+                          _movingSingleImpactGrenade = null;
+                          _movingSingleGrenade = null;
+                          _isMovingCluster = false;
+                          _draggingCluster = null;
+                          _dragOffset = null;
+                          _dragAnchorOffset = null;
+                          _draggingImpactCluster = null;
+                          _impactDragOffset = null;
+                          _impactDragAnchorOffset = null;
                         });
+                        ScaffoldMessenger.of(context).hideCurrentSnackBar();
                         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
                           content:
                               Text(_isImpactMode ? "已开启爆点浏览模式" : "已切换回标准模式"),

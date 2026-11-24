@@ -487,12 +487,17 @@ Future<bool> editDetailStepImage(
       await File(savePath).writeAsBytes(bytes);
 
       media.localPath = savePath;
+      final now = DateTime.now();
       try {
         await isar.writeTxn(() async {
           await isar.stepMedias.put(media);
-          grenade.updatedAt = DateTime.now();
-          await isar.grenades.put(grenade);
+          final latest = await isar.grenades.get(grenade.id);
+          if (latest != null) {
+            latest.updatedAt = now;
+            await isar.grenades.put(latest);
+          }
         });
+        grenade.updatedAt = now;
       } catch (_) {
         media.localPath = previousPath;
         await DataService.deleteMediaFile(savePath);

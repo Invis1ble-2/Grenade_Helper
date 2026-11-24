@@ -287,9 +287,7 @@ class AreaService {
     }
 
     final processedGrenades = useImpactPoint
-        ? allGrenades
-            .where((g) => g.impactXRatio != null && g.impactYRatio != null)
-            .length
+        ? allGrenades.where(hasValidImpactPoint).length
         : allGrenades.length;
 
     if (areas.isEmpty || allGrenades.isEmpty || processedGrenades == 0) {
@@ -426,9 +424,7 @@ class AreaService {
     required bool useImpactPoint,
   }) {
     if (!useImpactPoint) return grenades;
-    return grenades
-        .where((g) => g.impactXRatio != null && g.impactYRatio != null)
-        .toList();
+    return grenades.where(hasValidImpactPoint).toList();
   }
 
   Future<({int added, int removed})> _syncTagLinksInTxn({

@@ -67,9 +67,11 @@ class MapClusterListPanel extends ConsumerWidget {
     final grenadesAsync = ref.watch(mapFilteredGrenadesProvider(layerId));
     return grenadesAsync.when(
       data: (filteredList) {
-        final filteredIds = filteredList.map((g) => g.id).toSet();
-        final grenades =
-            cluster.grenades.where((g) => filteredIds.contains(g.id)).toList();
+        final latestById = {for (final g in filteredList) g.id: g};
+        final grenades = cluster.grenades
+            .map((g) => latestById[g.id])
+            .whereType<Grenade>()
+            .toList();
         // 如果当前点位下所有道具都被筛选掉，自动关闭面板
         if (grenades.isEmpty) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -517,8 +519,14 @@ class MapClusterListPanelContent extends ConsumerWidget {
                               final g = displayGrenades[index];
                               final typeColor = mapGroupTypeColor(g.type);
                               final isSelected = selectedIds.contains(g.id);
-                              final hasWallbangLine = g.impactXRatio != null &&
-                                  g.impactYRatio != null;
+                              final hasWallbangLine = hasValidWallbangLine(g);
+                              final canClearWallbang = hasWallbangLine ||
+                                  (g.type == GrenadeType.wallbang &&
+                                      ((g.impactAreaStrokes != null &&
+                                              g.impactAreaStrokes!
+                                                  .isNotEmpty) ||
+                                          (g.impactXRatio != null &&
+                                              g.impactYRatio != null)));
 
                               Widget listItem = ListTile(
                                 dense: true,
@@ -626,7 +634,7 @@ class MapClusterListPanelContent extends ConsumerWidget {
                                               constraints: const BoxConstraints(
                                                   minWidth: 32, minHeight: 32),
                                             ),
-                                            if (hasWallbangLine)
+                                            if (canClearWallbang)
                                               IconButton(
                                                 onPressed: () =>
                                                     onClearWallbangLine(

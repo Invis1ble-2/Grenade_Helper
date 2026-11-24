@@ -75,8 +75,19 @@ class _ImpactPointPickerScreenState
       }
     } else {
       _fixedPoint = Offset(widget.throwX, widget.throwY);
-      _selectedX = widget.initialX;
-      _selectedY = widget.initialY;
+      final isZeroWallbang = widget.wallbangLineMode &&
+          widget.initialX != null &&
+          widget.initialY != null &&
+          isZeroLengthPointPair(
+            widget.throwX,
+            widget.throwY,
+            widget.initialX!,
+            widget.initialY!,
+          );
+      if (!isZeroWallbang) {
+        _selectedX = widget.initialX;
+        _selectedY = widget.initialY;
+      }
     }
     _loadLayer();
 
@@ -122,6 +133,18 @@ class _ImpactPointPickerScreenState
         localRatio.dx > 1 ||
         localRatio.dy < 0 ||
         localRatio.dy > 1) {
+      return;
+    }
+    if (widget.wallbangLineMode &&
+        isZeroLengthPointPair(
+          widget.throwX,
+          widget.throwY,
+          localRatio.dx,
+          localRatio.dy,
+        )) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('穿线终点不能与穿点重合，请选择其他方位')),
+      );
       return;
     }
 
@@ -316,7 +339,7 @@ class _ImpactPointPickerScreenState
           point: throwPoint,
         ),
       if (throwPoint != null && impactPoint != null)
-        _buildConnectionLine(imageBounds, throwPoint, impactPoint),
+        _buildConnectionLine(imageBounds, markerScale, throwPoint, impactPoint),
       if (!widget.wallbangLineMode && impactPoint != null)
         ImpactPointMarker.impact(
           imageBounds: imageBounds,
@@ -343,6 +366,7 @@ class _ImpactPointPickerScreenState
 
   Widget _buildConnectionLine(
     PickerImageBounds imageBounds,
+    double markerScale,
     Offset from,
     Offset to,
   ) {
@@ -361,11 +385,11 @@ class _ImpactPointPickerScreenState
             color: isWallbang
                 ? Colors.cyanAccent.withValues(alpha: 0.9)
                 : Colors.purpleAccent.withValues(alpha: 0.7),
-            strokeWidth: 2,
-            dashLength: isWallbang ? 7 : 5,
-            gapLength: isWallbang ? 4 : 5,
+            strokeWidth: 2 * markerScale,
+            dashLength: (isWallbang ? 7 : 5) * markerScale,
+            gapLength: (isWallbang ? 4 : 5) * markerScale,
             showArrow: isWallbang,
-            arrowLength: 9.0,
+            arrowLength: 9.0 * markerScale,
           ),
         ),
       ),

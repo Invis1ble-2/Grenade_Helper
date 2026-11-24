@@ -132,23 +132,31 @@ class ImpactPickerFooter extends StatelessWidget {
           Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Container(
-                width: 12,
-                height: 12,
-                decoration: wallbangLineMode
-                    ? BoxDecoration(
-                        color: Colors.white,
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: markerColor.withValues(alpha: 0.5),
-                          width: 1.5,
-                        ),
-                      )
-                    : BoxDecoration(
-                        shape: BoxShape.circle,
-                        border: Border.all(color: markerColor, width: 2),
-                      ),
-              ),
+              if (wallbangLineMode)
+                Container(
+                  width: 16,
+                  height: 16,
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.75),
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: theme.brightness == Brightness.dark
+                          ? Colors.white
+                          : markerColor.withValues(alpha: 0.8),
+                      width: 1.5,
+                    ),
+                  ),
+                  child: const Icon(Icons.place, size: 10, color: Colors.white),
+                )
+              else
+                Container(
+                  width: 12,
+                  height: 12,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    border: Border.all(color: markerColor, width: 2),
+                  ),
+                ),
               const SizedBox(width: 8),
               Text(
                 wallbangLineMode ? '穿点' : '投掷点',

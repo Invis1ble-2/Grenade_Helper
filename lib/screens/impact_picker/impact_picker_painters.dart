@@ -1,8 +1,8 @@
-import 'dart:math' as math;
-
 import 'package:flutter/material.dart';
 
 import '../../widgets/square_brush.dart';
+
+export '../../widgets/dashed_line_painter.dart' show DashedLinePainter;
 
 /// 方形地图容器内的实际图像布局边界。
 typedef PickerImageBounds = ({
@@ -155,98 +155,5 @@ class ImpactAreaPainter extends CustomPainter {
         oldDelegate.opacity != opacity ||
         oldDelegate.color != color ||
         oldDelegate.imageBounds != imageBounds;
-  }
-}
-
-/// 投掷点与目标点之间的虚线（可选穿线箭头）绘制器。
-class DashedLinePainter extends CustomPainter {
-  final Offset start;
-  final Offset end;
-  final Color color;
-  final double strokeWidth;
-  final double dashLength;
-  final double gapLength;
-  final bool showArrow;
-  final double arrowLength;
-
-  const DashedLinePainter({
-    required this.start,
-    required this.end,
-    required this.color,
-    this.strokeWidth = 1.5,
-    this.dashLength = 4,
-    this.gapLength = 4,
-    this.showArrow = false,
-    this.arrowLength = 8.0,
-  });
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final totalLength = (end - start).distance;
-    if (totalLength < 1e-3) return;
-
-    final paint = Paint()
-      ..color = color
-      ..strokeWidth = strokeWidth
-      ..style = PaintingStyle.stroke;
-
-    final path = Path();
-    final direction = (end - start) / totalLength;
-    double currentLength = 0;
-    bool draw = true;
-    path.moveTo(start.dx, start.dy);
-
-    while (currentLength < totalLength) {
-      final segmentLength = draw ? dashLength : gapLength;
-      final nextLength =
-          (currentLength + segmentLength).clamp(0.0, totalLength);
-      final nextPoint = start + direction * nextLength;
-      if (draw) {
-        path.lineTo(nextPoint.dx, nextPoint.dy);
-      } else {
-        path.moveTo(nextPoint.dx, nextPoint.dy);
-      }
-      currentLength = nextLength;
-      draw = !draw;
-    }
-
-    canvas.drawPath(path, paint);
-
-    if (showArrow && totalLength > 2.0) {
-      final wingLength = math.min(arrowLength, totalLength * 0.45);
-      const spreadAngle = 28 * math.pi / 180;
-      final backAngle = math.atan2(-direction.dy, -direction.dx);
-      final leftWing = Offset(
-        end.dx + wingLength * math.cos(backAngle - spreadAngle),
-        end.dy + wingLength * math.sin(backAngle - spreadAngle),
-      );
-      final rightWing = Offset(
-        end.dx + wingLength * math.cos(backAngle + spreadAngle),
-        end.dy + wingLength * math.sin(backAngle + spreadAngle),
-      );
-      final arrowPaint = Paint()
-        ..color = color
-        ..strokeWidth = strokeWidth
-        ..strokeCap = StrokeCap.round
-        ..strokeJoin = StrokeJoin.round
-        ..style = PaintingStyle.stroke;
-      final arrowPath = Path()
-        ..moveTo(leftWing.dx, leftWing.dy)
-        ..lineTo(end.dx, end.dy)
-        ..lineTo(rightWing.dx, rightWing.dy);
-      canvas.drawPath(arrowPath, arrowPaint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant DashedLinePainter oldDelegate) {
-    return start != oldDelegate.start ||
-        end != oldDelegate.end ||
-        color != oldDelegate.color ||
-        strokeWidth != oldDelegate.strokeWidth ||
-        dashLength != oldDelegate.dashLength ||
-        gapLength != oldDelegate.gapLength ||
-        showArrow != oldDelegate.showArrow ||
-        arrowLength != oldDelegate.arrowLength;
   }
 }

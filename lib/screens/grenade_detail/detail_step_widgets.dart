@@ -40,21 +40,27 @@ class ImpactPointSectionCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isWallbang = grenade.type == GrenadeType.wallbang;
-    final hasImpactPoint =
-        grenade.impactXRatio != null && grenade.impactYRatio != null;
+    final hasImpactPoint = hasValidImpactPoint(grenade);
+    final hasWallbangLine = hasValidWallbangLine(grenade);
+    final hasTargetPoint = isWallbang ? hasWallbangLine : hasImpactPoint;
     final throwMode =
         !isWallbang && isEditing && pickThrowPoint && hasImpactPoint;
     // 投掷点与爆点重合视为未单独设置投掷点
-    final hasThrowPoint = grenade.xRatio != grenade.impactXRatio ||
-        grenade.yRatio != grenade.impactYRatio;
-    final pointSet = throwMode ? hasThrowPoint : hasImpactPoint;
+    final hasThrowPoint = hasImpactPoint &&
+        !isZeroLengthPointPair(
+          grenade.xRatio,
+          grenade.yRatio,
+          grenade.impactXRatio!,
+          grenade.impactYRatio!,
+        );
+    final pointSet = throwMode ? hasThrowPoint : hasTargetPoint;
     final accentColor =
         isWallbang ? Colors.cyan : Theme.of(context).colorScheme.primary;
     final cardIcon =
         isWallbang ? Icons.north_east_rounded : Icons.gps_fixed_rounded;
     final sectionTitle = isWallbang ? '穿线方位' : (throwMode ? '投掷点位置' : '爆点位置');
     final sectionSubtitle = isWallbang
-        ? (hasImpactPoint
+        ? (hasWallbangLine
             ? '方位终点 (${grenade.impactXRatio!.toStringAsFixed(3)}, ${grenade.impactYRatio!.toStringAsFixed(3)})'
             : '尚未设置穿线')
         : (throwMode
@@ -65,16 +71,17 @@ class ImpactPointSectionCard extends StatelessWidget {
                 ? '坐标 (${grenade.impactXRatio!.toStringAsFixed(3)}, ${grenade.impactYRatio!.toStringAsFixed(3)})'
                 : '尚未设置爆点'));
     final editActionLabel = isWallbang
-        ? (hasImpactPoint ? '修改穿线' : '设置穿线')
+        ? (hasWallbangLine ? '修改穿线' : '设置穿线')
         : (throwMode
             ? (hasThrowPoint ? '修改投掷点' : '设置投掷点')
             : (hasImpactPoint ? '修改爆点' : '设置爆点'));
     final editButtonColor = isWallbang ? Colors.cyan : Colors.purpleAccent;
-    final canClear = !throwMode &&
-        (hasImpactPoint ||
-            (!isWallbang &&
-                grenade.impactAreaStrokes != null &&
-                grenade.impactAreaStrokes!.isNotEmpty));
+    final hasResidualImpactData = (grenade.impactAreaStrokes != null &&
+            grenade.impactAreaStrokes!.isNotEmpty) ||
+        (isWallbang &&
+            grenade.impactXRatio != null &&
+            grenade.impactYRatio != null);
+    final canClear = !throwMode && (hasTargetPoint || hasResidualImpactData);
 
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
@@ -135,7 +142,7 @@ class ImpactPointSectionCard extends StatelessWidget {
                     ),
                   ),
                 ),
-              if (!isEditing && hasImpactPoint) ...[
+              if (!isEditing && hasTargetPoint) ...[
                 const SizedBox(width: 8),
                 OutlinedButton.icon(
                   onPressed: onViewImpactPoint,
@@ -228,6 +235,7 @@ class GrenadeTagSection extends StatelessWidget {
   final bool isEditing;
   final List<Tag>? cachedTags;
   final VoidCallback onTagsChanged;
+  final ValueChanged<int>? onTeamChanged;
 
   const GrenadeTagSection({
     super.key,
@@ -237,6 +245,7 @@ class GrenadeTagSection extends StatelessWidget {
     required this.isEditing,
     required this.cachedTags,
     required this.onTagsChanged,
+    this.onTeamChanged,
   });
 
   @override
@@ -258,6 +267,7 @@ class GrenadeTagSection extends StatelessWidget {
               grenadeId: grenadeId,
               mapId: mapId,
               tagService: tagService,
+              onTeamChanged: onTeamChanged,
               onTagsChanged: onTagsChanged,
             )
           : tags.isEmpty

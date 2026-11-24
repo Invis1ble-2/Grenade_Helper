@@ -12,6 +12,7 @@ import '../services/data_service.dart';
 import '../services/favorite_folder_service.dart';
 import '../services/tag_service.dart';
 import '../theme/app_design_system.dart';
+import '../widgets/grenade_tag_editor.dart';
 import 'area_draw_screen.dart';
 import 'grenade_detail/detail_badges_and_menus.dart';
 import 'grenade_detail/detail_dialogs.dart';
@@ -51,6 +52,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   String? _originalTitle;
   List<Tag>? _grenadeTags;
   List<String> _authorHistory = [];
+  int _loadGeneration = 0;
 
   @override
   void initState() {
@@ -84,23 +86,42 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _loadData({bool resetTitle = true}) async {
+    final generation = ++_loadGeneration;
     final isar = ref.read(isarProvider);
-    grenade = await isar.grenades.get(widget.grenadeId);
-    if (grenade != null) {
-      grenade!.steps.loadSync();
-      for (final step in grenade!.steps) {
+    final loaded = await isar.grenades.get(widget.grenadeId);
+    List<Tag>? resolvedTags;
+    if (loaded != null) {
+      loaded.steps.loadSync();
+      for (final step in loaded.steps) {
         step.medias.loadSync();
       }
-      if (resetTitle) {
-        _titleController.text = grenade!.title;
-        _originalTitle = grenade!.title;
+      await loaded.layer.load();
+      final layer = loaded.layer.value;
+      int? mapId;
+      if (layer != null) {
+        await layer.map.load();
+        mapId = layer.map.value?.id;
       }
       final tagService = TagService(isar);
-      _grenadeTags = await tagService.getGrenadeTags(grenade!.id);
+      final boundTags = await tagService.getGrenadeTags(loaded.id);
+      final allMapTags =
+          mapId != null ? await tagService.getAllTags(mapId) : const <Tag>[];
+      resolvedTags = resolveDisplayedGrenadeTags(
+        allTags: allMapTags,
+        boundTags: boundTags,
+        grenadeTeam: loaded.team,
+      );
     }
-    if (mounted) {
-      setState(() {});
+    if (!mounted || generation != _loadGeneration) return;
+    grenade = loaded;
+    if (loaded != null) {
+      if (resetTitle) {
+        _titleController.text = loaded.title;
+        _originalTitle = loaded.title;
+      }
+      _grenadeTags = resolvedTags;
     }
+    setState(() {});
   }
 
   Future<void> _loadAuthorHistory() async {
@@ -137,37 +158,80 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     }
   }
 
+  // 事务内读取最新记录再修改目标字段，避免覆盖并行更新的 team 等字段
+  Future<void> _mutateGrenadeFields(
+    void Function(Grenade target) updater,
+  ) async {
+    if (grenade == null) return;
+    final isar = ref.read(isarProvider);
+    final now = DateTime.now();
+    Grenade? persisted;
+    await isar.writeTxn(() async {
+      final latest = await isar.grenades.get(grenade!.id);
+      if (latest == null) return;
+      updater(latest);
+      latest.updatedAt = now;
+      latest.hasLocalEdits = true;
+      await isar.grenades.put(latest);
+      persisted = latest;
+    });
+    if (persisted != null && grenade != null) {
+      updater(grenade!);
+      grenade!.team = persisted!.team;
+      grenade!.updatedAt = now;
+      grenade!.hasLocalEdits = true;
+    }
+  }
+
   Future<void> _updateGrenade({
     String? title,
     int? type,
-    int? team,
     String? author,
     String? sourceUrl,
     String? sourceNote,
   }) async {
     if (grenade == null) return;
-    final isar = ref.read(isarProvider);
-
     if (title != null) {
-      grenade!.title = title;
       _originalTitle = title;
     }
-    if (type != null) grenade!.type = type;
-    if (team != null) grenade!.team = team;
-    if (author != null) grenade!.author = author.isEmpty ? null : author;
-    if (sourceUrl != null) {
-      grenade!.sourceUrl = sourceUrl.isEmpty ? null : sourceUrl;
-    }
-    if (sourceNote != null) {
-      grenade!.sourceNote = sourceNote.isEmpty ? null : sourceNote;
-    }
-
-    grenade!.updatedAt = DateTime.now();
-    await isar.writeTxn(() async {
-      await isar.grenades.put(grenade!);
+    await _mutateGrenadeFields((target) {
+      if (title != null) target.title = title;
+      if (type != null) {
+        final switchedWallbangBoundary =
+            (target.type == GrenadeType.wallbang) !=
+                (type == GrenadeType.wallbang);
+        target.type = type;
+        if (switchedWallbangBoundary) {
+          target.impactXRatio = null;
+          target.impactYRatio = null;
+          target.impactAreaStrokes = null;
+          target.impactGroupId = null;
+        } else if (type == GrenadeType.wallbang) {
+          target.impactAreaStrokes = null;
+          target.impactGroupId = null;
+          if (target.impactXRatio != null &&
+              target.impactYRatio != null &&
+              isZeroLengthPointPair(
+                target.xRatio,
+                target.yRatio,
+                target.impactXRatio!,
+                target.impactYRatio!,
+              )) {
+            target.impactXRatio = null;
+            target.impactYRatio = null;
+          }
+        }
+      }
+      if (author != null) target.author = author.isEmpty ? null : author;
+      if (sourceUrl != null) {
+        target.sourceUrl = sourceUrl.isEmpty ? null : sourceUrl;
+      }
+      if (sourceNote != null) {
+        target.sourceNote = sourceNote.isEmpty ? null : sourceNote;
+      }
     });
-    await _markAsLocallyEdited();
     await _loadData(resetTitle: false);
+    sendOverlayCommand('reload_data');
   }
 
   Future<MapLayer?> _loadGrenadeLayer() async {
@@ -252,17 +316,13 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
 
   Future<void> _updateImpactPoint(double? x, double? y) async {
     if (grenade == null) return;
-    final isar = ref.read(isarProvider);
-
-    grenade!.impactXRatio = x;
-    grenade!.impactYRatio = y;
-    grenade!.updatedAt = DateTime.now();
-
-    await isar.writeTxn(() async {
-      await isar.grenades.put(grenade!);
+    await _mutateGrenadeFields((target) {
+      target.impactXRatio = x;
+      target.impactYRatio = y;
+      if (target.type == GrenadeType.wallbang) {
+        target.impactAreaStrokes = null;
+      }
     });
-
-    await _markAsLocallyEdited();
     await _loadData(resetTitle: false);
     sendOverlayCommand('reload_data');
   }
@@ -272,13 +332,16 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     final layer = await _loadGrenadeLayer();
     if (layer == null || !mounted) return;
     final isWallbang = grenade!.type == GrenadeType.wallbang;
+    final hasTargetPoint = isWallbang
+        ? hasValidWallbangLine(grenade!)
+        : hasValidImpactPoint(grenade!);
     await Navigator.push<void>(
       context,
       MaterialPageRoute(
         builder: (_) => ImpactPointPickerScreen(
           grenadeId: grenade!.id,
-          initialX: grenade!.impactXRatio,
-          initialY: grenade!.impactYRatio,
+          initialX: hasTargetPoint ? grenade!.impactXRatio : null,
+          initialY: hasTargetPoint ? grenade!.impactYRatio : null,
           throwX: grenade!.xRatio,
           throwY: grenade!.yRatio,
           layerId: layer.id,
@@ -317,14 +380,10 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     );
     if (result == null) return;
 
-    final isar = ref.read(isarProvider);
-    grenade!.xRatio = result.dx;
-    grenade!.yRatio = result.dy;
-    grenade!.updatedAt = DateTime.now();
-    await isar.writeTxn(() async {
-      await isar.grenades.put(grenade!);
+    await _mutateGrenadeFields((target) {
+      target.xRatio = result.dx;
+      target.yRatio = result.dy;
     });
-    await _markAsLocallyEdited();
     await _loadData(resetTitle: false);
     sendOverlayCommand('reload_data');
     if (!mounted) return;
@@ -340,6 +399,9 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   Future<void> _pickImpactPoint() async {
     if (grenade == null) return;
     final isWallbang = grenade!.type == GrenadeType.wallbang;
+    final hasTargetPoint = isWallbang
+        ? hasValidWallbangLine(grenade!)
+        : hasValidImpactPoint(grenade!);
     final layer = await _loadGrenadeLayer();
     if (layer == null || !mounted) return;
 
@@ -348,8 +410,8 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
       MaterialPageRoute(
         builder: (_) => ImpactPointPickerScreen(
           grenadeId: grenade!.id,
-          initialX: grenade!.impactXRatio,
-          initialY: grenade!.impactYRatio,
+          initialX: hasTargetPoint ? grenade!.impactXRatio : null,
+          initialY: hasTargetPoint ? grenade!.impactYRatio : null,
           throwX: grenade!.xRatio,
           throwY: grenade!.yRatio,
           layerId: layer.id,
@@ -424,17 +486,11 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     );
     if (confirm != true) return;
 
-    final isar = ref.read(isarProvider);
-    grenade!.impactXRatio = null;
-    grenade!.impactYRatio = null;
-    grenade!.impactAreaStrokes = null;
-    grenade!.updatedAt = DateTime.now();
-
-    await isar.writeTxn(() async {
-      await isar.grenades.put(grenade!);
+    await _mutateGrenadeFields((target) {
+      target.impactXRatio = null;
+      target.impactYRatio = null;
+      target.impactAreaStrokes = null;
     });
-
-    await _markAsLocallyEdited();
     await _loadData(resetTitle: false);
     sendOverlayCommand('reload_data');
     if (!mounted) return;
@@ -508,8 +564,11 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
 
         grenade!.steps.add(step);
         await grenade!.steps.save();
-        grenade!.updatedAt = DateTime.now();
-        await isar.grenades.put(grenade!);
+        final latest = await isar.grenades.get(grenade!.id);
+        if (latest != null) {
+          latest.updatedAt = DateTime.now();
+          await isar.grenades.put(latest);
+        }
       });
     } catch (_) {
       if (mediaPath != null) {
@@ -600,8 +659,11 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     step.description = result.description;
     await isar.writeTxn(() async {
       await isar.grenadeSteps.put(step);
-      grenade!.updatedAt = DateTime.now();
-      await isar.grenades.put(grenade!);
+      final latest = await isar.grenades.get(grenade!.id);
+      if (latest != null) {
+        latest.updatedAt = DateTime.now();
+        await isar.grenades.put(latest);
+      }
     });
     await _markAsLocallyEdited();
     await _loadData(resetTitle: false);
@@ -699,8 +761,11 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     await isar.writeTxn(() async {
       await isar.stepMedias.put(fromMedia);
       await isar.stepMedias.put(toMedia);
-      grenade!.updatedAt = DateTime.now();
-      await isar.grenades.put(grenade!);
+      final latest = await isar.grenades.get(grenade!.id);
+      if (latest != null) {
+        latest.updatedAt = DateTime.now();
+        await isar.grenades.put(latest);
+      }
     });
 
     await _markAsLocallyEdited();
@@ -860,11 +925,14 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Widget _buildStepList(bool isEditing, List<GrenadeStep> steps) {
-    final hasImpactPoint =
-        grenade!.impactXRatio != null && grenade!.impactYRatio != null;
-    final showImpactCard = isEditing || hasImpactPoint;
+    final isWallbang = grenade!.type == GrenadeType.wallbang;
+    final hasTargetPoint = isWallbang
+        ? hasValidWallbangLine(grenade!)
+        : hasValidImpactPoint(grenade!);
+    final showImpactCard = isEditing || hasTargetPoint;
+    final hasTags = _grenadeTags != null && _grenadeTags!.isNotEmpty;
 
-    if (steps.isEmpty && !showImpactCard) {
+    if (steps.isEmpty && !showImpactCard && !hasTags) {
       return const Center(
         child: Text('暂无教学步骤', style: TextStyle(color: Colors.grey)),
       );
@@ -895,10 +963,20 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
             tagService: tagService,
             isEditing: isEditing,
             cachedTags: _grenadeTags,
+            onTeamChanged: (team) {
+              if (grenade != null) grenade!.team = team;
+            },
             onTagsChanged: () {
               _loadData(resetTitle: false);
               sendOverlayCommand('reload_data');
             },
+          ),
+        if (steps.isEmpty && !isEditing)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 32),
+            child: Center(
+              child: Text('暂无教学步骤', style: TextStyle(color: Colors.grey)),
+            ),
           ),
         ...steps.map(
           (step) => KeyedSubtree(

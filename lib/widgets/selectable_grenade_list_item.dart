@@ -30,8 +30,9 @@ class SelectableGrenadeListItem extends StatelessWidget {
     layer?.map.loadSync();
     final layerName = layer?.name ?? '-';
     final mapName = layer?.map.value?.name ?? '-';
-    final hasImpact =
-        grenade.impactXRatio != null && grenade.impactYRatio != null;
+    final hasImpact = hasValidImpactPoint(grenade);
+    final hasWallbang = hasValidWallbangLine(grenade);
+    final showPointBadge = hasImpact || hasWallbang;
     final author = grenade.author?.trim();
 
     return Card(
@@ -74,7 +75,8 @@ class SelectableGrenadeListItem extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                           ),
                         ),
-                        if (hasImpact) const _ImpactBadge(),
+                        if (showPointBadge)
+                          _ImpactBadge(isWallbang: hasWallbang),
                       ],
                     ),
                     const SizedBox(height: 6),
@@ -106,24 +108,30 @@ class SelectableGrenadeListItem extends StatelessWidget {
 }
 
 class _ImpactBadge extends StatelessWidget {
-  const _ImpactBadge();
+  final bool isWallbang;
+
+  const _ImpactBadge({required this.isWallbang});
 
   @override
   Widget build(BuildContext context) {
+    final badgeColor = isWallbang ? Colors.cyan : Colors.green;
+    final badgeIcon = isWallbang ? Icons.north_east_rounded : Icons.my_location;
+    final badgeLabel = isWallbang ? '穿线' : '爆点';
+
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       decoration: BoxDecoration(
-        color: Colors.green.withValues(alpha: 0.16),
+        color: badgeColor.withValues(alpha: 0.16),
         borderRadius: BorderRadius.circular(999),
       ),
-      child: const Row(
+      child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(Icons.my_location, size: 10, color: Colors.green),
-          SizedBox(width: 2),
+          Icon(badgeIcon, size: 10, color: badgeColor),
+          const SizedBox(width: 2),
           Text(
-            '爆点',
-            style: TextStyle(fontSize: 10, color: Colors.green),
+            badgeLabel,
+            style: TextStyle(fontSize: 10, color: badgeColor),
           ),
         ],
       ),
