@@ -93,7 +93,10 @@ class MapImpactAreaOverlay extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    if (grenade.type == GrenadeType.wallbang) return const SizedBox.shrink();
+    if (grenade.type != GrenadeType.smoke &&
+        grenade.type != GrenadeType.molotov) {
+      return const SizedBox.shrink();
+    }
     final strokes = parseImpactStrokes(grenade.impactAreaStrokes);
     if (strokes.isEmpty) return const SizedBox.shrink();
 

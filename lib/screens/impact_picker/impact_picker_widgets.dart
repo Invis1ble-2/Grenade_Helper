@@ -77,25 +77,27 @@ class ImpactPointMarker extends StatelessWidget {
     return Positioned(
       left: left,
       top: top,
-      child: Transform.scale(
-        scale: markerScale,
-        alignment: Alignment.center,
-        child: Container(
-          width: 20,
-          height: 20,
-          decoration: BoxDecoration(
-            color: Colors.black.withValues(alpha: 0.5),
-            shape: BoxShape.circle,
-            border: Border.all(color: borderColor, width: 2),
-            boxShadow: [
-              BoxShadow(
-                color: borderColor.withValues(alpha: shadowAlpha),
-                blurRadius: blurRadius,
-                spreadRadius: spreadRadius,
-              ),
-            ],
+      child: IgnorePointer(
+        child: Transform.scale(
+          scale: markerScale,
+          alignment: Alignment.center,
+          child: Container(
+            width: 20,
+            height: 20,
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: 0.5),
+              shape: BoxShape.circle,
+              border: Border.all(color: borderColor, width: 2),
+              boxShadow: [
+                BoxShadow(
+                  color: borderColor.withValues(alpha: shadowAlpha),
+                  blurRadius: blurRadius,
+                  spreadRadius: spreadRadius,
+                ),
+              ],
+            ),
+            child: Icon(icon, size: 12, color: iconColor),
           ),
-          child: Icon(icon, size: 12, color: iconColor),
         ),
       ),
     );

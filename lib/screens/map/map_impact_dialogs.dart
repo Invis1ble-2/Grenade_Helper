@@ -537,13 +537,24 @@ void showAssignGrenadesToGroupDialog({
           ElevatedButton(
             onPressed: () async {
               await isar.writeTxn(() async {
+                final now = DateTime.now();
                 for (final g in eligibleGrenades) {
-                  if (selectedIds.contains(g.id)) {
-                    g.impactGroupId = group.id;
-                  } else if (g.impactGroupId == group.id) {
-                    g.impactGroupId = null;
+                  final fresh = await isar.grenades.get(g.id);
+                  if (fresh == null) continue;
+                  final targetGroupId = selectedIds.contains(g.id)
+                      ? group.id
+                      : (fresh.impactGroupId == group.id
+                          ? null
+                          : fresh.impactGroupId);
+                  if (fresh.impactGroupId != targetGroupId) {
+                    fresh.impactGroupId = targetGroupId;
+                    fresh.updatedAt = now;
+                    fresh.hasLocalEdits = true;
+                    await isar.grenades.put(fresh);
+                    g.impactGroupId = targetGroupId;
+                    g.updatedAt = now;
+                    g.hasLocalEdits = true;
                   }
-                  await isar.grenades.put(g);
                 }
               });
               if (ctx.mounted) Navigator.pop(ctx);
@@ -629,8 +640,17 @@ Future<void> showRenameImpactPointDialog({
                 group.updatedAt = DateTime.now();
                 await isar.impactGroups.put(group);
               } else if (grenade != null) {
-                grenade.description = newName;
-                await isar.grenades.put(grenade);
+                final fresh = await isar.grenades.get(grenade.id);
+                if (fresh != null) {
+                  final now = DateTime.now();
+                  fresh.description = newName;
+                  fresh.updatedAt = now;
+                  fresh.hasLocalEdits = true;
+                  await isar.grenades.put(fresh);
+                  grenade.description = newName;
+                  grenade.updatedAt = now;
+                  grenade.hasLocalEdits = true;
+                }
               }
             });
             onSuccess();

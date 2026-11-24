@@ -10,7 +10,9 @@ import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/providers.dart';
+import 'package:grenade_helper/screens/grenade_detail/detail_badges_and_menus.dart';
 import 'package:grenade_helper/screens/grenade_detail_screen.dart';
+import 'package:grenade_helper/screens/impact_picker/impact_picker_painters.dart';
 import 'package:grenade_helper/screens/impact_point_picker_screen.dart';
 import 'package:grenade_helper/services/area_service.dart';
 import 'package:grenade_helper/services/tag_service.dart';
@@ -142,8 +144,7 @@ void main() {
 
   testWidgets(
       'GrenadeTagEditor falls back to grenade.team without silent DB write and enforces exclusive role sync',
-      timeout: const Timeout(Duration(seconds: 30)),
-      (tester) async {
+      timeout: const Timeout(Duration(seconds: 30)), (tester) async {
     late Directory tempDir;
     late Isar isar;
     late GameMap map;
@@ -282,8 +283,7 @@ void main() {
 
   testWidgets(
       'ImpactPointPickerScreen switches between wallbangLineMode and standard impact mode',
-      timeout: const Timeout(Duration(seconds: 30)),
-      (tester) async {
+      timeout: const Timeout(Duration(seconds: 30)), (tester) async {
     late Directory tempDir;
     late Isar isar;
     late MapLayer layer;
@@ -421,8 +421,7 @@ void main() {
 
   testWidgets(
       'GrenadeDetailScreen hides top team dropdown in edit mode and handles wallbang line section',
-      timeout: const Timeout(Duration(seconds: 30)),
-      (tester) async {
+      timeout: const Timeout(Duration(seconds: 30)), (tester) async {
     tester.view.physicalSize = const Size(1280, 900);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -610,8 +609,7 @@ void main() {
 
   testWidgets(
       'GrenadeTagEditor cleans dirty role links on tapping 通用 without deleting custom role tags',
-      timeout: const Timeout(Duration(seconds: 30)),
-      (tester) async {
+      timeout: const Timeout(Duration(seconds: 30)), (tester) async {
     late Directory tempDir;
     late Isar isar;
     late GameMap map;
@@ -736,8 +734,7 @@ void main() {
 
   testWidgets(
       'GrenadeDetailScreen aligns read-only role tag fallback and cleans impact data when switching to wallbang',
-      timeout: const Timeout(Duration(seconds: 30)),
-      (tester) async {
+      timeout: const Timeout(Duration(seconds: 30)), (tester) async {
     tester.view.physicalSize = const Size(1280, 900);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -1008,8 +1005,7 @@ void main() {
 
   testWidgets(
       'SelectableGrenadeListItem distinguishes 穿线 and 爆点 badges and AreaService excludes wallbang in impact mode',
-      timeout: const Timeout(Duration(seconds: 30)),
-      (tester) async {
+      timeout: const Timeout(Duration(seconds: 30)), (tester) async {
     late Directory tempDir;
     late Isar isar;
     late GameMap map;
@@ -1143,6 +1139,340 @@ void main() {
         expect(smokeLinks.map((e) => e.tagId), contains(area.tagId));
         expect(wallbangLinks, isEmpty);
       });
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+    }
+  });
+
+  testWidgets(
+      'ImpactPointPickerScreen treats within-tolerance throwX/Y as unselected and blocks coincident taps in pickThrowPoint mode',
+      timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    late Directory tempDir;
+    late Isar isar;
+    late MapLayer layer;
+
+    await tester.runAsync(() async {
+      tempDir = await Directory.systemTemp.createTemp('gh_pick_throw_tol_');
+      isar = await _openTestIsar(tempDir, 'pick_throw_tol_test');
+      layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      isar.writeTxnSync(() {
+        isar.mapLayers.putSync(layer);
+      });
+    });
+
+    try {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: ImpactPointPickerScreen(
+              grenadeId: 1,
+              initialX: 0.5 + 4e-7,
+              initialY: 0.5 - 4e-7,
+              throwX: 0.5 + 9e-7,
+              throwY: 0.5 - 9e-7,
+              layerId: layer.id,
+              grenadeType: GrenadeType.smoke,
+              pickThrowPoint: true,
+            ),
+          ),
+        ),
+      );
+      await _pumpUntil(
+        tester,
+        () => find.text('选择投掷点位置').evaluate().isNotEmpty,
+      );
+
+      expect(find.text('已选择投掷点，点击确认保存'), findsNothing);
+      expect(find.text('点击地图任意位置设置投掷点'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(PhotoView),
+          matching: find.byIcon(Icons.place),
+        ),
+        findsNothing,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(PhotoView),
+          matching: find.byIcon(Icons.close),
+        ),
+        findsOneWidget,
+      );
+
+      final stackBox = tester.renderObject<RenderBox>(
+        find.descendant(
+          of: find.byType(PhotoView),
+          matching:
+              find.byWidgetPredicate((w) => w is Stack && w.key is GlobalKey),
+        ),
+      );
+      final bounds =
+          computePickerImageBounds(stackBox.size.width, stackBox.size.height);
+      final coincidentGlobal = stackBox.localToGlobal(
+        Offset(
+          bounds.offsetX + 0.5 * bounds.width,
+          bounds.offsetY + 0.5 * bounds.height,
+        ),
+      );
+
+      await tester.tapAt(coincidentGlobal);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+
+      expect(find.text('投掷点不能与爆点重合，请选择其他位置'), findsOneWidget);
+      expect(find.text('已选择投掷点，点击确认保存'), findsNothing);
+      expect(find.text('点击地图任意位置设置投掷点'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(PhotoView),
+          matching: find.byIcon(Icons.place),
+        ),
+        findsNothing,
+      );
+
+      final validGlobal = stackBox.localToGlobal(
+        Offset(
+          bounds.offsetX + 0.25 * bounds.width,
+          bounds.offsetY + 0.25 * bounds.height,
+        ),
+      );
+      await tester.tapAt(validGlobal);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+
+      expect(find.text('已选择投掷点，点击确认保存'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(PhotoView),
+          matching: find.byIcon(Icons.place),
+        ),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+    }
+  });
+
+  testWidgets(
+      'GrenadeDetailScreen clears impactAreaStrokes when switching smoke or molotov to flash or he and syncs onTeamChanged',
+      timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    late Directory tempDir;
+    late Isar isar;
+    late GameMap map;
+    late MapLayer layer;
+    late Tag roleAll;
+    late Tag roleCt;
+    late Tag roleT;
+    late Grenade smokeWithArea;
+    late Grenade molotovWithArea;
+
+    await tester.runAsync(() async {
+      tempDir = await Directory.systemTemp.createTemp('gh_detail_clear_area_');
+      isar = await _openTestIsar(tempDir, 'detail_clear_area_test');
+      map = GameMap(name: 'Mirage', backgroundPath: '');
+      layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      roleAll = Tag(
+        name: '通用',
+        colorValue: 0xFF9C27B0,
+        dimension: TagDimension.role,
+        isSystem: true,
+        sortOrder: 0,
+        mapId: 0,
+      );
+      roleCt = Tag(
+        name: 'CT方',
+        colorValue: 0xFF9C27B0,
+        dimension: TagDimension.role,
+        isSystem: true,
+        sortOrder: 1,
+        mapId: 0,
+      );
+      roleT = Tag(
+        name: 'T方',
+        colorValue: 0xFF9C27B0,
+        dimension: TagDimension.role,
+        isSystem: true,
+        sortOrder: 2,
+        mapId: 0,
+      );
+      smokeWithArea = Grenade(
+        title: '带范围烟雾',
+        type: GrenadeType.smoke,
+        team: TeamType.ct,
+        xRatio: 0.2,
+        yRatio: 0.3,
+      )
+        ..impactXRatio = 0.7
+        ..impactYRatio = 0.6
+        ..impactGroupId = 12
+        ..impactAreaStrokes = '[{"points":[[0.7,0.6]],"widthRatio":0.05}]';
+      molotovWithArea = Grenade(
+        title: '带范围燃烧',
+        type: GrenadeType.molotov,
+        team: TeamType.all,
+        xRatio: 0.25,
+        yRatio: 0.35,
+      )
+        ..impactXRatio = 0.75
+        ..impactYRatio = 0.65
+        ..impactAreaStrokes = '[{"points":[[0.75,0.65]],"widthRatio":0.05}]';
+
+      isar.writeTxnSync(() {
+        isar.gameMaps.putSync(map);
+        for (final tag in [roleAll, roleCt, roleT]) {
+          tag.mapId = map.id;
+        }
+        isar.tags.putAllSync([roleAll, roleCt, roleT]);
+        isar.mapLayers.putSync(layer);
+        map.layers.add(layer);
+        map.layers.saveSync();
+        isar.grenades.putAllSync([smokeWithArea, molotovWithArea]);
+        smokeWithArea.layer.value = layer;
+        smokeWithArea.layer.saveSync();
+        molotovWithArea.layer.value = layer;
+        molotovWithArea.layer.saveSync();
+      });
+    });
+
+    try {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: GrenadeDetailScreen(
+              key: const ValueKey('smoke_to_flash'),
+              grenadeId: smokeWithArea.id,
+              isEditing: true,
+            ),
+          ),
+        ),
+      );
+      await _pumpUntil(
+        tester,
+        () =>
+            find.text('绘制爆点范围').evaluate().isNotEmpty &&
+            find.text('T方').evaluate().isNotEmpty &&
+            find.byType(CircularProgressIndicator).evaluate().isEmpty,
+      );
+
+      expect(
+        tester
+            .widget<GrenadeDetailHeader>(find.byType(GrenadeDetailHeader))
+            .grenadeTeam,
+        TeamType.ct,
+      );
+
+      await tester.tap(find.text('T方'));
+      await tester.pump();
+      await _pumpUntil(
+        tester,
+        () =>
+            tester
+                .widget<GrenadeDetailHeader>(find.byType(GrenadeDetailHeader))
+                .grenadeTeam ==
+            TeamType.t,
+      );
+
+      expect(
+        tester
+            .widget<GrenadeDetailHeader>(find.byType(GrenadeDetailHeader))
+            .grenadeTeam,
+        TeamType.t,
+      );
+      expect(isar.grenades.getSync(smokeWithArea.id)?.team, TeamType.t);
+
+      await tester.tap(find.byType(DropdownButton<int>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('闪光').last);
+      await tester.pump();
+      await _pumpUntil(
+        tester,
+        () =>
+            isar.grenades.getSync(smokeWithArea.id)?.type ==
+                GrenadeType.flash &&
+            find.text('绘制爆点范围').evaluate().isEmpty &&
+            find.byType(CircularProgressIndicator).evaluate().isEmpty,
+      );
+
+      final switchedFlash = isar.grenades.getSync(smokeWithArea.id)!;
+      expect(switchedFlash.type, GrenadeType.flash);
+      expect(switchedFlash.impactAreaStrokes, isNull);
+      expect(switchedFlash.impactXRatio, closeTo(0.7, 1e-9));
+      expect(switchedFlash.impactYRatio, closeTo(0.6, 1e-9));
+      expect(switchedFlash.impactGroupId, 12);
+      expect(switchedFlash.team, TeamType.t);
+      expect(switchedFlash.hasLocalEdits, isTrue);
+      expect(find.text('绘制爆点范围'), findsNothing);
+      expect(find.text('修改爆点'), findsOneWidget);
+      expect(find.text('坐标 (0.700, 0.600)'), findsOneWidget);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: GrenadeDetailScreen(
+              key: const ValueKey('molotov_to_he'),
+              grenadeId: molotovWithArea.id,
+              isEditing: true,
+            ),
+          ),
+        ),
+      );
+      await _pumpUntil(
+        tester,
+        () =>
+            find.text('绘制爆点范围').evaluate().isNotEmpty &&
+            find.byType(CircularProgressIndicator).evaluate().isEmpty,
+      );
+
+      await tester.tap(find.byType(DropdownButton<int>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('手雷').last);
+      await tester.pump();
+      await _pumpUntil(
+        tester,
+        () =>
+            isar.grenades.getSync(molotovWithArea.id)?.type == GrenadeType.he &&
+            find.text('绘制爆点范围').evaluate().isEmpty &&
+            find.byType(CircularProgressIndicator).evaluate().isEmpty,
+      );
+
+      final switchedHe = isar.grenades.getSync(molotovWithArea.id)!;
+      expect(switchedHe.type, GrenadeType.he);
+      expect(switchedHe.impactAreaStrokes, isNull);
+      expect(switchedHe.impactXRatio, closeTo(0.75, 1e-9));
+      expect(switchedHe.impactYRatio, closeTo(0.65, 1e-9));
+      expect(switchedHe.hasLocalEdits, isTrue);
+      expect(tester.takeException(), isNull);
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.runAsync(() async {

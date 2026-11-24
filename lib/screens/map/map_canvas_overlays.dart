@@ -101,7 +101,9 @@ List<Widget> buildMapMarkerOverlayWidgets({
     // 去重避免同一爆点区域笔画重复叠加导致透明度加深
     final visitedStrokes = <String>{};
     for (final g in filteredSelectedGrenades.where(matchesSelectedFilters)) {
-      if (g.type == GrenadeType.wallbang) continue;
+      if (g.type != GrenadeType.smoke && g.type != GrenadeType.molotov) {
+        continue;
+      }
       if (g.impactAreaStrokes != null &&
           g.impactAreaStrokes!.isNotEmpty &&
           !visitedStrokes.contains(g.impactAreaStrokes)) {

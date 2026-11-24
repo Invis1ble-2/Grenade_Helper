@@ -68,8 +68,12 @@ class _ImpactPointPickerScreenState
     if (_throwMode) {
       _fixedPoint = Offset(widget.initialX!, widget.initialY!);
       // 投掷点与爆点重合视为未设置
-      if (widget.throwX != widget.initialX ||
-          widget.throwY != widget.initialY) {
+      if (!isZeroLengthPointPair(
+        widget.throwX,
+        widget.throwY,
+        widget.initialX!,
+        widget.initialY!,
+      )) {
         _selectedX = widget.throwX;
         _selectedY = widget.throwY;
       }
@@ -133,6 +137,18 @@ class _ImpactPointPickerScreenState
         localRatio.dx > 1 ||
         localRatio.dy < 0 ||
         localRatio.dy > 1) {
+      return;
+    }
+    if (_throwMode &&
+        isZeroLengthPointPair(
+          _fixedPoint.dx,
+          _fixedPoint.dy,
+          localRatio.dx,
+          localRatio.dy,
+        )) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('投掷点不能与爆点重合，请选择其他位置')),
+      );
       return;
     }
     if (widget.wallbangLineMode &&

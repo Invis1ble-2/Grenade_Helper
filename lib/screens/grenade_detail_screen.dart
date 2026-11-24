@@ -221,6 +221,9 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
             target.impactYRatio = null;
           }
         }
+        if (type != GrenadeType.smoke && type != GrenadeType.molotov) {
+          target.impactAreaStrokes = null;
+        }
       }
       if (author != null) target.author = author.isEmpty ? null : author;
       if (sourceUrl != null) {
@@ -964,7 +967,9 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
             isEditing: isEditing,
             cachedTags: _grenadeTags,
             onTeamChanged: (team) {
-              if (grenade != null) grenade!.team = team;
+              if (grenade != null && grenade!.team != team) {
+                setState(() => grenade!.team = team);
+              }
             },
             onTagsChanged: () {
               _loadData(resetTitle: false);
