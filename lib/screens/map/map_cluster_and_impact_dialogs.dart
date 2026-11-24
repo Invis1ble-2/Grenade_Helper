@@ -19,9 +19,9 @@ class MapClusterListPanel extends ConsumerWidget {
   final int? selectedImpactGroupId;
   final VoidCallback onClosePanel;
   final void Function(int? groupId, int? typeFilter) onSelectImpactFilter;
-  final VoidCallback onStartMoveCluster;
-  final VoidCallback onStartMoveImpactCluster;
-  final VoidCallback onCreateGrenadeAtCluster;
+  final void Function(GrenadeCluster cluster) onStartMoveCluster;
+  final void Function(GrenadeCluster cluster) onStartMoveImpactCluster;
+  final void Function(GrenadeCluster cluster) onCreateGrenadeAtCluster;
   final void Function(Grenade grenade) onTapGrenade;
   final void Function(Grenade grenade) onStartMoveSingleGrenade;
   final void Function(Grenade grenade) onStartMoveSingleGrenadeImpact;
@@ -81,6 +81,11 @@ class MapClusterListPanel extends ConsumerWidget {
           });
           return const SizedBox.shrink();
         }
+        final activeCluster = GrenadeCluster(
+          xRatio: cluster.xRatio,
+          yRatio: cluster.yRatio,
+          grenades: grenades,
+        );
         return MapClusterListPanelContent(
           grenades: grenades,
           cluster: cluster,
@@ -92,9 +97,11 @@ class MapClusterListPanel extends ConsumerWidget {
           selectedImpactGroupId: selectedImpactGroupId,
           onClosePanel: onClosePanel,
           onSelectImpactFilter: onSelectImpactFilter,
-          onStartMoveCluster: onStartMoveCluster,
-          onStartMoveImpactCluster: onStartMoveImpactCluster,
-          onCreateGrenadeAtCluster: onCreateGrenadeAtCluster,
+          onStartMoveCluster: () => onStartMoveCluster(activeCluster),
+          onStartMoveImpactCluster: () =>
+              onStartMoveImpactCluster(activeCluster),
+          onCreateGrenadeAtCluster: () =>
+              onCreateGrenadeAtCluster(activeCluster),
           onTapGrenade: onTapGrenade,
           onStartMoveSingleGrenade: onStartMoveSingleGrenade,
           onStartMoveSingleGrenadeImpact: onStartMoveSingleGrenadeImpact,
@@ -243,11 +250,12 @@ class _MapClusterListPanelContentState
           future: _groupsFuture,
           builder: (context, snapshot) {
             final customGroups = snapshot.data ?? [];
+            final validGroupIds = customGroups.map((g) => g.id).toSet();
             List<Grenade> displayGrenades;
             if (widget.selectedImpactGroupId != null) {
               if (widget.selectedImpactGroupId == -1) {
                 displayGrenades = widget.grenades
-                    .where((g) => g.impactGroupId == null)
+                    .where((g) => isGrenadeUnassignedToGroup(g, validGroupIds))
                     .toList();
               } else {
                 displayGrenades = widget.grenades
@@ -262,8 +270,9 @@ class _MapClusterListPanelContentState
             } else {
               displayGrenades = widget.grenades;
             }
-            final unassignedGrenades =
-                widget.grenades.where((g) => g.impactGroupId == null).toList();
+            final unassignedGrenades = widget.grenades
+                .where((g) => isGrenadeUnassignedToGroup(g, validGroupIds))
+                .toList();
             // 浏览模式下只有一个分组且无未分类道具时自动选中该分组
             if (!widget.isEditMode &&
                 customGroups.length == 1 &&

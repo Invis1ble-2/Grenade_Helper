@@ -4,6 +4,7 @@ import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
+import '../../main.dart' show sendOverlayCommand;
 import '../../models.dart';
 import '../../models/grenade_tag.dart';
 import '../lan_sync/lan_sync_local_store.dart';
@@ -310,7 +311,36 @@ class PackageImportApplier {
     if (messages.isEmpty) {
       return '没有可导入的道具';
     }
+    sendOverlayCommand('reload_data');
     return '成功导入：${messages.join('，')}';
+  }
+
+  void _sanitizeImportedGrenadeFields(Grenade g) {
+    if (g.type != GrenadeType.smoke && g.type != GrenadeType.molotov) {
+      g.impactAreaStrokes = null;
+    }
+    if (g.type == GrenadeType.wallbang) {
+      g.impactGroupId = null;
+      g.description = null;
+      if (g.impactXRatio != null &&
+          g.impactYRatio != null &&
+          isZeroLengthPointPair(
+            g.xRatio,
+            g.yRatio,
+            g.impactXRatio!,
+            g.impactYRatio!,
+          )) {
+        g.impactXRatio = null;
+        g.impactYRatio = null;
+      }
+    }
+    if (g.impactXRatio == null || g.impactYRatio == null) {
+      g.impactXRatio = null;
+      g.impactYRatio = null;
+      g.impactAreaStrokes = null;
+      g.impactGroupId = null;
+      g.description = null;
+    }
   }
 
   String _entityTypeLabel(String type) {
@@ -365,7 +395,11 @@ class PackageImportApplier {
     if (item.containsKey('impactGroupRef')) {
       int? nextImpactGroupId;
       final ref = readImpactGroupRef(item);
-      if (ref != null) {
+      if (ref != null &&
+          grenade.type != GrenadeType.wallbang &&
+          grenade.impactXRatio != null &&
+          grenade.impactYRatio != null &&
+          ref.type == grenade.type) {
         final key = impactGroupSemanticKey(
           mapName: ref.mapName,
           layerName: ref.layerName,
@@ -379,6 +413,21 @@ class PackageImportApplier {
       if (grenade.impactGroupId != nextImpactGroupId) {
         grenade.impactGroupId = nextImpactGroupId;
         changed = true;
+      }
+    }
+
+    if (grenade.impactGroupId != null) {
+      if (grenade.type == GrenadeType.wallbang ||
+          grenade.impactXRatio == null ||
+          grenade.impactYRatio == null) {
+        grenade.impactGroupId = null;
+        changed = true;
+      } else {
+        final group = await isar.impactGroups.get(grenade.impactGroupId!);
+        if (group == null || group.type != grenade.type) {
+          grenade.impactGroupId = null;
+          changed = true;
+        }
       }
     }
 
@@ -476,6 +525,9 @@ class PackageImportApplier {
     existing.author = item['author'] as String?;
     existing.sourceUrl = item['sourceUrl'] as String?;
     existing.sourceNote = item['sourceNote'] as String?;
+    if (item.containsKey('description')) {
+      existing.description = item['description'] as String?;
+    }
     existing.hasLocalEdits = false;
     existing.isImported = true;
     existing.xRatio = (item['x'] as num).toDouble();
@@ -485,6 +537,25 @@ class PackageImportApplier {
     existing.impactAreaStrokes = item['impactAreaStrokes'] as String?;
     existing.updatedAt = DateTime.fromMillisecondsSinceEpoch(item['updatedAt']);
     existing.isNewImport = true;
+    _sanitizeImportedGrenadeFields(existing);
+    if (!item.containsKey('impactGroupRef') && existing.impactGroupId != null) {
+      final group = await isar.impactGroups.get(existing.impactGroupId!);
+      final hasImpact =
+          existing.impactXRatio != null && existing.impactYRatio != null;
+      final isDistanceValid = hasImpact &&
+          group != null &&
+          ((existing.impactXRatio! - group.impactXRatio) *
+                      (existing.impactXRatio! - group.impactXRatio) +
+                  (existing.impactYRatio! - group.impactYRatio) *
+                      (existing.impactYRatio! - group.impactYRatio) <
+              0.02 * 0.02);
+      if (group == null ||
+          group.type != existing.type ||
+          !hasImpact ||
+          !isDistanceValid) {
+        existing.impactGroupId = null;
+      }
+    }
     await isar.writeTxn(() async {
       await isar.grenades.put(existing);
     });
@@ -549,9 +620,13 @@ class PackageImportApplier {
     g.author = item['author'] as String?;
     g.sourceUrl = item['sourceUrl'] as String?;
     g.sourceNote = item['sourceNote'] as String?;
+    if (item.containsKey('description')) {
+      g.description = item['description'] as String?;
+    }
     g.impactXRatio = (item['impactX'] as num?)?.toDouble();
     g.impactYRatio = (item['impactY'] as num?)?.toDouble();
     g.impactAreaStrokes = item['impactAreaStrokes'] as String?;
+    _sanitizeImportedGrenadeFields(g);
     await isar.writeTxn(() async {
       await isar.grenades.put(g);
     });

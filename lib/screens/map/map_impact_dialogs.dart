@@ -2,12 +2,16 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:isar_community/isar.dart';
 
+import '../../main.dart';
 import '../../models.dart';
 import '../../providers.dart';
 import '../../services/data_service.dart';
 import '../../widgets/grenade_type_icon.dart';
 import 'map_clustering.dart';
 import 'map_markers_and_lines.dart';
+
+bool isGrenadeUnassignedToGroup(Grenade g, Set<int> validGroupIds) =>
+    g.impactGroupId == null || !validGroupIds.contains(g.impactGroupId);
 
 // 加载与当前爆点坐标匹配的自定义分组（阈值与聚合阈值一致为 0.02）
 Future<List<ImpactGroup>> loadImpactGroups(
@@ -61,9 +65,11 @@ class MapImpactTypeSelector extends ConsumerWidget {
       future: loadImpactGroups(isar, cluster, layerId),
       builder: (context, snapshot) {
         final customGroups = snapshot.data ?? [];
+        final validGroupIds = customGroups.map((g) => g.id).toSet();
         final allGrenades = typeGroups.values.expand((e) => e).toList();
-        final unassignedGrenades =
-            allGrenades.where((g) => g.impactGroupId == null).toList();
+        final unassignedGrenades = allGrenades
+            .where((g) => isGrenadeUnassignedToGroup(g, validGroupIds))
+            .toList();
 
         if (customGroups.isEmpty && unassignedGrenades.isEmpty) {
           return Center(
@@ -423,6 +429,7 @@ void showAddImpactGroupDialog({
               await isar.writeTxn(() async {
                 await isar.impactGroups.put(group);
               });
+              sendOverlayCommand('reload_data');
               if (ctx.mounted) Navigator.pop(ctx);
               setPanelState(() {});
               onCreated();
@@ -536,6 +543,7 @@ void showAssignGrenadesToGroupDialog({
           ),
           ElevatedButton(
             onPressed: () async {
+              var hasChanges = false;
               await isar.writeTxn(() async {
                 final now = DateTime.now();
                 for (final g in eligibleGrenades) {
@@ -554,9 +562,13 @@ void showAssignGrenadesToGroupDialog({
                     g.impactGroupId = targetGroupId;
                     g.updatedAt = now;
                     g.hasLocalEdits = true;
+                    hasChanges = true;
                   }
                 }
               });
+              if (hasChanges) {
+                sendOverlayCommand('reload_data');
+              }
               if (ctx.mounted) Navigator.pop(ctx);
               setPanelState?.call(() {});
               onSaved();
@@ -601,6 +613,7 @@ Future<void> deleteImpactGroup({
   );
   if (confirm == true) {
     await DataService(isar).deleteImpactGroup(group);
+    sendOverlayCommand('reload_data');
     setPanelState?.call(() {});
     onDeleted();
   }
@@ -634,11 +647,13 @@ Future<void> showRenameImpactPointDialog({
           onPressed: () async {
             final newName = controller.text.trim();
 
+            var updated = false;
             await isar.writeTxn(() async {
               if (isGroup) {
                 group.name = newName;
                 group.updatedAt = DateTime.now();
                 await isar.impactGroups.put(group);
+                updated = true;
               } else if (grenade != null) {
                 final fresh = await isar.grenades.get(grenade.id);
                 if (fresh != null) {
@@ -650,9 +665,13 @@ Future<void> showRenameImpactPointDialog({
                   grenade.description = newName;
                   grenade.updatedAt = now;
                   grenade.hasLocalEdits = true;
+                  updated = true;
                 }
               }
             });
+            if (updated) {
+              sendOverlayCommand('reload_data');
+            }
             onSuccess();
             if (!dialogContext.mounted) return;
             Navigator.pop(dialogContext);

@@ -37,6 +37,7 @@ class SettingsService {
   SharedPreferences? _prefs;
   Map<String, dynamic> _cache = {};
   File? _settingsFile;
+  String? _customDataPath;
 
   static bool get isDesktop =>
       Platform.isWindows || Platform.isMacOS || Platform.isLinux;
@@ -53,7 +54,8 @@ class SettingsService {
         _settingsFile,
       );
       _cache = await DesktopSettingsStorage.loadSettingsFile(_settingsFile!);
-      _cache[_keyDataPath] =
+      _cache.remove(_keyDataPath);
+      _customDataPath =
           await DesktopSettingsStorage.readCustomDataPathFromConfigFile();
       await DesktopSettingsStorage.migrateFromSharedPreferences(
         cache: _cache,
@@ -153,7 +155,10 @@ class SettingsService {
     if (isDesktop) {
       if (_settingsFile != null) {
         _cache = await DesktopSettingsStorage.loadSettingsFile(_settingsFile!);
+        _cache.remove(_keyDataPath);
       }
+      _customDataPath =
+          await DesktopSettingsStorage.readCustomDataPathFromConfigFile();
     } else {
       await _prefs?.reload();
     }
@@ -312,7 +317,7 @@ class SettingsService {
 
   String? getCustomDataPath() {
     if (isDesktop) {
-      return _cache[_keyDataPath] as String?;
+      return _customDataPath;
     }
     return _prefs?.getString(_keyDataPath);
   }
@@ -320,11 +325,7 @@ class SettingsService {
   Future<void> setCustomDataPath(String? customPath) async {
     debugPrint('[Settings] setCustomDataPath called with: $customPath');
     if (isDesktop) {
-      if (customPath == null) {
-        _cache.remove(_keyDataPath);
-      } else {
-        _cache[_keyDataPath] = customPath;
-      }
+      _customDataPath = customPath;
       await DesktopSettingsStorage.writeCustomDataPathToConfigFile(customPath);
     } else {
       if (customPath == null) {
@@ -340,14 +341,14 @@ class SettingsService {
 
   Future<String> getEffectiveDataPath() async {
     if (isDesktop) {
-      final customPath = _cache[_keyDataPath] as String?;
+      final customPath = _customDataPath;
       if (customPath != null && customPath.isNotEmpty) {
         return customPath;
       }
       final configPath =
           await DesktopSettingsStorage.readCustomDataPathFromConfigFile();
       if (configPath != null && configPath.isNotEmpty) {
-        _cache[_keyDataPath] = configPath;
+        _customDataPath = configPath;
         return configPath;
       }
     }

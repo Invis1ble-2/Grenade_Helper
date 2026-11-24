@@ -184,10 +184,7 @@ class _ImpactPointPickerScreenState
     }
   }
 
-  void _handleMouseWheelZoom(PointerScrollEvent event) {
-    final RenderBox? renderBox = context.findRenderObject() as RenderBox?;
-    if (renderBox == null) return;
-
+  void _handleMouseWheelZoom(PointerScrollEvent event, Size viewportSize) {
     final double scrollDelta = event.scrollDelta.dy;
     if (scrollDelta == 0) return;
 
@@ -202,14 +199,16 @@ class _ImpactPointPickerScreenState
 
     if ((newScale - currentScale).abs() < 0.0001) return;
 
-    final Offset viewportCenter = renderBox.size.center(Offset.zero);
+    final Offset viewportCenter = viewportSize.center(Offset.zero);
     final Offset cursorPosition = event.localPosition - viewportCenter;
     final double scaleRatio = newScale / currentScale;
     final Offset newPosition =
         cursorPosition * (1 - scaleRatio) + currentPosition * scaleRatio;
 
-    _photoViewController.scale = newScale;
-    _photoViewController.position = newPosition;
+    _photoViewController.updateMultiple(
+      scale: newScale,
+      position: newPosition,
+    );
   }
 
   Color _getTypeColor() {
@@ -271,11 +270,13 @@ class _ImpactPointPickerScreenState
                 builder: (context, constraints) {
                   final imageBounds = computePickerImageBounds(
                       constraints.maxWidth, constraints.maxHeight);
+                  final viewportSize =
+                      Size(constraints.maxWidth, constraints.maxHeight);
 
                   return Listener(
                     onPointerSignal: (event) {
                       if (event is PointerScrollEvent) {
-                        _handleMouseWheelZoom(event);
+                        _handleMouseWheelZoom(event, viewportSize);
                       }
                     },
                     child: PhotoView.customChild(

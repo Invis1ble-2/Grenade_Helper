@@ -5,6 +5,7 @@ import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 
 import '../../models.dart';
+import '../../models/grenade_tag.dart';
 import '../lan_sync/lan_sync_local_store.dart';
 import '../media_handle_service.dart';
 import 'data_sync_and_media_models.dart';
@@ -197,8 +198,31 @@ class MediaCleanupDelegate {
       }
       await isar.grenadeSteps.delete(step.id);
       if (grenade != null) {
-        grenade.updatedAt = DateTime.now();
-        await isar.grenades.put(grenade);
+        final freshGrenade = await isar.grenades.get(grenade.id);
+        final targetGrenade = freshGrenade ?? grenade;
+        await targetGrenade.steps.load(overrideChanges: true);
+        final remainingSteps = targetGrenade.steps
+            .where((item) => item.id != step.id)
+            .toList(growable: false)
+          ..sort((a, b) {
+            final indexCompare = a.stepIndex.compareTo(b.stepIndex);
+            return indexCompare != 0 ? indexCompare : a.id.compareTo(b.id);
+          });
+        final reindexedSteps = <GrenadeStep>[];
+        for (var i = 0; i < remainingSteps.length; i++) {
+          final item = remainingSteps[i];
+          if (item.stepIndex != i) {
+            item.stepIndex = i;
+            reindexedSteps.add(item);
+          }
+        }
+        if (reindexedSteps.isNotEmpty) {
+          await isar.grenadeSteps.putAll(reindexedSteps);
+        }
+        final now = DateTime.now();
+        targetGrenade.updatedAt = now;
+        await isar.grenades.put(targetGrenade);
+        grenade.updatedAt = now;
       }
     });
 
@@ -347,6 +371,10 @@ class MediaCleanupDelegate {
         }
         await isar.grenadeSteps
             .deleteAll(grenade.steps.map((step) => step.id).toList());
+        await isar.grenadeTags
+            .filter()
+            .grenadeIdEqualTo(grenade.id)
+            .deleteAll();
         await isar.grenades.delete(grenade.id);
       }
     });

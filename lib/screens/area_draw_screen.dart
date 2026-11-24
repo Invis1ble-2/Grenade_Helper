@@ -97,6 +97,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
   Map<int, MapArea> _tagAreasByLayerId = {};
   final Map<int, LayerDraft> _draftByLayerId = {};
   int? _lastUsedColor;
+  bool _hasPickedColor = false;
 
   bool get _isTagBoundMultiLayerMode =>
       !widget.isImpactAreaMode && widget.existingTagId != null;
@@ -193,14 +194,18 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
       if (savedColor == null || !mounted) return;
       _lastUsedColor = savedColor;
 
-      if (widget.area != null) return;
+      if (widget.area != null ||
+          widget.initialColor != null ||
+          _hasPickedColor) {
+        return;
+      }
+      if (_isTagBoundMultiLayerMode && _tagAreasByLayerId.isNotEmpty) {
+        return;
+      }
 
       setState(() {
         _selectedColor = savedColor;
       });
-      if (_isTagBoundMultiLayerMode) {
-        _cacheCurrentLayerDraft();
-      }
     } catch (_) {}
   }
 
@@ -277,13 +282,17 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
         if (!widget.lockName) {
           _nameController.text = draft.name;
         }
-        _selectedColor = draft.colorValue;
+        if (!_hasPickedColor) {
+          _selectedColor = draft.colorValue;
+        }
         _strokes.addAll(AreaDrawCodec.cloneStrokes(draft.strokes));
       } else if (area != null) {
         if (!widget.lockName) {
           _nameController.text = area.name;
         }
-        _selectedColor = area.colorValue;
+        if (!_hasPickedColor) {
+          _selectedColor = area.colorValue;
+        }
         _loadStrokes(area.strokes);
       } else {
         if (!widget.lockName) {
@@ -293,10 +302,14 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
             _nameController.text = fallbackName;
           }
         }
-        if (_lastUsedColor != null) {
-          _selectedColor = _lastUsedColor!;
-        } else if (widget.initialColor != null) {
-          _selectedColor = widget.initialColor!;
+        if (!_hasPickedColor) {
+          if (widget.initialColor != null) {
+            _selectedColor = widget.initialColor!;
+          } else if (widget.area != null) {
+            _selectedColor = widget.area!.colorValue;
+          } else if (_tagAreasByLayerId.isEmpty && _lastUsedColor != null) {
+            _selectedColor = _lastUsedColor!;
+          }
         }
       }
     });
@@ -405,6 +418,12 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
     return null;
   }
 
+  void _discardIncompletePenPoints() {
+    _penPoints.clear();
+    _draggingPenPointIndex = null;
+    _redoStack.removeWhere((item) => item is Offset);
+  }
+
   void _commitPenPolygon({bool clearIfIncomplete = true}) {
     if (_penPoints.length >= 3) {
       _strokes.add(DrawStroke(
@@ -418,9 +437,8 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
       _draggingPenPointIndex = null;
       _redoStack.clear();
       _cacheCurrentLayerDraft();
-    } else if (clearIfIncomplete && _penPoints.isNotEmpty) {
-      _penPoints.clear();
-      _draggingPenPointIndex = null;
+    } else if (clearIfIncomplete) {
+      _discardIncompletePenPoints();
     }
   }
 
@@ -518,6 +536,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
 
     if (_activeTool == DrawTool.brush || _activeTool == DrawTool.eraser) {
       setState(() {
+        _activeShape = null;
         _currentStroke = [ratio];
         _currentStrokeWidthRatio = _brushRatio;
         _currentStrokeSquare = _squareBrush;
@@ -554,6 +573,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
 
     if (_activeTool == DrawTool.brush || _activeTool == DrawTool.eraser) {
       setState(() {
+        _activeShape = null;
         _currentStroke = [ratio];
         _currentStrokeWidthRatio = _brushRatio;
         _currentStrokeSquare = _squareBrush;
@@ -642,6 +662,8 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
         _updateActivePresetShape(targetShapeType: 1);
       } else if (nextTool == DrawTool.square) {
         _updateActivePresetShape(targetShapeType: 2);
+      } else {
+        _activeShape = null;
       }
     });
   }
@@ -725,8 +747,10 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
     }
 
     if (widget.isImpactAreaMode) {
-      Navigator.pop(
-          context, {'strokes': AreaDrawCodec.encodeStrokes(_strokes)});
+      Navigator.pop(context, {
+        'strokes':
+            _strokes.isEmpty ? null : AreaDrawCodec.encodeStrokes(_strokes),
+      });
       return;
     }
 
@@ -780,7 +804,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
         if (existing == null) {
           final created = await areaService.createArea(
             name: name,
-            colorValue: draft.colorValue,
+            colorValue: _selectedColor,
             strokes: strokesJson,
             mapId: widget.gameMap!.id,
             layerId: layerId,
@@ -792,7 +816,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
         }
 
         final changed = existing.name != name ||
-            existing.colorValue != draft.colorValue ||
+            existing.colorValue != _selectedColor ||
             existing.strokes != strokesJson ||
             existing.layerId != layerId;
         if (!changed) continue;
@@ -800,7 +824,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
         await areaService.updateArea(
           area: existing,
           name: name,
-          colorValue: draft.colorValue,
+          colorValue: _selectedColor,
           strokes: strokesJson,
           layerId: layerId,
         );
@@ -1044,7 +1068,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
                     setState(() => _squareBrush = square),
                 onBrushRatioChanged: (val) => setState(() => _brushRatio = val),
                 onCommitPen: () => setState(() => _commitPenPolygon()),
-                onClearPen: () => setState(() => _penPoints.clear()),
+                onClearPen: () => setState(_discardIncompletePenPoints),
                 onShapeSizeChanged: (val) {
                   setState(() => _shapeSize = val);
                   _updateActivePresetShape();
@@ -1104,7 +1128,19 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
                 initialColor: _selectedColor,
               );
               if (color != null) {
-                setState(() => _selectedColor = color);
+                setState(() {
+                  _hasPickedColor = true;
+                  _selectedColor = color;
+                  if (_isTagBoundMultiLayerMode) {
+                    for (final entry in _draftByLayerId.entries.toList()) {
+                      _draftByLayerId[entry.key] = LayerDraft(
+                        name: entry.value.name,
+                        colorValue: color,
+                        strokes: entry.value.strokes,
+                      );
+                    }
+                  }
+                });
                 _cacheCurrentLayerDraft();
                 _rememberLastUsedColor(color);
               }

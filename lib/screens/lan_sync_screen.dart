@@ -94,7 +94,8 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
 
   void _onReceiveControllerChanged() {
     for (final task in _receiveController.tasks) {
-      if (_seenReceivedTaskIds.add(task.id)) {
+      if (task.status == LanReceiveTaskStatus.pending &&
+          _seenReceivedTaskIds.add(task.id)) {
         unawaited(
           _appendHistory(
             category: 'receive',
@@ -1299,7 +1300,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       detail: detail,
       success: false,
     );
-    await _receiveController.removeTask(task.id, deleteFile: false);
+    await _receiveController.removeTask(task.id, deleteFile: true);
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(snackBarText), backgroundColor: Colors.red),

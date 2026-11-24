@@ -89,8 +89,8 @@ void main() {
     final map = GameMap(name: 'Mirage', backgroundPath: 'assets/bg.webp');
     final layer =
         MapLayer(name: 'Default', assetPath: 'assets/radar.svg', sortOrder: 0);
-    final grenade =
-        Grenade(title: 'A Smoke', type: GrenadeType.smoke, xRatio: 0.5, yRatio: 0.5);
+    final grenade = Grenade(
+        title: 'A Smoke', type: GrenadeType.smoke, xRatio: 0.5, yRatio: 0.5);
     final step1 = GrenadeStep(title: 'S1', description: 'D1', stepIndex: 0);
     final step2 = GrenadeStep(title: 'S2', description: 'D2', stepIndex: 1);
     final m1 = StepMedia(localPath: uniqueImg.path, type: MediaType.image);
@@ -164,8 +164,11 @@ void main() {
     final map = GameMap(name: 'Inferno', backgroundPath: 'assets/bg.webp');
     final layer =
         MapLayer(name: 'Default', assetPath: 'assets/radar.svg', sortOrder: 0);
-    final grenade =
-        Grenade(title: 'B Molotov', type: GrenadeType.molotov, xRatio: 0.2, yRatio: 0.3);
+    final grenade = Grenade(
+        title: 'B Molotov',
+        type: GrenadeType.molotov,
+        xRatio: 0.2,
+        yRatio: 0.3);
     final step = GrenadeStep(title: 'S1', description: 'D1', stepIndex: 0);
     final media = StepMedia(localPath: videoFile.path, type: MediaType.video);
 
@@ -231,14 +234,15 @@ void main() {
     );
     final layer =
         MapLayer(name: 'Default', assetPath: customRadar.path, sortOrder: 0);
-    final grenade =
-        Grenade(title: 'Mid Smoke', type: GrenadeType.smoke, xRatio: 0.5, yRatio: 0.5);
-    final liveStep = GrenadeStep(title: 'Live', description: 'Live', stepIndex: 0);
+    final grenade = Grenade(
+        title: 'Mid Smoke', type: GrenadeType.smoke, xRatio: 0.5, yRatio: 0.5);
+    final liveStep =
+        GrenadeStep(title: 'Live', description: 'Live', stepIndex: 0);
     final liveMedia = StepMedia(localPath: liveImg.path, type: MediaType.image);
     final orphanStep =
         GrenadeStep(title: 'OrphanStep', description: 'Dead', stepIndex: 1);
-    final orphanMedia = StepMedia(
-        localPath: shieldedByOrphanMedia.path, type: MediaType.image);
+    final orphanMedia =
+        StepMedia(localPath: shieldedByOrphanMedia.path, type: MediaType.image);
 
     await isar.writeTxn(() async {
       await isar.gameMaps.put(map);
@@ -258,8 +262,9 @@ void main() {
 
     final dataService = DataService(isar);
     final scan = await dataService.scanOrphanMediaFiles();
-    final scannedPaths =
-        scan.orphanFiles.map((e) => DataService.normalizeMediaPath(e.path)).toSet();
+    final scannedPaths = scan.orphanFiles
+        .map((e) => DataService.normalizeMediaPath(e.path))
+        .toSet();
 
     expect(
       scannedPaths,
@@ -327,7 +332,8 @@ void main() {
     expect(img.existsSync(), isFalse);
   });
 
-  test('migrateMediaPathsToCurrentDirectory rewrites relocated local paths only',
+  test(
+      'migrateMediaPathsToCurrentDirectory rewrites relocated local paths only',
       () async {
     final tempDir = await Directory.systemTemp.createTemp('gh_migrate_paths_');
     final isar = await _openTestIsar(tempDir, 'migrate_paths_test');
@@ -403,6 +409,110 @@ void main() {
     expect(File(p.join(dest.path, '12345.jpg')).existsSync(), isTrue);
     expect(File(p.join(dest.path, 'default.isar-lck')).existsSync(), isFalse);
     expect(File(p.join(dest.path, 'icudtl.dat')).existsSync(), isFalse);
-    expect(Directory(p.join(dest.path, 'flutter_assets')).existsSync(), isFalse);
+    expect(
+        Directory(p.join(dest.path, 'flutter_assets')).existsSync(), isFalse);
+  });
+
+  test('deleteStep 删除中间步骤后将剩余步骤 stepIndex 重排为连续 0..N-1', () async {
+    final tempDir =
+        await Directory.systemTemp.createTemp('gh_step_reindex_reg_');
+    final isar = await _openTestIsar(tempDir, 'step_reindex_reg');
+    addTearDown(() async {
+      await isar.close(deleteFromDisk: true);
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    final grenade = Grenade(
+      title: 'A1 Smoke',
+      type: GrenadeType.smoke,
+      xRatio: 0.4,
+      yRatio: 0.5,
+    );
+    final step0 = GrenadeStep(title: 'Step 0', description: 'D0', stepIndex: 0);
+    final step1 = GrenadeStep(title: 'Step 1', description: 'D1', stepIndex: 1);
+    final step2 = GrenadeStep(title: 'Step 2', description: 'D2', stepIndex: 2);
+
+    await isar.writeTxn(() async {
+      await isar.grenades.put(grenade);
+      await isar.grenadeSteps.putAll([step0, step1, step2]);
+      for (final s in [step0, step1, step2]) {
+        s.grenade.value = grenade;
+        await s.grenade.save();
+      }
+      grenade.steps.addAll([step0, step1, step2]);
+      await grenade.steps.save();
+    });
+
+    await DataService(isar).deleteStep(step1);
+
+    final remaining =
+        await isar.grenadeSteps.where().sortByStepIndex().findAll();
+    expect(remaining.map((s) => s.title).toList(), ['Step 0', 'Step 2']);
+    expect(remaining.map((s) => s.stepIndex).toList(), [0, 1]);
+  });
+
+  test('deleteGrenades 同步删除关联 grenadeTags 并保留其他道具关联与标签定义', () async {
+    final tempDir =
+        await Directory.systemTemp.createTemp('gh_delete_grenade_tags_');
+    final isar = await _openTestIsar(tempDir, 'delete_grenade_tags');
+    addTearDown(() async {
+      await isar.close(deleteFromDisk: true);
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    final gDelete = Grenade(
+      title: 'To Delete',
+      type: GrenadeType.flash,
+      xRatio: 0.2,
+      yRatio: 0.3,
+    );
+    final gKeep = Grenade(
+      title: 'To Keep',
+      type: GrenadeType.smoke,
+      xRatio: 0.5,
+      yRatio: 0.6,
+    );
+    final tagA = Tag(
+      tagUuid: 'tag-a',
+      name: 'A包点',
+      colorValue: 0xFF4CAF50,
+      dimension: TagDimension.area,
+      mapId: 1,
+    );
+    final tagB = Tag(
+      tagUuid: 'tag-b',
+      name: '进攻',
+      colorValue: 0xFFFF9800,
+      dimension: TagDimension.phase,
+      mapId: 1,
+    );
+
+    await isar.writeTxn(() async {
+      await isar.grenades.putAll([gDelete, gKeep]);
+      await isar.tags.putAll([tagA, tagB]);
+      await isar.grenadeTags.putAll([
+        GrenadeTag(grenadeId: gDelete.id, tagId: tagA.id),
+        GrenadeTag(grenadeId: gDelete.id, tagId: tagB.id),
+        GrenadeTag(grenadeId: gKeep.id, tagId: tagA.id),
+      ]);
+    });
+
+    await DataService(isar).deleteGrenades([gDelete]);
+
+    expect(await isar.grenades.get(gDelete.id), isNull);
+    expect(await isar.grenades.get(gKeep.id), isNotNull);
+    expect(
+      await isar.grenadeTags.filter().grenadeIdEqualTo(gDelete.id).count(),
+      0,
+    );
+    expect(
+      await isar.grenadeTags.filter().grenadeIdEqualTo(gKeep.id).count(),
+      1,
+    );
+    expect(await isar.tags.count(), 2);
   });
 }

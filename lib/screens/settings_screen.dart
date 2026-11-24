@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -93,29 +94,29 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     _loadSettings();
   }
 
+  void _applyServiceValues(SettingsService service) {
+    _hotkeys = service.getHotkeys();
+    _overlayOpacity = service.getOverlayOpacity();
+    _overlaySize = service.getOverlaySize();
+    _closeToTray = service.getCloseToTray();
+    _overlayNavSpeed = service.getOverlayNavSpeed();
+    _mapLineColor = service.getMapLineColor();
+    _mapLineOpacity = service.getMapLineOpacity();
+    _impactAreaOpacity = service.getImpactAreaOpacity();
+    _markerMoveMode = service.getMarkerMoveMode();
+    _grenadeCreateMode = service.getGrenadeCreateMode();
+    _showMapGrenadeList = service.getShowMapGrenadeList();
+    _highDensityClusterMode = service.getHighDensityClusterMode();
+    _mapMarkerUseEmoji = service.getMapMarkerUseEmoji();
+    _joystickOpacity = service.getJoystickOpacity();
+    _joystickSpeed = service.getJoystickSpeed();
+  }
+
   void _loadSettings() {
     final service = widget.settingsService;
     if (service != null) {
-      service.reload();
-      _hotkeys = service.getHotkeys();
-      _overlayOpacity = service.getOverlayOpacity();
-      _overlaySize = service.getOverlaySize();
-      _closeToTray = service.getCloseToTray();
-      _overlayNavSpeed = service.getOverlayNavSpeed();
-      _mapLineColor = service.getMapLineColor();
-      _mapLineOpacity = service.getMapLineOpacity();
-      _impactAreaOpacity = service.getImpactAreaOpacity();
-      ref.read(impactAreaOpacityProvider.notifier).state = _impactAreaOpacity;
-      _markerMoveMode = service.getMarkerMoveMode();
-      _grenadeCreateMode = service.getGrenadeCreateMode();
-      _showMapGrenadeList = service.getShowMapGrenadeList();
-      _highDensityClusterMode = service.getHighDensityClusterMode();
-      _mapMarkerUseEmoji = service.getMapMarkerUseEmoji();
-      _joystickOpacity = service.getJoystickOpacity();
-      _joystickSpeed = service.getJoystickSpeed();
-      if (_isDesktop) {
-        _loadDataPath();
-      }
+      _applyServiceValues(service);
+      unawaited(_reloadSettingsFromService(service));
     } else {
       _hotkeys = {};
       _overlayOpacity = 0.9;
@@ -133,8 +134,16 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       _joystickOpacity = 0.8;
       _joystickSpeed = 3;
     }
-    if (mounted) {
-      setState(() {});
+  }
+
+  Future<void> _reloadSettingsFromService(SettingsService service) async {
+    await service.reload();
+    if (!mounted || widget.settingsService != service) return;
+    setState(() {
+      _applyServiceValues(service);
+    });
+    if (_isDesktop) {
+      await _loadDataPath();
     }
   }
 

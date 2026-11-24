@@ -233,6 +233,7 @@ class GrenadeTagSection extends StatelessWidget {
   final int mapId;
   final TagService tagService;
   final bool isEditing;
+  final int? grenadeTeam;
   final List<Tag>? cachedTags;
   final VoidCallback onTagsChanged;
   final ValueChanged<int>? onTeamChanged;
@@ -243,6 +244,7 @@ class GrenadeTagSection extends StatelessWidget {
     required this.mapId,
     required this.tagService,
     required this.isEditing,
+    this.grenadeTeam,
     required this.cachedTags,
     required this.onTagsChanged,
     this.onTeamChanged,
@@ -267,6 +269,7 @@ class GrenadeTagSection extends StatelessWidget {
               grenadeId: grenadeId,
               mapId: mapId,
               tagService: tagService,
+              grenadeTeam: grenadeTeam,
               onTeamChanged: onTeamChanged,
               onTagsChanged: onTagsChanged,
             )

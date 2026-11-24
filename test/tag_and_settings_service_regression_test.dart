@@ -16,6 +16,7 @@ import 'package:grenade_helper/services/tag_service.dart';
 import 'package:grenade_helper/services/tag_uuid_service.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 Future<void> _initIsarCoreForTest() async {
@@ -258,6 +259,101 @@ void main() {
         ),
       );
     });
+
+    test(
+        'initializeBuiltinAreaMetadataForAllMaps 默认非破坏模式保护删改，forceOverwrite 强制恢复',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_builtin_area_meta_');
+      final isar = await _openTestIsar(tempDir, 'builtin_area_meta');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(
+        name: 'Mirage',
+        backgroundPath: 'assets/backgrounds/mirage.webp',
+        iconPath: 'assets/icons/mirage_icon.svg',
+      );
+      final layer = MapLayer(
+        name: 'Default',
+        assetPath: 'assets/maps/mirage.png',
+        sortOrder: 0,
+      );
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+      });
+
+      final tagService = TagService(isar);
+      final areaService = AreaService(isar);
+      await tagService.initializeSystemTags(map.id, map.name);
+
+      final initialTags = await tagService.getAllTags(map.id);
+      final jungleTag = initialTags.firstWhere((t) => t.name == 'Jungle');
+      final a1Tag = initialTags.firstWhere((t) => t.name == 'A1');
+      final a1Area = await isar.mapAreas
+          .filter()
+          .mapIdEqualTo(map.id)
+          .and()
+          .tagIdEqualTo(a1Tag.id)
+          .findFirst();
+      expect(a1Area, isNotNull);
+      final originalA1Strokes = a1Area!.strokes;
+      final originalA1Color = a1Area.colorValue;
+
+      await tagService.deleteTag(jungleTag.id, deleteRelatedAreas: true);
+      const customStrokes =
+          '[{"isShape":true,"points":[{"x":0.1,"y":0.1},{"x":0.2,"y":0.1},{"x":0.2,"y":0.2}]}]';
+      const customColor = 0xFF123456;
+      await areaService.updateArea(
+        area: a1Area,
+        name: 'A1',
+        colorValue: customColor,
+        strokes: customStrokes,
+        layerId: layer.id,
+      );
+
+      final safeSummary =
+          await tagService.initializeBuiltinAreaMetadataForAllMaps();
+      expect(safeSummary.addedTags, 0);
+      expect(safeSummary.updatedTags, 0);
+      expect(safeSummary.addedAreas, 0);
+      expect(safeSummary.updatedAreas, 0);
+      expect(
+        (await tagService.getAllTags(map.id)).any((t) => t.name == 'Jungle'),
+        isFalse,
+      );
+      final keptTag = await isar.tags.get(a1Tag.id);
+      final keptArea = await isar.mapAreas.get(a1Area.id);
+      expect(keptTag?.colorValue, customColor);
+      expect(keptArea?.colorValue, customColor);
+      expect(keptArea?.strokes, customStrokes);
+
+      final overwriteSummary = await tagService
+          .initializeBuiltinAreaMetadataForAllMaps(forceOverwrite: true);
+      expect(overwriteSummary.addedTags, greaterThanOrEqualTo(1));
+      expect(overwriteSummary.updatedTags, greaterThanOrEqualTo(1));
+      expect(overwriteSummary.addedAreas, greaterThanOrEqualTo(1));
+      expect(overwriteSummary.updatedAreas, greaterThanOrEqualTo(1));
+
+      final restoredJungle = (await tagService.getAllTags(map.id))
+          .where((t) => t.name == 'Jungle')
+          .toList();
+      expect(restoredJungle, hasLength(1));
+      expect(restoredJungle.single.isSystem, isTrue);
+
+      final restoredTag = await isar.tags.get(a1Tag.id);
+      final restoredArea = await isar.mapAreas.get(a1Area.id);
+      expect(restoredTag?.colorValue, originalA1Color);
+      expect(restoredArea?.colorValue, originalA1Color);
+      expect(restoredArea?.strokes, originalA1Strokes);
+    });
   });
 
   group('SettingsService 热键序列化与默认值校验', () {
@@ -361,6 +457,72 @@ void main() {
         LogicalKeyboardKey.pageDown,
       );
     });
+
+    test('桌面端无 settings.json 时迁移不被 _customDataPath 短路且保存及 reload 后路径不丢失',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_settings_migrate_');
+      final appSupportDir = Directory(p.join(rootDir.path, 'app_support'))
+        ..createSync();
+      final customDataDir = Directory(p.join(rootDir.path, 'custom_data'))
+        ..createSync();
+      File(p.join(appSupportDir.path, 'custom_data_path.txt'))
+          .writeAsStringSync(customDataDir.path, flush: true);
+
+      const pathProviderChannel =
+          MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathProviderChannel, (call) async {
+        if (call.method == 'getApplicationSupportDirectory') {
+          return appSupportDir.path;
+        }
+        return rootDir.path;
+      });
+      addTearDown(() async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathProviderChannel, null);
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      SharedPreferences.setMockInitialValues({
+        'overlay_opacity': 0.55,
+        'theme_mode': 1,
+        'close_to_tray': false,
+      });
+
+      final resolvedSupport = await getApplicationSupportDirectory();
+      expect(resolvedSupport.path, appSupportDir.path);
+      expect(
+        File(p.join(customDataDir.path, 'settings.json')).existsSync(),
+        isFalse,
+      );
+
+      final settings = SettingsService();
+      await settings.init();
+
+      expect(settings.getCustomDataPath(), customDataDir.path);
+      expect(settings.getOverlayOpacity(), 0.55);
+      expect(settings.getThemeMode(), 1);
+      expect(settings.getCloseToTray(), isFalse);
+
+      final migratedFile = File(p.join(customDataDir.path, 'settings.json'));
+      expect(migratedFile.existsSync(), isTrue);
+      final migratedJson =
+          jsonDecode(migratedFile.readAsStringSync()) as Map<String, dynamic>;
+      expect(migratedJson.containsKey('custom_data_path'), isFalse);
+
+      await settings.setOverlayOpacity(0.75);
+      await settings.setShowMapGrenadeList(true);
+      expect(settings.getCustomDataPath(), customDataDir.path);
+
+      await settings.reload();
+      expect(settings.getCustomDataPath(), customDataDir.path);
+      expect(settings.getOverlayOpacity(), 0.75);
+      expect(settings.getShowMapGrenadeList(), isTrue);
+    });
   });
 
   group('AreaService 与 FavoriteFolderService 核心纯逻辑回归', () {
@@ -427,6 +589,136 @@ void main() {
       await expectLater(
         () => folderService.createFolder(1, '   '),
         throwsStateError,
+      );
+    });
+
+    test('AreaService.syncAreaTag 多楼层与 useImpactPoint 下不误删跨层、wallbang 及无爆点标签',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_area_sync_multilayer_');
+      final isar = await _openTestIsar(tempDir, 'area_sync_multilayer');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(name: 'Nuke', backgroundPath: '');
+      final upperLayer = MapLayer(name: 'Upper', assetPath: '', sortOrder: 0);
+      final lowerLayer = MapLayer(name: 'Lower', assetPath: '', sortOrder: 1);
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.putAll([upperLayer, lowerLayer]);
+        map.layers.addAll([upperLayer, lowerLayer]);
+        await map.layers.save();
+      });
+
+      final areaService = AreaService(isar);
+      final upperArea = await areaService.createArea(
+        name: 'A包点',
+        colorValue: 0xFF4CAF50,
+        mapId: map.id,
+        layerId: upperLayer.id,
+        strokes: jsonEncode([
+          {
+            'isShape': true,
+            'points': [
+              {'x': 0.1, 'y': 0.1},
+              {'x': 0.4, 'y': 0.1},
+              {'x': 0.4, 'y': 0.4},
+              {'x': 0.1, 'y': 0.4},
+            ],
+          },
+        ]),
+      );
+
+      final upperHitImpact = Grenade(
+        title: 'Upper Hit Impact',
+        type: GrenadeType.smoke,
+        xRatio: 0.8,
+        yRatio: 0.8,
+      )
+        ..impactXRatio = 0.25
+        ..impactYRatio = 0.25;
+      final upperMissImpact = Grenade(
+        title: 'Upper Miss Impact',
+        type: GrenadeType.smoke,
+        xRatio: 0.25,
+        yRatio: 0.25,
+      )
+        ..impactXRatio = 0.85
+        ..impactYRatio = 0.85;
+      final upperNoImpact = Grenade(
+        title: 'Upper No Impact',
+        type: GrenadeType.flash,
+        xRatio: 0.8,
+        yRatio: 0.8,
+      );
+      final upperWallbang = Grenade(
+        title: 'Upper Wallbang',
+        type: GrenadeType.wallbang,
+        xRatio: 0.8,
+        yRatio: 0.8,
+      )
+        ..impactXRatio = 0.85
+        ..impactYRatio = 0.85;
+      final lowerSmoke = Grenade(
+        title: 'Lower Smoke',
+        type: GrenadeType.smoke,
+        xRatio: 0.8,
+        yRatio: 0.8,
+      )
+        ..impactXRatio = 0.85
+        ..impactYRatio = 0.85;
+
+      await isar.writeTxn(() async {
+        await isar.grenades.putAll([
+          upperHitImpact,
+          upperMissImpact,
+          upperNoImpact,
+          upperWallbang,
+          lowerSmoke,
+        ]);
+        for (final g in [
+          upperHitImpact,
+          upperMissImpact,
+          upperNoImpact,
+          upperWallbang,
+        ]) {
+          g.layer.value = upperLayer;
+          await g.layer.save();
+        }
+        lowerSmoke.layer.value = lowerLayer;
+        await lowerSmoke.layer.save();
+
+        await isar.grenadeTags.putAll([
+          GrenadeTag(grenadeId: upperMissImpact.id, tagId: upperArea.tagId),
+          GrenadeTag(grenadeId: upperNoImpact.id, tagId: upperArea.tagId),
+          GrenadeTag(grenadeId: upperWallbang.id, tagId: upperArea.tagId),
+          GrenadeTag(grenadeId: lowerSmoke.id, tagId: upperArea.tagId),
+        ]);
+      });
+
+      final summary =
+          await areaService.syncAreaTag(upperArea, useImpactPoint: true);
+      expect(summary.processedGrenades, 2);
+      expect(summary.matchedGrenades, 1);
+      expect(summary.addedLinks, 1);
+      expect(summary.removedLinks, 1);
+
+      final remainingLinks = await isar.grenadeTags
+          .filter()
+          .tagIdEqualTo(upperArea.tagId)
+          .findAll();
+      expect(
+        remainingLinks.map((e) => e.grenadeId).toSet(),
+        equals({
+          upperHitImpact.id,
+          upperNoImpact.id,
+          upperWallbang.id,
+          lowerSmoke.id,
+        }),
       );
     });
   });

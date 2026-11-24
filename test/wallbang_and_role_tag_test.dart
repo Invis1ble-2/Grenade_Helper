@@ -1342,6 +1342,7 @@ void main() {
       )
         ..impactXRatio = 0.75
         ..impactYRatio = 0.65
+        ..impactGroupId = 13
         ..impactAreaStrokes = '[{"points":[[0.75,0.65]],"widthRatio":0.05}]';
 
       isar.writeTxnSync(() {
@@ -1408,6 +1409,22 @@ void main() {
         TeamType.t,
       );
       expect(isar.grenades.getSync(smokeWithArea.id)?.team, TeamType.t);
+      expect(isar.grenades.getSync(smokeWithArea.id)?.impactGroupId, 12);
+
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(AppBar),
+          matching: find.byType(TextField),
+        ),
+        '带范围烟雾-改名',
+      );
+      await tester.tap(find.byTooltip('保存标题'));
+      await tester.pump();
+      await _pumpUntil(
+        tester,
+        () => isar.grenades.getSync(smokeWithArea.id)?.title == '带范围烟雾-改名',
+      );
+      expect(isar.grenades.getSync(smokeWithArea.id)?.impactGroupId, 12);
 
       await tester.tap(find.byType(DropdownButton<int>));
       await tester.pumpAndSettle();
@@ -1427,7 +1444,7 @@ void main() {
       expect(switchedFlash.impactAreaStrokes, isNull);
       expect(switchedFlash.impactXRatio, closeTo(0.7, 1e-9));
       expect(switchedFlash.impactYRatio, closeTo(0.6, 1e-9));
-      expect(switchedFlash.impactGroupId, 12);
+      expect(switchedFlash.impactGroupId, isNull);
       expect(switchedFlash.team, TeamType.t);
       expect(switchedFlash.hasLocalEdits, isTrue);
       expect(find.text('绘制爆点范围'), findsNothing);
@@ -1454,6 +1471,21 @@ void main() {
             find.byType(CircularProgressIndicator).evaluate().isEmpty,
       );
 
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(AppBar),
+          matching: find.byType(TextField),
+        ),
+        '带范围燃烧-改名',
+      );
+      await tester.tap(find.byTooltip('保存标题'));
+      await tester.pump();
+      await _pumpUntil(
+        tester,
+        () => isar.grenades.getSync(molotovWithArea.id)?.title == '带范围燃烧-改名',
+      );
+      expect(isar.grenades.getSync(molotovWithArea.id)?.impactGroupId, 13);
+
       await tester.tap(find.byType(DropdownButton<int>));
       await tester.pumpAndSettle();
       await tester.tap(find.text('手雷').last);
@@ -1471,6 +1503,7 @@ void main() {
       expect(switchedHe.impactAreaStrokes, isNull);
       expect(switchedHe.impactXRatio, closeTo(0.75, 1e-9));
       expect(switchedHe.impactYRatio, closeTo(0.65, 1e-9));
+      expect(switchedHe.impactGroupId, isNull);
       expect(switchedHe.hasLocalEdits, isTrue);
       expect(tester.takeException(), isNull);
     } finally {

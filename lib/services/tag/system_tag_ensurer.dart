@@ -21,7 +21,7 @@ class SystemTagEnsurer {
   String _deletedSystemTagPrefsKey(int mapId) =>
       '$_deletedSystemTagPrefsPrefix.$mapId';
 
-  Future<Set<String>> _loadDeletedSystemTagUuids(int mapId) async {
+  Future<Set<String>> loadDeletedSystemTagUuids(int mapId) async {
     final prefs = await SharedPreferences.getInstance();
     final values = prefs.getStringList(_deletedSystemTagPrefsKey(mapId)) ??
         const <String>[];
@@ -42,9 +42,13 @@ class SystemTagEnsurer {
     await prefs.setStringList(key, current.toList()..sort());
   }
 
-  Future<void> _clearDeletedSystemTagUuid(int mapId, String tagUuid) async {
-    final normalized = normalizeTagUuid(tagUuid);
-    if (normalized.isEmpty) return;
+  Future<void> clearDeletedSystemTagUuids(
+    int mapId,
+    Iterable<String> tagUuids,
+  ) async {
+    final targets =
+        tagUuids.map(normalizeTagUuid).where((e) => e.isNotEmpty).toSet();
+    if (targets.isEmpty) return;
 
     final prefs = await SharedPreferences.getInstance();
     final key = _deletedSystemTagPrefsKey(mapId);
@@ -52,12 +56,18 @@ class SystemTagEnsurer {
         .map(normalizeTagUuid)
         .where((e) => e.isNotEmpty)
         .toSet();
-    if (!current.remove(normalized)) return;
+    final before = current.length;
+    current.removeAll(targets);
+    if (current.length == before) return;
     if (current.isEmpty) {
       await prefs.remove(key);
       return;
     }
     await prefs.setStringList(key, current.toList()..sort());
+  }
+
+  Future<void> _clearDeletedSystemTagUuid(int mapId, String tagUuid) {
+    return clearDeletedSystemTagUuids(mapId, [tagUuid]);
   }
 
   Future<void> clearDeletedRecordsForMap(int mapId) async {
@@ -159,7 +169,7 @@ class SystemTagEnsurer {
     final requiredUuids = <String>{};
     final requiredKeys =
         required.map((e) => buildSystemTagKey(e.dimension, e.name)).toSet();
-    final deletedSystemTagUuids = await _loadDeletedSystemTagUuids(map.id);
+    final deletedSystemTagUuids = await loadDeletedSystemTagUuids(map.id);
 
     for (final def in required) {
       final key = buildSystemTagKey(def.dimension, def.name);

@@ -116,6 +116,8 @@ class OverlaySnapCoordinator {
     List<GrenadeCluster> clusters,
     OverlayGrenadeItem? currentGrenade,
   ) {
+    final wasSnapped = _isSnapped;
+    final wasSnapConfirmed = _isSnapConfirmed;
     final currentCluster = OverlayNavigationGeometry.resolveCurrentCluster(
       clusters,
       currentGrenade,
@@ -141,6 +143,15 @@ class OverlaySnapCoordinator {
         _setUnsnappedState(_SnapState.free);
       }
     }
+    if (wasSnapped && currentCluster != null) {
+      _isSnapped = true;
+      _isSnapConfirmed = wasSnapConfirmed;
+      _lockedClusterAnchorId = currentCluster.anchor.id;
+      _snapState = _SnapState.locked;
+      _crosshairX = currentCluster.anchor.xRatio;
+      _crosshairY = currentCluster.anchor.yRatio;
+      return;
+    }
     if (_lockedClusterAnchorId != null &&
         OverlayNavigationGeometry.findClusterByAnchorId(
               clusters,
@@ -148,13 +159,9 @@ class OverlaySnapCoordinator {
             ) ==
             null) {
       _lockedClusterAnchorId = null;
-      if (_snapState == _SnapState.locked) {
+      if (currentCluster == null && _snapState == _SnapState.locked) {
         _setUnsnappedState(_SnapState.free);
       }
-    }
-    if (_isSnapped && currentCluster != null) {
-      _lockedClusterAnchorId = currentCluster.anchor.id;
-      _snapState = _SnapState.locked;
     }
   }
 

@@ -1,14 +1,74 @@
+import 'dart:convert';
+import 'dart:ffi' show Abi;
+import 'dart:io';
+
+import 'package:archive/archive_io.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grenade_helper/models.dart';
+import 'package:grenade_helper/models/grenade_tag.dart';
+import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/overlay_snapshot.dart';
+import 'package:grenade_helper/models/tag.dart';
+import 'package:grenade_helper/providers.dart';
 import 'package:grenade_helper/screens/grenade_preview_screen.dart';
+import 'package:grenade_helper/screens/import_preview/import_preview_items.dart';
+import 'package:grenade_helper/screens/import_preview_screen.dart';
+import 'package:grenade_helper/screens/overlay/overlay_window_shared.dart';
 import 'package:grenade_helper/screens/overlay_window.dart';
 import 'package:grenade_helper/services/data_service.dart';
 import 'package:grenade_helper/services/overlay_state_service.dart';
 import 'package:grenade_helper/services/settings_service.dart';
 import 'package:grenade_helper/widgets/grenade_type_icon.dart';
+import 'package:isar_community/isar.dart';
+import 'package:path/path.dart' as p;
+
+Future<void> _initIsarCoreForWidgetTest() async {
+  final libraries = <Abi, String>{};
+  final packageConfigFile =
+      File(p.join(Directory.current.path, '.dart_tool', 'package_config.json'));
+  if (await packageConfigFile.exists()) {
+    final decoded = jsonDecode(await packageConfigFile.readAsString());
+    if (decoded is Map && decoded['packages'] is List) {
+      for (final pkg in decoded['packages'] as List) {
+        if (pkg is Map && pkg['name'] == 'isar_community_flutter_libs') {
+          final rootUri = pkg['rootUri'] as String?;
+          if (rootUri != null && rootUri.isNotEmpty) {
+            final rootPath = Uri.parse(rootUri).toFilePath();
+            final winDll = File(p.join(rootPath, 'windows', 'libisar.dll'));
+            if (await winDll.exists()) {
+              libraries[Abi.windowsX64] = winDll.path;
+            }
+          }
+          break;
+        }
+      }
+    }
+  }
+  await Isar.initializeIsarCore(libraries: libraries);
+}
+
+Future<Isar> _openWidgetTestIsar(Directory dir, String name) {
+  return Isar.open(
+    [
+      GameMapSchema,
+      MapLayerSchema,
+      GrenadeSchema,
+      GrenadeStepSchema,
+      StepMediaSchema,
+      ImportHistorySchema,
+      ImpactGroupSchema,
+      FavoriteFolderSchema,
+      TagSchema,
+      GrenadeTagSchema,
+      MapAreaSchema,
+    ],
+    directory: dir.path,
+    name: name,
+  );
+}
 
 Map<HotkeyAction, HotkeyConfig> _createTestHotkeys({
   LogicalKeyboardKey decreaseSpeedKey = LogicalKeyboardKey.minus,
@@ -270,7 +330,8 @@ void main() {
     expect(state.activeFilters.contains(GrenadeType.flash), isTrue);
     expect(find.text('该地图暂无道具'), findsNothing);
     expect(find.text('道具 1/1'), findsOneWidget);
-    expect(find.text('使用方向键移动准星'), findsOneWidget);
+    expect(find.text('贴紧木桶左键投掷'), findsOneWidget);
+    expect(find.text('使用方向键移动准星'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -363,5 +424,153 @@ void main() {
     expect(find.text('视频预览（导入后可播放）'), findsOneWidget);
     expect(find.text('作者: 测试作者'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  test('buildOverlayHotkeySummaryText 包含 toggleWallbang 过滤热键', () {
+    final defaultHotkeys = _createTestHotkeys();
+    final withFilters = buildOverlayHotkeySummaryText(
+      defaultHotkeys,
+      includeFilterKeys: true,
+    );
+    expect(withFilters, contains('Alt + 0'));
+    expect(withFilters, contains('7/8/9/0/Alt + 0 过滤'));
+
+    final withoutFilters = buildOverlayHotkeySummaryText(
+      defaultHotkeys,
+      includeFilterKeys: false,
+    );
+    expect(withoutFilters, isNot(contains('Alt + 0')));
+    expect(withoutFilters, isNot(contains('过滤')));
+
+    final customHotkeys = {
+      ...defaultHotkeys,
+      HotkeyAction.toggleWallbang: HotkeyConfig(
+        key: LogicalKeyboardKey.keyW,
+        modifiers: {LogicalKeyboardKey.control, LogicalKeyboardKey.shift},
+      ),
+    };
+    expect(
+      buildOverlayHotkeySummaryText(customHotkeys, includeFilterKeys: true),
+      contains('Ctrl + Shift + W 过滤'),
+    );
+  });
+
+  testWidgets('GrenadePreviewScreen 懒加载包内视频步骤显示视频预览占位而非无法加载媒体', (tester) async {
+    final lazyPackageItem = GrenadePreviewItem(
+      uniqueId: 'g-lazy-vid',
+      title: 'B点瞬爆闪',
+      type: GrenadeType.flash,
+      mapName: 'Inferno',
+      layerName: 'Default',
+      author: '测试',
+      status: ImportStatus.newItem,
+      updatedAt: DateTime(2026, 11, 24),
+      rawData: const {
+        'steps': [
+          {
+            'title': '视频演示',
+            'description': '按住右键',
+            'medias': [
+              {'path': 'clip.mp4', 'type': MediaType.video},
+            ],
+          },
+        ],
+      },
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: GrenadePreviewScreen(
+          grenade: lazyPackageItem,
+          memoryImages: const {},
+          packageFilePath: 'demo.cs2pkg',
+          packageFileHashes: const {'clip.mp4': 'hash-123'},
+          packageFileSizes: const {'clip.mp4': 2048},
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.text('视频预览（导入后可播放）'), findsOneWidget);
+    expect(find.text('无法加载媒体'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('ImportPreviewScreen 点击包内不存在的类型筛选芯片后仍保留筛选栏并可切回全部',
+      timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+    late Directory tempDir;
+    late Isar isar;
+    late String pkgPath;
+
+    await tester.runAsync(() async {
+      await _initIsarCoreForWidgetTest();
+      tempDir = await Directory.systemTemp.createTemp('gh_import_filter_');
+      isar = await _openWidgetTestIsar(tempDir, 'import_filter_test');
+      pkgPath = p.join(tempDir.path, 'smoke_only.cs2pkg');
+      final payload = jsonEncode({
+        'schemaVersion': 7,
+        'grenades': [
+          {
+            'uniqueId': 'smoke-only-1',
+            'mapName': 'Mirage',
+            'layerName': 'Default',
+            'title': '中路拱门烟',
+            'type': GrenadeType.smoke,
+            'team': TeamType.t,
+            'x': 0.3,
+            'y': 0.4,
+            'steps': <Map<String, dynamic>>[],
+          },
+        ],
+      });
+      final encoder = ZipFileEncoder();
+      encoder.create(pkgPath);
+      encoder.addArchiveFile(ArchiveFile.string('data.json', payload));
+      await encoder.close();
+    });
+
+    try {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            home: ImportPreviewScreen(filePath: pkgPath),
+          ),
+        ),
+      );
+      for (var i = 0; i < 60; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+        if (find.text('中路拱门烟').evaluate().isNotEmpty) break;
+      }
+
+      expect(find.byType(ImportPreviewTypeFilterBar), findsOneWidget);
+      expect(find.text('中路拱门烟'), findsOneWidget);
+
+      await tester.tap(find.widgetWithText(FilterChip, '穿点'));
+      await tester.pump();
+
+      expect(find.text('中路拱门烟'), findsNothing);
+      expect(find.text('无匹配的道具'), findsOneWidget);
+      expect(find.byType(ImportPreviewTypeFilterBar), findsOneWidget);
+      expect(find.text('全部'), findsOneWidget);
+
+      await tester.tap(find.widgetWithText(FilterChip, '全部'));
+      await tester.pump();
+
+      expect(find.text('中路拱门烟'), findsOneWidget);
+      expect(find.text('无匹配的道具'), findsNothing);
+      expect(tester.takeException(), isNull);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+    }
   });
 }

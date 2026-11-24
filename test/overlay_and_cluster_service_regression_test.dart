@@ -283,6 +283,78 @@ void main() {
       state.prevStep();
       expect(state.currentStepIndex, 0);
     });
+
+    test('同簇多道具移除原锚点时保留吸附，同图层移动点位后准星同步新锚点', () {
+      final state = OverlayStateService();
+      addTearDown(state.dispose);
+
+      final smokeAnchor = _makeGrenade(
+        id: 1,
+        x: 0.20,
+        y: 0.20,
+        type: GrenadeType.smoke,
+        steps: [_makeStep(0)],
+      );
+      final flashMember = _makeGrenade(
+        id: 2,
+        x: 0.21,
+        y: 0.205,
+        type: GrenadeType.flash,
+        steps: [_makeStep(0), _makeStep(1)],
+      );
+      final farHe = _makeGrenade(
+        id: 3,
+        x: 0.80,
+        y: 0.80,
+        type: GrenadeType.he,
+        steps: [_makeStep(0)],
+      );
+
+      state.applyMapSnapshot(
+        _makeSnapshot(
+          mapId: 1,
+          layerId: 10,
+          grenades: [smokeAnchor, flashMember, farHe],
+        ),
+      );
+      expect(state.currentGrenade?.id, 1);
+      state.nextGrenade();
+      state.nextStep();
+      expect(state.currentGrenade?.id, 2);
+      expect(state.currentStepIndex, 1);
+      expect(state.isSnapped, isTrue);
+      expect(state.isSnapConfirmed, isTrue);
+      expect(state.crosshairX, 0.20);
+      expect(state.crosshairY, 0.20);
+
+      // 移除同簇原锚点烟雾弹后，仍留在簇内的闪光弹应保持吸附并同步到新锚点坐标
+      state.toggleFilter(GrenadeType.smoke);
+      expect(state.currentGrenade?.id, 2);
+      expect(state.isSnapped, isTrue);
+      expect(state.isSnapConfirmed, isTrue);
+      expect(state.crosshairX, closeTo(0.21, 1e-9));
+      expect(state.crosshairY, closeTo(0.205, 1e-9));
+
+      // 同图层移动当前点位后刷新快照，准星坐标与步骤状态应同步保留
+      final movedFlash = _makeGrenade(
+        id: 2,
+        x: 0.62,
+        y: 0.74,
+        type: GrenadeType.flash,
+        steps: [_makeStep(0), _makeStep(1)],
+      );
+      state.applyMapSnapshot(
+        _makeSnapshot(
+          mapId: 1,
+          layerId: 10,
+          grenades: [movedFlash, farHe],
+        ),
+      );
+      expect(state.currentGrenade?.id, 2);
+      expect(state.isSnapped, isTrue);
+      expect(state.crosshairX, closeTo(0.62, 1e-9));
+      expect(state.crosshairY, closeTo(0.74, 1e-9));
+    });
   });
 
   group('OverlayStateService four-direction navigation and snapping', () {

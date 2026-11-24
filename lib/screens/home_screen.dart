@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -33,6 +34,27 @@ class HomeScreen extends ConsumerStatefulWidget {
 class _HomeScreenState extends ConsumerState<HomeScreen> {
   final Set<int> _pendingDeleteMapIds = <int>{};
   bool _inReservePool = false;
+  StreamSubscription<void>? _mapsWatchSub;
+  StreamSubscription<void>? _grenadesWatchSub;
+
+  @override
+  void initState() {
+    super.initState();
+    final isar = ref.read(isarProvider);
+    _mapsWatchSub = isar.gameMaps.watchLazy().listen((_) {
+      if (mounted) setState(() {});
+    });
+    _grenadesWatchSub = isar.grenades.watchLazy().listen((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _mapsWatchSub?.cancel();
+    _grenadesWatchSub?.cancel();
+    super.dispose();
+  }
 
   Future<bool> _deleteCustomMapQuick(Isar isar, GameMap map) async {
     if (!MapManagementService.isCustomMap(map)) {

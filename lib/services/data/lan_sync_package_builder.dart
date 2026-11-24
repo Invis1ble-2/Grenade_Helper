@@ -577,6 +577,7 @@ class LanSyncPackageBuilder {
         'author': grenade.author,
         'sourceUrl': grenade.sourceUrl,
         'sourceNote': grenade.sourceNote,
+        'description': grenade.description,
         'hasLocalEdits': grenade.hasLocalEdits,
         'x': grenade.xRatio,
         'y': grenade.yRatio,

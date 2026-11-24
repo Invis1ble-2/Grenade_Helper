@@ -112,6 +112,22 @@ class AreaService {
     final tagUuid = tag?.tagUuid.trim() ?? '';
     final mapName = map?.name.trim() ?? '';
     final deletedAt = DateTime.now().millisecondsSinceEpoch;
+
+    var deletedTag = false;
+    await isar.writeTxn(() async {
+      if (deleteTag) {
+        final sameTagAreas =
+            await isar.mapAreas.filter().tagIdEqualTo(area.tagId).findAll();
+        final hasOtherAreas = sameTagAreas.any((other) => other.id != area.id);
+        if (!hasOtherAreas) {
+          await isar.grenadeTags.filter().tagIdEqualTo(area.tagId).deleteAll();
+          await isar.tags.delete(area.tagId);
+          deletedTag = true;
+        }
+      }
+      await isar.mapAreas.delete(area.id);
+    });
+
     if (tagUuid.isNotEmpty && mapName.isNotEmpty) {
       tombstones.add(
         LanSyncEntityTombstoneEntry(
@@ -126,7 +142,7 @@ class AreaService {
           },
         ),
       );
-      if (deleteTag) {
+      if (deletedTag) {
         tombstones.add(
           LanSyncEntityTombstoneEntry(
             entityType: LanSyncEntityTombstoneType.tag,
@@ -144,14 +160,6 @@ class AreaService {
         );
       }
     }
-
-    await isar.writeTxn(() async {
-      if (deleteTag) {
-        await isar.grenadeTags.filter().tagIdEqualTo(area.tagId).deleteAll();
-        await isar.tags.delete(area.tagId);
-      }
-      await isar.mapAreas.delete(area.id);
-    });
 
     if (tombstones.isNotEmpty) {
       await LanSyncLocalStore().upsertEntityTombstones(tombstones);
@@ -218,7 +226,10 @@ class AreaService {
       grenade.yRatio,
       layerId: effectiveLayerId,
     );
-    final matchedAreaTagIds = areas.map((a) => a.tagId).toSet();
+    final aliveMatchedTagIds =
+        await _loadExistingTagIds(areas.map((a) => a.tagId));
+    final matchedAreaTagIds =
+        areas.map((a) => a.tagId).where(aliveMatchedTagIds.contains).toSet();
     final allAreaTagIds = scopedAreaTagIds ??
         (syncExistingAreaTags ? await _getAreaTagIds(mapId) : const <int>{});
     var changed = false;
@@ -262,7 +273,11 @@ class AreaService {
     int mapId, {
     bool useImpactPoint = false,
   }) async {
-    final areas = await getAreas(mapId);
+    final rawAreas = await getAreas(mapId);
+    final aliveTagIds = await _loadExistingTagIds(rawAreas.map((a) => a.tagId));
+    final areas = rawAreas
+        .where((area) => aliveTagIds.contains(area.tagId))
+        .toList(growable: false);
     final map = await isar.gameMaps.get(mapId);
     if (map == null) {
       return const AutoTagSummary(
@@ -301,6 +316,7 @@ class AreaService {
     }
 
     final areaToGrenadeIds = <int, Set<int>>{};
+    final evaluatedGrenadeIds = <int>{};
     final matchedGrenadeIds = <int>{};
     final areaMatches = <String, int>{};
 
@@ -312,6 +328,7 @@ class AreaService {
         candidatesRaw,
         useImpactPoint: useImpactPoint,
       );
+      evaluatedGrenadeIds.addAll(candidates.map((g) => g.id));
       final parsedStrokes = parseAreaStrokes(area.strokes);
       final matchedIds = <int>{};
       for (final grenade in candidates) {
@@ -338,6 +355,7 @@ class AreaService {
           tagId: entry.key,
           targetGrenadeIds: entry.value,
           changedGrenadeIds: changedGrenadeIds,
+          evaluatedGrenadeIds: evaluatedGrenadeIds,
         );
         addedLinks += counts.added;
         removedLinks += counts.removed;
@@ -358,6 +376,16 @@ class AreaService {
     MapArea area, {
     bool useImpactPoint = false,
   }) async {
+    final tag = await isar.tags.get(area.tagId);
+    if (tag == null) {
+      return const AreaTagSyncSummary(
+        processedGrenades: 0,
+        matchedGrenades: 0,
+        addedLinks: 0,
+        removedLinks: 0,
+      );
+    }
+
     final List<Grenade> grenades;
     if (area.layerId != null) {
       grenades = await isar.grenades
@@ -390,6 +418,7 @@ class AreaService {
       grenades,
       useImpactPoint: useImpactPoint,
     );
+    final evaluatedGrenadeIds = candidates.map((g) => g.id).toSet();
     final parsedStrokes = parseAreaStrokes(area.strokes);
     final matchedGrenadeIds = <int>{};
     for (final grenade in candidates) {
@@ -407,6 +436,7 @@ class AreaService {
         tagId: area.tagId,
         targetGrenadeIds: matchedGrenadeIds,
         changedGrenadeIds: changedGrenadeIds,
+        evaluatedGrenadeIds: evaluatedGrenadeIds,
       );
     });
     await _touchGrenadesForTagRelationChanges(changedGrenadeIds);
@@ -431,6 +461,7 @@ class AreaService {
     required int tagId,
     required Set<int> targetGrenadeIds,
     required Set<int> changedGrenadeIds,
+    Set<int>? evaluatedGrenadeIds,
   }) async {
     final existingLinks =
         await isar.grenadeTags.filter().tagIdEqualTo(tagId).findAll();
@@ -441,10 +472,18 @@ class AreaService {
 
     for (final link in existingLinks) {
       final isDuplicate = !seen.add(link.grenadeId);
-      if (isDuplicate || !targetGrenadeIds.contains(link.grenadeId)) {
+      final isOutdated = (evaluatedGrenadeIds == null ||
+              evaluatedGrenadeIds.contains(link.grenadeId)) &&
+          !targetGrenadeIds.contains(link.grenadeId);
+      final isDeadGrenade = !isDuplicate &&
+          !isOutdated &&
+          await isar.grenades.get(link.grenadeId) == null;
+      if (isDuplicate || isOutdated || isDeadGrenade) {
         await isar.grenadeTags.delete(link.id);
         removed++;
-        changedGrenadeIds.add(link.grenadeId);
+        if (!isDeadGrenade) {
+          changedGrenadeIds.add(link.grenadeId);
+        }
       } else {
         existingIds.add(link.grenadeId);
       }
@@ -460,6 +499,13 @@ class AreaService {
     }
 
     return (added: added, removed: removed);
+  }
+
+  Future<Set<int>> _loadExistingTagIds(Iterable<int> tagIds) async {
+    final ids = tagIds.toSet().toList(growable: false);
+    if (ids.isEmpty) return const <int>{};
+    final tags = await isar.tags.getAll(ids);
+    return tags.whereType<Tag>().map((t) => t.id).toSet();
   }
 
   Future<int?> _resolveGrenadeLayerId(Grenade grenade) async {

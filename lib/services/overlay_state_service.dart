@@ -259,6 +259,7 @@ class OverlayStateService extends ChangeNotifier {
     if (index >= 0 && index < _filteredGrenades.length) {
       _currentGrenadeIndex = index;
       _currentStepIndex = 0;
+      _snapCoordinator.initForGrenade(_clusters, currentGrenade);
       notifyListeners();
     }
   }
@@ -280,28 +281,33 @@ class OverlayStateService extends ChangeNotifier {
       _filteredGrenades,
       threshold: OverlayNavigationGeometry.clusterThreshold,
     );
-    _snapCoordinator.syncWithClusters(_clusters, currentGrenade);
 
     if (_filteredGrenades.isEmpty) {
       _currentGrenadeIndex = 0;
       _currentStepIndex = 0;
+      _snapCoordinator.reset();
       return;
     }
 
-    if (currentGrenadeId != null) {
-      final idx = _filteredGrenades.indexWhere((g) => g.id == currentGrenadeId);
-      _currentGrenadeIndex = idx >= 0 ? idx : 0;
-      if (preserveStep && idx >= 0) {
-        final stepCount = _filteredGrenades[idx].steps.length;
-        _currentStepIndex =
-            stepCount > 0 ? previousStepIndex.clamp(0, stepCount - 1) : 0;
-        return;
-      }
+    final idx = currentGrenadeId == null
+        ? -1
+        : _filteredGrenades.indexWhere((g) => g.id == currentGrenadeId);
+    final previousGrenadeFound = currentGrenadeId != null && idx >= 0;
+    _currentGrenadeIndex = previousGrenadeFound ? idx : 0;
+
+    if (preserveStep && previousGrenadeFound) {
+      final stepCount = _filteredGrenades[idx].steps.length;
+      _currentStepIndex =
+          stepCount > 0 ? previousStepIndex.clamp(0, stepCount - 1) : 0;
     } else {
-      _currentGrenadeIndex = 0;
+      _currentStepIndex = 0;
     }
 
-    _currentStepIndex = 0;
+    if (previousGrenadeFound) {
+      _snapCoordinator.syncWithClusters(_clusters, currentGrenade);
+    } else if (currentGrenade != null) {
+      _snapCoordinator.initForGrenade(_clusters, currentGrenade);
+    }
   }
 
   void _shiftClusterGrenade(int delta) {

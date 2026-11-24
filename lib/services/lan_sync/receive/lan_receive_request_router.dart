@@ -371,6 +371,11 @@ class LanReceiveRequestRouter {
         trustedPeerSecrets: _delegate.trustedPeerSecrets,
       );
       if (verifyError != null) {
+        try {
+          if (await file.exists()) {
+            await file.delete();
+          }
+        } catch (_) {}
         _failUpload(
           response: request.response,
           taskId: taskId,

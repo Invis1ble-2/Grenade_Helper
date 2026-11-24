@@ -2,15 +2,31 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
+import 'package:archive/archive_io.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grenade_helper/models.dart';
 import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/tag.dart';
+import 'package:grenade_helper/services/cloud_package_service.dart';
 import 'package:grenade_helper/services/data_service.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
+
+class _DirectHttpOverrides extends HttpOverrides {}
+
+void _mockTempPathProvider(Directory tempDir) {
+  const pathProviderChannel = MethodChannel('plugins.flutter.io/path_provider');
+  TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+      .setMockMethodCallHandler(pathProviderChannel, (call) async {
+    return tempDir.path;
+  });
+  addTearDown(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(pathProviderChannel, null);
+  });
+}
 
 Future<void> _initIsarCoreForTest() async {
   final libraries = <Abi, String>{};
@@ -550,5 +566,283 @@ void main() {
     expect(pkgFolder.nameKey, 'n');
     expect(pkgGroup.name, 'n');
     expect(pkgMap.layers.length, 1);
+  });
+
+  test('导入自动清洗脏字段并保持单道具爆点 description 导出导入一致', () async {
+    final rootDir = await Directory.systemTemp.createTemp('gh_sanitize_pkg_');
+    final srcDir = Directory(p.join(rootDir.path, 'src'))..createSync();
+    final dstDir = Directory(p.join(rootDir.path, 'dst'))..createSync();
+    final tmpDir = Directory(p.join(rootDir.path, 'tmp'))..createSync();
+    _mockTempPathProvider(tmpDir);
+    final srcIsar = await _openTestIsar(srcDir, 'sanitize_src');
+    final dstIsar = await _openTestIsar(dstDir, 'sanitize_dst');
+    addTearDown(() async {
+      await srcIsar.close(deleteFromDisk: true);
+      await dstIsar.close(deleteFromDisk: true);
+      if (await rootDir.exists()) {
+        await rootDir.delete(recursive: true);
+      }
+    });
+
+    final srcMap = GameMap(name: 'Mirage', backgroundPath: '');
+    final srcLayer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+    final dstMap = GameMap(name: 'Mirage', backgroundPath: '');
+    final dstLayer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+    final now = DateTime.fromMillisecondsSinceEpoch(1700000100000);
+
+    late Grenade cleanSmoke;
+    late ImpactGroup dstOldGroup;
+    late Grenade dstExistingWallbang;
+
+    await srcIsar.writeTxn(() async {
+      await srcIsar.gameMaps.put(srcMap);
+      await srcIsar.mapLayers.put(srcLayer);
+      srcMap.layers.add(srcLayer);
+      await srcMap.layers.save();
+      cleanSmoke = Grenade(
+        title: 'VIP单向烟',
+        type: GrenadeType.smoke,
+        team: TeamType.ct,
+        xRatio: 0.25,
+        yRatio: 0.35,
+        uniqueId: 'smoke-desc-roundtrip',
+        created: now,
+        updated: now,
+      )
+        ..impactXRatio = 0.55
+        ..impactYRatio = 0.45
+        ..description = 'VIP拱门单向烟爆点';
+      await srcIsar.grenades.put(cleanSmoke);
+      cleanSmoke.layer.value = srcLayer;
+      await cleanSmoke.layer.save();
+    });
+
+    await dstIsar.writeTxn(() async {
+      await dstIsar.gameMaps.put(dstMap);
+      await dstIsar.mapLayers.put(dstLayer);
+      dstMap.layers.add(dstLayer);
+      await dstMap.layers.save();
+      dstOldGroup = ImpactGroup(
+        name: '旧爆点分组',
+        type: GrenadeType.smoke,
+        impactXRatio: 0.30,
+        impactYRatio: 0.40,
+        layerId: dstLayer.id,
+      );
+      await dstIsar.impactGroups.put(dstOldGroup);
+      dstExistingWallbang = Grenade(
+        title: '旧穿点',
+        type: GrenadeType.wallbang,
+        xRatio: 0.30,
+        yRatio: 0.40,
+        uniqueId: 'wb-dirty-1',
+        created: DateTime.fromMillisecondsSinceEpoch(1699999000000),
+        updated: DateTime.fromMillisecondsSinceEpoch(1699999000000),
+      )
+        ..impactGroupId = dstOldGroup.id
+        ..impactXRatio = 0.60
+        ..impactYRatio = 0.50;
+      await dstIsar.grenades.put(dstExistingWallbang);
+      dstExistingWallbang.layer.value = dstLayer;
+      await dstExistingWallbang.layer.save();
+    });
+
+    // 验证单道具爆点 description 经过导出与导入后一致
+    final roundtripPkgPath =
+        await DataService(srcIsar).buildLanSyncPackageToTemp(
+      scopeType: 0,
+      singleGrenade: cleanSmoke,
+    );
+    addTearDown(() async {
+      final pkgFile = File(roundtripPkgPath);
+      if (await pkgFile.exists()) await pkgFile.delete();
+      final lanTempDir = Directory(
+          p.join(p.dirname(roundtripPkgPath), 'lan_sync_export_temp'));
+      if (await lanTempDir.exists()) await lanTempDir.delete(recursive: true);
+    });
+
+    final dstService = DataService(dstIsar);
+    final roundtripPreview = await dstService.previewPackage(roundtripPkgPath);
+    expect(roundtripPreview, isNotNull);
+    await dstService.importFromPreview(
+      roundtripPreview!,
+      {'smoke-desc-roundtrip'},
+    );
+    final importedSmoke = await dstIsar.grenades
+        .filter()
+        .uniqueIdEqualTo('smoke-desc-roundtrip')
+        .findFirst();
+    expect(importedSmoke?.description, 'VIP拱门单向烟爆点');
+    expect(importedSmoke?.impactXRatio, closeTo(0.55, 1e-9));
+
+    // 验证导入含脏字段的道具自动清洗非烟火涂鸦、零长度穿线与非法 impactGroupId
+    final dirtyPkgPath = p.join(rootDir.path, 'dirty_fields.cs2pkg');
+    final dirtyJson = jsonEncode({
+      'schemaVersion': 7,
+      'impactGroups': [
+        {
+          'mapName': 'Mirage',
+          'layerName': 'Default',
+          'name': '穿点非法组',
+          'type': GrenadeType.wallbang,
+          'impactXRatio': 0.30,
+          'impactYRatio': 0.40,
+          'createdAt': now.millisecondsSinceEpoch,
+          'updatedAt': now.millisecondsSinceEpoch,
+        },
+      ],
+      'grenades': [
+        {
+          'uniqueId': 'flash-dirty-1',
+          'mapName': 'Mirage',
+          'layerName': 'Default',
+          'title': '带残留区域闪光',
+          'type': GrenadeType.flash,
+          'team': TeamType.t,
+          'x': 0.20,
+          'y': 0.30,
+          'impactX': 0.50,
+          'impactY': 0.50,
+          'description': '闪光爆点',
+          'impactAreaStrokes': '[{"points":[[0.5,0.5]],"widthRatio":0.05}]',
+          'steps': <Map<String, dynamic>>[],
+          'createdAt': now.millisecondsSinceEpoch,
+          'updatedAt': now.millisecondsSinceEpoch,
+        },
+        {
+          'uniqueId': 'wb-dirty-1',
+          'mapName': 'Mirage',
+          'layerName': 'Default',
+          'title': '零长度脏穿点',
+          'type': GrenadeType.wallbang,
+          'team': TeamType.ct,
+          'x': 0.30,
+          'y': 0.40,
+          'impactX': 0.30,
+          'impactY': 0.40,
+          'description': '穿点不应有爆点描述',
+          'impactAreaStrokes': '[{"points":[[0.3,0.4]],"widthRatio":0.05}]',
+          'impactGroupRef': {
+            'mapName': 'Mirage',
+            'layerName': 'Default',
+            'name': '穿点非法组',
+            'type': GrenadeType.wallbang,
+            'impactXRatio': 0.30,
+            'impactYRatio': 0.40,
+          },
+          'steps': <Map<String, dynamic>>[],
+          'createdAt': now.millisecondsSinceEpoch,
+          'updatedAt': now.millisecondsSinceEpoch,
+        },
+        {
+          'uniqueId': 'smoke-no-impact-dirty-1',
+          'mapName': 'Mirage',
+          'layerName': 'Default',
+          'title': '无爆点脏烟雾',
+          'type': GrenadeType.smoke,
+          'team': TeamType.all,
+          'x': 0.40,
+          'y': 0.60,
+          'description': '无爆点不应保留描述',
+          'impactAreaStrokes': '[{"points":[[0.4,0.6]],"widthRatio":0.05}]',
+          'steps': <Map<String, dynamic>>[],
+          'createdAt': now.millisecondsSinceEpoch,
+          'updatedAt': now.millisecondsSinceEpoch,
+        },
+      ],
+    });
+    final encoder = ZipFileEncoder();
+    encoder.create(dirtyPkgPath);
+    encoder.addArchiveFile(ArchiveFile.string('data.json', dirtyJson));
+    await encoder.close();
+
+    final dirtyPreview = await dstService.previewPackage(dirtyPkgPath);
+    expect(dirtyPreview, isNotNull);
+    await dstService.importFromPreview(
+      dirtyPreview!,
+      {'flash-dirty-1', 'wb-dirty-1', 'smoke-no-impact-dirty-1'},
+    );
+
+    final cleanedFlash = await dstIsar.grenades
+        .filter()
+        .uniqueIdEqualTo('flash-dirty-1')
+        .findFirst();
+    expect(cleanedFlash?.impactAreaStrokes, isNull);
+    expect(cleanedFlash?.impactXRatio, closeTo(0.50, 1e-9));
+    expect(cleanedFlash?.description, '闪光爆点');
+
+    final cleanedWallbang = await dstIsar.grenades
+        .filter()
+        .uniqueIdEqualTo('wb-dirty-1')
+        .findFirst();
+    expect(cleanedWallbang?.impactXRatio, isNull);
+    expect(cleanedWallbang?.impactYRatio, isNull);
+    expect(cleanedWallbang?.impactAreaStrokes, isNull);
+    expect(cleanedWallbang?.impactGroupId, isNull);
+    expect(cleanedWallbang?.description, isNull);
+
+    final cleanedNoImpactSmoke = await dstIsar.grenades
+        .filter()
+        .uniqueIdEqualTo('smoke-no-impact-dirty-1')
+        .findFirst();
+    expect(cleanedNoImpactSmoke?.impactXRatio, isNull);
+    expect(cleanedNoImpactSmoke?.impactYRatio, isNull);
+    expect(cleanedNoImpactSmoke?.impactAreaStrokes, isNull);
+    expect(cleanedNoImpactSmoke?.impactGroupId, isNull);
+    expect(cleanedNoImpactSmoke?.description, isNull);
+  });
+
+  test('CloudPackageService.downloadFromUrl 从带 query 参数的 URL 提取合法 .cs2pkg 文件名',
+      () async {
+    final tmpDir =
+        await Directory.systemTemp.createTemp('gh_cloud_pkg_download_');
+    _mockTempPathProvider(tmpDir);
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final downloadedFiles = <String>[];
+      addTearDown(() async {
+        await server.close(force: true);
+        for (final path in downloadedFiles) {
+          final file = File(path);
+          if (await file.exists()) {
+            await file.delete();
+          }
+        }
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+
+      final sampleBytes = [1, 2, 3, 4, 5];
+      server.listen((req) {
+        req.response.statusCode = HttpStatus.ok;
+        req.response.contentLength = sampleBytes.length;
+        req.response.add(sampleBytes);
+        req.response.close();
+      });
+
+      final stamp = DateTime.now().microsecondsSinceEpoch;
+      final withExtUrl =
+          'http://127.0.0.1:${server.port}/packs/gh_reg_mirage_$stamp.cs2pkg?token=abc&v=2#frag';
+      final withExtPath = await CloudPackageService.downloadFromUrl(withExtUrl);
+      expect(withExtPath, isNotNull);
+      downloadedFiles.add(withExtPath!);
+      expect(p.basename(withExtPath), 'gh_reg_mirage_$stamp.cs2pkg');
+      expect(File(withExtPath).readAsBytesSync(), equals(sampleBytes));
+
+      final withoutExtUrl =
+          'http://127.0.0.1:${server.port}/packs/gh_reg_nuke_$stamp?download=1';
+      final withoutExtPath =
+          await CloudPackageService.downloadFromUrl(withoutExtUrl);
+      expect(withoutExtPath, isNotNull);
+      downloadedFiles.add(withoutExtPath!);
+      expect(p.basename(withoutExtPath), 'gh_reg_nuke_$stamp.cs2pkg');
+
+      final rootUrl = 'http://127.0.0.1:${server.port}/?file=abc';
+      final rootPath = await CloudPackageService.downloadFromUrl(rootUrl);
+      expect(rootPath, isNotNull);
+      downloadedFiles.add(rootPath!);
+      expect(p.basename(rootPath), 'package.cs2pkg');
+    }, _DirectHttpOverrides());
   });
 }

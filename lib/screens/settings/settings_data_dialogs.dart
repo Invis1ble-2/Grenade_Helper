@@ -415,7 +415,9 @@ class SettingsDataActions {
     try {
       final isar = ref.read(isarProvider);
       final tagService = TagService(isar);
-      final result = await tagService.initializeBuiltinAreaMetadataForAllMaps();
+      final result = await tagService.initializeBuiltinAreaMetadataForAllMaps(
+        forceOverwrite: true,
+      );
 
       if (!context.mounted) return;
       Navigator.pop(context);

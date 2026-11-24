@@ -259,6 +259,7 @@ class PackageExportEngine {
         'author': g.author,
         'sourceUrl': g.sourceUrl,
         'sourceNote': g.sourceNote,
+        'description': g.description,
         'x': g.xRatio,
         'y': g.yRatio,
         'impactX': g.impactXRatio,

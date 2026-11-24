@@ -62,5 +62,6 @@ String buildOverlayHotkeySummaryText(
   final flashKey = overlayHotkeyLabel(hotkeys, HotkeyAction.toggleFlash);
   final molotovKey = overlayHotkeyLabel(hotkeys, HotkeyAction.toggleMolotov);
   final heKey = overlayHotkeyLabel(hotkeys, HotkeyAction.toggleHE);
-  return '$navUpKey$navLeftKey$navDownKey$navRightKey 导航 | $smokeKey/$flashKey/$molotovKey/$heKey 过滤 | $prevGrenadeKey/$nextGrenadeKey 道具 | $prevStepKey/$nextStepKey 步骤 | $scrollUpKey/$scrollDownKey 滚动 | $fullscreenKey 全屏';
+  final wallbangKey = overlayHotkeyLabel(hotkeys, HotkeyAction.toggleWallbang);
+  return '$navUpKey$navLeftKey$navDownKey$navRightKey 导航 | $smokeKey/$flashKey/$molotovKey/$heKey/$wallbangKey 过滤 | $prevGrenadeKey/$nextGrenadeKey 道具 | $prevStepKey/$nextStepKey 步骤 | $scrollUpKey/$scrollDownKey 滚动 | $fullscreenKey 全屏';
 }

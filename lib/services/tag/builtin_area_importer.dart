@@ -8,6 +8,7 @@ import '../../models.dart';
 import '../../models/map_area.dart';
 import '../../models/tag.dart';
 import '../tag_uuid_service.dart';
+import 'system_tag_ensurer.dart';
 import 'tag_preset_resolver.dart';
 import 'tag_sync_models.dart';
 
@@ -16,8 +17,10 @@ class BuiltinAreaImporter {
 
   const BuiltinAreaImporter(this.isar);
 
-  /// 为所有地图补齐内置区域标签与区域几何数据。
-  Future<DefaultAreaTagReimportSummary> initializeForAllMaps() async {
+  /// 为所有地图补齐内置区域标签与区域几何数据；[forceOverwrite] 为 true 时重置预设并清除删除记录。
+  Future<DefaultAreaTagReimportSummary> initializeForAllMaps({
+    bool forceOverwrite = false,
+  }) async {
     final maps = await isar.gameMaps.where().findAll();
     if (maps.isEmpty) {
       return const DefaultAreaTagReimportSummary(
@@ -34,6 +37,7 @@ class BuiltinAreaImporter {
       );
     }
 
+    final systemEnsurer = SystemTagEnsurer(isar);
     final areaColor = dimensionColors[TagDimension.area] ?? 0xFF4CAF50;
     int mapsWithPresets = 0;
     int addedTags = 0;
@@ -60,6 +64,25 @@ class BuiltinAreaImporter {
       if (presetNames.isNotEmpty) mapsWithPresets++;
       if (builtinAreaData.isNotEmpty) mapsWithAreaData++;
 
+      final expectedUuidByName = <String, String>{
+        for (final name in requiredNames)
+          name: TagUuidService.buildSystemTagUuid(
+            mapName: map.name,
+            mapIconPath: map.iconPath,
+            dimension: TagDimension.area,
+            tagName: name,
+          ),
+      };
+      if (forceOverwrite) {
+        await systemEnsurer.clearDeletedSystemTagUuids(
+          map.id,
+          expectedUuidByName.values,
+        );
+      }
+      final deletedSystemTagUuids = forceOverwrite
+          ? const <String>{}
+          : await systemEnsurer.loadDeletedSystemTagUuids(map.id);
+
       final allMapTags =
           await isar.tags.filter().mapIdEqualTo(map.id).findAll();
       final existingAreaTags = allMapTags
@@ -77,18 +100,18 @@ class BuiltinAreaImporter {
       final toUpdate = <Tag>[];
 
       for (final name in requiredNames) {
-        final expectedUuid = TagUuidService.buildSystemTagUuid(
-          mapName: map.name,
-          mapIconPath: map.iconPath,
-          dimension: TagDimension.area,
-          tagName: name,
-        );
+        final expectedUuid = expectedUuidByName[name]!;
+        final normalizedExpectedUuid = normalizeTagUuid(expectedUuid);
         final existing = _matchExistingAreaTag(
           existingAreaTags,
           name: name,
           expectedUuid: expectedUuid,
         );
         if (existing == null) {
+          if (!forceOverwrite &&
+              deletedSystemTagUuids.contains(normalizedExpectedUuid)) {
+            continue;
+          }
           final created = Tag(
             tagUuid: expectedUuid,
             name: name,
@@ -116,15 +139,21 @@ class BuiltinAreaImporter {
 
         if (existing.isSystem) {
           final uuidOccupiedByOther = allMapTags.any(
-            (tag) => tag.id != existing.id && tag.tagUuid == expectedUuid,
+            (tag) =>
+                tag.id != existing.id &&
+                normalizeTagUuid(tag.tagUuid) == normalizedExpectedUuid,
           );
-          final changed = existing.colorValue != areaColor ||
-              (!uuidOccupiedByOther && existing.tagUuid != expectedUuid);
-          if (changed) {
+          final shouldResetColor =
+              forceOverwrite && existing.colorValue != areaColor;
+          final shouldFixUuid =
+              !uuidOccupiedByOther && existing.tagUuid != expectedUuid;
+          if (shouldResetColor || shouldFixUuid) {
             final oldTagUuid = existing.tagUuid;
             final oldColorValue = existing.colorValue;
-            existing.colorValue = areaColor;
-            if (!uuidOccupiedByOther) {
+            if (shouldResetColor) {
+              existing.colorValue = areaColor;
+            }
+            if (shouldFixUuid) {
               existing.tagUuid = expectedUuid;
             }
             existing.updatedAt = DateTime.now();
@@ -136,9 +165,9 @@ class BuiltinAreaImporter {
                 tagId: existing.id,
                 tagName: existing.name,
                 oldTagUuid: oldTagUuid,
-                newTagUuid: expectedUuid,
+                newTagUuid: existing.tagUuid,
                 oldColorValue: oldColorValue,
-                newColorValue: areaColor,
+                newColorValue: existing.colorValue,
               ),
             );
           }
@@ -160,7 +189,7 @@ class BuiltinAreaImporter {
 
       final upsertSummary = await _reimportAreaDataForMap(
         map,
-        overwriteExisting: true,
+        overwriteExisting: forceOverwrite,
       );
       addedAreas += upsertSummary.addedAreas;
       updatedAreas += upsertSummary.updatedAreas;

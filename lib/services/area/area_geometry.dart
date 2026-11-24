@@ -54,9 +54,16 @@ List<AreaStrokeData> parseAreaStrokes(String json) {
             (stroke['points'] as List?) ??
             (stroke['p'] as List?) ??
             const [];
-        final widthRatio = _normalizeWidthRatio(
-          ((stroke['widthRatio'] as num?) ?? (stroke['w'] as num?))?.toDouble(),
-        ).clamp(_minBrushRatio, _maxBrushRatio);
+        final rawWidthRatio =
+            ((stroke['widthRatio'] as num?) ?? (stroke['w'] as num?))
+                ?.toDouble();
+        final rawStrokeWidth = (stroke['strokeWidth'] as num?)?.toDouble();
+        final widthRatio = (rawWidthRatio != null
+                ? _normalizeWidthRatio(rawWidthRatio)
+                : (rawStrokeWidth != null
+                    ? (rawStrokeWidth / 800.0)
+                    : _defaultBrushRatio))
+            .clamp(_minBrushRatio, _maxBrushRatio);
         return AreaStrokeData(
           points: _parseStrokePoints(
             pointsRaw,

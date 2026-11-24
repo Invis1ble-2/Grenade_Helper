@@ -200,6 +200,9 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
         final switchedWallbangBoundary =
             (target.type == GrenadeType.wallbang) !=
                 (type == GrenadeType.wallbang);
+        if (target.type != type) {
+          target.impactGroupId = null;
+        }
         target.type = type;
         if (switchedWallbangBoundary) {
           target.impactXRatio = null;
@@ -317,15 +320,44 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     await _loadData(resetTitle: false);
   }
 
-  Future<void> _updateImpactPoint(double? x, double? y) async {
+  Future<void> _updateImpactPoint(double x, double y) async {
     if (grenade == null) return;
-    await _mutateGrenadeFields((target) {
+    final isar = ref.read(isarProvider);
+    final now = DateTime.now();
+    Grenade? persisted;
+    await isar.writeTxn(() async {
+      final target = await isar.grenades.get(grenade!.id);
+      if (target == null) return;
       target.impactXRatio = x;
       target.impactYRatio = y;
       if (target.type == GrenadeType.wallbang) {
         target.impactAreaStrokes = null;
+        target.impactGroupId = null;
+      } else if (target.impactGroupId != null) {
+        final group = await isar.impactGroups.get(target.impactGroupId!);
+        if (group == null || group.type != target.type) {
+          target.impactGroupId = null;
+        } else {
+          final dx = group.impactXRatio - x;
+          final dy = group.impactYRatio - y;
+          if (dx * dx + dy * dy >= 0.02 * 0.02) {
+            target.impactGroupId = null;
+          }
+        }
       }
+      target.updatedAt = now;
+      target.hasLocalEdits = true;
+      await isar.grenades.put(target);
+      persisted = target;
     });
+    if (persisted != null && grenade != null) {
+      grenade!.impactXRatio = persisted!.impactXRatio;
+      grenade!.impactYRatio = persisted!.impactYRatio;
+      grenade!.impactAreaStrokes = persisted!.impactAreaStrokes;
+      grenade!.impactGroupId = persisted!.impactGroupId;
+      grenade!.updatedAt = persisted!.updatedAt;
+      grenade!.hasLocalEdits = persisted!.hasLocalEdits;
+    }
     await _loadData(resetTitle: false);
     sendOverlayCommand('reload_data');
   }
@@ -493,6 +525,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
       target.impactXRatio = null;
       target.impactYRatio = null;
       target.impactAreaStrokes = null;
+      target.impactGroupId = null;
     });
     await _loadData(resetTitle: false);
     sendOverlayCommand('reload_data');
@@ -540,10 +573,12 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     int? mediaType,
   }) async {
     final isar = ref.read(isarProvider);
+    final sorted = _sortedSteps();
+    final nextStepIndex = sorted.isEmpty ? 0 : sorted.last.stepIndex + 1;
     final step = GrenadeStep(
       title: title,
       description: desc,
-      stepIndex: grenade!.steps.length,
+      stepIndex: nextStepIndex,
     );
 
     try {
@@ -645,7 +680,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
       rethrow;
     }
     await _markAsLocallyEdited();
-    if (mounted) setState(() {});
+    await _loadData(resetTitle: false);
     sendOverlayCommand('reload_data');
   }
 
@@ -965,6 +1000,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
             mapId: mapId,
             tagService: tagService,
             isEditing: isEditing,
+            grenadeTeam: grenade!.team,
             cachedTags: _grenadeTags,
             onTeamChanged: (team) {
               if (grenade != null && grenade!.team != team) {

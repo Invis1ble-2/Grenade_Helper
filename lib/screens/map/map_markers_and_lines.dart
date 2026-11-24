@@ -410,32 +410,34 @@ class MapThrowPointMarker extends StatelessWidget {
     return Positioned(
       left: left,
       top: top,
-      child: Transform.scale(
-        scale: markerScale,
-        alignment: Alignment.center,
-        child: Container(
-          width: 20,
-          height: 20,
+      child: IgnorePointer(
+        child: Transform.scale(
+          scale: markerScale,
           alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: Colors.black.withValues(alpha: 0.5),
-            shape: BoxShape.circle,
-            border: Border.all(
-              color: Colors.orangeAccent,
-              width: 2,
-            ),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.orangeAccent.withValues(alpha: 0.4),
-                blurRadius: 4,
-                spreadRadius: 1,
+          child: Container(
+            width: 20,
+            height: 20,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: 0.5),
+              shape: BoxShape.circle,
+              border: Border.all(
+                color: Colors.orangeAccent,
+                width: 2,
               ),
-            ],
-          ),
-          child: GrenadeTypeIcon(
-            type: grenade.type,
-            size: useLegacyMarkers ? 11 : 12.5,
-            color: mapTypeColor(grenade.type),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.orangeAccent.withValues(alpha: 0.4),
+                  blurRadius: 4,
+                  spreadRadius: 1,
+                ),
+              ],
+            ),
+            child: GrenadeTypeIcon(
+              type: grenade.type,
+              size: useLegacyMarkers ? 11 : 12.5,
+              color: mapTypeColor(grenade.type),
+            ),
           ),
         ),
       ),
@@ -470,37 +472,39 @@ class MapSelectedThrowPointMarker extends StatelessWidget {
     return Positioned(
       left: left,
       top: top,
-      child: Transform.scale(
-        scale: markerScale,
-        alignment: Alignment.center,
-        child: Container(
-          width: 24,
-          height: 24,
+      child: IgnorePointer(
+        child: Transform.scale(
+          scale: markerScale,
           alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: Colors.black.withValues(alpha: 0.7),
-            shape: BoxShape.circle,
-            border: Border.all(
-              color: typeColor,
-              width: 2.5,
+          child: Container(
+            width: 24,
+            height: 24,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: 0.7),
+              shape: BoxShape.circle,
+              border: Border.all(
+                color: typeColor,
+                width: 2.5,
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: typeColor.withValues(alpha: 0.6),
+                  blurRadius: 8,
+                  spreadRadius: 3,
+                ),
+                BoxShadow(
+                  color: typeColor.withValues(alpha: 0.3),
+                  blurRadius: 16,
+                  spreadRadius: 6,
+                ),
+              ],
             ),
-            boxShadow: [
-              BoxShadow(
-                color: typeColor.withValues(alpha: 0.6),
-                blurRadius: 8,
-                spreadRadius: 3,
-              ),
-              BoxShadow(
-                color: typeColor.withValues(alpha: 0.3),
-                blurRadius: 16,
-                spreadRadius: 6,
-              ),
-            ],
-          ),
-          child: GrenadeTypeIcon(
-            type: grenade.type,
-            size: useLegacyMarkers ? 13 : 15,
-            color: typeColor,
+            child: GrenadeTypeIcon(
+              type: grenade.type,
+              size: useLegacyMarkers ? 13 : 15,
+              color: typeColor,
+            ),
           ),
         ),
       ),
@@ -540,78 +544,80 @@ class MapSelectedClusterMarker extends StatelessWidget {
     return Positioned(
       left: left,
       top: top,
-      child: Transform.scale(
-        scale: markerScale,
-        alignment: Alignment.center,
-        child: Stack(
-          clipBehavior: Clip.none,
-          children: [
-            Container(
-              width: 28,
-              height: 28,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: 0.7),
-                shape: BoxShape.circle,
-                border: Border.all(
-                  color: typeColor,
-                  width: 2.5,
-                ),
-                boxShadow: [
-                  BoxShadow(
-                    color: typeColor.withValues(alpha: 0.6),
-                    blurRadius: 10,
-                    spreadRadius: 4,
+      child: IgnorePointer(
+        child: Transform.scale(
+          scale: markerScale,
+          alignment: Alignment.center,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Container(
+                width: 28,
+                height: 28,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.7),
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: typeColor,
+                    width: 2.5,
                   ),
-                  BoxShadow(
-                    color: typeColor.withValues(alpha: 0.3),
-                    blurRadius: 20,
-                    spreadRadius: 8,
-                  ),
-                  if (cluster.hasFavorite)
+                  boxShadow: [
                     BoxShadow(
-                      color: color.withValues(alpha: 0.5),
-                      blurRadius: 6,
-                      spreadRadius: 2,
+                      color: typeColor.withValues(alpha: 0.6),
+                      blurRadius: 10,
+                      spreadRadius: 4,
                     ),
-                ],
-              ),
-              child: cluster.hasMultipleTypes
-                  ? Icon(Icons.layers, size: 14, color: typeColor)
-                  : GrenadeTypeIcon(
-                      type: cluster.primaryType,
-                      size: useLegacyMarkers ? 15 : 17.5,
-                      color: typeColor,
+                    BoxShadow(
+                      color: typeColor.withValues(alpha: 0.3),
+                      blurRadius: 20,
+                      spreadRadius: 8,
                     ),
-            ),
-            if (count > 1)
-              Positioned(
-                right: -4,
-                top: -4,
-                child: Container(
-                  padding: const EdgeInsets.all(4),
-                  decoration: BoxDecoration(
-                    color: Colors.orange,
-                    shape: BoxShape.circle,
-                    boxShadow: [
+                    if (cluster.hasFavorite)
                       BoxShadow(
-                        color: Colors.orange.withValues(alpha: 0.5),
-                        blurRadius: 4,
-                        spreadRadius: 1,
+                        color: color.withValues(alpha: 0.5),
+                        blurRadius: 6,
+                        spreadRadius: 2,
                       ),
-                    ],
-                  ),
-                  child: Text(
-                    '$count',
-                    style: const TextStyle(
-                      fontSize: 9,
-                      color: Colors.white,
-                      fontWeight: FontWeight.bold,
+                  ],
+                ),
+                child: cluster.hasMultipleTypes
+                    ? Icon(Icons.layers, size: 14, color: typeColor)
+                    : GrenadeTypeIcon(
+                        type: cluster.primaryType,
+                        size: useLegacyMarkers ? 15 : 17.5,
+                        color: typeColor,
+                      ),
+              ),
+              if (count > 1)
+                Positioned(
+                  right: -4,
+                  top: -4,
+                  child: Container(
+                    padding: const EdgeInsets.all(4),
+                    decoration: BoxDecoration(
+                      color: Colors.orange,
+                      shape: BoxShape.circle,
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.orange.withValues(alpha: 0.5),
+                          blurRadius: 4,
+                          spreadRadius: 1,
+                        ),
+                      ],
+                    ),
+                    child: Text(
+                      '$count',
+                      style: const TextStyle(
+                        fontSize: 9,
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                      ),
                     ),
                   ),
                 ),
-              ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -647,25 +653,28 @@ class MapImpactMarker extends StatelessWidget {
     return Positioned(
       left: left,
       top: top,
-      child: Transform.scale(
-        scale: markerScale,
-        alignment: Alignment.center,
-        child: Container(
-          width: 16,
-          height: 16,
-          decoration: BoxDecoration(
-            color: Colors.black.withValues(alpha: 0.4),
-            shape: BoxShape.circle,
-            border: Border.all(color: Colors.purpleAccent, width: 2),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.purpleAccent.withValues(alpha: 0.3),
-                blurRadius: 4,
-                spreadRadius: 1,
-              ),
-            ],
+      child: IgnorePointer(
+        child: Transform.scale(
+          scale: markerScale,
+          alignment: Alignment.center,
+          child: Container(
+            width: 16,
+            height: 16,
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: 0.4),
+              shape: BoxShape.circle,
+              border: Border.all(color: Colors.purpleAccent, width: 2),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.purpleAccent.withValues(alpha: 0.3),
+                  blurRadius: 4,
+                  spreadRadius: 1,
+                ),
+              ],
+            ),
+            child:
+                const Icon(Icons.close, size: 10, color: Colors.purpleAccent),
           ),
-          child: const Icon(Icons.close, size: 10, color: Colors.purpleAccent),
         ),
       ),
     );

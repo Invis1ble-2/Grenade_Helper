@@ -24,6 +24,7 @@ class GrenadeTagEditor extends StatefulWidget {
   final int grenadeId;
   final int mapId;
   final TagService tagService;
+  final int? grenadeTeam;
   final VoidCallback? onTagsChanged;
   final ValueChanged<int>? onTeamChanged;
 
@@ -32,6 +33,7 @@ class GrenadeTagEditor extends StatefulWidget {
     required this.grenadeId,
     required this.mapId,
     required this.tagService,
+    this.grenadeTeam,
     this.onTagsChanged,
     this.onTeamChanged,
   });
@@ -61,6 +63,8 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
         oldWidget.mapId != widget.mapId) {
       _activeWrite = null;
       _loadData();
+    } else if (oldWidget.grenadeTeam != widget.grenadeTeam) {
+      _loadData(showLoading: false);
     }
   }
 

@@ -132,6 +132,7 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
     }
 
     setState(() => _isUrlImporting = true);
+    String? downloadedFilePath;
 
     try {
       final filePath = await CloudPackageService.downloadFromUrl(url);
@@ -146,6 +147,7 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
         }
         return;
       }
+      downloadedFilePath = filePath;
 
       final imported = await _openPreviewAndHandleResult(
         filePath,
@@ -161,6 +163,14 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
         );
       }
     } finally {
+      if (downloadedFilePath != null) {
+        try {
+          final file = File(downloadedFilePath);
+          if (await file.exists()) {
+            await file.delete();
+          }
+        } catch (_) {}
+      }
       if (mounted) {
         setState(() => _isUrlImporting = false);
       }

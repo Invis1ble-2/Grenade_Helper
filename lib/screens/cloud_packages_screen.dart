@@ -109,8 +109,15 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
       } catch (_) {}
 
       if (result != null) {
-        await CloudPackageService.markPackageImported(pkg.id, pkg.version);
-        _lastImportedDates[pkg.id] = pkg.version;
+        final isImportSucceeded =
+            (result.contains('成功') || result.contains('导入完成')) &&
+                !result.contains('未选择') &&
+                !result.contains('没有可导入') &&
+                !result.contains('失败');
+        if (isImportSucceeded) {
+          await CloudPackageService.markPackageImported(pkg.id, pkg.version);
+          _lastImportedDates[pkg.id] = pkg.version;
+        }
         if (mounted) _showMessage(result);
       }
     } catch (e) {
@@ -163,7 +170,26 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
 
   String _getMapDisplayName(String map) {
     if (map == 'all') return '全部地图';
+    if (map.isEmpty) return map;
     return map[0].toUpperCase() + map.substring(1);
+  }
+
+  Widget _buildMapIcon(String? map) {
+    final mapKey = (map ?? '').trim().toLowerCase();
+    if (mapKey.isEmpty) {
+      return const Icon(Icons.public, color: Colors.orange);
+    }
+    const fallbackIcon = Icon(Icons.map_outlined, color: Colors.orange);
+    return Padding(
+      padding: const EdgeInsets.all(6),
+      child: SvgPicture.asset(
+        'assets/icons/${mapKey}_icon.svg',
+        width: 36,
+        height: 36,
+        placeholderBuilder: (_) => fallbackIcon,
+        errorBuilder: (_, __, ___) => fallbackIcon,
+      ),
+    );
   }
 
   PopupMenuItem<bool> _buildSourceMenuItem({
@@ -348,16 +374,7 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
                 color: Colors.orange.withValues(alpha: 0.2),
                 borderRadius: BorderRadius.circular(8),
               ),
-              child: pkg.map != null
-                  ? Padding(
-                      padding: const EdgeInsets.all(6),
-                      child: SvgPicture.asset(
-                        'assets/icons/${pkg.map}_icon.svg',
-                        width: 36,
-                        height: 36,
-                      ),
-                    )
-                  : const Icon(Icons.public, color: Colors.orange),
+              child: _buildMapIcon(pkg.map),
             ),
             const SizedBox(width: 12),
             Expanded(

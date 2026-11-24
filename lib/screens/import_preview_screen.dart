@@ -101,9 +101,13 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
     }
   }
 
+  List<GrenadePreviewItem> _getCurrentMapGrenades() {
+    if (_preview == null || _selectedMap == null) return const [];
+    return _preview!.grenadesByMap[_selectedMap] ?? const [];
+  }
+
   List<GrenadePreviewItem> _getCurrentGrenades() {
-    if (_preview == null || _selectedMap == null) return [];
-    final grenades = _preview!.grenadesByMap[_selectedMap] ?? [];
+    final grenades = _getCurrentMapGrenades();
     if (_filterType == null) return grenades;
     return grenades.where((g) => g.type == _filterType).toList();
   }
@@ -312,7 +316,10 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
       return ImportPreviewMapSelectionView(
         preview: preview,
         isar: ref.read(isarProvider),
-        onSelectMap: (mapName) => setState(() => _selectedMap = mapName),
+        onSelectMap: (mapName) => setState(() {
+          _selectedMap = mapName;
+          _filterType = null;
+        }),
         bottomBar: _buildBottomActionBar(preview),
       );
     }
@@ -346,6 +353,7 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
   }
 
   Widget _buildGrenadeListScreen(PackagePreviewResult preview) {
+    final mapGrenades = _getCurrentMapGrenades();
     final grenades = _getCurrentGrenades();
     final tombstones = _getCurrentTombstones();
     final entityTombstones = _getCurrentEntityTombstones();
@@ -363,14 +371,17 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
         leading: preview.isMultiMap
             ? IconButton(
                 icon: const Icon(Icons.arrow_back),
-                onPressed: () => setState(() => _selectedMap = null),
+                onPressed: () => setState(() {
+                  _selectedMap = null;
+                  _filterType = null;
+                }),
               )
             : null,
       ),
       body: Column(
         children: [
           LegacyPackageNoticeBanner(visible: preview.isLegacyPackage),
-          if (grenades.isNotEmpty)
+          if (mapGrenades.isNotEmpty)
             ImportPreviewTypeFilterBar(
               selectedType: _filterType,
               onTypeChanged: (type) => setState(() => _filterType = type),

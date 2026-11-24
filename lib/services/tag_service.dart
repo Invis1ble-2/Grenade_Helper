@@ -58,10 +58,12 @@ class TagService {
     );
   }
 
-  /// 为所有地图补齐内置区域标签与区域几何数据（非破坏性）。
+  /// 为所有地图补齐内置区域标签与区域几何数据（默认非破坏性）。
   Future<DefaultAreaTagReimportSummary>
-      initializeBuiltinAreaMetadataForAllMaps() {
-    return _areaImporter.initializeForAllMaps();
+      initializeBuiltinAreaMetadataForAllMaps({
+    bool forceOverwrite = false,
+  }) {
+    return _areaImporter.initializeForAllMaps(forceOverwrite: forceOverwrite);
   }
 
   Future<Map<int, List<Tag>>> getTagsByDimension(int mapId) async {

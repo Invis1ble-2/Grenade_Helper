@@ -152,8 +152,25 @@ class GrenadePreviewScreen extends StatelessWidget {
     final type = mediaData['type'] as int? ?? 0;
     final imageBytes = memoryImages[path];
 
+    if (type == MediaType.video) {
+      final hasLocalFile = path.isNotEmpty && File(path).existsSync();
+      final hasPackageEntry = packageFilePath != null &&
+          path.isNotEmpty &&
+          ((packageFileHashes.isEmpty && packageFileSizes.isEmpty) ||
+              packageFileHashes.containsKey(path) ||
+              packageFileSizes.containsKey(path));
+      if (imageBytes != null || hasLocalFile || hasPackageEntry) {
+        return _buildMediaPlaceholder(
+          icon: Icons.videocam,
+          iconColor: Colors.orange,
+          text: "视频预览（导入后可播放）",
+        );
+      }
+      return _buildUnavailableMediaPlaceholder();
+    }
+
     if (imageBytes == null) {
-      if (type != MediaType.video && path.isNotEmpty) {
+      if (path.isNotEmpty) {
         final file = File(path);
         if (file.existsSync()) {
           return _buildImageContainer(
@@ -197,14 +214,6 @@ class GrenadePreviewScreen extends StatelessWidget {
         }
       }
       return _buildUnavailableMediaPlaceholder();
-    }
-
-    if (type == MediaType.video) {
-      return _buildMediaPlaceholder(
-        icon: Icons.videocam,
-        iconColor: Colors.orange,
-        text: "视频预览（导入后可播放）",
-      );
     }
 
     return _buildImageContainer(

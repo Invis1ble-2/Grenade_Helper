@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -86,9 +87,17 @@ class CloudPackageService {
       }
 
       final tempDir = await getTemporaryDirectory();
-      final tailName = url.split('/').last;
-      final fileName = tailName.isNotEmpty ? tailName : 'package.cs2pkg';
-      final file = File('${tempDir.path}/$fileName');
+      final parsedUri = Uri.tryParse(url);
+      final rawSegment = parsedUri != null && parsedUri.pathSegments.isNotEmpty
+          ? parsedUri.pathSegments.last
+          : '';
+      var fileName = rawSegment.replaceAll(RegExp(r'[<>:"/\\|?*]'), '').trim();
+      if (fileName.isEmpty || fileName == '.' || fileName == '..') {
+        fileName = 'package.cs2pkg';
+      } else if (!fileName.toLowerCase().endsWith('.cs2pkg')) {
+        fileName = '$fileName.cs2pkg';
+      }
+      final file = File(p.join(tempDir.path, fileName));
       final sink = file.openWrite();
       var received = 0;
 
