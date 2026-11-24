@@ -21,6 +21,22 @@ class LanReceiveSignatureVerifier {
     required HttpHeaders headers,
     required Map<String, String> trustedPeerSecrets,
   }) {
+    return verifyUploadSignatureWithBodyHash(
+      method: method,
+      path: path,
+      actualBodySha256Hex: LanSyncAuth.sha256Hex(bodyBytes),
+      headers: headers,
+      trustedPeerSecrets: trustedPeerSecrets,
+    );
+  }
+
+  String? verifyUploadSignatureWithBodyHash({
+    required String method,
+    required String path,
+    required String actualBodySha256Hex,
+    required HttpHeaders headers,
+    required Map<String, String> trustedPeerSecrets,
+  }) {
     final peerId = headers.value('x-lan-peer-id')?.trim() ?? '';
     final tsRaw = headers.value('x-lan-ts')?.trim() ?? '';
     final nonce = headers.value('x-lan-nonce')?.trim() ?? '';
@@ -53,7 +69,7 @@ class LanReceiveSignatureVerifier {
       return 'unknown_peer';
     }
 
-    final actualBodySha = LanSyncAuth.sha256Hex(bodyBytes);
+    final actualBodySha = actualBodySha256Hex.trim().toLowerCase();
     if (!LanSyncAuth.constantTimeEquals(bodyShaHeader, actualBodySha)) {
       return 'body_hash_mismatch';
     }

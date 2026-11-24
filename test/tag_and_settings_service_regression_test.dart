@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' show Abi;
 import 'dart:io';
 
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grenade_helper/data/map_area_presets.dart';
@@ -9,11 +11,16 @@ import 'package:grenade_helper/models.dart';
 import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/tag.dart';
+import 'package:grenade_helper/screens/settings/settings_sections.dart';
 import 'package:grenade_helper/services/area_service.dart';
 import 'package:grenade_helper/services/favorite_folder_service.dart';
+import 'package:grenade_helper/services/settings/hotkey_models.dart'
+    show defaultHotkeyBindings;
 import 'package:grenade_helper/services/settings_service.dart';
+import 'package:grenade_helper/services/tag/system_tag_ensurer.dart';
 import 'package:grenade_helper/services/tag_service.dart';
 import 'package:grenade_helper/services/tag_uuid_service.dart';
+import 'package:grenade_helper/theme/app_design_system.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -720,6 +727,296 @@ void main() {
           lowerSmoke.id,
         }),
       );
+    });
+
+    test('SettingsService 并发写入期间异步 reload() 不将内存新设置回滚为磁盘旧值', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_settings_reload_race_');
+      final appSupportDir = Directory(p.join(rootDir.path, 'app_support'))
+        ..createSync();
+      final dataDir = Directory(p.join(appSupportDir.path, 'data'))
+        ..createSync();
+
+      Completer<String>? supportDirGate;
+      const pathProviderChannel =
+          MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathProviderChannel, (call) async {
+        if (call.method == 'getApplicationSupportDirectory') {
+          final gate = supportDirGate;
+          if (gate != null) {
+            return gate.future;
+          }
+          return appSupportDir.path;
+        }
+        return rootDir.path;
+      });
+      addTearDown(() async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathProviderChannel, null);
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      final settings = SettingsService();
+      await settings.init();
+      await settings.setOverlayOpacity(0.30);
+
+      final settingsFile = File(p.join(dataDir.path, 'settings.json'));
+      expect(settingsFile.existsSync(), isTrue);
+
+      supportDirGate = Completer<String>();
+      final reloadFuture = settings.reload();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await settings.setOverlayOpacity(0.88);
+      supportDirGate.complete(appSupportDir.path);
+      await reloadFuture;
+
+      expect(settings.getOverlayOpacity(), closeTo(0.88, 1e-9));
+    });
+
+    test('SystemTagEnsurer.ensureForAllMaps 保留已存在系统标签的用户自定义颜色', () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_sys_tag_keep_color_');
+      final isar = await _openTestIsar(tempDir, 'sys_tag_keep_color');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(
+        name: 'Mirage',
+        backgroundPath: '',
+        iconPath: 'assets/icons/mirage_icon.svg',
+      );
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+      });
+
+      final ensurer = SystemTagEnsurer(isar);
+      await ensurer.ensureForAllMaps();
+
+      final tags = await isar.tags.filter().mapIdEqualTo(map.id).findAll();
+      final roleTag = tags.firstWhere(
+        (t) => t.dimension == TagDimension.role && t.name == 'CT方',
+      );
+      const customColor = 0xFF123456;
+      await isar.writeTxn(() async {
+        roleTag.colorValue = customColor;
+        await isar.tags.put(roleTag);
+      });
+
+      await ensurer.ensureForAllMaps();
+      final reloaded = await isar.tags.get(roleTag.id);
+      expect(reloaded, isNotNull);
+      expect(reloaded!.colorValue, customColor);
+    });
+
+    test('AreaService.autoTagAllGrenades 清除无 MapArea 空楼层道具的过时区域标签', () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_auto_tag_empty_layer_');
+      final isar = await _openTestIsar(tempDir, 'auto_tag_empty_layer');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(name: 'Nuke', backgroundPath: '');
+      final upperLayer = MapLayer(name: 'Upper', assetPath: '', sortOrder: 0);
+      final lowerLayer = MapLayer(name: 'Lower', assetPath: '', sortOrder: 1);
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.putAll([upperLayer, lowerLayer]);
+        map.layers.addAll([upperLayer, lowerLayer]);
+        await map.layers.save();
+      });
+
+      final areaService = AreaService(isar);
+      final upperArea = await areaService.createArea(
+        name: 'A包点',
+        colorValue: 0xFF4CAF50,
+        mapId: map.id,
+        layerId: upperLayer.id,
+        strokes: jsonEncode([
+          {
+            'isShape': true,
+            'points': [
+              {'x': 0.1, 'y': 0.1},
+              {'x': 0.4, 'y': 0.1},
+              {'x': 0.4, 'y': 0.4},
+              {'x': 0.1, 'y': 0.4},
+            ],
+          },
+        ]),
+      );
+
+      final lowerGrenade = Grenade(
+        title: '空楼层旧标道具',
+        type: GrenadeType.smoke,
+        xRatio: 0.25,
+        yRatio: 0.25,
+      );
+      await isar.writeTxn(() async {
+        await isar.grenades.put(lowerGrenade);
+        lowerGrenade.layer.value = lowerLayer;
+        await lowerGrenade.layer.save();
+        await isar.grenadeTags.put(
+          GrenadeTag(grenadeId: lowerGrenade.id, tagId: upperArea.tagId),
+        );
+      });
+
+      final summary = await areaService.autoTagAllGrenades(map.id);
+      expect(summary.removedLinks, 1);
+
+      final remaining = await isar.grenadeTags
+          .filter()
+          .grenadeIdEqualTo(lowerGrenade.id)
+          .findAll();
+      expect(remaining, isEmpty);
+    });
+
+    test('AreaService.updateArea 对系统区域标签改名时降级为随机 UUID、标记防复活并同步跨楼层名称颜色',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_update_sys_area_');
+      final isar = await _openTestIsar(tempDir, 'update_sys_area');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(
+        name: 'Vertigo',
+        backgroundPath: '',
+        iconPath: 'assets/icons/vertigo_icon.svg',
+      );
+      final upperLayer = MapLayer(name: 'Upper', assetPath: '', sortOrder: 0);
+      final lowerLayer = MapLayer(name: 'Lower', assetPath: '', sortOrder: 1);
+      final oldSystemUuid = TagUuidService.buildSystemTagUuid(
+        mapName: 'Vertigo',
+        mapIconPath: 'assets/icons/vertigo_icon.svg',
+        dimension: TagDimension.area,
+        tagName: 'A坡道',
+      );
+      late Tag sysAreaTag;
+      late MapArea upperArea;
+      late MapArea lowerArea;
+
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.putAll([upperLayer, lowerLayer]);
+        map.layers.addAll([upperLayer, lowerLayer]);
+        await map.layers.save();
+
+        sysAreaTag = Tag(
+          tagUuid: oldSystemUuid,
+          name: 'A坡道',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          isSystem: true,
+          mapId: map.id,
+        );
+        await isar.tags.put(sysAreaTag);
+
+        final now = DateTime(2026, 11, 24);
+        upperArea = MapArea(
+          name: 'A坡道',
+          colorValue: 0xFF4CAF50,
+          strokes: '[]',
+          mapId: map.id,
+          layerId: upperLayer.id,
+          tagId: sysAreaTag.id,
+          createdAt: now,
+        );
+        lowerArea = MapArea(
+          name: 'A坡道',
+          colorValue: 0xFF4CAF50,
+          strokes: '[]',
+          mapId: map.id,
+          layerId: lowerLayer.id,
+          tagId: sysAreaTag.id,
+          createdAt: now,
+        );
+        await isar.mapAreas.putAll([upperArea, lowerArea]);
+      });
+
+      final areaService = AreaService(isar);
+      await areaService.updateArea(
+        area: upperArea,
+        name: '自定义新坡道',
+        colorValue: 0xFFE91E63,
+        strokes: '[{"points":[[0.1,0.1]]}]',
+        layerId: upperLayer.id,
+      );
+
+      final updatedTag = await isar.tags.get(sysAreaTag.id);
+      expect(updatedTag, isNotNull);
+      expect(updatedTag!.isSystem, isFalse);
+      expect(updatedTag.name, '自定义新坡道');
+      expect(updatedTag.colorValue, 0xFFE91E63);
+      expect(updatedTag.tagUuid, isNot(oldSystemUuid));
+
+      final deletedUuids =
+          await SystemTagEnsurer(isar).loadDeletedSystemTagUuids(map.id);
+      expect(deletedUuids, contains(oldSystemUuid.trim().toLowerCase()));
+
+      final syncedLower = await isar.mapAreas.get(lowerArea.id);
+      expect(syncedLower, isNotNull);
+      expect(syncedLower!.name, '自定义新坡道');
+      expect(syncedLower.colorValue, 0xFFE91E63);
+    });
+
+    test('HotkeyConfig.tryFromJson 遇未知 keyId 返回 null 不回退 keyG', () {
+      expect(
+        HotkeyConfig.tryFromJson(
+            const {'keyId': 0x99999999, 'modifierIds': []}),
+        isNull,
+      );
+      expect(
+        HotkeyConfig.tryFromJson(const {
+          'keyId': 0x00000067,
+          'modifierIds': [0x88888888],
+        }),
+        isNull,
+      );
+      expect(HotkeyConfig.tryFromJson('invalid'), isNull);
+
+      final valid = HotkeyConfig.tryFromJson(
+        HotkeyConfig(key: LogicalKeyboardKey.keyH).toJson(),
+      );
+      expect(valid, isNotNull);
+      expect(valid!.key, LogicalKeyboardKey.keyH);
+    });
+
+    testWidgets('DesktopHotkeySection 渲染隐藏悬浮窗、向上滚动与向下滚动热键项', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: DesktopHotkeySection(
+                hotkeys: defaultHotkeyBindings(),
+                onEditHotkey: (_, __) {},
+                onResetHotkeys: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('隐藏悬浮窗'), findsOneWidget);
+      expect(find.text('向上滚动'), findsOneWidget);
+      expect(find.text('向下滚动'), findsOneWidget);
+      expect(tester.takeException(), isNull);
     });
   });
 }

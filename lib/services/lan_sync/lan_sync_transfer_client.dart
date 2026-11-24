@@ -118,11 +118,17 @@ class LanSyncTransferClient {
   static const String transferRequestStatusPath = '/v1/transfer/request_status';
   static const String transferManifestPath = '/v1/transfer/manifest';
   static const Duration _connectTimeout = Duration(seconds: 10);
+  static const Duration _idleTimeout = Duration(seconds: 15);
+  static const Duration _controlTimeout = Duration(seconds: 15);
+  static const Duration _manifestTimeout = Duration(seconds: 30);
+  static const Duration _uploadResponseTimeout = Duration(minutes: 2);
 
   static Future<T> _withClient<T>(
     Future<T> Function(HttpClient client) action,
   ) async {
-    final client = HttpClient()..connectionTimeout = _connectTimeout;
+    final client = HttpClient()
+      ..connectionTimeout = _connectTimeout
+      ..idleTimeout = _idleTimeout;
     try {
       return await action(client);
     } finally {
@@ -133,13 +139,14 @@ class LanSyncTransferClient {
   static Future<(int statusCode, String body)> _postJson(
     HttpClient client,
     Uri uri,
-    Map<String, dynamic> payload,
-  ) async {
-    final request = await client.postUrl(uri);
+    Map<String, dynamic> payload, {
+    Duration timeout = _controlTimeout,
+  }) async {
+    final request = await client.postUrl(uri).timeout(timeout);
     request.headers.contentType = ContentType.json;
     request.write(jsonEncode(payload));
-    final response = await request.close();
-    final body = await utf8.decoder.bind(response).join();
+    final response = await request.close().timeout(timeout);
+    final body = await utf8.decoder.bind(response).join().timeout(timeout);
     return (response.statusCode, body);
   }
 
@@ -254,7 +261,7 @@ class LanSyncTransferClient {
     );
 
     return _withClient((client) async {
-      final request = await client.postUrl(uri);
+      final request = await client.postUrl(uri).timeout(_connectTimeout);
       request.headers.contentType = ContentType.binary;
       request.headers.set('x-file-name', fileName);
       request.headers.set('x-sync-schema', '3');
@@ -288,14 +295,21 @@ class LanSyncTransferClient {
       }
       final totalBytes = await file.length();
       var sentBytes = 0;
+      var unflushedBytes = 0;
       await for (final chunk in file.openRead()) {
         request.add(chunk);
         sentBytes += chunk.length;
+        unflushedBytes += chunk.length;
         onSendProgress?.call(sentBytes, totalBytes);
+        if (unflushedBytes >= 1024 * 1024) {
+          await request.flush().timeout(_controlTimeout);
+          unflushedBytes = 0;
+        }
       }
 
-      final response = await request.close();
-      final body = await utf8.decoder.bind(response).join();
+      final response = await request.close().timeout(_uploadResponseTimeout);
+      final body =
+          await utf8.decoder.bind(response).join().timeout(_controlTimeout);
       return LanSyncTransferResponse(
         statusCode: response.statusCode,
         body: body,
@@ -371,13 +385,18 @@ class LanSyncTransferClient {
   }) {
     final uri = Uri(scheme: 'http', host: host, port: port, path: path);
     return _withClient((client) async {
-      final (statusCode, body) = await _postJson(client, uri, {
-        'scopeType': scopeType.trim(),
-        'scopeMapKeys': _normalizeStringList(scopeMapKeys),
-        'senderNodeId': (senderNodeId ?? '').trim(),
-        'receiverNodeId': (receiverNodeId ?? '').trim(),
-        'manifestSchemaVersion': manifestSchemaVersion,
-      });
+      final (statusCode, body) = await _postJson(
+        client,
+        uri,
+        {
+          'scopeType': scopeType.trim(),
+          'scopeMapKeys': _normalizeStringList(scopeMapKeys),
+          'senderNodeId': (senderNodeId ?? '').trim(),
+          'receiverNodeId': (receiverNodeId ?? '').trim(),
+          'manifestSchemaVersion': manifestSchemaVersion,
+        },
+        timeout: _manifestTimeout,
+      );
       final isOk = statusCode >= 200 && statusCode < 300;
       try {
         final decoded = jsonDecode(body);
@@ -435,9 +454,10 @@ class LanSyncTransferClient {
       queryParameters: {'id': requestId},
     );
     return _withClient((client) async {
-      final request = await client.getUrl(uri);
-      final response = await request.close();
-      final body = await utf8.decoder.bind(response).join();
+      final request = await client.getUrl(uri).timeout(_controlTimeout);
+      final response = await request.close().timeout(_controlTimeout);
+      final body =
+          await utf8.decoder.bind(response).join().timeout(_controlTimeout);
       return _decodeTransferRequestResponse(response.statusCode, body);
     });
   }

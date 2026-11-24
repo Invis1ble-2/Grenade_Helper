@@ -486,9 +486,9 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
       ),
     );
 
-    if (result == null || result['strokes'] == null) return;
+    if (result == null || !result.containsKey('strokes')) return;
     final isar = ref.read(isarProvider);
-    final newStrokes = result['strokes'] as String;
+    final newStrokes = result['strokes'] as String?;
     await isar.writeTxn(() async {
       final g = await isar.grenades.get(grenade!.id);
       if (g != null) {

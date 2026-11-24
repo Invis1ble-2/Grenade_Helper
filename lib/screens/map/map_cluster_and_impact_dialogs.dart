@@ -100,6 +100,7 @@ class MapClusterListPanel extends ConsumerWidget {
           onStartMoveCluster: () => onStartMoveCluster(activeCluster),
           onStartMoveImpactCluster: () =>
               onStartMoveImpactCluster(activeCluster),
+          onStartMoveImpactSubCluster: onStartMoveImpactCluster,
           onCreateGrenadeAtCluster: () =>
               onCreateGrenadeAtCluster(activeCluster),
           onTapGrenade: onTapGrenade,
@@ -131,6 +132,7 @@ class MapClusterListPanelContent extends ConsumerStatefulWidget {
   final void Function(int? groupId, int? typeFilter) onSelectImpactFilter;
   final VoidCallback onStartMoveCluster;
   final VoidCallback onStartMoveImpactCluster;
+  final void Function(GrenadeCluster cluster)? onStartMoveImpactSubCluster;
   final VoidCallback onCreateGrenadeAtCluster;
   final void Function(Grenade grenade) onTapGrenade;
   final void Function(Grenade grenade) onStartMoveSingleGrenade;
@@ -162,6 +164,7 @@ class MapClusterListPanelContent extends ConsumerStatefulWidget {
     required this.onSelectImpactFilter,
     required this.onStartMoveCluster,
     required this.onStartMoveImpactCluster,
+    this.onStartMoveImpactSubCluster,
     required this.onCreateGrenadeAtCluster,
     required this.onTapGrenade,
     required this.onStartMoveSingleGrenade,
@@ -500,7 +503,27 @@ class _MapClusterListPanelContentState
                               IconButton(
                                 onPressed: () {
                                   widget.onClosePanel();
-                                  widget.onStartMoveImpactCluster();
+                                  final isSubView =
+                                      widget.selectedImpactGroupId != null ||
+                                          widget.selectedImpactTypeFilter !=
+                                              null;
+                                  final isSubset = isSubView &&
+                                      displayGrenades.isNotEmpty &&
+                                      displayGrenades.length <
+                                          widget.grenades.length;
+                                  if (isSubset &&
+                                      widget.onStartMoveImpactSubCluster !=
+                                          null) {
+                                    widget.onStartMoveImpactSubCluster!(
+                                      GrenadeCluster(
+                                        xRatio: widget.cluster.xRatio,
+                                        yRatio: widget.cluster.yRatio,
+                                        grenades: displayGrenades,
+                                      ),
+                                    );
+                                  } else {
+                                    widget.onStartMoveImpactCluster();
+                                  }
                                 },
                                 icon: const Icon(Icons.gps_fixed),
                                 color: Colors.purpleAccent,

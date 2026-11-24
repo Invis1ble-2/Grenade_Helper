@@ -27,12 +27,13 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
   int _initGeneration = 0;
   Future<void>? _initFuture;
   bool _released = false;
+  bool _disposed = false;
 
   @override
   void initState() {
     super.initState();
     MediaHandleService.register(this, widget.file.path, _releaseForDeletion);
-    _initFuture = _initVideo();
+    _initFuture = _initVideo(generation: ++_initGeneration);
   }
 
   @override
@@ -41,22 +42,23 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
     if (oldWidget.file.path != widget.file.path) {
       _released = false;
       _errorMessage = null;
-      _initGeneration++;
+      final targetGen = ++_initGeneration;
       MediaHandleService.register(this, widget.file.path, _releaseForDeletion);
       final previousInit = _initFuture;
-      _initFuture = _switchVideo(previousInit);
+      _initFuture = _switchVideo(previousInit, targetGen);
     }
   }
 
-  Future<void> _switchVideo(Future<void>? previousInit) async {
+  Future<void> _switchVideo(Future<void>? previousInit, int targetGen) async {
     if (previousInit != null) {
       try {
         await previousInit;
       } catch (_) {}
     }
+    if (!mounted || _released || targetGen != _initGeneration) return;
     await _disposeControllersAsync();
-    if (!mounted || _released) return;
-    await _initVideo();
+    if (!mounted || _released || targetGen != _initGeneration) return;
+    await _initVideo(generation: targetGen);
   }
 
   Future<void> _disposeControllersAsync() async {
@@ -64,6 +66,7 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
     final video = _videoController;
     _chewieController = null;
     _videoController = null;
+    if (mounted && !_disposed) setState(() {});
     chewie?.dispose();
     if (video != null) {
       await video.dispose();
@@ -83,8 +86,8 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
     if (mounted) setState(() {});
   }
 
-  Future<void> _initVideo() async {
-    final generation = ++_initGeneration;
+  Future<void> _initVideo({required int generation}) async {
+    if (!mounted || _released || generation != _initGeneration) return;
     VideoPlayerController? controller;
     try {
       controller = VideoPlayerController.file(widget.file);
@@ -145,6 +148,7 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
 
   @override
   void dispose() {
+    _disposed = true;
     MediaHandleService.unregister(this);
     _initGeneration++;
     unawaited(_disposeControllersAsync());
@@ -168,7 +172,7 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
         ),
       );
     }
-    if (_chewieController == null) {
+    if (_chewieController == null || _videoController == null) {
       return Container(
         color: Colors.black,
         height: 200,

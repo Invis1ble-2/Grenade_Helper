@@ -51,28 +51,30 @@ class _InstantHideDesktopVideoControlsState
   bool _displayBufferingIndicator = false;
   bool _wasPlaying = false;
 
-  late VideoPlayerController controller;
+  VideoPlayerController? _controller;
   ChewieController? _chewieController;
   late final FocusNode _focusNode;
 
+  VideoPlayerController get controller => _controller!;
   ChewieController get chewieController => _chewieController!;
 
   @override
   void initState() {
     super.initState();
     _focusNode = FocusNode();
-    _focusNode.requestFocus();
     notifier = Provider.of<PlayerNotifier>(context, listen: false);
   }
 
   @override
   void didChangeDependencies() {
     final oldController = _chewieController;
-    _chewieController = ChewieController.of(context);
-    controller = chewieController.videoPlayerController;
+    final newChewieController = ChewieController.of(context);
 
-    if (oldController != chewieController) {
-      _dispose();
+    if (oldController != newChewieController) {
+      oldController?.videoPlayerController.removeListener(_updateState);
+      _cancelTimers();
+      _chewieController = newChewieController;
+      _controller = newChewieController.videoPlayerController;
       _initialize();
     }
 
@@ -86,11 +88,20 @@ class _InstantHideDesktopVideoControlsState
     super.dispose();
   }
 
-  void _dispose() {
-    controller.removeListener(_updateState);
+  void _cancelTimers() {
     _hideTimer?.cancel();
+    _hideTimer = null;
     _initTimer?.cancel();
+    _initTimer = null;
     _showAfterExpandCollapseTimer?.cancel();
+    _showAfterExpandCollapseTimer = null;
+    _bufferingDisplayTimer?.cancel();
+    _bufferingDisplayTimer = null;
+  }
+
+  void _dispose() {
+    _controller?.removeListener(_updateState);
+    _cancelTimers();
   }
 
   void _handleKeyPress(KeyEvent event) {
@@ -129,11 +140,11 @@ class _InstantHideDesktopVideoControlsState
       onKeyEvent: _handleKeyPress,
       child: MouseRegion(
         onHover: (_) {
-          _focusNode.requestFocus();
           _cancelAndRestartTimer();
         },
         child: GestureDetector(
           onTap: () {
+            _focusNode.requestFocus();
             final wasPlaying = controller.value.isPlaying;
             _playPause();
             if (wasPlaying) {
@@ -153,7 +164,10 @@ class _InstantHideDesktopVideoControlsState
                     isFinished: isFinished,
                     showPlayButton: showPlayButton,
                     onTap: _onHitAreaTap,
-                    onPressed: _playPause,
+                    onPressed: () {
+                      _focusNode.requestFocus();
+                      _playPause();
+                    },
                   ),
                 Column(
                   mainAxisAlignment: MainAxisAlignment.end,
@@ -204,6 +218,7 @@ class _InstantHideDesktopVideoControlsState
   }
 
   void _onHitAreaTap() {
+    _focusNode.requestFocus();
     if (!_latestValue.isPlaying) {
       _playPause();
       setState(() => notifier.hideStuff = true);
@@ -269,6 +284,7 @@ class _InstantHideDesktopVideoControlsState
       );
     }
 
+    if (!mounted) return;
     if (_latestValue.isPlaying) {
       _startHideTimer();
     }
@@ -287,6 +303,7 @@ class _InstantHideDesktopVideoControlsState
       ),
     );
 
+    if (!mounted) return;
     if (chosenSpeed != null) {
       controller.setPlaybackSpeed(chosenSpeed);
     }
@@ -297,6 +314,7 @@ class _InstantHideDesktopVideoControlsState
   }
 
   void _cancelAndRestartTimer() {
+    if (!mounted) return;
     _hideTimer?.cancel();
     _startHideTimer();
 
@@ -314,14 +332,20 @@ class _InstantHideDesktopVideoControlsState
 
     _updateState();
 
+    if (chewieController.isFullScreen) {
+      _focusNode.requestFocus();
+    }
+
     if (controller.value.isPlaying || chewieController.autoPlay) {
       notifier.hideStuff = true;
       _hideTimer?.cancel();
     }
 
     if (chewieController.showControlsOnInitialize) {
+      _initTimer?.cancel();
       _initTimer = Timer(const Duration(milliseconds: 200), () {
-        if (!mounted || controller.value.isPlaying) return;
+        if (!mounted) return;
+        if (controller.value.isPlaying) return;
         setState(() => notifier.hideStuff = false);
       });
     }
@@ -331,9 +355,13 @@ class _InstantHideDesktopVideoControlsState
     setState(() => notifier.hideStuff = true);
     chewieController.toggleFullScreen();
 
+    _showAfterExpandCollapseTimer?.cancel();
     _showAfterExpandCollapseTimer = Timer(
       const Duration(milliseconds: 300),
-      () => setState(_cancelAndRestartTimer),
+      () {
+        if (!mounted) return;
+        _cancelAndRestartTimer();
+      },
     );
   }
 
@@ -362,19 +390,20 @@ class _InstantHideDesktopVideoControlsState
   }
 
   void _startHideTimer() {
+    _hideTimer?.cancel();
     final hideControlsTimer = chewieController.hideControlsTimer.isNegative
         ? ChewieController.defaultHideControlsTimer
         : chewieController.hideControlsTimer;
     _hideTimer = Timer(hideControlsTimer, () {
+      if (!mounted) return;
       setState(() => notifier.hideStuff = true);
     });
   }
 
   void _bufferingTimerTimeout() {
+    if (!mounted) return;
     _displayBufferingIndicator = true;
-    if (mounted) {
-      setState(() {});
-    }
+    setState(() {});
   }
 
   void _updateState() {

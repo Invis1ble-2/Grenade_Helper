@@ -21,6 +21,7 @@ class HotkeyConfig {
     LogicalKeyboardKey.digit4.keyId: '4',
     LogicalKeyboardKey.equal.keyId: '=',
     LogicalKeyboardKey.minus.keyId: '-',
+    LogicalKeyboardKey.space.keyId: 'Space',
   };
 
   static final List<({String label, List<LogicalKeyboardKey> keys})>
@@ -63,7 +64,7 @@ class HotkeyConfig {
 
   String toDisplayString() {
     final parts = <String>[];
-    for (final group in _modifierGroups.take(3)) {
+    for (final group in _modifierGroups) {
       if (group.keys.any(modifiers.contains)) {
         parts.add(group.label);
       }
@@ -94,6 +95,27 @@ class HotkeyConfig {
           .whereType<LogicalKeyboardKey>()
           .toSet(),
     );
+  }
+
+  static HotkeyConfig? tryFromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final keyIdRaw = raw['keyId'];
+    if (keyIdRaw is! int) return null;
+    final key = LogicalKeyboardKey.findKeyByKeyId(keyIdRaw);
+    if (key == null) return null;
+
+    final rawModifiers = raw['modifierIds'];
+    final modifiers = <LogicalKeyboardKey>{};
+    if (rawModifiers != null) {
+      if (rawModifiers is! List) return null;
+      for (final item in rawModifiers) {
+        if (item is! int) return null;
+        final mod = LogicalKeyboardKey.findKeyByKeyId(item);
+        if (mod == null) return null;
+        modifiers.add(mod);
+      }
+    }
+    return HotkeyConfig(key: key, modifiers: modifiers);
   }
 
   /// 忽略左右侧差异，判断两个热键配置是否冲突。

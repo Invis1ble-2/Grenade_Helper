@@ -496,6 +496,64 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('GrenadePreviewScreen 归一化带目录前缀视频路径并在显式空媒体包显示无法加载媒体',
+      (tester) async {
+    GrenadePreviewItem buildItem(String videoPath) => GrenadePreviewItem(
+          uniqueId: 'g-prefixed-vid',
+          title: '中路视频',
+          type: GrenadeType.smoke,
+          mapName: 'Mirage',
+          layerName: 'Default',
+          author: '测试',
+          status: ImportStatus.newItem,
+          updatedAt: DateTime(2026, 11, 24),
+          rawData: {
+            'steps': [
+              {
+                'title': '视频演示',
+                'description': '跳投',
+                'medias': [
+                  {'path': videoPath, 'type': MediaType.video},
+                ],
+              },
+            ],
+          },
+        );
+
+    for (final rawPath in ['media/demo.mp4', r'media\demo.mp4']) {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: GrenadePreviewScreen(
+            grenade: buildItem(rawPath),
+            memoryImages: const {},
+            packageFilePath: 'demo.cs2pkg',
+            packageFileHashes: const {'demo.mp4': 'hash-demo'},
+            packageFileSizes: const {'demo.mp4': 4096},
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('视频预览（导入后可播放）'), findsOneWidget);
+      expect(find.text('无法加载媒体'), findsNothing);
+    }
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: GrenadePreviewScreen(
+          grenade: buildItem('media/demo.mp4'),
+          memoryImages: const {},
+          packageFilePath: 'demo.cs2pkg',
+          packageFileHashes: const {},
+          packageFileSizes: const {},
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('无法加载媒体'), findsOneWidget);
+    expect(find.text('视频预览（导入后可播放）'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('ImportPreviewScreen 点击包内不存在的类型筛选芯片后仍保留筛选栏并可切回全部',
       timeout: const Timeout(Duration(seconds: 30)), (tester) async {
     late Directory tempDir;

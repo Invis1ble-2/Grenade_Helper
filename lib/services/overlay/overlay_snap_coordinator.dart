@@ -99,7 +99,11 @@ class OverlaySnapCoordinator {
       currentGrenade,
       _lockedClusterAnchorId,
     );
-    if (cluster == null) return;
+    if (cluster == null) {
+      _lockedClusterAnchorId = null;
+      _setUnsnappedState(_SnapState.free);
+      return;
+    }
 
     _suppressedSnapGrenadeId = cluster.anchor.id;
     _lockedClusterAnchorId = null;

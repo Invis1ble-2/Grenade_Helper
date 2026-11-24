@@ -1,7 +1,10 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../services/settings_service.dart';
+import '../../services/windows_navigation_polling_service.dart';
 import '../../widgets/map_icon.dart';
 
 /// 地图选项图标与名称标签
@@ -91,6 +94,15 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
               if (event is KeyDownEvent && _isListening) {
                 // 过滤掉单独按下的修饰键
                 if (_isModifierKey(event.logicalKey)) return;
+                if (Platform.isWindows &&
+                    !WindowsHotkeyPollingService.isSupportedLogicalKey(
+                      event.logicalKey,
+                    )) {
+                  setState(() {
+                    _errorText = '当前平台暂不支持该按键，请更换按键';
+                  });
+                  return;
+                }
 
                 final modifiers = <LogicalKeyboardKey>{};
                 if (HardwareKeyboard.instance.isAltPressed) {

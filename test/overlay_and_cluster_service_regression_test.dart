@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -355,6 +356,46 @@ void main() {
       expect(state.crosshairX, closeTo(0.62, 1e-9));
       expect(state.crosshairY, closeTo(0.74, 1e-9));
     });
+
+    test('自由移动未吸附态切换类型过滤移除原道具时保留自由准星坐标', () {
+      final state = OverlayStateService();
+      addTearDown(state.dispose);
+
+      final smoke = _makeGrenade(
+        id: 1,
+        x: 0.20,
+        y: 0.20,
+        type: GrenadeType.smoke,
+        steps: [_makeStep(0)],
+      );
+      final flash = _makeGrenade(
+        id: 2,
+        x: 0.80,
+        y: 0.80,
+        type: GrenadeType.flash,
+        steps: [_makeStep(0)],
+      );
+
+      state.applyMapSnapshot(_makeSnapshot(grenades: [smoke, flash]));
+      expect(state.currentGrenade?.id, 1);
+      expect(state.isSnapped, isTrue);
+
+      state.navigateDirection(NavigationDirection.right);
+      state.navigateDirection(NavigationDirection.down);
+      expect(state.isSnapped, isFalse);
+      expect(state.currentGrenade?.id, 1);
+
+      final freeX = state.crosshairX;
+      final freeY = state.crosshairY;
+      expect(freeX, greaterThan(0.20));
+      expect(freeY, greaterThan(0.20));
+
+      state.toggleFilter(GrenadeType.smoke);
+      expect(state.isSnapped, isFalse);
+      expect(state.currentGrenade?.id, 2);
+      expect(state.crosshairX, closeTo(freeX, 1e-9));
+      expect(state.crosshairY, closeTo(freeY, 1e-9));
+    });
   });
 
   group('OverlayStateService four-direction navigation and snapping', () {
@@ -565,6 +606,61 @@ void main() {
       expect(releasedA, 1);
       expect(releasedB, 1);
       expect(externalReceived, [queryPath]);
+    });
+
+    test('OverlayIpcClient 未设 onCommand 前接收的非 init 命令在挂载后按序回放', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final sockets = <WebSocket>[];
+      addTearDown(() async {
+        for (final ws in sockets) {
+          await ws.close();
+        }
+        await server.close(force: true);
+      });
+
+      server.listen((HttpRequest req) async {
+        expect(req.uri.queryParameters['token'], 'tok-queue');
+        final ws = await WebSocketTransformer.upgrade(req);
+        sockets.add(ws);
+        ws.add(jsonEncode({
+          'cmd': 'init',
+          'args': {
+            'x': 120.0,
+            'y': 140.0,
+            'sizeIndex': 1,
+            'opacity': 0.9,
+            'navSpeedLevel': 3,
+            'useLegacyIcons': false,
+          },
+        }));
+        ws.add(jsonEncode({
+          'cmd': 'load_map',
+          'args': {'mapName': 'Mirage'},
+        }));
+        ws.add(jsonEncode({'cmd': 'show_overlay'}));
+      });
+
+      final client = OverlayIpcClient(port: server.port, token: 'tok-queue');
+      addTearDown(client.close);
+
+      final initConfig = await client.connectAndAwaitInit();
+      expect(initConfig.x, 120.0);
+
+      // 等待后续非 init 命令在 onCommand 挂载前到达客户端并入队
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      final received = <(String, Map<String, dynamic>?)>[];
+      client.onCommand = (cmd, args) {
+        received.add((cmd, args));
+      };
+
+      for (var i = 0; i < 30 && received.length < 2; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(received.length, 2);
+      expect(received[0].$1, 'load_map');
+      expect(received[0].$2, equals({'mapName': 'Mirage'}));
+      expect(received[1].$1, 'show_overlay');
+      expect(received[1].$2, isNull);
     });
   });
 }

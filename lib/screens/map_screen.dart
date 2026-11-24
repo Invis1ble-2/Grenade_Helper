@@ -32,6 +32,7 @@ import 'map/map_canvas_overlays.dart';
 import 'map/map_cluster_and_impact_dialogs.dart';
 import 'map/map_clustering.dart';
 import 'map/map_favorites_and_tags_sheets.dart';
+import 'map/map_impact_dialogs.dart';
 import 'map/map_markers_and_lines.dart';
 import 'map/map_painters.dart';
 import 'map/map_providers.dart';
@@ -679,6 +680,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     if (isImpact) {
       memory.impactXRatio = persisted.impactXRatio;
       memory.impactYRatio = persisted.impactYRatio;
+      memory.impactGroupId = persisted.impactGroupId;
     } else {
       memory.xRatio = persisted.xRatio;
       memory.yRatio = persisted.yRatio;
@@ -693,43 +695,87 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     memory.hasLocalEdits = true;
   }
 
-  bool _shouldMoveImpactGroupWithCluster(
-    ImpactGroup group, {
-    required Set<int> referencedGroupIds,
-    double? oldX,
-    double? oldY,
-  }) {
-    if (referencedGroupIds.contains(group.id)) return true;
-    if (oldX == null || oldY == null) return false;
-    final dx = group.impactXRatio - oldX;
-    final dy = group.impactYRatio - oldY;
-    return (dx * dx + dy * dy) < 0.02 * 0.02;
-  }
-
-  List<ImpactGroup> _prepareMovedImpactGroups(
-    List<ImpactGroup> candidates, {
-    required Set<int> referencedGroupIds,
+  ({List<ImpactGroup> groupsToUpdate, List<Grenade> detachedGrenades})
+      _resolveMovedImpactGroups({
+    required List<ImpactGroup> candidates,
+    required List<Grenade> allLayerGrenades,
+    required List<({Grenade memory, Grenade persisted})> updatedPairs,
     required double x,
     required double y,
     required DateTime now,
     double? oldX,
     double? oldY,
   }) {
-    final updates = <ImpactGroup>[];
+    final movedIds = <int>{
+      for (final pair in updatedPairs) pair.persisted.id,
+    };
+    final movedTypes = <int>{
+      for (final pair in updatedPairs) pair.persisted.type,
+    };
+    final referencedGroupIds = <int>{
+      for (final pair in updatedPairs)
+        if (pair.persisted.impactGroupId != null) pair.persisted.impactGroupId!,
+    };
+    final unmovedReferencedGroupIds = <int>{};
+    var hasUnmovedAtOld = false;
+    for (final g in allLayerGrenades) {
+      if (movedIds.contains(g.id)) continue;
+      if (g.impactGroupId != null) {
+        unmovedReferencedGroupIds.add(g.impactGroupId!);
+      }
+      if (!hasUnmovedAtOld &&
+          oldX != null &&
+          oldY != null &&
+          g.type != GrenadeType.wallbang &&
+          g.impactXRatio != null &&
+          g.impactYRatio != null) {
+        final dx = g.impactXRatio! - oldX;
+        final dy = g.impactYRatio! - oldY;
+        if (dx * dx + dy * dy < 0.02 * 0.02) {
+          hasUnmovedAtOld = true;
+        }
+      }
+    }
+    final groupById = <int, ImpactGroup>{
+      for (final group in candidates) group.id: group,
+    };
+    final detachedGrenades = <Grenade>[];
+    for (final pair in updatedPairs) {
+      final gid = pair.persisted.impactGroupId;
+      if (gid == null || !unmovedReferencedGroupIds.contains(gid)) continue;
+      final group = groupById[gid];
+      if (group == null) continue;
+      final dx = x - group.impactXRatio;
+      final dy = y - group.impactYRatio;
+      if (dx * dx + dy * dy >= 0.02 * 0.02) {
+        pair.persisted.impactGroupId = null;
+        detachedGrenades.add(pair.persisted);
+      }
+    }
+    final groupsToUpdate = <ImpactGroup>[];
     for (final group in candidates) {
-      if (_shouldMoveImpactGroupWithCluster(
-        group,
-        referencedGroupIds: referencedGroupIds,
-        oldX: oldX,
-        oldY: oldY,
-      )) {
+      if (unmovedReferencedGroupIds.contains(group.id)) continue;
+      var shouldMove = referencedGroupIds.contains(group.id);
+      if (!shouldMove &&
+          !hasUnmovedAtOld &&
+          movedTypes.contains(group.type) &&
+          oldX != null &&
+          oldY != null) {
+        final dx = group.impactXRatio - oldX;
+        final dy = group.impactYRatio - oldY;
+        shouldMove = (dx * dx + dy * dy) < 0.02 * 0.02;
+      }
+      if (shouldMove) {
         group.impactXRatio = x;
         group.impactYRatio = y;
         group.updatedAt = now;
-        updates.add(group);
+        groupsToUpdate.add(group);
       }
     }
-    return updates;
+    return (
+      groupsToUpdate: groupsToUpdate,
+      detachedGrenades: detachedGrenades,
+    );
   }
 
   void _persistGrenadesCoordsSync(
@@ -753,29 +799,54 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         isar.grenades.putSync(target);
         updatedPairs.add((memory: g, persisted: target));
       }
-      if (isImpact) {
+      if (isImpact && updatedPairs.isNotEmpty) {
+        var resolvedLayerId = layerId;
+        if (resolvedLayerId == null) {
+          for (final pair in updatedPairs) {
+            pair.persisted.layer.loadSync();
+            final id = pair.persisted.layer.value?.id;
+            if (id != null) {
+              resolvedLayerId = id;
+              break;
+            }
+          }
+        }
+        final targetLayerId = resolvedLayerId;
         final referencedGroupIds = <int>{
           for (final pair in updatedPairs)
             if (pair.persisted.impactGroupId != null)
               pair.persisted.impactGroupId!,
         };
-        final candidates = layerId != null
-            ? isar.impactGroups.filter().layerIdEqualTo(layerId).findAllSync()
+        final allLayerGrenades = targetLayerId != null
+            ? isar.grenades
+                .filter()
+                .layer((q) => q.idEqualTo(targetLayerId))
+                .findAllSync()
+            : const <Grenade>[];
+        final candidates = targetLayerId != null
+            ? isar.impactGroups
+                .filter()
+                .layerIdEqualTo(targetLayerId)
+                .findAllSync()
             : isar.impactGroups
                 .getAllSync(referencedGroupIds.toList())
                 .whereType<ImpactGroup>()
                 .toList();
-        final groupsToUpdate = _prepareMovedImpactGroups(
-          candidates,
-          referencedGroupIds: referencedGroupIds,
+        final resolved = _resolveMovedImpactGroups(
+          candidates: candidates,
+          allLayerGrenades: allLayerGrenades,
+          updatedPairs: updatedPairs,
           x: x,
           y: y,
           now: now,
           oldX: oldX,
           oldY: oldY,
         );
-        if (groupsToUpdate.isNotEmpty) {
-          isar.impactGroups.putAllSync(groupsToUpdate);
+        if (resolved.detachedGrenades.isNotEmpty) {
+          isar.grenades.putAllSync(resolved.detachedGrenades);
+        }
+        if (resolved.groupsToUpdate.isNotEmpty) {
+          isar.impactGroups.putAllSync(resolved.groupsToUpdate);
         }
       }
     });
@@ -810,28 +881,53 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         await isar.grenades.put(freshG);
         updatedPairs.add((memory: g, persisted: freshG));
       }
-      if (isImpact) {
+      if (isImpact && updatedPairs.isNotEmpty) {
+        var resolvedLayerId = layerId;
+        if (resolvedLayerId == null) {
+          for (final pair in updatedPairs) {
+            await pair.persisted.layer.load();
+            final id = pair.persisted.layer.value?.id;
+            if (id != null) {
+              resolvedLayerId = id;
+              break;
+            }
+          }
+        }
+        final targetLayerId = resolvedLayerId;
         final referencedGroupIds = <int>{
           for (final pair in updatedPairs)
             if (pair.persisted.impactGroupId != null)
               pair.persisted.impactGroupId!,
         };
-        final candidates = layerId != null
-            ? await isar.impactGroups.filter().layerIdEqualTo(layerId).findAll()
+        final allLayerGrenades = targetLayerId != null
+            ? await isar.grenades
+                .filter()
+                .layer((q) => q.idEqualTo(targetLayerId))
+                .findAll()
+            : const <Grenade>[];
+        final candidates = targetLayerId != null
+            ? await isar.impactGroups
+                .filter()
+                .layerIdEqualTo(targetLayerId)
+                .findAll()
             : (await isar.impactGroups.getAll(referencedGroupIds.toList()))
                 .whereType<ImpactGroup>()
                 .toList();
-        final groupsToUpdate = _prepareMovedImpactGroups(
-          candidates,
-          referencedGroupIds: referencedGroupIds,
+        final resolved = _resolveMovedImpactGroups(
+          candidates: candidates,
+          allLayerGrenades: allLayerGrenades,
+          updatedPairs: updatedPairs,
           x: x,
           y: y,
           now: now,
           oldX: oldX,
           oldY: oldY,
         );
-        if (groupsToUpdate.isNotEmpty) {
-          await isar.impactGroups.putAll(groupsToUpdate);
+        if (resolved.detachedGrenades.isNotEmpty) {
+          await isar.grenades.putAll(resolved.detachedGrenades);
+        }
+        if (resolved.groupsToUpdate.isNotEmpty) {
+          await isar.impactGroups.putAll(resolved.groupsToUpdate);
         }
       }
     });
@@ -1230,12 +1326,90 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     );
   }
 
+  GrenadeCluster? _pickNearestCluster(
+    List<GrenadeCluster> clusters,
+    double refX,
+    double refY,
+  ) {
+    if (clusters.isEmpty) return null;
+    var best = clusters.first;
+    var bestDistSq = (best.xRatio - refX) * (best.xRatio - refX) +
+        (best.yRatio - refY) * (best.yRatio - refY);
+    for (var i = 1; i < clusters.length; i++) {
+      final c = clusters[i];
+      final dx = c.xRatio - refX;
+      final dy = c.yRatio - refY;
+      final distSq = dx * dx + dy * dy;
+      if (distSq < bestDistSq) {
+        bestDistSq = distSq;
+        best = c;
+      }
+    }
+    return best;
+  }
+
   Future<void> _deleteGrenadesInBatch(List<Grenade> grenades) async {
     if (grenades.isEmpty) return;
     final deletedIds = grenades.map((g) => g.id).toSet();
-    await DataService(ref.read(isarProvider)).deleteGrenades(grenades);
+    final isar = ref.read(isarProvider);
+    await DataService(isar).deleteGrenades(grenades);
     sendOverlayCommand('reload_data');
     if (!mounted) return;
+
+    final selected = _selectedClusterForImpact;
+    GrenadeCluster? updatedSelected;
+    var clearTypeFilter = false;
+    var clearGroupFilter = false;
+    if (selected != null) {
+      final remaining =
+          selected.grenades.where((g) => !deletedIds.contains(g.id)).toList();
+      if (remaining.isEmpty) {
+        clearTypeFilter = true;
+        clearGroupFilter = true;
+      } else if (remaining.length != selected.grenades.length) {
+        final layerId = _resolveCurrentLayerId();
+        final filteredLayerGrenades = layerId == null
+            ? null
+            : ref.read(mapFilteredGrenadesProvider(layerId)).asData?.value;
+        final threshold = _getAdaptiveClusterThreshold(
+          scale: _photoViewController.scale ?? 1.0,
+          grenadeCount: filteredLayerGrenades?.length ?? remaining.length,
+        );
+        final reclustered = _isImpactMode
+            ? clusterGrenadesByImpact(remaining, threshold: threshold)
+            : clusterGrenades(remaining, threshold: threshold);
+        updatedSelected =
+            _pickNearestCluster(reclustered, selected.xRatio, selected.yRatio);
+        if (updatedSelected == null) {
+          clearTypeFilter = true;
+          clearGroupFilter = true;
+        } else {
+          final nextGrenades = updatedSelected.grenades;
+          if (_selectedImpactTypeFilter != null &&
+              !nextGrenades.any((g) => g.type == _selectedImpactTypeFilter)) {
+            clearTypeFilter = true;
+          }
+          if (_selectedImpactGroupId != null) {
+            if (_selectedImpactGroupId == -1) {
+              final groups =
+                  await loadImpactGroups(isar, updatedSelected, layerId);
+              if (!mounted) return;
+              final validGroupIds = groups.map((g) => g.id).toSet();
+              if (!nextGrenades
+                  .any((g) => isGrenadeUnassignedToGroup(g, validGroupIds))) {
+                clearGroupFilter = true;
+              }
+            } else if (!nextGrenades
+                .any((g) => g.impactGroupId == _selectedImpactGroupId)) {
+              clearGroupFilter = true;
+            }
+          }
+        }
+      } else {
+        updatedSelected = selected;
+      }
+    }
+
     setState(() {
       final hasConflictingMove = (_movingSingleGrenade != null &&
               deletedIds.contains(_movingSingleGrenade!.id)) ||
@@ -1251,20 +1425,12 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         _cancelInteractiveMoveOrPick();
       }
       if (_selectedClusterForImpact != null) {
-        final remaining = _selectedClusterForImpact!.grenades
-            .where((g) => !deletedIds.contains(g.id))
-            .toList();
-        if (remaining.isEmpty) {
-          _selectedClusterForImpact = null;
+        _selectedClusterForImpact = updatedSelected;
+        if (clearTypeFilter) {
           _selectedImpactTypeFilter = null;
+        }
+        if (clearGroupFilter) {
           _selectedImpactGroupId = null;
-        } else if (remaining.length !=
-            _selectedClusterForImpact!.grenades.length) {
-          _selectedClusterForImpact = GrenadeCluster(
-            xRatio: _selectedClusterForImpact!.xRatio,
-            yRatio: _selectedClusterForImpact!.yRatio,
-            grenades: remaining,
-          );
         }
       }
     });
@@ -1484,9 +1650,9 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       ),
     );
 
-    if (result != null && result['strokes'] != null) {
+    if (result != null && result.containsKey('strokes')) {
       final isar = ref.read(isarProvider);
-      final newStrokes = result['strokes'] as String;
+      final newStrokes = result['strokes'] as String?;
       final now = DateTime.now();
       await isar.writeTxn(() async {
         final g = await isar.grenades.get(grenade.id);
@@ -1552,9 +1718,9 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       ),
     );
 
-    if (result != null && result['strokes'] != null) {
+    if (result != null && result.containsKey('strokes')) {
       final isar = ref.read(isarProvider);
-      final newStrokes = result['strokes'] as String;
+      final newStrokes = result['strokes'] as String?;
       final now = DateTime.now();
 
       await isar.writeTxn(() async {
@@ -2009,9 +2175,16 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       }
     }
     final selectedTagIds = ref.watch(selectedTagIdsProvider);
-    final tagMatchedIds = selectedTagIds.isEmpty
-        ? null
-        : (ref.watch(tagMatchedGrenadeIdsProvider).value ?? const <int>{});
+    Set<int>? tagMatchedIds;
+    if (selectedTagIds.isNotEmpty) {
+      final tagMatchedAsync = ref.watch(tagMatchedGrenadeIdsProvider);
+      tagMatchedIds = tagMatchedAsync.when(
+        data: (ids) => ids,
+        loading: () =>
+            tagMatchedAsync.hasValue ? tagMatchedAsync.value : const <int>{},
+        error: (_, __) => null,
+      );
+    }
     final showMapGrenadeListPanel =
         globalSettingsService?.getShowMapGrenadeList() ?? false;
     final showFavoritesBar = !isEditMode && _selectedClusterForImpact == null;

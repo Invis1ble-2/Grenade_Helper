@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 
 import '../models.dart';
+import '../services/data/package_archive_codec.dart';
 import '../services/data_service.dart';
 import '../widgets/grenade_type_icon.dart';
 
@@ -12,16 +13,16 @@ class GrenadePreviewScreen extends StatelessWidget {
   final GrenadePreviewItem grenade;
   final Map<String, List<int>> memoryImages;
   final String? packageFilePath;
-  final Map<String, String> packageFileHashes;
-  final Map<String, int> packageFileSizes;
+  final Map<String, String>? packageFileHashes;
+  final Map<String, int>? packageFileSizes;
 
   const GrenadePreviewScreen({
     super.key,
     required this.grenade,
     required this.memoryImages,
     this.packageFilePath,
-    this.packageFileHashes = const {},
-    this.packageFileSizes = const {},
+    this.packageFileHashes,
+    this.packageFileSizes,
   });
 
   @override
@@ -149,16 +150,20 @@ class GrenadePreviewScreen extends StatelessWidget {
 
   Widget _buildMediaItem(dynamic mediaData) {
     final path = mediaData['path'] as String? ?? '';
+    final lookupKey = extractArchiveFileNameFromPackagePath(path);
     final type = mediaData['type'] as int? ?? 0;
-    final imageBytes = memoryImages[path];
+    final imageBytes = memoryImages[path] ??
+        (lookupKey.isEmpty ? null : memoryImages[lookupKey]);
 
     if (type == MediaType.video) {
       final hasLocalFile = path.isNotEmpty && File(path).existsSync();
+      final hasManifestMetadata =
+          packageFileHashes != null || packageFileSizes != null;
       final hasPackageEntry = packageFilePath != null &&
-          path.isNotEmpty &&
-          ((packageFileHashes.isEmpty && packageFileSizes.isEmpty) ||
-              packageFileHashes.containsKey(path) ||
-              packageFileSizes.containsKey(path));
+          lookupKey.isNotEmpty &&
+          (!hasManifestMetadata ||
+              (packageFileHashes?.containsKey(lookupKey) ?? false) ||
+              (packageFileSizes?.containsKey(lookupKey) ?? false));
       if (imageBytes != null || hasLocalFile || hasPackageEntry) {
         return _buildMediaPlaceholder(
           icon: Icons.videocam,
@@ -182,13 +187,13 @@ class GrenadePreviewScreen extends StatelessWidget {
             ),
           );
         }
-        if (packageFilePath != null) {
+        if (packageFilePath != null && lookupKey.isNotEmpty) {
           return FutureBuilder<List<int>?>(
             future: DataService.readPackageMediaBytes(
               packageFilePath: packageFilePath!,
               packageMediaPath: path,
-              expectedSha256: packageFileHashes[path],
-              expectedSizeBytes: packageFileSizes[path],
+              expectedSha256: packageFileHashes?[lookupKey],
+              expectedSizeBytes: packageFileSizes?[lookupKey],
             ),
             builder: (context, snapshot) {
               final packageImageBytes = snapshot.data;

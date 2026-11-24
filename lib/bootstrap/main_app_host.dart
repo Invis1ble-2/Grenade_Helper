@@ -170,16 +170,16 @@ class _MainAppState extends ConsumerState<MainApp> {
 
   Future<void> _showOverlay() async {
     try {
+      await globalOverlayServer?.ensureRunning();
+      if (globalWindowService?.isOverlayVisible != true) {
+        globalOverlayServer?.hideOverlay();
+        return;
+      }
       await globalOverlayServer?.showOverlay();
     } catch (e) {
       debugPrint('[Main] Failed to show overlay: $e');
       await globalWindowService?.hideOverlay();
-      return;
     }
-    if (globalWindowService != null) {
-      globalWindowService!.isOverlayVisible = true;
-    }
-    await globalHotkeyService?.registerOverlayHotkeys();
   }
 
   void _hideOverlay() {

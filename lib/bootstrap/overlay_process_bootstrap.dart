@@ -134,22 +134,6 @@ Future<void> runOverlayProcess(List<String> args) async {
     await showNativeOverlay();
   }
 
-  client.onCommand = (command, cmdArgs) async {
-    await _handleOverlayCommand(
-      command: command,
-      cmdArgs: cmdArgs,
-      client: client,
-      overlayState: overlayState,
-      overlayAppKey: overlayAppKey,
-      isOverlayVisibleNotifier: isOverlayVisibleNotifier,
-      showOverlay: showOverlay,
-      hideOverlay: hideOverlay,
-      pauseOverlayVideoPlayback: pauseOverlayVideoPlayback,
-      persistOverlayBounds: persistOverlayBounds,
-      blocksDirectionalNavigation: blocksDirectionalNavigation,
-    );
-  };
-
   runApp(
     ExcludeSemantics(
       excluding: !kIsWeb && Platform.isWindows,
@@ -172,6 +156,22 @@ Future<void> runOverlayProcess(List<String> args) async {
       ),
     ),
   );
+
+  client.onCommand = (command, cmdArgs) async {
+    await _handleOverlayCommand(
+      command: command,
+      cmdArgs: cmdArgs,
+      client: client,
+      overlayState: overlayState,
+      overlayAppKey: overlayAppKey,
+      isOverlayVisibleNotifier: isOverlayVisibleNotifier,
+      showOverlay: showOverlay,
+      hideOverlay: hideOverlay,
+      pauseOverlayVideoPlayback: pauseOverlayVideoPlayback,
+      persistOverlayBounds: persistOverlayBounds,
+      blocksDirectionalNavigation: blocksDirectionalNavigation,
+    );
+  };
 
   client.sendEvent('ready');
 }

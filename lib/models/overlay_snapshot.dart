@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 import '../models.dart';
+import '../services/settings/hotkey_models.dart' show defaultHotkeyBindings;
 import '../services/settings_service.dart';
 
 List<T> _decodeJsonList<T>(
@@ -230,14 +231,11 @@ class OverlayInitConfig {
     Map<dynamic, dynamic>? raw,
   ) {
     if (raw == null) return const {};
+    final defaults = defaultHotkeyBindings();
     final result = <HotkeyAction, HotkeyConfig>{};
     for (final action in HotkeyAction.values) {
-      final entry = raw[action.name];
-      if (entry is Map) {
-        result[action] = HotkeyConfig.fromJson(
-          Map<String, dynamic>.from(entry),
-        );
-      }
+      result[action] =
+          HotkeyConfig.tryFromJson(raw[action.name]) ?? defaults[action]!;
     }
     return Map<HotkeyAction, HotkeyConfig>.unmodifiable(result);
   }

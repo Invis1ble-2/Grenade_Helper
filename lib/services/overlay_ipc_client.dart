@@ -18,8 +18,19 @@ class OverlayIpcClient {
   final String token;
 
   WebSocket? _socket;
-  OverlayCommandHandler? onCommand;
+  OverlayCommandHandler? _onCommand;
+  final List<(String, Map<String, dynamic>?)> _pendingCommands = [];
+  bool _isReplaying = false;
   VoidCallback? onDisconnected;
+
+  OverlayCommandHandler? get onCommand => _onCommand;
+
+  set onCommand(OverlayCommandHandler? value) {
+    _onCommand = value;
+    if (value != null && _pendingCommands.isNotEmpty && !_isReplaying) {
+      unawaited(_drainPendingCommands());
+    }
+  }
 
   OverlayIpcClient({
     required this.port,
@@ -75,6 +86,7 @@ class OverlayIpcClient {
   }
 
   Future<void> close() async {
+    _pendingCommands.clear();
     try {
       await _socket?.close();
     } catch (_) {}
@@ -94,11 +106,33 @@ class OverlayIpcClient {
     final args = decoded['args'] is Map
         ? Map<String, dynamic>.from(decoded['args'] as Map)
         : null;
-    if (cmd == 'init' && !initCompleter.isCompleted && args != null) {
-      initCompleter.complete(OverlayInitConfig.fromJson(args));
+    if (cmd == 'init') {
+      if (!initCompleter.isCompleted && args != null) {
+        initCompleter.complete(OverlayInitConfig.fromJson(args));
+      }
       return;
     }
-    onCommand?.call(cmd, args);
+    if (_onCommand == null || _isReplaying) {
+      _pendingCommands.add((cmd, args));
+      return;
+    }
+    _onCommand!.call(cmd, args);
+  }
+
+  Future<void> _drainPendingCommands() async {
+    if (_isReplaying) return;
+    _isReplaying = true;
+    try {
+      // 让出当前同步执行栈，避免阻塞 onCommand setter 赋值
+      await Future<void>.value();
+      while (_pendingCommands.isNotEmpty && _onCommand != null) {
+        final handler = _onCommand!;
+        final (cmd, args) = _pendingCommands.removeAt(0);
+        await handler(cmd, args);
+      }
+    } finally {
+      _isReplaying = false;
+    }
   }
 
   void _failInitAndDisconnect(

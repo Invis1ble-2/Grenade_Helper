@@ -120,6 +120,34 @@ class WindowsHotkeyPollingService {
     LogicalKeyboardKey.arrowRight.keyId: 0x27,
     LogicalKeyboardKey.equal.keyId: 0xBB,
     LogicalKeyboardKey.minus.keyId: 0xBD,
+    LogicalKeyboardKey.space.keyId: 0x20,
+    LogicalKeyboardKey.tab.keyId: 0x09,
+    LogicalKeyboardKey.backspace.keyId: 0x08,
+    LogicalKeyboardKey.delete.keyId: 0x2E,
+    LogicalKeyboardKey.insert.keyId: 0x2D,
+    LogicalKeyboardKey.backquote.keyId: 0xC0,
+    LogicalKeyboardKey.backslash.keyId: 0xDC,
+    LogicalKeyboardKey.semicolon.keyId: 0xBA,
+    LogicalKeyboardKey.quoteSingle.keyId: 0xDE,
+    LogicalKeyboardKey.quote.keyId: 0xDE,
+    LogicalKeyboardKey.comma.keyId: 0xBC,
+    LogicalKeyboardKey.period.keyId: 0xBE,
+    LogicalKeyboardKey.slash.keyId: 0xBF,
+    LogicalKeyboardKey.numpad0.keyId: 0x60,
+    LogicalKeyboardKey.numpad1.keyId: 0x61,
+    LogicalKeyboardKey.numpad2.keyId: 0x62,
+    LogicalKeyboardKey.numpad3.keyId: 0x63,
+    LogicalKeyboardKey.numpad4.keyId: 0x64,
+    LogicalKeyboardKey.numpad5.keyId: 0x65,
+    LogicalKeyboardKey.numpad6.keyId: 0x66,
+    LogicalKeyboardKey.numpad7.keyId: 0x67,
+    LogicalKeyboardKey.numpad8.keyId: 0x68,
+    LogicalKeyboardKey.numpad9.keyId: 0x69,
+    LogicalKeyboardKey.numpadMultiply.keyId: 0x6A,
+    LogicalKeyboardKey.numpadAdd.keyId: 0x6B,
+    LogicalKeyboardKey.numpadSubtract.keyId: 0x6D,
+    LogicalKeyboardKey.numpadDecimal.keyId: 0x6E,
+    LogicalKeyboardKey.numpadDivide.keyId: 0x6F,
   };
 
   final SettingsService _settings;
@@ -130,6 +158,9 @@ class WindowsHotkeyPollingService {
   bool _isDisposed = false;
 
   static bool get isSupportedPlatform => Platform.isWindows;
+
+  static bool isSupportedLogicalKey(LogicalKeyboardKey key) =>
+      _virtualKeyByLogicalId.containsKey(key.keyId);
 
   Future<void> init() async {
     if (!isSupportedPlatform || _isDisposed) return;

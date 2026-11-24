@@ -424,13 +424,16 @@ Future<void> showFavoriteFolderManager({
                                 color: Theme.of(ctx).textTheme.bodySmall?.color,
                               ),
                             ),
-                            onTap: () => showFavoriteFolderItemsSheet(
-                              hostContext: hostContext,
-                              gameMap: gameMap,
-                              folderService: folderService,
-                              folderId: folderData.folder.id,
-                              onGrenadeTap: onGrenadeTap,
-                            ),
+                            onTap: () {
+                              Navigator.pop(ctx);
+                              showFavoriteFolderItemsSheet(
+                                hostContext: hostContext,
+                                gameMap: gameMap,
+                                folderService: folderService,
+                                folderId: folderData.folder.id,
+                                onGrenadeTap: onGrenadeTap,
+                              );
+                            },
                             trailing: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
@@ -604,11 +607,12 @@ Future<void> showDeleteFavoriteFolderDialog({
               Navigator.pop(ctx, FavoriteFolderDeleteStrategy.unfavorite),
           child: const Text('取消收藏'),
         ),
-        ElevatedButton(
-          onPressed: () =>
-              Navigator.pop(ctx, FavoriteFolderDeleteStrategy.moveToDefault),
-          child: const Text('迁移到默认夹'),
-        ),
+        if (!folderService.isDefaultFolder(folder))
+          ElevatedButton(
+            onPressed: () =>
+                Navigator.pop(ctx, FavoriteFolderDeleteStrategy.moveToDefault),
+            child: const Text('迁移到默认夹'),
+          ),
       ],
     ),
   );

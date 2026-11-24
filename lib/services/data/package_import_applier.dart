@@ -19,6 +19,13 @@ import 'package_sync_helpers.dart';
 import 'package_tombstone_and_map_importer.dart';
 
 class PackageImportApplier {
+  static const List<String> _orderedEntityTombstoneTypes = <String>[
+    LanSyncEntityTombstoneType.tag,
+    LanSyncEntityTombstoneType.area,
+    LanSyncEntityTombstoneType.favoriteFolder,
+    LanSyncEntityTombstoneType.impactGroup,
+  ];
+
   final Isar isar;
   final MediaCleanupDelegate mediaCleanupDelegate;
   final LanSyncPackageBuilder lanSyncBuilder;
@@ -194,6 +201,7 @@ class PackageImportApplier {
                 await _applyLanSyncRefsToGrenade(
                   existing,
                   item,
+                  targetLayerId: layer.id,
                   favoriteFolderIdByRef: favoriteFolderIdByRef,
                   impactGroupIdByRef: impactGroupIdByRef,
                 );
@@ -216,6 +224,7 @@ class PackageImportApplier {
               await _applyLanSyncRefsToGrenade(
                 newGrenade,
                 item,
+                targetLayerId: layer.id,
                 favoriteFolderIdByRef: favoriteFolderIdByRef,
                 impactGroupIdByRef: impactGroupIdByRef,
               );
@@ -268,23 +277,14 @@ class PackageImportApplier {
       messages.add('忽略 ${tombstoneResult.skippedCount} 条较新的本地版本');
     }
     if (entityTombstoneResult.deletedByType.isNotEmpty) {
-      const orderedTypes = <String>[
-        LanSyncEntityTombstoneType.tag,
-        LanSyncEntityTombstoneType.area,
-        LanSyncEntityTombstoneType.favoriteFolder,
-        LanSyncEntityTombstoneType.impactGroup,
-      ];
-      for (final type in orderedTypes) {
+      for (final type in _orderedEntityTombstoneTypes) {
         final count = entityTombstoneResult.deletedByType[type] ?? 0;
         if (count <= 0) continue;
         messages.add('${_entityTypeLabel(type)}删除 $count 条');
       }
     }
     if (entityTombstoneResult.skippedByType.isNotEmpty) {
-      const orderedTypes = <String>[
-        LanSyncEntityTombstoneType.favoriteFolder,
-      ];
-      for (final type in orderedTypes) {
+      for (final type in _orderedEntityTombstoneTypes) {
         final count = entityTombstoneResult.skippedByType[type] ?? 0;
         if (count <= 0) continue;
         messages.add('忽略 $count 条较新的${_entityTypeLabel(type)}删除');
@@ -309,7 +309,7 @@ class PackageImportApplier {
     }
 
     if (messages.isEmpty) {
-      return '没有可导入的道具';
+      return mode == ImportPackageMode.lanSync ? '同步成功：数据已是最新' : '没有可导入的道具';
     }
     sendOverlayCommand('reload_data');
     return '成功导入：${messages.join('，')}';
@@ -358,9 +358,20 @@ class PackageImportApplier {
     }
   }
 
+  bool _isWithinImpactGroupRadius(
+    ImpactGroup group,
+    double impactX,
+    double impactY,
+  ) {
+    final dx = impactX - group.impactXRatio;
+    final dy = impactY - group.impactYRatio;
+    return dx * dx + dy * dy < 0.02 * 0.02;
+  }
+
   Future<void> _applyLanSyncRefsToGrenade(
     Grenade grenade,
     Map<String, dynamic> item, {
+    required int targetLayerId,
     required Map<String, int> favoriteFolderIdByRef,
     required Map<String, int> impactGroupIdByRef,
   }) async {
@@ -424,7 +435,15 @@ class PackageImportApplier {
         changed = true;
       } else {
         final group = await isar.impactGroups.get(grenade.impactGroupId!);
-        if (group == null || group.type != grenade.type) {
+        final isValidGroup = group != null &&
+            group.type == grenade.type &&
+            group.layerId == targetLayerId &&
+            _isWithinImpactGroupRadius(
+              group,
+              grenade.impactXRatio!,
+              grenade.impactYRatio!,
+            );
+        if (!isValidGroup) {
           grenade.impactGroupId = null;
           changed = true;
         }
@@ -544,11 +563,11 @@ class PackageImportApplier {
           existing.impactXRatio != null && existing.impactYRatio != null;
       final isDistanceValid = hasImpact &&
           group != null &&
-          ((existing.impactXRatio! - group.impactXRatio) *
-                      (existing.impactXRatio! - group.impactXRatio) +
-                  (existing.impactYRatio! - group.impactYRatio) *
-                      (existing.impactYRatio! - group.impactYRatio) <
-              0.02 * 0.02);
+          _isWithinImpactGroupRadius(
+            group,
+            existing.impactXRatio!,
+            existing.impactYRatio!,
+          );
       if (group == null ||
           group.type != existing.type ||
           !hasImpact ||

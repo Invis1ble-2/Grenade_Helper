@@ -215,10 +215,6 @@ class SystemTagEnsurer {
       }
       final preserveUserOverrides = uuidMatched != null &&
           buildSystemTagKey(existing.dimension, existing.name) != key;
-      if (!preserveUserOverrides && existing.colorValue != def.colorValue) {
-        existing.colorValue = def.colorValue;
-        changed = true;
-      }
       if (!preserveUserOverrides && existing.tagUuid.trim() != expectedUuid) {
         existing.tagUuid = expectedUuid;
         changed = true;

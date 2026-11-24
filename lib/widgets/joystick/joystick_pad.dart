@@ -92,10 +92,12 @@ class _JoystickPadState extends State<JoystickPad> {
     });
   }
 
-  void _onPanEnd(DragEndDetails details) {
+  void _resetPan() {
     _stopTimer();
     setState(() => _knobPosition = Offset.zero);
   }
+
+  void _onPanEnd(DragEndDetails details) => _resetPan();
 
   @override
   Widget build(BuildContext context) {
@@ -104,6 +106,7 @@ class _JoystickPadState extends State<JoystickPad> {
       onPanStart: _onPanStart,
       onPanUpdate: _onPanUpdate,
       onPanEnd: _onPanEnd,
+      onPanCancel: _resetPan,
       child: Container(
         width: widget.baseRadius * 2,
         height: widget.baseRadius * 2,

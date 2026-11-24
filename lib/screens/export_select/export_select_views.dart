@@ -6,7 +6,7 @@ import '../../widgets/map_icon.dart';
 
 /// 通用全选控制栏
 class ExportSelectAllBar extends StatelessWidget {
-  final bool value;
+  final bool? value;
   final bool tristate;
   final String label;
   final VoidCallback onToggle;
@@ -126,17 +126,18 @@ class ExportMapSelectView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final allSelected =
+    final allSelected = mapsWithGrenades.isNotEmpty &&
         mapsWithGrenades.every((m) => selectedMapNames.contains(m.name));
     final selectedCount = selectedMapNames.length;
+    final isPartial = selectedCount > 0 && !allSelected;
 
     return Scaffold(
       appBar: AppBar(title: const Text('选择要分享的地图')),
       body: Column(
         children: [
           ExportSelectAllBar(
-            value: mapsWithGrenades.isNotEmpty && allSelected,
-            tristate: selectedCount > 0 && !allSelected,
+            value: isPartial ? null : allSelected,
+            tristate: isPartial,
             label: '全选 ($selectedCount/${mapsWithGrenades.length})',
             onToggle: onToggleSelectAll,
           ),
@@ -216,14 +217,15 @@ class ExportMapListForGrenadeView extends StatelessWidget {
     }
     final allSelected =
         totalGrenades > 0 && selectedGrenadeIds.length == totalGrenades;
+    final isPartial = selectedGrenadeIds.isNotEmpty && !allSelected;
 
     return Scaffold(
       appBar: AppBar(title: const Text('选择地图')),
       body: Column(
         children: [
           ExportSelectAllBar(
-            value: allSelected,
-            tristate: selectedGrenadeIds.isNotEmpty && !allSelected,
+            value: isPartial ? null : allSelected,
+            tristate: isPartial,
             label: '全选所有地图 (${selectedGrenadeIds.length}/$totalGrenades)',
             onToggle: () => onToggleAllMaps(allSelected),
           ),
@@ -239,13 +241,14 @@ class ExportMapListForGrenadeView extends StatelessWidget {
                     .length;
                 final allInMapSelected =
                     grenades.isNotEmpty && selectedInMap == grenades.length;
+                final isMapPartial = selectedInMap > 0 && !allInMapSelected;
 
                 return Card(
                   margin: const EdgeInsets.only(bottom: 12),
                   child: ListTile(
                     leading: Checkbox(
-                      value: allInMapSelected,
-                      tristate: selectedInMap > 0 && !allInMapSelected,
+                      value: isMapPartial ? null : allInMapSelected,
+                      tristate: isMapPartial,
                       onChanged: (_) =>
                           onToggleMapGrenades(grenades, !allInMapSelected),
                       activeColor: Colors.orange,

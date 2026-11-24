@@ -4,6 +4,7 @@ import 'package:isar_community/isar.dart';
 
 import '../../models.dart';
 import '../../models/grenade_tag.dart';
+import '../../models/tag.dart';
 import '../../providers.dart';
 
 final isEditModeProvider = StateProvider.autoDispose<bool>((ref) => false);
@@ -28,8 +29,14 @@ final tagMatchedGrenadeIdsProvider =
   final selectedTagIds = ref.watch(selectedTagIdsProvider);
   ref.watch(grenadeTagRevisionProvider);
   if (selectedTagIds.isEmpty) return null;
+  final tags = await isar.tags.getAll(selectedTagIds.toList());
+  final aliveTagIds = [
+    for (final tag in tags)
+      if (tag != null) tag.id,
+  ];
+  if (aliveTagIds.isEmpty) return null;
   final matchedGrenadeIds = <int>{};
-  for (final tagId in selectedTagIds) {
+  for (final tagId in aliveTagIds) {
     final links = await isar.grenadeTags.filter().tagIdEqualTo(tagId).findAll();
     for (final link in links) {
       matchedGrenadeIds.add(link.grenadeId);

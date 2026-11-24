@@ -111,16 +111,23 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
     );
   }
 
-  Future<MapArea?> _findLatestAreaForTag(int tagId) async {
+  Future<MapArea?> _findLatestAreaForTag(
+    int tagId, {
+    int? layerId,
+    bool matchLayer = false,
+  }) async {
     final isar = ref.read(isarProvider);
     final areas = await isar.mapAreas
         .filter()
         .mapIdEqualTo(widget.mapId)
         .tagIdEqualTo(tagId)
         .findAll();
-    if (areas.isEmpty) return null;
-    areas.sort(_compareAreasByRecency);
-    return areas.first;
+    final filtered = matchLayer
+        ? areas.where((area) => area.layerId == layerId).toList()
+        : areas;
+    if (filtered.isEmpty) return null;
+    filtered.sort(_compareAreasByRecency);
+    return filtered.first;
   }
 
   Future<void> _openAreaDrawForTag(Tag tag, {MapArea? area}) async {
@@ -181,7 +188,6 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
 
     final isar = ref.read(isarProvider);
     final areaService = AreaService(isar);
-    final latestArea = await _findLatestAreaForTag(tag.id);
 
     if (setupMode == 'reuse') {
       final sourceAreaId = dialogResult['sourceAreaId'] as int?;
@@ -196,16 +202,21 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
         return;
       }
 
+      final sameLayerArea = await _findLatestAreaForTag(
+        tag.id,
+        layerId: sourceArea.layerId,
+        matchLayer: true,
+      );
       final MapArea targetArea;
-      if (latestArea != null) {
+      if (sameLayerArea != null) {
         await areaService.updateArea(
-          area: latestArea,
+          area: sameLayerArea,
           name: tag.name,
           colorValue: tag.colorValue,
           strokes: sourceArea.strokes,
           layerId: sourceArea.layerId,
         );
-        targetArea = latestArea;
+        targetArea = sameLayerArea;
       } else {
         targetArea = await areaService.createArea(
           name: tag.name,
@@ -229,6 +240,7 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
     }
 
     if (setupMode == 'edit') {
+      final latestArea = await _findLatestAreaForTag(tag.id);
       await _openAreaDrawForTag(tag, area: latestArea);
     }
   }

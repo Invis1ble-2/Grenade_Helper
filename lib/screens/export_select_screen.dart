@@ -316,78 +316,117 @@ class _ExportSelectScreenState extends ConsumerState<ExportSelectScreen> {
     return _buildGrenadeListScreen();
   }
 
+  Future<void> _previewGrenade(Grenade grenade) async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => GrenadeDetailScreen(
+          grenadeId: grenade.id,
+          isEditing: false,
+        ),
+      ),
+    );
+    if (!mounted) return;
+    final isar = ref.read(isarProvider);
+    final refreshed = await isar.grenades.get(grenade.id);
+    if (refreshed != null) {
+      await refreshed.layer.load();
+      await refreshed.layer.value?.map.load();
+    }
+    if (!mounted) return;
+    setState(() {
+      for (final entry in _grenadesByMap.entries.toList()) {
+        final list = entry.value;
+        final idx = list.indexWhere((g) => g.id == grenade.id);
+        if (idx == -1) continue;
+        if (refreshed != null) {
+          list[idx] = refreshed;
+        } else {
+          list.removeAt(idx);
+          _selectedGrenadeIds.remove(grenade.id);
+          if (list.isEmpty) {
+            _grenadesByMap.remove(entry.key);
+          }
+        }
+        break;
+      }
+    });
+    _refreshExportEstimate();
+  }
+
   Widget _buildGrenadeListScreen() {
     final grenades = _getCurrentGrenades();
     final currentIds = grenades.map((g) => g.id).toSet();
     final selectedInCurrent =
         currentIds.where((id) => _selectedGrenadeIds.contains(id)).length;
+    final allSelected =
+        grenades.isNotEmpty && selectedInCurrent == grenades.length;
+    final isPartial = selectedInCurrent > 0 && !allSelected;
 
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(_currentMapName ?? '选择道具'),
-        leading: widget.mode == 0
-            ? IconButton(
-                icon: const Icon(Icons.arrow_back),
-                onPressed: () => setState(() => _currentMapName = null),
-              )
-            : null,
-      ),
-      body: Column(
-        children: [
-          ExportTypeFilterBar(
-            selectedType: _filterType,
-            onTypeChanged: (type) => setState(() => _filterType = type),
-          ),
-          ExportSelectAllBar(
-            value: grenades.isNotEmpty && selectedInCurrent == grenades.length,
-            tristate:
-                selectedInCurrent > 0 && selectedInCurrent < grenades.length,
-            label: '全选 ($selectedInCurrent/${grenades.length})',
-            onToggle: _toggleSelectAllGrenades,
-            trailing: Text(
-              '共选 ${_selectedGrenadeIds.length} 个',
-              style: TextStyle(color: Colors.grey[600], fontSize: 12),
+    return PopScope(
+      canPop: widget.mode != 0 || _currentMapName == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) {
+          setState(() => _currentMapName = null);
+        }
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text(_currentMapName ?? '选择道具'),
+          leading: widget.mode == 0
+              ? IconButton(
+                  icon: const Icon(Icons.arrow_back),
+                  onPressed: () => setState(() => _currentMapName = null),
+                )
+              : null,
+        ),
+        body: Column(
+          children: [
+            ExportTypeFilterBar(
+              selectedType: _filterType,
+              onTypeChanged: (type) => setState(() => _filterType = type),
             ),
-          ),
-          Expanded(
-            child: grenades.isEmpty
-                ? const Center(
-                    child: Text('无匹配的道具', style: TextStyle(color: Colors.grey)),
-                  )
-                : ListView.builder(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    itemCount: grenades.length,
-                    itemBuilder: (context, index) {
-                      final grenade = grenades[index];
-                      return ExportGrenadeTile(
-                        grenade: grenade,
-                        isSelected: _selectedGrenadeIds.contains(grenade.id),
-                        onChanged: (selected) {
-                          _updateSelectionState(() {
-                            if (selected) {
-                              _selectedGrenadeIds.add(grenade.id);
-                            } else {
-                              _selectedGrenadeIds.remove(grenade.id);
-                            }
-                          });
-                        },
-                        onPreview: () {
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (_) => GrenadeDetailScreen(
-                                grenadeId: grenade.id,
-                                isEditing: false,
-                              ),
-                            ),
-                          );
-                        },
-                      );
-                    },
-                  ),
-          ),
-          _buildBottomActionBar(_selectedGrenadeIds.isNotEmpty),
-        ],
+            ExportSelectAllBar(
+              value: isPartial ? null : allSelected,
+              tristate: isPartial,
+              label: '全选 ($selectedInCurrent/${grenades.length})',
+              onToggle: _toggleSelectAllGrenades,
+              trailing: Text(
+                '共选 ${_selectedGrenadeIds.length} 个',
+                style: TextStyle(color: Colors.grey[600], fontSize: 12),
+              ),
+            ),
+            Expanded(
+              child: grenades.isEmpty
+                  ? const Center(
+                      child:
+                          Text('无匹配的道具', style: TextStyle(color: Colors.grey)),
+                    )
+                  : ListView.builder(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      itemCount: grenades.length,
+                      itemBuilder: (context, index) {
+                        final grenade = grenades[index];
+                        return ExportGrenadeTile(
+                          grenade: grenade,
+                          isSelected: _selectedGrenadeIds.contains(grenade.id),
+                          onChanged: (selected) {
+                            _updateSelectionState(() {
+                              if (selected) {
+                                _selectedGrenadeIds.add(grenade.id);
+                              } else {
+                                _selectedGrenadeIds.remove(grenade.id);
+                              }
+                            });
+                          },
+                          onPreview: () => _previewGrenade(grenade),
+                        );
+                      },
+                    ),
+            ),
+            _buildBottomActionBar(_selectedGrenadeIds.isNotEmpty),
+          ],
+        ),
       ),
     );
   }

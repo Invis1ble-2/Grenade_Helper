@@ -77,6 +77,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   late int _joystickSpeed;
   String _currentDataPath = '';
   String _defaultDataPath = '';
+  int _mutationEpoch = 0;
 
   bool get _isDesktop =>
       Platform.isWindows || Platform.isMacOS || Platform.isLinux;
@@ -90,8 +91,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   @override
   void didUpdateWidget(SettingsScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    // 切换页面激活时重新加载持久化配置
-    _loadSettings();
+    if (oldWidget.settingsService != widget.settingsService) {
+      _loadSettings();
+    }
+  }
+
+  void _updateStateSetting(VoidCallback apply) {
+    _mutationEpoch++;
+    setState(apply);
   }
 
   void _applyServiceValues(SettingsService service) {
@@ -137,8 +144,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Future<void> _reloadSettingsFromService(SettingsService service) async {
+    final epoch = _mutationEpoch;
     await service.reload();
-    if (!mounted || widget.settingsService != service) return;
+    if (!mounted ||
+        widget.settingsService != service ||
+        epoch != _mutationEpoch) {
+      return;
+    }
     setState(() {
       _applyServiceValues(service);
     });
@@ -148,14 +160,20 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Future<void> _loadDataPath() async {
-    final effectivePath = await widget.settingsService!.getEffectiveDataPath();
+    final service = widget.settingsService;
+    if (service == null) return;
+    final epoch = _mutationEpoch;
+    final effectivePath = await service.getEffectiveDataPath();
     final defaultPath = await SettingsService.getDefaultDataPath();
-    if (mounted) {
-      setState(() {
-        _currentDataPath = effectivePath;
-        _defaultDataPath = defaultPath;
-      });
+    if (!mounted ||
+        widget.settingsService != service ||
+        epoch != _mutationEpoch) {
+      return;
     }
+    setState(() {
+      _currentDataPath = effectivePath;
+      _defaultDataPath = defaultPath;
+    });
   }
 
   @override
@@ -305,11 +323,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             themeMode: themeMode,
             closeToTray: _closeToTray,
             onThemeModeChanged: (value) async {
+              _mutationEpoch++;
               ref.read(themeModeProvider.notifier).state = value;
               await widget.settingsService?.setThemeMode(value);
             },
             onCloseToTrayChanged: (value) async {
-              setState(() => _closeToTray = value);
+              _updateStateSetting(() => _closeToTray = value);
               await widget.settingsService!.setCloseToTray(value);
             },
           ),
@@ -320,22 +339,22 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             impactAreaOpacity: _impactAreaOpacity,
             mapMarkerUseEmoji: _mapMarkerUseEmoji,
             onMapLineColorChanged: (colorValue) async {
-              setState(() => _mapLineColor = colorValue);
+              _updateStateSetting(() => _mapLineColor = colorValue);
               ref.read(mapLineColorProvider.notifier).state = colorValue;
               await widget.settingsService?.setMapLineColor(colorValue);
             },
             onMapLineOpacityChanged: (value) async {
-              setState(() => _mapLineOpacity = value);
+              _updateStateSetting(() => _mapLineOpacity = value);
               ref.read(mapLineOpacityProvider.notifier).state = value;
               await widget.settingsService?.setMapLineOpacity(value);
             },
             onImpactAreaOpacityChanged: (value) async {
-              setState(() => _impactAreaOpacity = value);
+              _updateStateSetting(() => _impactAreaOpacity = value);
               ref.read(impactAreaOpacityProvider.notifier).state = value;
               await widget.settingsService?.setImpactAreaOpacity(value);
             },
             onMapMarkerUseEmojiChanged: (value) async {
-              setState(() => _mapMarkerUseEmoji = value);
+              _updateStateSetting(() => _mapMarkerUseEmoji = value);
               GrenadeTypeIcon.useLegacy = value;
               sendOverlayCommand('set_legacy_icons', {'value': value});
               await widget.settingsService?.setMapMarkerUseEmoji(value);
@@ -350,27 +369,27 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             joystickOpacity: _joystickOpacity,
             joystickSpeed: _joystickSpeed,
             onGrenadeCreateModeChanged: (value) async {
-              setState(() => _grenadeCreateMode = value);
+              _updateStateSetting(() => _grenadeCreateMode = value);
               await widget.settingsService?.setGrenadeCreateMode(value);
             },
             onShowMapGrenadeListChanged: (value) async {
-              setState(() => _showMapGrenadeList = value);
+              _updateStateSetting(() => _showMapGrenadeList = value);
               await widget.settingsService?.setShowMapGrenadeList(value);
             },
             onHighDensityClusterModeChanged: (value) async {
-              setState(() => _highDensityClusterMode = value);
+              _updateStateSetting(() => _highDensityClusterMode = value);
               await widget.settingsService?.setHighDensityClusterMode(value);
             },
             onMarkerMoveModeChanged: (value) async {
-              setState(() => _markerMoveMode = value);
+              _updateStateSetting(() => _markerMoveMode = value);
               await widget.settingsService?.setMarkerMoveMode(value);
             },
             onJoystickOpacityChanged: (value) async {
-              setState(() => _joystickOpacity = value);
+              _updateStateSetting(() => _joystickOpacity = value);
               await widget.settingsService?.setJoystickOpacity(value);
             },
             onJoystickSpeedChanged: (value) async {
-              setState(() => _joystickSpeed = value);
+              _updateStateSetting(() => _joystickSpeed = value);
               await widget.settingsService?.setJoystickSpeed(value);
             },
           ),
@@ -391,17 +410,17 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               overlaySize: _overlaySize,
               overlayNavSpeed: _overlayNavSpeed,
               onOverlayOpacityChanged: (value) async {
-                setState(() => _overlayOpacity = value);
+                _updateStateSetting(() => _overlayOpacity = value);
                 await widget.settingsService!.setOverlayOpacity(value);
                 sendOverlayCommand('update_opacity', {'opacity': value});
               },
               onOverlaySizeChanged: (newSize) async {
-                setState(() => _overlaySize = newSize);
+                _updateStateSetting(() => _overlaySize = newSize);
                 await widget.settingsService!.setOverlaySize(newSize);
                 sendOverlayCommand('update_size', {'sizeIndex': newSize});
               },
               onOverlayNavSpeedChanged: (speedLevel) async {
-                setState(() => _overlayNavSpeed = speedLevel);
+                _updateStateSetting(() => _overlayNavSpeed = speedLevel);
                 await widget.settingsService!.setOverlayNavSpeed(speedLevel);
                 sendOverlayCommand('update_nav_speed', {'speed': speedLevel});
               },
@@ -423,7 +442,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 currentDataPath: _currentDataPath,
                 defaultDataPath: _defaultDataPath,
                 onPathUpdated: (path) =>
-                    setState(() => _currentDataPath = path),
+                    _updateStateSetting(() => _currentDataPath = path),
               ),
               onChangeDataDirectory: () =>
                   SettingsDataActions.changeDataDirectory(
@@ -431,7 +450,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 settingsService: widget.settingsService!,
                 currentDataPath: _currentDataPath,
                 onPathUpdated: (path) =>
-                    setState(() => _currentDataPath = path),
+                    _updateStateSetting(() => _currentDataPath = path),
               ),
             ),
           DataManagementSection(
@@ -506,6 +525,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     );
 
     if (confirmed == true && widget.settingsService != null) {
+      _mutationEpoch++;
       await widget.settingsService!.resetHotkeys();
       setState(() {
         _hotkeys = widget.settingsService!.getHotkeys();
@@ -541,6 +561,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           }
 
           try {
+            _mutationEpoch++;
             await widget.settingsService!.saveHotkey(action, newConfig);
             final hotkeys = widget.settingsService!.getHotkeys();
 

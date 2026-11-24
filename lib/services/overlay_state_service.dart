@@ -271,6 +271,8 @@ class OverlayStateService extends ChangeNotifier {
   }
 
   void _applyFilters({bool preserveStep = false}) {
+    final wasSnapped = _snapCoordinator.isSnapped;
+    final wasEmpty = _filteredGrenades.isEmpty;
     final currentGrenadeId = currentGrenade?.id;
     final previousStepIndex = _currentStepIndex;
 
@@ -306,7 +308,11 @@ class OverlayStateService extends ChangeNotifier {
     if (previousGrenadeFound) {
       _snapCoordinator.syncWithClusters(_clusters, currentGrenade);
     } else if (currentGrenade != null) {
-      _snapCoordinator.initForGrenade(_clusters, currentGrenade);
+      if (wasSnapped || wasEmpty) {
+        _snapCoordinator.initForGrenade(_clusters, currentGrenade);
+      } else {
+        _snapCoordinator.syncWithClusters(_clusters, currentGrenade);
+      }
     }
   }
 

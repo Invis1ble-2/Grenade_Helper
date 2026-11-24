@@ -2,10 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../../data/data_package_models.dart';
 import '../../data_service.dart';
 import '../lan_sync_auth.dart';
 import 'lan_receive_models.dart';
@@ -344,38 +346,84 @@ class LanReceiveRequestRouter {
     );
 
     var receivedBytes = 0;
-    final bufferedForSign = signedBodyMode ? <int>[] : null;
+    Digest? bodyDigest;
+    final hashOutput = signedBodyMode
+        ? ChunkedConversionSink<Digest>.withCallback((digests) {
+            if (digests.isNotEmpty) {
+              bodyDigest = digests.single;
+            }
+          })
+        : null;
+    final hashInput =
+        hashOutput == null ? null : sha256.startChunkedConversion(hashOutput);
     final sink = file.openWrite();
+    var uploadErrorCode = '';
+    var uploadErrorStatus = HttpStatus.badRequest;
+    var uploadTaskMessage = '';
     try {
-      await for (final chunk in request) {
-        sink.add(chunk);
-        receivedBytes += chunk.length;
-        bufferedForSign?.addAll(chunk);
-        _delegate.updateTask(
-          taskId,
-          bytesReceived: receivedBytes,
-          sizeBytes: receivedBytes,
-        );
+      if (expectedBytes != null && expectedBytes > maxImportPackageSizeBytes) {
+        uploadErrorCode = 'file_too_large';
+        uploadErrorStatus = HttpStatus.requestEntityTooLarge;
+        uploadTaskMessage = '文件超过大小上限';
+      } else {
+        await for (final chunk in request) {
+          final nextBytes = receivedBytes + chunk.length;
+          if (nextBytes > maxImportPackageSizeBytes) {
+            uploadErrorCode = 'file_too_large';
+            uploadErrorStatus = HttpStatus.requestEntityTooLarge;
+            uploadTaskMessage = '文件超过大小上限';
+            break;
+          }
+          sink.add(chunk);
+          hashInput?.add(chunk);
+          receivedBytes = nextBytes;
+          _delegate.updateTask(
+            taskId,
+            bytesReceived: receivedBytes,
+            sizeBytes: receivedBytes,
+          );
+        }
       }
-      await sink.flush();
+      if (uploadErrorCode.isEmpty) {
+        await sink.flush();
+      }
+    } catch (e) {
+      uploadErrorCode = 'upload_stream_error';
+      uploadErrorStatus = HttpStatus.badRequest;
+      uploadTaskMessage = '接收流异常: $e';
     } finally {
-      await sink.close();
+      try {
+        await sink.close();
+      } catch (_) {}
+      try {
+        hashInput?.close();
+      } catch (_) {}
+    }
+
+    if (uploadErrorCode.isNotEmpty) {
+      await _deleteFileQuietly(file);
+      _failUpload(
+        response: request.response,
+        taskId: taskId,
+        incomingId: incoming.id,
+        statusCode: uploadErrorStatus,
+        errorCode: uploadErrorCode,
+        taskMessage: uploadTaskMessage,
+        receivedBytes: receivedBytes,
+      );
+      return;
     }
 
     if (signedBodyMode) {
-      final verifyError = _signatureVerifier.verifyUploadSignature(
+      final verifyError = _signatureVerifier.verifyUploadSignatureWithBodyHash(
         method: request.method,
         path: request.uri.path,
-        bodyBytes: bufferedForSign ?? const <int>[],
+        actualBodySha256Hex: bodyDigest?.toString() ?? '',
         headers: request.headers,
         trustedPeerSecrets: _delegate.trustedPeerSecrets,
       );
       if (verifyError != null) {
-        try {
-          if (await file.exists()) {
-            await file.delete();
-          }
-        } catch (_) {}
+        await _deleteFileQuietly(file);
         _failUpload(
           response: request.response,
           taskId: taskId,
@@ -391,9 +439,7 @@ class LanReceiveRequestRouter {
 
     final size = await file.length();
     if (size <= 0) {
-      if (await file.exists()) {
-        await file.delete();
-      }
+      await _deleteFileQuietly(file);
       _failUpload(
         response: request.response,
         taskId: taskId,
@@ -428,6 +474,14 @@ class LanReceiveRequestRouter {
       'sizeBytes': size,
       'signed': signedBodyMode,
     });
+  }
+
+  Future<void> _deleteFileQuietly(File file) async {
+    try {
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } catch (_) {}
   }
 
   void _failUpload({

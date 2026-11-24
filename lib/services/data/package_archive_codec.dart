@@ -250,22 +250,29 @@ Future<void> packageFilesInIsolate(PackageParams params) async {
   final jsonFile = File(p.join(exportDir.path, packageDataFileName));
   jsonFile.writeAsStringSync(params.jsonData);
 
-  for (var filePath in params.filesToCopy) {
+  final uniqueEntries = <({String sourcePath, String archiveName})>[];
+  final seenArchiveNames = <String>{
+    packageDataFileName,
+    packageManifestFileName,
+  };
+  for (final filePath in params.filesToCopy) {
     final file = File(filePath);
-    if (file.existsSync()) {
-      file.copySync(p.join(exportDir.path, p.basename(filePath)));
-    }
+    if (!file.existsSync()) continue;
+    final archiveName = p.basename(filePath);
+    if (archiveName.isEmpty || !seenArchiveNames.add(archiveName)) continue;
+    uniqueEntries.add((sourcePath: filePath, archiveName: archiveName));
+  }
+
+  for (final entry in uniqueEntries) {
+    File(entry.sourcePath).copySync(p.join(exportDir.path, entry.archiveName));
   }
 
   final manifestFiles = <Map<String, dynamic>>[];
-  final stagedFiles = <File>[jsonFile];
-  for (final filePath in params.filesToCopy) {
-    final stagedFile = File(p.join(exportDir.path, p.basename(filePath)));
-    if (stagedFile.existsSync()) {
-      stagedFiles.add(stagedFile);
-    }
-  }
-  stagedFiles.sort((a, b) => p.basename(a.path).compareTo(p.basename(b.path)));
+  final stagedFiles = <File>[
+    jsonFile,
+    for (final entry in uniqueEntries)
+      File(p.join(exportDir.path, entry.archiveName)),
+  ]..sort((a, b) => p.basename(a.path).compareTo(p.basename(b.path)));
   for (final stagedFile in stagedFiles) {
     final bytes = stagedFile.readAsBytesSync();
     final archiveName = p.basename(stagedFile.path);
@@ -305,13 +312,13 @@ Future<void> packageFilesInIsolate(PackageParams params) async {
   );
   encoder.addArchiveFile(
       ArchiveFile.string(packageManifestFileName, manifestJson));
-  for (final filePath in params.filesToCopy) {
-    final archivedFile = File(p.join(exportDir.path, p.basename(filePath)));
+  for (final entry in uniqueEntries) {
+    final archivedFile = File(p.join(exportDir.path, entry.archiveName));
     if (!archivedFile.existsSync()) continue;
     await encoder.addFile(
       archivedFile,
-      p.basename(filePath),
-      compressionLevelForArchiveEntry(filePath),
+      entry.archiveName,
+      compressionLevelForArchiveEntry(entry.sourcePath),
     );
   }
   await encoder.close();

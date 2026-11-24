@@ -38,6 +38,7 @@ class SettingsService {
   Map<String, dynamic> _cache = {};
   File? _settingsFile;
   String? _customDataPath;
+  int _writeVersion = 0;
 
   static bool get isDesktop =>
       Platform.isWindows || Platform.isMacOS || Platform.isLinux;
@@ -84,11 +85,12 @@ class SettingsService {
   }
 
   Future<void> _saveEntries(Map<String, dynamic> updates) async {
+    final writeVersion = ++_writeVersion;
     final file = _settingsFile;
     if (file == null) return;
     final saved =
         await DesktopSettingsStorage.saveSettingsEntries(file, updates);
-    if (saved != null) {
+    if (saved != null && _writeVersion == writeVersion) {
       _cache = saved;
     }
   }
@@ -104,6 +106,7 @@ class SettingsService {
   }
 
   Future<void> _setInt(String key, int value) async {
+    _writeVersion++;
     if (isDesktop) {
       _cache[key] = value;
       await _saveValue(key, value);
@@ -127,6 +130,7 @@ class SettingsService {
   }
 
   Future<void> _setDouble(String key, double value) async {
+    _writeVersion++;
     if (isDesktop) {
       _cache[key] = value;
       await _saveValue(key, value);
@@ -143,6 +147,7 @@ class SettingsService {
   }
 
   Future<void> _setBool(String key, bool value) async {
+    _writeVersion++;
     if (isDesktop) {
       _cache[key] = value;
       await _saveValue(key, value);
@@ -152,13 +157,21 @@ class SettingsService {
   }
 
   Future<void> reload() async {
+    final startVersion = _writeVersion;
     if (isDesktop) {
-      if (_settingsFile != null) {
-        _cache = await DesktopSettingsStorage.loadSettingsFile(_settingsFile!);
+      final file = _settingsFile;
+      final loadedCache = file != null
+          ? await DesktopSettingsStorage.loadSettingsFile(file)
+          : null;
+      final loadedCustomDataPath =
+          await DesktopSettingsStorage.readCustomDataPathFromConfigFile();
+      // 读盘期间若有更新的写入，丢弃过时快照避免内存状态回滚
+      if (_writeVersion != startVersion) return;
+      if (loadedCache != null) {
+        _cache = loadedCache;
         _cache.remove(_keyDataPath);
       }
-      _customDataPath =
-          await DesktopSettingsStorage.readCustomDataPathFromConfigFile();
+      _customDataPath = loadedCustomDataPath;
     } else {
       await _prefs?.reload();
     }
@@ -172,13 +185,12 @@ class SettingsService {
     if (stored == null) return defaults;
 
     try {
-      final Map<String, dynamic> json = jsonDecode(stored);
+      final decoded = jsonDecode(stored);
+      if (decoded is! Map) return defaults;
       final result = <HotkeyAction, HotkeyConfig>{};
       for (final action in HotkeyAction.values) {
-        final actionKey = action.name;
-        result[action] = json.containsKey(actionKey)
-            ? HotkeyConfig.fromJson(json[actionKey])
-            : defaults[action]!;
+        result[action] =
+            HotkeyConfig.tryFromJson(decoded[action.name]) ?? defaults[action]!;
       }
       return result;
     } catch (_) {
@@ -205,6 +217,7 @@ class SettingsService {
     };
     final encoded = jsonEncode(json);
 
+    _writeVersion++;
     if (isDesktop) {
       _cache[_keyHotkeys] = encoded;
       await _saveValue(_keyHotkeys, encoded);
@@ -214,6 +227,7 @@ class SettingsService {
   }
 
   Future<void> resetHotkeys() async {
+    _writeVersion++;
     if (isDesktop) {
       await _saveValue(_keyHotkeys, null);
       _cache.remove(_keyHotkeys);
@@ -236,6 +250,7 @@ class SettingsService {
   double? getOverlayY() => _getNullableDouble(_keyOverlayY);
 
   Future<void> setOverlayPosition(double x, double y) async {
+    _writeVersion++;
     if (isDesktop) {
       _cache[_keyOverlayX] = x;
       _cache[_keyOverlayY] = y;
@@ -324,6 +339,7 @@ class SettingsService {
 
   Future<void> setCustomDataPath(String? customPath) async {
     debugPrint('[Settings] setCustomDataPath called with: $customPath');
+    _writeVersion++;
     if (isDesktop) {
       _customDataPath = customPath;
       await DesktopSettingsStorage.writeCustomDataPathToConfigFile(customPath);

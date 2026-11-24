@@ -14,6 +14,7 @@ import 'package:grenade_helper/services/lan_sync/lan_sync_discovery_service.dart
 import 'package:grenade_helper/services/lan_sync/lan_sync_local_store.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_receive_controller.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_transfer_client.dart';
+import 'package:grenade_helper/services/lan_sync/receive/lan_receive_signature_verifier.dart';
 import 'package:grenade_helper/services/map_management_service.dart';
 import 'package:grenade_helper/services/update_service.dart';
 import 'package:isar_community/isar.dart';
@@ -577,6 +578,113 @@ void main() {
         ),
         isTrue,
       );
+    });
+
+    test(
+        'LanReceiveSignatureVerifier.verifyUploadSignatureWithBodyHash 流式哈希验签通过且篡改体哈希或签名时拒绝',
+        () async {
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final verifier = LanReceiveSignatureVerifier();
+        const peerId = 'peer-stream-1';
+        const secret = 'stream-secret-xyz';
+        const trusted = {peerId: secret};
+        final bodyBytes = utf8.encode('streamed-package-payload');
+        final validHash = LanSyncAuth.sha256Hex(bodyBytes);
+
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() async => server.close(force: true));
+
+        server.listen((req) async {
+          await req.drain<void>();
+          final actualHash = req.uri.queryParameters['actualHash'] ?? '';
+          final result = verifier.verifyUploadSignatureWithBodyHash(
+            method: req.method,
+            path: req.uri.path,
+            actualBodySha256Hex: actualHash,
+            headers: req.headers,
+            trustedPeerSecrets: trusted,
+          );
+          req.response.statusCode = HttpStatus.ok;
+          req.response.write(result ?? 'OK');
+          await req.response.close();
+        });
+
+        final client = HttpClient();
+        addTearDown(client.close);
+
+        Future<String> sendCheck({
+          required String nonce,
+          required String headerHash,
+          required String actualHash,
+          bool tamperSign = false,
+        }) async {
+          final ts = DateTime.now().millisecondsSinceEpoch.toString();
+          final payload = LanSyncAuth.buildSigningPayload(
+            method: 'POST',
+            path: '/v1/transfer/package',
+            timestampMs: ts,
+            nonce: nonce,
+            bodySha256: headerHash,
+            peerId: peerId,
+          );
+          var sign = LanSyncAuth.hmacSha256Hex(
+            secret: secret,
+            payload: payload,
+          );
+          if (tamperSign) {
+            sign = '${sign.substring(0, sign.length - 1)}0' == sign
+                ? '${sign.substring(0, sign.length - 1)}1'
+                : '${sign.substring(0, sign.length - 1)}0';
+          }
+          final req = await client.postUrl(
+            Uri.parse(
+              'http://127.0.0.1:${server.port}/v1/transfer/package?actualHash=${Uri.encodeQueryComponent(actualHash)}',
+            ),
+          );
+          req.headers.set('x-lan-peer-id', peerId);
+          req.headers.set('x-lan-ts', ts);
+          req.headers.set('x-lan-nonce', nonce);
+          req.headers.set('x-lan-body-sha256', headerHash);
+          req.headers.set('x-lan-sign', sign);
+          req.add(bodyBytes);
+          final resp = await req.close();
+          return utf8.decodeStream(resp);
+        }
+
+        expect(
+          await sendCheck(
+            nonce: 'nonce-ok',
+            headerHash: validHash,
+            actualHash: ' ${validHash.toUpperCase()} ',
+          ),
+          'OK',
+        );
+        expect(
+          await sendCheck(
+            nonce: 'nonce-ok',
+            headerHash: validHash,
+            actualHash: validHash,
+          ),
+          'replayed_nonce',
+        );
+        expect(
+          await sendCheck(
+            nonce: 'nonce-bad-body',
+            headerHash: validHash,
+            actualHash: LanSyncAuth.sha256Hex(utf8.encode('tampered-body')),
+          ),
+          'body_hash_mismatch',
+        );
+        expect(
+          await sendCheck(
+            nonce: 'nonce-bad-sign',
+            headerHash: validHash,
+            actualHash: validHash,
+            tamperSign: true,
+          ),
+          'bad_signature',
+        );
+      }, _DirectHttpOverrides());
     });
   });
 }

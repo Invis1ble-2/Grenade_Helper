@@ -64,6 +64,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   bool _isAutoOpeningImportPreview = false;
   bool _isLoadingSyncDebug = false;
   bool _silentImportEnabled = false;
+  bool _disposed = false;
 
   @override
   void initState() {
@@ -85,6 +86,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
 
   @override
   void dispose() {
+    _disposed = true;
     _receiveController.removeListener(_onReceiveControllerChanged);
     _targetHostController.dispose();
     _targetPortController.dispose();
@@ -119,7 +121,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   }
 
   void _maybeOpenImportPreviewDirectly() {
-    if (!mounted || _isAutoOpeningImportPreview) return;
+    if (!mounted || _disposed || _isAutoOpeningImportPreview) return;
     final route = ModalRoute.of(context);
     if (route != null && !route.isCurrent) return;
 
@@ -132,23 +134,31 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     }
     if (task == null) return;
 
-    _handledImportTaskIds.add(task.id);
+    final candidateTask = task;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _isAutoOpeningImportPreview) return;
+      if (!mounted || _disposed || _isAutoOpeningImportPreview) return;
       final currentRoute = ModalRoute.of(context);
       if (currentRoute != null && !currentRoute.isCurrent) return;
+      if (_handledImportTaskIds.contains(candidateTask.id)) return;
+      final stillPending = _receiveController.tasks.any(
+        (item) =>
+            item.id == candidateTask.id &&
+            item.status == LanReceiveTaskStatus.pending,
+      );
+      if (!stillPending) return;
 
+      _handledImportTaskIds.add(candidateTask.id);
       _isAutoOpeningImportPreview = true;
       unawaited(() async {
         try {
           if (_silentImportEnabled) {
-            await _importTaskSilently(task!);
+            await _importTaskSilently(candidateTask);
           } else {
-            await _openImportPreview(task!);
+            await _openImportPreview(candidateTask);
           }
         } finally {
           _isAutoOpeningImportPreview = false;
-          if (mounted) {
+          if (mounted && !_disposed) {
             _maybeOpenImportPreviewDirectly();
           }
         }
@@ -157,7 +167,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   }
 
   Future<void> _showIncomingTransferApprovalDialog(String requestId) async {
-    if (!mounted) return;
+    if (!mounted || _disposed) return;
     final req = _receiveController.incomingRequests
         .where((e) => e.id == requestId)
         .cast<LanIncomingTransferRequest?>()
@@ -167,25 +177,31 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     }
 
     final accepted = await showLanIncomingTransferApprovalDialog(context, req);
-    if (accepted == true) {
-      await _receiveController.approveIncomingRequest(requestId);
-      await _appendHistory(
-        category: 'system',
-        title: '同意传输请求',
-        detail: '${req.fileName} · ${formatLanBytes(req.sizeBytes)}',
-        success: true,
-      );
-    } else {
-      await _receiveController.rejectIncomingRequest(
-        requestId,
-        message: '接收方拒绝',
-      );
-      await _appendHistory(
-        category: 'system',
-        title: '拒绝传输请求',
-        detail: req.fileName,
-        success: true,
-      );
+    try {
+      if (accepted == true) {
+        await _receiveController.approveIncomingRequest(requestId);
+        await _appendHistory(
+          category: 'system',
+          title: '同意传输请求',
+          detail: '${req.fileName} · ${formatLanBytes(req.sizeBytes)}',
+          success: true,
+        );
+      } else {
+        await _receiveController.rejectIncomingRequest(
+          requestId,
+          message: '接收方拒绝',
+        );
+        await _appendHistory(
+          category: 'system',
+          title: '拒绝传输请求',
+          detail: req.fileName,
+          success: true,
+        );
+      }
+    } finally {
+      if (mounted && !_disposed) {
+        _maybeOpenImportPreviewDirectly();
+      }
     }
   }
 
@@ -928,6 +944,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         receiverNodeId: peerNodeId.contains(':') ? '' : peerNodeId,
         packageSchemaVersion: 7,
       );
+      if (!mounted || _disposed) return;
       if (!reqResp.ok || reqResp.requestId.trim().isEmpty) {
         throw StateError(
           '发送请求失败（HTTP ${reqResp.statusCode}）: ${_friendlySendErrorBody(reqResp.body)}',
@@ -938,13 +955,15 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       var approved = false;
       var rejectedMessage = '';
       final deadline = DateTime.now().add(const Duration(minutes: 2));
-      while (DateTime.now().isBefore(deadline)) {
+      while (!_disposed && mounted && DateTime.now().isBefore(deadline)) {
         await Future<void>.delayed(const Duration(milliseconds: 700));
+        if (!mounted || _disposed) break;
         final statusResp = await LanSyncTransferClient.getTransferRequestStatus(
           host: host,
           port: port,
           requestId: requestId,
         );
+        if (!mounted || _disposed) break;
         if (!statusResp.ok) {
           continue;
         }
@@ -959,6 +978,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
           break;
         }
       }
+      if (!mounted || _disposed) return;
       if (!approved) {
         throw StateError(
           rejectedMessage.isNotEmpty ? rejectedMessage : '接收方未同意传输',
@@ -979,7 +999,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         filePath: packagePath,
         transferRequestId: requestId,
         onSendProgress: (sent, total) {
-          if (!mounted) return;
+          if (!mounted || _disposed) return;
           setState(() {
             _sendProgress = total <= 0 ? null : (sent / total).clamp(0.0, 1.0);
             _sendProgressLabel =
@@ -987,6 +1007,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
           });
         },
       );
+      if (!mounted || _disposed) return;
 
       if (!response.isSuccess) {
         throw StateError(
@@ -1004,13 +1025,15 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       final importDeadline = DateTime.now().add(const Duration(minutes: 5));
       var importSucceeded = false;
       String? importFailedMessage;
-      while (DateTime.now().isBefore(importDeadline)) {
+      while (!_disposed && mounted && DateTime.now().isBefore(importDeadline)) {
         await Future<void>.delayed(const Duration(milliseconds: 700));
+        if (!mounted || _disposed) break;
         final statusResp = await LanSyncTransferClient.getTransferRequestStatus(
           host: host,
           port: port,
           requestId: requestId,
         );
+        if (!mounted || _disposed) break;
         if (!statusResp.ok) continue;
         if (statusResp.status ==
             LanIncomingTransferRequestStatus.imported.name) {
@@ -1029,6 +1052,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
           break;
         }
       }
+      if (!mounted || _disposed) return;
       if (!importSucceeded) {
         throw StateError(
           importFailedMessage?.isNotEmpty == true

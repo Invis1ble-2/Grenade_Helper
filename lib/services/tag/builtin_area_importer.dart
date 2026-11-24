@@ -112,6 +112,12 @@ class BuiltinAreaImporter {
               deletedSystemTagUuids.contains(normalizedExpectedUuid)) {
             continue;
           }
+          final uuidOccupied = allMapTags.any(
+            (tag) => normalizeTagUuid(tag.tagUuid) == normalizedExpectedUuid,
+          );
+          if (uuidOccupied) {
+            continue;
+          }
           final created = Tag(
             tagUuid: expectedUuid,
             name: name,
@@ -122,6 +128,8 @@ class BuiltinAreaImporter {
             mapId: map.id,
           );
           toCreate.add(created);
+          allMapTags.add(created);
+          existingAreaTags.add(created);
           addedTagDetails.add(
             AreaTagSyncDetail(
               mapId: map.id,
@@ -215,12 +223,25 @@ class BuiltinAreaImporter {
     required String name,
     required String expectedUuid,
   }) {
-    final sameNameTags = existingAreaTags.where((tag) => tag.name == name);
-    return sameNameTags
-            .where((tag) => tag.tagUuid == expectedUuid)
+    final normalizedExpectedUuid = normalizeTagUuid(expectedUuid);
+    final uuidMatched = existingAreaTags
+            .where(
+              (tag) =>
+                  tag.isSystem &&
+                  normalizeTagUuid(tag.tagUuid) == normalizedExpectedUuid,
+            )
             .cast<Tag?>()
             .firstOrNull ??
-        sameNameTags.where((tag) => tag.isSystem).cast<Tag?>().firstOrNull ??
+        existingAreaTags
+            .where(
+              (tag) => normalizeTagUuid(tag.tagUuid) == normalizedExpectedUuid,
+            )
+            .cast<Tag?>()
+            .firstOrNull;
+    if (uuidMatched != null) return uuidMatched;
+
+    final sameNameTags = existingAreaTags.where((tag) => tag.name == name);
+    return sameNameTags.where((tag) => tag.isSystem).cast<Tag?>().firstOrNull ??
         sameNameTags.cast<Tag?>().firstOrNull;
   }
 

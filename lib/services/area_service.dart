@@ -7,6 +7,7 @@ import '../models/tag.dart';
 import 'area/area_geometry.dart';
 import 'area/area_models.dart';
 import 'lan_sync/lan_sync_local_store.dart';
+import 'tag/system_tag_ensurer.dart';
 import 'tag_uuid_service.dart';
 
 export 'area/area_models.dart' show AutoTagSummary, AreaTagSyncSummary;
@@ -114,19 +115,53 @@ class AreaService {
     final deletedAt = DateTime.now().millisecondsSinceEpoch;
 
     var deletedTag = false;
+    final removedLayerGrenadeIds = <int>{};
     await isar.writeTxn(() async {
       if (deleteTag) {
         final sameTagAreas =
             await isar.mapAreas.filter().tagIdEqualTo(area.tagId).findAll();
-        final hasOtherAreas = sameTagAreas.any((other) => other.id != area.id);
-        if (!hasOtherAreas) {
+        final otherAreas =
+            sameTagAreas.where((other) => other.id != area.id).toList();
+        if (otherAreas.isEmpty) {
           await isar.grenadeTags.filter().tagIdEqualTo(area.tagId).deleteAll();
           await isar.tags.delete(area.tagId);
           deletedTag = true;
+        } else if (area.layerId != null &&
+            !otherAreas.any((other) => other.layerId == area.layerId)) {
+          // 同层已无同标签区域时清理该层道具绑定，保留其他楼层的关联。
+          final layerGrenades = await isar.grenades
+              .filter()
+              .layer((q) => q.idEqualTo(area.layerId!))
+              .findAll();
+          if (layerGrenades.isNotEmpty) {
+            final layerGrenadeIds = layerGrenades.map((g) => g.id).toSet();
+            final links = await isar.grenadeTags
+                .filter()
+                .tagIdEqualTo(area.tagId)
+                .findAll();
+            final deleteLinkIds = <int>[];
+            for (final link in links) {
+              if (layerGrenadeIds.contains(link.grenadeId)) {
+                deleteLinkIds.add(link.id);
+                removedLayerGrenadeIds.add(link.grenadeId);
+              }
+            }
+            if (deleteLinkIds.isNotEmpty) {
+              await isar.grenadeTags.deleteAll(deleteLinkIds);
+            }
+          }
         }
       }
       await isar.mapAreas.delete(area.id);
     });
+
+    await _touchGrenadesForTagRelationChanges(removedLayerGrenadeIds);
+    if (deletedTag && tag?.isSystem == true) {
+      await SystemTagEnsurer(isar).markDeletedSystemTagUuid(
+        area.mapId,
+        tagUuid,
+      );
+    }
 
     if (tagUuid.isNotEmpty && mapName.isNotEmpty) {
       tombstones.add(
@@ -174,13 +209,37 @@ class AreaService {
     int? layerId,
   }) async {
     final now = DateTime.now();
+    String? oldSystemUuid;
+    int? tagMapId;
     await isar.writeTxn(() async {
       final tag = await isar.tags.get(area.tagId);
       if (tag != null) {
+        if (tag.isSystem && tag.name.trim() != name.trim()) {
+          oldSystemUuid = tag.tagUuid;
+          tagMapId = tag.mapId;
+          tag.isSystem = false;
+          tag.tagUuid = TagUuidService.newRandomUuid();
+        }
         tag.updatedAt = now;
         tag.name = name;
         tag.colorValue = colorValue;
         await isar.tags.put(tag);
+      }
+
+      final sameTagAreas =
+          await isar.mapAreas.filter().tagIdEqualTo(area.tagId).findAll();
+      final siblingsToUpdate = <MapArea>[];
+      for (final sibling in sameTagAreas) {
+        if (sibling.id == area.id) continue;
+        if (sibling.name != name || sibling.colorValue != colorValue) {
+          sibling.name = name;
+          sibling.colorValue = colorValue;
+          sibling.updatedAt = now;
+          siblingsToUpdate.add(sibling);
+        }
+      }
+      if (siblingsToUpdate.isNotEmpty) {
+        await isar.mapAreas.putAll(siblingsToUpdate);
       }
 
       area.updatedAt = now;
@@ -190,6 +249,13 @@ class AreaService {
       area.layerId = layerId;
       await isar.mapAreas.put(area);
     });
+
+    if (oldSystemUuid != null && tagMapId != null) {
+      await SystemTagEnsurer(isar).markDeletedSystemTagUuid(
+        tagMapId!,
+        oldSystemUuid!,
+      );
+    }
   }
 
   bool isPointInArea(double x, double y, MapArea area) {
@@ -316,7 +382,10 @@ class AreaService {
     }
 
     final areaToGrenadeIds = <int, Set<int>>{};
-    final evaluatedGrenadeIds = <int>{};
+    final evaluatedGrenadeIds = _filterByCoordinateMode(
+      allGrenades,
+      useImpactPoint: useImpactPoint,
+    ).map((g) => g.id).toSet();
     final matchedGrenadeIds = <int>{};
     final areaMatches = <String, int>{};
 
@@ -328,7 +397,6 @@ class AreaService {
         candidatesRaw,
         useImpactPoint: useImpactPoint,
       );
-      evaluatedGrenadeIds.addAll(candidates.map((g) => g.id));
       final parsedStrokes = parseAreaStrokes(area.strokes);
       final matchedIds = <int>{};
       for (final grenade in candidates) {

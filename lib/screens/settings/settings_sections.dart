@@ -105,6 +105,7 @@ class DesktopHotkeySection extends StatelessWidget {
   static const List<List<(HotkeyAction, String)>> _hotkeyGroups = [
     [
       (HotkeyAction.toggleOverlay, '显示/隐藏悬浮窗'),
+      (HotkeyAction.hideOverlay, '隐藏悬浮窗'),
       (HotkeyAction.navigateUp, '向上导航点位'),
       (HotkeyAction.navigateDown, '向下导航点位'),
       (HotkeyAction.navigateLeft, '向左导航点位'),
@@ -130,6 +131,8 @@ class DesktopHotkeySection extends StatelessWidget {
     [
       (HotkeyAction.increaseNavSpeed, '增加导航速度'),
       (HotkeyAction.decreaseNavSpeed, '减少导航速度'),
+      (HotkeyAction.scrollUp, '向上滚动'),
+      (HotkeyAction.scrollDown, '向下滚动'),
     ],
   ];
 

@@ -10,9 +10,15 @@ import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/services/cloud_package_service.dart';
+import 'package:grenade_helper/services/data/data_package_models.dart';
+import 'package:grenade_helper/services/data/package_archive_codec.dart';
 import 'package:grenade_helper/services/data_service.dart';
+import 'package:grenade_helper/services/favorite_folder_service.dart';
+import 'package:grenade_helper/services/lan_sync/lan_sync_local_store.dart';
+import 'package:grenade_helper/services/tag/system_tag_ensurer.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
 
 class _DirectHttpOverrides extends HttpOverrides {}
 
@@ -844,5 +850,350 @@ void main() {
       downloadedFiles.add(rootPath!);
       expect(p.basename(rootPath), 'package.cs2pkg');
     }, _DirectHttpOverrides());
+  });
+
+  test('同步包同时携带收藏夹删除墓碑与迁移到默认收藏夹的道具更新时保留 isFavorite 与默认收藏夹归属', () async {
+    final rootDir =
+        await Directory.systemTemp.createTemp('gh_fav_tombstone_migrate_');
+    final dstDir = Directory(p.join(rootDir.path, 'dst'))..createSync();
+    final stageDir = Directory(p.join(rootDir.path, 'stage'))..createSync();
+    final dstIsar = await _openTestIsar(dstDir, 'fav_tombstone_migrate');
+    addTearDown(() async {
+      await dstIsar.close(deleteFromDisk: true);
+      if (await rootDir.exists()) {
+        await rootDir.delete(recursive: true);
+      }
+    });
+
+    final t1 = DateTime.fromMillisecondsSinceEpoch(1700000000000);
+    final t2 = t1.add(const Duration(minutes: 5));
+    SharedPreferences.setMockInitialValues({});
+    final map = GameMap(name: 'Mirage', backgroundPath: '');
+    final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+    await dstIsar.writeTxn(() async {
+      await dstIsar.gameMaps.put(map);
+      await dstIsar.mapLayers.put(layer);
+      map.layers.add(layer);
+      await map.layers.save();
+    });
+
+    final folderService = FavoriteFolderService(dstIsar);
+    final defaultFolder = await folderService.getOrCreateDefaultFolder(map.id);
+    final oldFolder = await folderService.createFolder(map.id, '战术夹');
+    final localG = Grenade(
+      title: '迁移收藏烟',
+      type: GrenadeType.smoke,
+      team: TeamType.t,
+      isFavorite: true,
+      favoriteFolderId: oldFolder.id,
+      xRatio: 0.25,
+      yRatio: 0.35,
+      uniqueId: 'g-fav-migrate',
+      created: t1,
+      updated: t1,
+    );
+    await dstIsar.writeTxn(() async {
+      oldFolder.createdAt = t1;
+      oldFolder.updatedAt = t1;
+      defaultFolder.createdAt = t1;
+      defaultFolder.updatedAt = t1;
+      await dstIsar.favoriteFolders.putAll([oldFolder, defaultFolder]);
+      await dstIsar.grenades.put(localG);
+      localG.layer.value = layer;
+      await localG.layer.save();
+    });
+
+    final pkgPath = p.join(rootDir.path, 'fav_migrate.cs2pkg');
+    final payload = jsonEncode({
+      'schemaVersion': lanSyncSchemaVersion,
+      'favoriteFolders': [
+        {
+          'mapName': 'Mirage',
+          'name': defaultFolder.name,
+          'nameKey': defaultFolder.nameKey,
+          'sortOrder': defaultFolder.sortOrder,
+          'createdAt': t1.millisecondsSinceEpoch,
+          'updatedAt': t1.millisecondsSinceEpoch,
+        },
+      ],
+      'entityTombstones': [
+        {
+          'entityType': LanSyncEntityTombstoneType.favoriteFolder,
+          'entityKey': 'mirage|战术夹',
+          'mapName': 'Mirage',
+          'deletedAt': t2.millisecondsSinceEpoch,
+          'payload': {'nameKey': '战术夹'},
+        },
+      ],
+      'grenades': [
+        {
+          'uniqueId': 'g-fav-migrate',
+          'mapName': 'Mirage',
+          'layerName': 'Default',
+          'title': '迁移收藏烟',
+          'type': GrenadeType.smoke,
+          'team': TeamType.t,
+          'x': 0.25,
+          'y': 0.35,
+          'isFavorite': true,
+          'favoriteFolderRef': {
+            'mapName': 'Mirage',
+            'nameKey': defaultFolder.nameKey,
+          },
+          'createdAt': t1.millisecondsSinceEpoch,
+          'updatedAt': t2.millisecondsSinceEpoch,
+          'steps': <Map<String, dynamic>>[],
+        },
+      ],
+    });
+    await packageFilesInIsolate(
+      PackageParams(
+        exportDirPath: stageDir.path,
+        zipPath: pkgPath,
+        jsonData: payload,
+        filesToCopy: const [],
+        schemaVersion: lanSyncSchemaVersion,
+        packageType: packageTypeLanSync,
+      ),
+    );
+
+    final service = DataService(dstIsar);
+    final preview = await service.previewPackage(
+      pkgPath,
+      mode: ImportPackageMode.lanSync,
+      requireTrustedPackage: true,
+    );
+    expect(preview, isNotNull);
+    await service.importFromPreview(
+      preview!,
+      {'g-fav-migrate'},
+      mode: ImportPackageMode.lanSync,
+    );
+
+    expect(dstIsar.favoriteFolders.getSync(oldFolder.id), isNull);
+    final imported = dstIsar.grenades.getSync(localG.id)!;
+    expect(imported.isFavorite, isTrue);
+    expect(imported.favoriteFolderId, defaultFolder.id);
+    expect(imported.updatedAt, t2);
+  });
+
+  test('系统标签墓碑写入 deletedSystemTagUuids 防重启复活且 layerId==null 区域墓碑命中删除',
+      () async {
+    final rootDir =
+        await Directory.systemTemp.createTemp('gh_sys_tag_null_area_tomb_');
+    final dstDir = Directory(p.join(rootDir.path, 'dst'))..createSync();
+    final stageDir = Directory(p.join(rootDir.path, 'stage'))..createSync();
+    final dstIsar = await _openTestIsar(dstDir, 'sys_tag_null_area_tomb');
+    addTearDown(() async {
+      await dstIsar.close(deleteFromDisk: true);
+      if (await rootDir.exists()) {
+        await rootDir.delete(recursive: true);
+      }
+    });
+
+    final t1 = DateTime.fromMillisecondsSinceEpoch(1700000000000);
+    final t2 = t1.add(const Duration(minutes: 5));
+    SharedPreferences.setMockInitialValues({});
+    final map = GameMap(
+      name: 'Mirage',
+      backgroundPath: '',
+      iconPath: 'assets/icons/mirage_icon.svg',
+    );
+    // 不命名 Default 楼层以验证 layerId==null 区域回退 Default 墓碑命中
+    final upperLayer = MapLayer(name: 'Upper', assetPath: '', sortOrder: 0);
+    await dstIsar.writeTxn(() async {
+      await dstIsar.gameMaps.put(map);
+      await dstIsar.mapLayers.put(upperLayer);
+      map.layers.add(upperLayer);
+      await map.layers.save();
+    });
+
+    final ensurer = SystemTagEnsurer(dstIsar);
+    await ensurer.ensureForAllMaps();
+    final sysTag = (await dstIsar.tags.filter().mapIdEqualTo(map.id).findAll())
+        .firstWhere((t) => t.isSystem && t.name == 'CT方');
+    final sysUuid = sysTag.tagUuid;
+
+    final areaTag = Tag(
+      tagUuid: 'tag-null-layer-area',
+      name: '历史无层区域',
+      colorValue: 0xFF4CAF50,
+      dimension: TagDimension.area,
+      mapId: map.id,
+      updated: t1,
+    );
+    late MapArea nullLayerArea;
+    await dstIsar.writeTxn(() async {
+      sysTag.updatedAt = t1;
+      await dstIsar.tags.put(sysTag);
+      await dstIsar.tags.put(areaTag);
+      nullLayerArea = MapArea(
+        name: '历史无层区域',
+        colorValue: 0xFF4CAF50,
+        strokes: '[]',
+        mapId: map.id,
+        layerId: null,
+        tagId: areaTag.id,
+        createdAt: t1,
+        updated: t1,
+      );
+      await dstIsar.mapAreas.put(nullLayerArea);
+    });
+
+    final pkgPath = p.join(rootDir.path, 'tombstones.cs2pkg');
+    final payload = jsonEncode({
+      'schemaVersion': lanSyncSchemaVersion,
+      'entityTombstones': [
+        {
+          'entityType': LanSyncEntityTombstoneType.tag,
+          'entityKey': sysUuid,
+          'mapName': 'Mirage',
+          'deletedAt': t2.millisecondsSinceEpoch,
+          'payload': {
+            'tagUuid': sysUuid,
+            'tagName': sysTag.name,
+            'dimension': sysTag.dimension,
+          },
+        },
+        {
+          'entityType': LanSyncEntityTombstoneType.area,
+          'entityKey': 'tag-null-layer-area|default',
+          'mapName': 'Mirage',
+          'deletedAt': t2.millisecondsSinceEpoch,
+          'payload': {
+            'tagUuid': 'tag-null-layer-area',
+            'layerName': 'Default',
+          },
+        },
+      ],
+    });
+    await packageFilesInIsolate(
+      PackageParams(
+        exportDirPath: stageDir.path,
+        zipPath: pkgPath,
+        jsonData: payload,
+        filesToCopy: const [],
+        schemaVersion: lanSyncSchemaVersion,
+        packageType: packageTypeLanSync,
+      ),
+    );
+
+    final service = DataService(dstIsar);
+    final preview = await service.previewPackage(
+      pkgPath,
+      mode: ImportPackageMode.lanSync,
+      requireTrustedPackage: true,
+    );
+    expect(preview, isNotNull);
+    await service.importFromPreview(
+      preview!,
+      const {},
+      mode: ImportPackageMode.lanSync,
+    );
+
+    expect(dstIsar.tags.getSync(sysTag.id), isNull);
+    expect(dstIsar.mapAreas.getSync(nullLayerArea.id), isNull);
+
+    final deletedUuids = await ensurer.loadDeletedSystemTagUuids(map.id);
+    expect(deletedUuids, contains(sysUuid.trim().toLowerCase()));
+
+    await ensurer.ensureForAllMaps();
+    final revived = await dstIsar.tags
+        .filter()
+        .mapIdEqualTo(map.id)
+        .and()
+        .tagUuidEqualTo(sysUuid)
+        .findFirst();
+    expect(revived, isNull);
+  });
+
+  test(
+      'packageFilesInIsolate 传入同名 basename 路径不写入重复 ZIP 条目且可被 previewPackage 解析',
+      () async {
+    final rootDir = await Directory.systemTemp.createTemp('gh_dup_basename_');
+    final dirA = Directory(p.join(rootDir.path, 'a'))..createSync();
+    final dirB = Directory(p.join(rootDir.path, 'b'))..createSync();
+    final stageDir = Directory(p.join(rootDir.path, 'stage'))..createSync();
+    final isarDir = Directory(p.join(rootDir.path, 'isar'))..createSync();
+    final isar = await _openTestIsar(isarDir, 'dup_basename');
+    addTearDown(() async {
+      await isar.close(deleteFromDisk: true);
+      if (await rootDir.exists()) {
+        await rootDir.delete(recursive: true);
+      }
+    });
+
+    final dupA = File(p.join(dirA.path, 'dup.jpg'))
+      ..writeAsBytesSync([1, 2, 3, 4]);
+    final dupB = File(p.join(dirB.path, 'dup.jpg'))
+      ..writeAsBytesSync([9, 8, 7, 6]);
+    final uniqueImg = File(p.join(dirB.path, 'unique.png'))
+      ..writeAsBytesSync([5, 6, 7]);
+    final zipPath = p.join(rootDir.path, 'dedup.cs2pkg');
+
+    await packageFilesInIsolate(
+      PackageParams(
+        exportDirPath: stageDir.path,
+        zipPath: zipPath,
+        jsonData: jsonEncode({
+          'schemaVersion': exportSchemaVersion,
+          'grenades': [
+            {
+              'uniqueId': 'g-dup-media',
+              'mapName': 'Mirage',
+              'layerName': 'Default',
+              'title': '同名去重测试',
+              'type': GrenadeType.smoke,
+              'team': TeamType.t,
+              'x': 0.2,
+              'y': 0.3,
+              'steps': [
+                {
+                  'title': 'Step 1',
+                  'description': 'Desc',
+                  'stepIndex': 0,
+                  'medias': [
+                    {'path': 'dup.jpg', 'type': MediaType.image},
+                    {'path': 'unique.png', 'type': MediaType.image},
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+        filesToCopy: [dupA.path, dupB.path, uniqueImg.path],
+        schemaVersion: exportSchemaVersion,
+        packageType: packageTypeExport,
+      ),
+    );
+
+    final entryNames =
+        await withOpenedCs2PackageArchive(zipPath, (archive) async {
+      expect(archive, isNotNull);
+      return archive!.where((e) => e.isFile).map((e) => e.name).toList();
+    });
+    expect(entryNames.where((name) => name == 'dup.jpg').length, 1);
+    expect(entryNames.toSet(), {
+      'data.json',
+      'manifest.json',
+      'dup.jpg',
+      'unique.png',
+    });
+    expect(entryNames.length, 4);
+
+    final preview = await DataService(isar).previewPackage(
+      zipPath,
+      requireTrustedPackage: true,
+    );
+    expect(preview, isNotNull);
+    expect(preview!.isTrustedPackage, isTrue);
+    expect(preview.availablePackageFiles, equals({'dup.jpg', 'unique.png'}));
+    final readBytes = await DataService.readPackageMediaBytes(
+      packageFilePath: zipPath,
+      packageMediaPath: 'dup.jpg',
+      expectedSha256: preview.packageFileHashes['dup.jpg'],
+      expectedSizeBytes: preview.packageFileSizes['dup.jpg'],
+    );
+    expect(readBytes, equals([1, 2, 3, 4]));
   });
 }

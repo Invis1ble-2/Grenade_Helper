@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:ffi' show Abi;
 import 'dart:io';
 
+import 'package:chewie/chewie.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,6 +12,7 @@ import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/providers.dart';
+import 'package:grenade_helper/screens/area_draw_screen.dart';
 import 'package:grenade_helper/screens/grenade_detail/detail_badges_and_menus.dart';
 import 'package:grenade_helper/screens/grenade_detail_screen.dart';
 import 'package:grenade_helper/screens/impact_picker/impact_picker_painters.dart';
@@ -18,11 +21,13 @@ import 'package:grenade_helper/services/area_service.dart';
 import 'package:grenade_helper/services/tag_service.dart';
 import 'package:grenade_helper/theme/app_design_system.dart';
 import 'package:grenade_helper/widgets/grenade_tag_editor.dart';
+import 'package:grenade_helper/widgets/instant_hide_desktop_video_controls.dart';
 import 'package:grenade_helper/widgets/selectable_grenade_list_item.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:photo_view/photo_view.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:video_player/video_player.dart';
 
 Future<void> _initIsarCoreForTest() async {
   final libraries = <Abi, String>{};
@@ -1514,6 +1519,170 @@ void main() {
           await tempDir.delete(recursive: true);
         }
       });
+    }
+  });
+
+  testWidgets(
+      'GrenadeDetailScreen 从 AreaDrawScreen.impactArea 清空保存将数据库 impactAreaStrokes 清为 null',
+      timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    late Directory tempDir;
+    late Isar isar;
+    late GameMap map;
+    late MapLayer layer;
+    late Grenade smokeWithArea;
+
+    await tester.runAsync(() async {
+      tempDir =
+          await Directory.systemTemp.createTemp('gh_detail_clear_draw_area_');
+      isar = await _openTestIsar(tempDir, 'detail_clear_draw_area_test');
+      map = GameMap(name: 'Mirage', backgroundPath: '');
+      layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      smokeWithArea = Grenade(
+        title: '待清空范围烟雾',
+        type: GrenadeType.smoke,
+        team: TeamType.t,
+        xRatio: 0.2,
+        yRatio: 0.3,
+      )
+        ..impactXRatio = 0.7
+        ..impactYRatio = 0.6
+        ..impactAreaStrokes =
+            '[{"points":[[0.65,0.55],[0.75,0.65]],"widthRatio":0.05}]';
+
+      isar.writeTxnSync(() {
+        isar.gameMaps.putSync(map);
+        isar.mapLayers.putSync(layer);
+        map.layers.add(layer);
+        map.layers.saveSync();
+        isar.grenades.putSync(smokeWithArea);
+        smokeWithArea.layer.value = layer;
+        smokeWithArea.layer.saveSync();
+      });
+      await TagService(isar).initializeSystemTags(map.id, map.name);
+    });
+
+    try {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: GrenadeDetailScreen(
+              grenadeId: smokeWithArea.id,
+              isEditing: true,
+            ),
+          ),
+        ),
+      );
+      await _pumpUntil(
+        tester,
+        () =>
+            find.text('绘制爆点范围').evaluate().isNotEmpty &&
+            find.byType(CircularProgressIndicator).evaluate().isEmpty,
+      );
+
+      await tester.tap(find.text('绘制爆点范围'));
+      await tester.pump();
+      await _pumpUntil(
+        tester,
+        () =>
+            find.byType(AreaDrawScreen).evaluate().isNotEmpty &&
+            find.byTooltip('清除').evaluate().isNotEmpty,
+      );
+      for (var i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+
+      await tester.tap(find.byTooltip('清除'));
+      await tester.pump();
+      await tester.tap(find.text('保存'));
+      await tester.pump();
+      await _pumpUntil(
+        tester,
+        () =>
+            find.byType(AreaDrawScreen).evaluate().isEmpty &&
+            isar.grenades.getSync(smokeWithArea.id)?.impactAreaStrokes ==
+                null &&
+            find.text('✓ 爆点区域已保存').evaluate().isNotEmpty,
+      );
+
+      final updated = isar.grenades.getSync(smokeWithArea.id)!;
+      expect(updated.impactAreaStrokes, isNull);
+      expect(updated.hasLocalEdits, isTrue);
+      expect(tester.takeException(), isNull);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+    }
+  });
+
+  testWidgets('InstantHideDesktopVideoControls 在初始加载及鼠标悬停时不强抢外部输入框焦点',
+      (tester) async {
+    final externalFocus = FocusNode();
+    final videoController = VideoPlayerController.file(
+      File(
+          p.join(Directory.current.path, 'nonexistent_video_control_test.mp4')),
+    );
+    final chewieController = ChewieController(
+      videoPlayerController: videoController,
+      autoInitialize: false,
+      autoPlay: false,
+      showControlsOnInitialize: true,
+      customControls: const InstantHideDesktopVideoControls(),
+    );
+
+    try {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Column(
+              children: [
+                TextField(
+                  autofocus: true,
+                  focusNode: externalFocus,
+                ),
+                SizedBox(
+                  width: 480,
+                  height: 270,
+                  child: Chewie(controller: chewieController),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.byType(InstantHideDesktopVideoControls), findsOneWidget);
+      expect(externalFocus.hasFocus, isTrue);
+
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: Offset.zero);
+      addTearDown(mouse.removePointer);
+      await mouse.moveTo(
+        tester.getCenter(find.byType(InstantHideDesktopVideoControls)),
+      );
+      await tester.pump(const Duration(milliseconds: 150));
+
+      expect(externalFocus.hasFocus, isTrue);
+      expect(tester.takeException(), isNull);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      chewieController.dispose();
+      await videoController.dispose();
+      externalFocus.dispose();
     }
   });
 }

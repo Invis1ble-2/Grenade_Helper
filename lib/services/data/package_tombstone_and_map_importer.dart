@@ -12,6 +12,7 @@ import '../../models/map_area.dart';
 import '../../models/tag.dart';
 import '../favorite_folder_service.dart';
 import '../lan_sync/lan_sync_local_store.dart';
+import '../tag/system_tag_ensurer.dart';
 import 'data_package_models.dart';
 import 'data_sync_and_media_models.dart';
 import 'media_cleanup_delegate.dart';
@@ -101,25 +102,36 @@ class PackageTombstoneAndMapImporter {
           final tagUuid =
               (tombstone.payload['tagUuid'] as String? ?? tombstone.entityKey)
                   .trim();
-          if (tagUuid.isEmpty) continue;
-          final tag =
-              await isar.tags.filter().tagUuidEqualTo(tagUuid).findFirst();
-          if (tag == null) continue;
+          final map = await resolveMap(tombstone.mapName);
+          if (tagUuid.isEmpty || map == null) continue;
+          final tag = await isar.tags
+              .filter()
+              .mapIdEqualTo(map.id)
+              .and()
+              .tagUuidEqualTo(tagUuid)
+              .findFirst();
+          if (tag == null || tag.mapId != map.id) continue;
           final deletedAt =
               DateTime.fromMillisecondsSinceEpoch(tombstone.deletedAt);
           if (tag.updatedAt.isAfter(deletedAt)) {
             markSkipped(tombstone.entityType);
             continue;
           }
-          final deleteRelatedAreas =
-              tombstone.payload['deleteRelatedAreas'] == true;
+          final relatedAreas =
+              await isar.mapAreas.filter().tagIdEqualTo(tag.id).findAll();
+          if (relatedAreas.any((area) => area.updatedAt.isAfter(deletedAt))) {
+            markSkipped(tombstone.entityType);
+            continue;
+          }
           await isar.writeTxn(() async {
             await isar.grenadeTags.filter().tagIdEqualTo(tag.id).deleteAll();
-            if (deleteRelatedAreas) {
-              await isar.mapAreas.filter().tagIdEqualTo(tag.id).deleteAll();
-            }
+            await isar.mapAreas.filter().tagIdEqualTo(tag.id).deleteAll();
             await isar.tags.delete(tag.id);
           });
+          if (tag.isSystem) {
+            await SystemTagEnsurer(isar)
+                .markDeletedSystemTagUuid(tag.mapId, tag.tagUuid);
+          }
           markDeleted(tombstone.entityType);
           break;
         case LanSyncEntityTombstoneType.area:
@@ -129,21 +141,37 @@ class PackageTombstoneAndMapImporter {
               (tombstone.payload['layerName'] as String? ?? '').trim();
           final map = await resolveMap(tombstone.mapName);
           if (tagUuid.isEmpty || layerName.isEmpty || map == null) continue;
-          final tag =
-              await isar.tags.filter().tagUuidEqualTo(tagUuid).findFirst();
+          final tag = await isar.tags
+              .filter()
+              .mapIdEqualTo(map.id)
+              .and()
+              .tagUuidEqualTo(tagUuid)
+              .findFirst();
           if (tag == null || tag.mapId != map.id) continue;
           await map.layers.load();
           final layer = map.layers
               .where((item) => item.name.trim() == layerName)
               .firstOrNull;
-          if (layer == null) continue;
-          final matchedAreas = await isar.mapAreas
-              .filter()
-              .mapIdEqualTo(map.id)
-              .tagIdEqualTo(tag.id)
-              .and()
-              .layerIdEqualTo(layer.id)
-              .findAll();
+          final List<MapArea> matchedAreas;
+          if (layer != null) {
+            matchedAreas = await isar.mapAreas
+                .filter()
+                .mapIdEqualTo(map.id)
+                .tagIdEqualTo(tag.id)
+                .and()
+                .layerIdEqualTo(layer.id)
+                .findAll();
+          } else if (layerName == 'Default') {
+            matchedAreas = await isar.mapAreas
+                .filter()
+                .mapIdEqualTo(map.id)
+                .tagIdEqualTo(tag.id)
+                .and()
+                .layerIdIsNull()
+                .findAll();
+          } else {
+            continue;
+          }
           if (matchedAreas.isEmpty) continue;
           final deletedAt =
               DateTime.fromMillisecondsSinceEpoch(tombstone.deletedAt);
@@ -184,6 +212,7 @@ class PackageTombstoneAndMapImporter {
             folder.id,
             FavoriteFolderDeleteStrategy.unfavorite,
             recordSyncTombstone: false,
+            touchUpdatedAt: false,
           );
           markDeleted(tombstone.entityType);
           break;
@@ -240,10 +269,18 @@ class PackageTombstoneAndMapImporter {
             markSkipped(tombstone.entityType);
             continue;
           }
-          await mediaCleanupDelegate.deleteImpactGroup(
-            group,
-            recordSyncTombstone: false,
-          );
+          // 远端墓碑仅解绑关联引用，保持道具原 updatedAt 避免同包更新被判定为较旧而跳过
+          final grenades = await isar.grenades
+              .filter()
+              .impactGroupIdEqualTo(group.id)
+              .findAll();
+          await isar.writeTxn(() async {
+            for (final grenade in grenades) {
+              grenade.impactGroupId = null;
+              await isar.grenades.put(grenade);
+            }
+            await isar.impactGroups.delete(group.id);
+          });
           markDeleted(tombstone.entityType);
           break;
       }

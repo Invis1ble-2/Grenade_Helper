@@ -26,6 +26,7 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
   List<MapArea> _customAreas = [];
   List<MapArea> _defaultAreas = [];
   Map<int, Tag> _areaTagsById = {};
+  Map<int, String> _layerNamesById = {};
   bool _isLoading = true;
   bool _isAutoTaggingAll = false;
   bool _autoTagByImpact = false;
@@ -62,6 +63,18 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
         .findAll();
 
     final tagsById = {for (final t in areaTags) t.id: t};
+    await widget.gameMap.layers.load();
+    final layerNamesById = <int, String>{
+      for (final layer in widget.gameMap.layers) layer.id: layer.name,
+    };
+    for (final area in areas) {
+      final layerId = area.layerId;
+      if (layerId == null || layerNamesById.containsKey(layerId)) continue;
+      final layer = await isar.mapLayers.get(layerId);
+      if (layer != null) {
+        layerNamesById[layerId] = layer.name;
+      }
+    }
     final customAreas = <MapArea>[];
     final defaultAreas = <MapArea>[];
     for (final area in areas) {
@@ -80,6 +93,7 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
       _customAreas = customAreas;
       _defaultAreas = defaultAreas;
       _areaTagsById = tagsById;
+      _layerNamesById = layerNamesById;
       _isLoading = false;
     });
   }
@@ -124,15 +138,26 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
 
   Future<void> _deleteArea(MapArea area) async {
     final isDefault = _areaTagsById[area.tagId]?.isSystem == true;
+    final isar = ref.read(isarProvider);
+    final sameTagAreas =
+        await isar.mapAreas.filter().tagIdEqualTo(area.tagId).findAll();
+    final hasOtherAreas = sameTagAreas.any((other) => other.id != area.id);
+    if (!mounted) return;
+
+    final String contentText;
+    if (isDefault) {
+      contentText = '确定删除区域 "${area.name}"？\n仅删除区域几何，保留默认标签。';
+    } else if (hasOtherAreas) {
+      contentText = '确定删除区域 "${area.name}"？\n其他楼层仍有同标签区域，将保留标签并仅清理本层绑定。';
+    } else {
+      contentText = '确定删除区域 "${area.name}"？\n关联的标签也会被删除。';
+    }
+
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('删除区域'),
-        content: Text(
-          isDefault
-              ? '确定删除区域 "${area.name}"？\n仅删除区域几何，保留默认标签。'
-              : '确定删除区域 "${area.name}"？\n关联的标签也会被删除。',
-        ),
+        content: Text(contentText),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -370,6 +395,9 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
   Widget _buildAreaTile(MapArea area) {
     final isDefault = _areaTagsById[area.tagId]?.isSystem == true;
     final areaColor = Color(area.colorValue);
+    final layerLabel = area.layerId == null
+        ? '全楼层'
+        : (_layerNamesById[area.layerId!] ?? '未知楼层');
     return Card(
       margin: const EdgeInsets.only(bottom: 12),
       child: ListTile(
@@ -386,8 +414,8 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
         title: Text(area.name, overflow: TextOverflow.ellipsis),
         subtitle: Text(
           isDefault
-              ? '默认标签'
-              : '自定义 · 创建于 ${area.createdAt.toString().substring(0, 16)}',
+              ? '默认标签 · $layerLabel'
+              : '自定义 · $layerLabel · 创建于 ${area.createdAt.toString().substring(0, 16)}',
           style: const TextStyle(fontSize: 12),
         ),
         trailing: Row(

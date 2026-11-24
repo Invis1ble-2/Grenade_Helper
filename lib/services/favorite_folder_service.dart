@@ -129,11 +129,7 @@ class FavoriteFolderService {
   }
 
   Future<List<Grenade>> _getFavoriteGrenadesInFolder(int folderId) {
-    return isar.grenades
-        .filter()
-        .isFavoriteEqualTo(true)
-        .favoriteFolderIdEqualTo(folderId)
-        .findAll();
+    return isar.grenades.filter().favoriteFolderIdEqualTo(folderId).findAll();
   }
 
   Future<int> _resolveGrenadeMapId(Grenade grenade) async {
@@ -243,12 +239,15 @@ class FavoriteFolderService {
     Iterable<Grenade> grenades, {
     required bool favorite,
     required int? folderId,
+    bool touchUpdatedAt = true,
   }) async {
     final now = DateTime.now();
     for (final grenade in grenades) {
       grenade.isFavorite = favorite;
       grenade.favoriteFolderId = folderId;
-      grenade.updatedAt = now;
+      if (touchUpdatedAt) {
+        grenade.updatedAt = now;
+      }
       await isar.grenades.put(grenade);
     }
   }
@@ -317,6 +316,7 @@ class FavoriteFolderService {
     int folderId,
     FavoriteFolderDeleteStrategy strategy, {
     bool recordSyncTombstone = true,
+    bool touchUpdatedAt = true,
   }) async {
     final folder = await isar.favoriteFolders.get(folderId);
     if (folder == null) return;
@@ -354,6 +354,7 @@ class FavoriteFolderService {
       ]);
     }
 
+    final shouldTouchUpdatedAt = touchUpdatedAt && recordSyncTombstone;
     await isar.writeTxn(() async {
       if (folderGrenades.isNotEmpty) {
         if (strategy == FavoriteFolderDeleteStrategy.unfavorite) {
@@ -361,12 +362,14 @@ class FavoriteFolderService {
             folderGrenades,
             favorite: false,
             folderId: null,
+            touchUpdatedAt: shouldTouchUpdatedAt,
           );
         } else if (moveTarget != null) {
           await _updateGrenadesFavoriteInTxn(
             folderGrenades,
             favorite: true,
             folderId: moveTarget.id,
+            touchUpdatedAt: shouldTouchUpdatedAt,
           );
         }
       }
