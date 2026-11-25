@@ -9,56 +9,92 @@ Future<(String, int)?> showLanManualSendDialog(
   BuildContext context, {
   required String initialHost,
   required String initialPort,
-}) async {
-  final hostController = TextEditingController(text: initialHost);
-  final portController = TextEditingController(
-    text: initialPort.isEmpty ? '39527' : initialPort,
+}) {
+  return showDialog<(String, int)>(
+    context: context,
+    builder: (_) => _LanManualSendDialog(
+      initialHost: initialHost,
+      initialPort: initialPort,
+    ),
   );
-  try {
-    return await showDialog<(String, int)>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('手动输入IP地址和端口'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: hostController,
-              decoration: const InputDecoration(labelText: 'IP / 主机'),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: portController,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: '端口'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
+}
+
+class _LanManualSendDialog extends StatefulWidget {
+  final String initialHost;
+  final String initialPort;
+
+  const _LanManualSendDialog({
+    required this.initialHost,
+    required this.initialPort,
+  });
+
+  @override
+  State<_LanManualSendDialog> createState() => _LanManualSendDialogState();
+}
+
+class _LanManualSendDialogState extends State<_LanManualSendDialog> {
+  late final TextEditingController _hostController;
+  late final TextEditingController _portController;
+
+  @override
+  void initState() {
+    super.initState();
+    _hostController = TextEditingController(text: widget.initialHost);
+    _portController = TextEditingController(
+      text: widget.initialPort.isEmpty ? '39527' : widget.initialPort,
+    );
+  }
+
+  @override
+  void dispose() {
+    _hostController.dispose();
+    _portController.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final host = _hostController.text.trim();
+    final port = int.tryParse(_portController.text.trim());
+    if (host.isEmpty || port == null || port <= 0 || port > 65535) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(content: Text('请输入有效的 IP 和端口')),
+      );
+      return;
+    }
+    Navigator.pop(context, (host, port));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('手动输入IP地址和端口'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TextField(
+            controller: _hostController,
+            decoration: const InputDecoration(labelText: 'IP / 主机'),
           ),
-          FilledButton(
-            onPressed: () {
-              final host = hostController.text.trim();
-              final port = int.tryParse(portController.text.trim());
-              if (host.isEmpty || port == null || port <= 0 || port > 65535) {
-                ScaffoldMessenger.of(
-                  context,
-                ).showSnackBar(const SnackBar(content: Text('请输入有效的 IP 和端口')));
-                return;
-              }
-              Navigator.pop(ctx, (host, port));
-            },
-            child: const Text('连接并发送'),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _portController,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(labelText: '端口'),
+            onSubmitted: (_) => _submit(),
           ),
         ],
       ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: _submit,
+          child: const Text('连接并发送'),
+        ),
+      ],
     );
-  } finally {
-    hostController.dispose();
-    portController.dispose();
   }
 }
 

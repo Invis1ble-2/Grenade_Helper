@@ -38,6 +38,12 @@ class HomeScreen extends ConsumerStatefulWidget {
 
 class _HomeScreenState extends ConsumerState<HomeScreen> {
   final Set<int> _pendingDeleteMapIds = <int>{};
+  GameMap? _activeUndoMap;
+  Timer? _activeUndoTimer;
+  ScaffoldFeatureController<SnackBar, SnackBarClosedReason>?
+      _activeUndoSnackBar;
+  int _undoGeneration = 0;
+  Future<void> _deleteFlushQueue = Future<void>.value();
   bool _inReservePool = false;
   bool _isSubmittingCustomMap = false;
   StreamSubscription<void>? _mapsWatchSub;
@@ -57,9 +63,66 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   @override
   void dispose() {
+    _activeUndoTimer?.cancel();
+    _activeUndoTimer = null;
     _mapsWatchSub?.cancel();
     _grenadesWatchSub?.cancel();
     super.dispose();
+  }
+
+  void _closeActiveUndoSnackBar() {
+    final snackBar = _activeUndoSnackBar;
+    _activeUndoSnackBar = null;
+    if (snackBar == null) return;
+    try {
+      snackBar.close();
+    } catch (_) {}
+  }
+
+  Future<void> _commitPendingMapDelete(
+    Isar isar,
+    GameMap map, {
+    required bool showFeedback,
+  }) {
+    final task = _deleteFlushQueue.then((_) async {
+      try {
+        final fresh = await isar.gameMaps.get(map.id);
+        if (fresh != null) {
+          if (showFeedback && _activeUndoMap == null && mounted) {
+            await _deleteCustomMapQuick(isar, fresh);
+          } else {
+            await MapManagementService(isar).deleteCustomMaps([fresh]);
+          }
+        }
+      } catch (e) {
+        if (showFeedback && _activeUndoMap == null && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('删除失败: $e'), backgroundColor: Colors.red),
+          );
+        }
+      } finally {
+        if (mounted) {
+          setState(() => _pendingDeleteMapIds.remove(map.id));
+        } else {
+          _pendingDeleteMapIds.remove(map.id);
+        }
+      }
+    });
+    _deleteFlushQueue = task.catchError((_) {});
+    return task;
+  }
+
+  Future<void> _flushPendingDeletes(Isar isar) async {
+    _activeUndoTimer?.cancel();
+    _activeUndoTimer = null;
+    _undoGeneration++;
+    _closeActiveUndoSnackBar();
+    final pendingUndo = _activeUndoMap;
+    _activeUndoMap = null;
+    if (pendingUndo != null) {
+      await _commitPendingMapDelete(isar, pendingUndo, showFeedback: false);
+    }
+    await _deleteFlushQueue;
   }
 
   Future<bool> _deleteCustomMapQuick(Isar isar, GameMap map) async {
@@ -92,21 +155,43 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   Future<void> _queueCustomMapDelete(Isar isar, GameMap map) async {
     if (_pendingDeleteMapIds.contains(map.id)) return;
+    // 连续删除时立即结算上一张仍在撤销倒计时中的地图
+    _activeUndoTimer?.cancel();
+    _activeUndoTimer = null;
+    final prevUndoMap = _activeUndoMap;
+    _activeUndoMap = map;
+    final gen = ++_undoGeneration;
+    _closeActiveUndoSnackBar();
     setState(() {
       _pendingDeleteMapIds.add(map.id);
     });
 
+    if (prevUndoMap != null) {
+      unawaited(
+        _commitPendingMapDelete(isar, prevUndoMap, showFeedback: false),
+      );
+    }
+
     final messenger = ScaffoldMessenger.of(context);
-    messenger.hideCurrentSnackBar();
-    var undone = false;
-    final controller = messenger.showSnackBar(
+    late final ScaffoldFeatureController<SnackBar, SnackBarClosedReason>
+        controller;
+    controller = messenger.showSnackBar(
       SnackBar(
         content: Text('已移除「${map.name}」'),
         action: SnackBarAction(
           label: '撤销',
           onPressed: () {
-            undone = true;
-            if (!mounted) return;
+            if (!mounted ||
+                gen != _undoGeneration ||
+                _activeUndoMap?.id != map.id) {
+              return;
+            }
+            _activeUndoTimer?.cancel();
+            _activeUndoTimer = null;
+            _activeUndoMap = null;
+            if (identical(_activeUndoSnackBar, controller)) {
+              _activeUndoSnackBar = null;
+            }
             setState(() {
               _pendingDeleteMapIds.remove(map.id);
             });
@@ -115,17 +200,20 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         duration: const Duration(seconds: 4),
       ),
     );
-    await Future.delayed(const Duration(seconds: 4));
-    controller.close();
-
-    if (!mounted) return;
-    if (undone) return;
-    if (!_pendingDeleteMapIds.contains(map.id)) return;
-
-    await _deleteCustomMapQuick(isar, map);
-    if (!mounted) return;
-    setState(() {
-      _pendingDeleteMapIds.remove(map.id);
+    _activeUndoSnackBar = controller;
+    _activeUndoTimer = Timer(const Duration(seconds: 4), () {
+      if (!mounted || gen != _undoGeneration || _activeUndoMap?.id != map.id) {
+        return;
+      }
+      _activeUndoTimer = null;
+      _activeUndoMap = null;
+      if (identical(_activeUndoSnackBar, controller)) {
+        _activeUndoSnackBar = null;
+      }
+      try {
+        controller.close();
+      } catch (_) {}
+      unawaited(_commitPendingMapDelete(isar, map, showFeedback: true));
     });
   }
 
@@ -223,6 +311,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         return false;
       }
 
+      if (_pendingDeleteMapIds.isNotEmpty) {
+        await _flushPendingDeletes(isar);
+        if (!mounted || !parentContext.mounted) return false;
+      }
+
       final existed = await isar.gameMaps
           .filter()
           .nameEqualTo(mapName, caseSensitive: false)
@@ -313,6 +406,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   Future<void> _showAddCustomMapDialog(
       BuildContext parentContext, Isar isar) async {
+    if (_pendingDeleteMapIds.isNotEmpty) {
+      await _flushPendingDeletes(isar);
+      if (!mounted || !parentContext.mounted) return;
+    }
     var mapNameInput = '';
     String? radarPath;
     String? backgroundPath;
@@ -451,12 +548,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       index: index,
       grenadeCount: grenadeCount,
       isCustomMap: isCustomMap,
-      onTap: () => Navigator.push(
-        context,
-        MaterialPageRoute(builder: (_) => MapScreen(gameMap: map)),
-      ).then((_) {
-        if (mounted) setState(() {});
-      }),
+      onTap: () {
+        if (_pendingDeleteMapIds.contains(map.id)) return;
+        Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => MapScreen(gameMap: map)),
+        ).then((_) {
+          if (mounted) setState(() {});
+        });
+      },
     );
 
     if (isCustomMap) {
@@ -631,10 +731,20 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                       ),
                       child: TextField(
                         readOnly: true,
-                        onTap: () => showSearch(
-                          context: context,
-                          delegate: GlobalSearchDelegate(ref),
-                        ),
+                        onTap: () async {
+                          final excludedIds = Set<int>.of(_pendingDeleteMapIds);
+                          if (excludedIds.isNotEmpty) {
+                            await _flushPendingDeletes(isar);
+                            if (!mounted || !context.mounted) return;
+                          }
+                          await showSearch(
+                            context: context,
+                            delegate: GlobalSearchDelegate(
+                              ref,
+                              excludedMapIds: excludedIds,
+                            ),
+                          );
+                        },
                         decoration: const InputDecoration(
                           fillColor: Colors.transparent,
                           prefixIcon: Icon(Icons.search_rounded),

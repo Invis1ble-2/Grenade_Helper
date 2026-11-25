@@ -50,6 +50,8 @@ class _InstantHideDesktopVideoControlsState
   Timer? _bufferingDisplayTimer;
   bool _displayBufferingIndicator = false;
   bool _wasPlaying = false;
+  bool _suppressInstantHideOnResume = false;
+  bool _pausedBeforePossibleDrag = false;
 
   VideoPlayerController? _controller;
   ChewieController? _chewieController;
@@ -125,7 +127,8 @@ class _InstantHideDesktopVideoControlsState
     if (_latestValue.hasError) {
       return chewieController.errorBuilder?.call(
             context,
-            chewieController.videoPlayerController.value.errorDescription!,
+            chewieController.videoPlayerController.value.errorDescription ??
+                '视频播放出错',
           ) ??
           const Center(child: Icon(Icons.error, color: Colors.white, size: 42));
     }
@@ -198,12 +201,29 @@ class _InstantHideDesktopVideoControlsState
                       onOpenOptions: _onOpenOptions,
                       onExpandCollapse: _onExpandCollapse,
                       onDragStart: () {
-                        setState(() => _dragging = true);
+                        final wasPlayingBeforeDrag =
+                            controller.value.isPlaying ||
+                                _pausedBeforePossibleDrag;
+                        _pausedBeforePossibleDrag = false;
+                        setState(() {
+                          _dragging = true;
+                          _suppressInstantHideOnResume = wasPlayingBeforeDrag;
+                        });
                         _hideTimer?.cancel();
                       },
                       onDragUpdate: () => _hideTimer?.cancel(),
                       onDragEnd: () {
                         setState(() => _dragging = false);
+                        _startHideTimer();
+                      },
+                      onDragCancel: () {
+                        if (!_dragging && !_suppressInstantHideOnResume) {
+                          return;
+                        }
+                        setState(() {
+                          _dragging = false;
+                          _suppressInstantHideOnResume = false;
+                        });
                         _startHideTimer();
                       },
                     ),
@@ -219,6 +239,7 @@ class _InstantHideDesktopVideoControlsState
 
   void _onHitAreaTap() {
     _focusNode.requestFocus();
+    if (_dragging) return;
     if (!_latestValue.isPlaying) {
       _playPause();
       setState(() => notifier.hideStuff = true);
@@ -230,6 +251,7 @@ class _InstantHideDesktopVideoControlsState
       return;
     }
     if (_displayTapped) {
+      _suppressInstantHideOnResume = false;
       setState(() => notifier.hideStuff = true);
     } else {
       _cancelAndRestartTimer();
@@ -285,7 +307,7 @@ class _InstantHideDesktopVideoControlsState
     }
 
     if (!mounted) return;
-    if (_latestValue.isPlaying) {
+    if (controller.value.isPlaying && !_dragging) {
       _startHideTimer();
     }
   }
@@ -308,7 +330,7 @@ class _InstantHideDesktopVideoControlsState
       controller.setPlaybackSpeed(chosenSpeed);
     }
 
-    if (_latestValue.isPlaying) {
+    if (controller.value.isPlaying && !_dragging) {
       _startHideTimer();
     }
   }
@@ -367,6 +389,7 @@ class _InstantHideDesktopVideoControlsState
 
   void _playPause() {
     if (controller.value.isPlaying) {
+      _suppressInstantHideOnResume = false;
       setState(() => notifier.hideStuff = false);
       _hideTimer?.cancel();
       controller.pause();
@@ -374,6 +397,7 @@ class _InstantHideDesktopVideoControlsState
     }
 
     _hideTimer?.cancel();
+    _suppressInstantHideOnResume = false;
     setState(() {
       notifier.hideStuff = true;
       _displayTapped = false;
@@ -391,11 +415,12 @@ class _InstantHideDesktopVideoControlsState
 
   void _startHideTimer() {
     _hideTimer?.cancel();
+    if (_dragging || !controller.value.isPlaying) return;
     final hideControlsTimer = chewieController.hideControlsTimer.isNegative
         ? ChewieController.defaultHideControlsTimer
         : chewieController.hideControlsTimer;
     _hideTimer = Timer(hideControlsTimer, () {
-      if (!mounted) return;
+      if (!mounted || _dragging || !controller.value.isPlaying) return;
       setState(() => notifier.hideStuff = true);
     });
   }
@@ -412,6 +437,15 @@ class _InstantHideDesktopVideoControlsState
     final buffering = getIsBuffering(controller);
     final isPlaying = controller.value.isPlaying;
     final startedPlaying = !_wasPlaying && isPlaying;
+    final stoppedPlaying = _wasPlaying && !isPlaying;
+
+    if (stoppedPlaying) {
+      _hideTimer?.cancel();
+      _pausedBeforePossibleDrag = true;
+      scheduleMicrotask(() => _pausedBeforePossibleDrag = false);
+    } else if (isPlaying) {
+      _pausedBeforePossibleDrag = false;
+    }
 
     if (chewieController.progressIndicatorDelay != null) {
       if (buffering) {
@@ -430,14 +464,23 @@ class _InstantHideDesktopVideoControlsState
 
     _wasPlaying = isPlaying;
 
+    var shouldStartHideTimer = false;
     setState(() {
       _latestValue = controller.value;
       _subtitlesPosition = controller.value.position;
-      // 刚起播时立即隐藏控制栏，避免桌面端停留遮挡画面。
+      // 刚起播时立即隐藏，拖拽进度条恢复播放时保持显示并交由延时器隐藏
       if (startedPlaying) {
-        notifier.hideStuff = true;
+        if (_dragging || _suppressInstantHideOnResume) {
+          _suppressInstantHideOnResume = false;
+          shouldStartHideTimer = !_dragging;
+        } else {
+          notifier.hideStuff = true;
+        }
       }
     });
+    if (shouldStartHideTimer) {
+      _startHideTimer();
+    }
   }
 
   void _seekRelative(Duration relativeSeek) {

@@ -435,4 +435,250 @@ void main() {
       },
     );
   });
+
+  group('第六轮首页待删地图隔离与连续删图结算回归', () {
+    testWidgets('GlobalSearchDelegate 通过 excludedMapIds 隔离待删地图且搜索自动 Flush',
+        timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+      late Directory tempDir;
+      late Isar isar;
+      late GameMap mapKeep;
+      late GameMap mapDel;
+
+      await tester.runAsync(() async {
+        tempDir =
+            await Directory.systemTemp.createTemp('home_excluded_search_');
+        isar = await _openTestIsar(tempDir, 'home_excluded_search');
+        mapKeep = GameMap(name: 'CustomKeep', backgroundPath: '');
+        mapDel = GameMap(name: 'CustomDel', backgroundPath: '');
+        final layerKeep =
+            MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        final layerDel = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        final gKeep = Grenade(
+          title: '隔离保留烟',
+          type: GrenadeType.smoke,
+          xRatio: 0.3,
+          yRatio: 0.3,
+        );
+        final gDel = Grenade(
+          title: '隔离待删烟',
+          type: GrenadeType.smoke,
+          xRatio: 0.4,
+          yRatio: 0.4,
+        );
+        isar.writeTxnSync(() {
+          isar.gameMaps.putAllSync([mapKeep, mapDel]);
+          isar.mapLayers.putAllSync([layerKeep, layerDel]);
+          layerKeep.map.value = mapKeep;
+          layerDel.map.value = mapDel;
+          layerKeep.map.saveSync();
+          layerDel.map.saveSync();
+          mapKeep.layers.add(layerKeep);
+          mapDel.layers.add(layerDel);
+          mapKeep.layers.saveSync();
+          mapDel.layers.saveSync();
+          isar.grenades.putAllSync([gKeep, gDel]);
+          gKeep.layer.value = layerKeep;
+          gDel.layer.value = layerDel;
+          gKeep.layer.saveSync();
+          gDel.layer.saveSync();
+        });
+      });
+
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      try {
+        // 1) 直接测试 GlobalSearchDelegate 传入 excludedMapIds 时过滤对应地图道具
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.light(),
+              home: Consumer(
+                builder: (ctx, ref, _) => Scaffold(
+                  body: ElevatedButton(
+                    onPressed: () => showSearch(
+                      context: ctx,
+                      delegate: home_search.GlobalSearchDelegate(
+                        ref,
+                        excludedMapIds: {mapDel.id},
+                      ),
+                    ),
+                    child: const Text('打开隔离搜索'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('打开隔离搜索'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.enterText(find.byType(TextField).last, '隔离');
+        await tester.pump();
+        expect(find.text('隔离保留烟'), findsOneWidget);
+        expect(find.text('隔离待删烟'), findsNothing);
+        Navigator.of(tester.element(find.byType(TextField).last)).pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 200));
+
+        // 2) HomeScreen 右滑待删后点顶部搜索应先 flush 结算待删地图再进入搜索
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.light(),
+              home: const HomeScreen(),
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.drag(find.text('CustomDel'), const Offset(-500, 0));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text('已移除「CustomDel」'), findsOneWidget);
+
+        await tester.tap(find.byType(TextField).first);
+        await tester.pump();
+        for (var i = 0; i < 120; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+          if (isar.gameMaps.getSync(mapDel.id) == null &&
+              find.byIcon(Icons.clear).evaluate().isNotEmpty) {
+            break;
+          }
+        }
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(isar.gameMaps.getSync(mapDel.id), isNull);
+        expect(find.byIcon(Icons.clear), findsOneWidget);
+        await tester.enterText(find.byType(TextField).last, '隔离');
+        await tester.pump();
+        expect(find.text('隔离保留烟'), findsOneWidget);
+        expect(find.text('隔离待删烟'), findsNothing);
+        Navigator.of(tester.element(find.byType(TextField).last)).pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 5));
+        for (var i = 0; i < 6; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump();
+        }
+        await tester.runAsync(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+          await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      }
+    });
+
+    testWidgets('HomeScreen 连续删除两张自定义地图立即结算前一张，撤销仅恢复第二张',
+        timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+      late Directory tempDir;
+      late Isar isar;
+      late GameMap map1;
+      late GameMap map2;
+
+      await tester.runAsync(() async {
+        tempDir =
+            await Directory.systemTemp.createTemp('home_consecutive_del_');
+        isar = await _openTestIsar(tempDir, 'home_consecutive_del');
+        map1 = GameMap(name: 'FirstMapDel', backgroundPath: '');
+        map2 = GameMap(name: 'SecondMapDel', backgroundPath: '');
+        final layer1 = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        final layer2 = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        isar.writeTxnSync(() {
+          isar.gameMaps.putAllSync([map1, map2]);
+          isar.mapLayers.putAllSync([layer1, layer2]);
+          layer1.map.value = map1;
+          layer2.map.value = map2;
+          layer1.map.saveSync();
+          layer2.map.saveSync();
+          map1.layers.add(layer1);
+          map2.layers.add(layer2);
+          map1.layers.saveSync();
+          map2.layers.saveSync();
+        });
+      });
+
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      try {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.light(),
+              home: const HomeScreen(),
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 500));
+
+        await tester.drag(find.text('FirstMapDel'), const Offset(-500, 0));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text('已移除「FirstMapDel」'), findsOneWidget);
+        expect(isar.gameMaps.getSync(map1.id), isNotNull);
+
+        // 4 秒撤销倒计时未到即紧接删除第二张，应立即触发第一张的物理删除
+        await tester.drag(find.text('SecondMapDel'), const Offset(-500, 0));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        for (var i = 0; i < 160; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+          if (isar.gameMaps.getSync(map1.id) == null &&
+              find.text('已移除「SecondMapDel」').evaluate().isNotEmpty &&
+              find.text('撤销').evaluate().isNotEmpty) {
+            break;
+          }
+        }
+        expect(isar.gameMaps.getSync(map1.id), isNull);
+        expect(find.text('已移除「SecondMapDel」'), findsOneWidget);
+        expect(isar.gameMaps.getSync(map2.id), isNotNull);
+
+        // 点击「撤销」仅恢复第二张，第一张不复活
+        await tester.tap(find.text('撤销'));
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(find.text('SecondMapDel'), findsOneWidget);
+        expect(find.text('FirstMapDel'), findsNothing);
+        expect(isar.gameMaps.getSync(map2.id), isNotNull);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 5));
+        for (var i = 0; i < 20; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump();
+        }
+        await tester.runAsync(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+          await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      }
+    });
+  });
 }

@@ -15,6 +15,8 @@ import 'package_export_engine.dart';
 import 'package_sync_helpers.dart';
 
 class LanSyncPackageBuilder {
+  static int _lanTempSeq = 0;
+
   final Isar isar;
   final PackageExportEngine exportEngine;
 
@@ -22,12 +24,13 @@ class LanSyncPackageBuilder {
 
   Future<Map<String, GameMap>> _resolveScopeMaps(Set<String> mapKeys) async {
     final normalized =
-        mapKeys.map((e) => e.trim()).where((e) => e.isNotEmpty).toSet();
+        mapKeys.map(normalizeMapNameKey).where((e) => e.isNotEmpty).toSet();
     if (normalized.isEmpty) return const {};
     final maps = await isar.gameMaps.where().findAll();
     return {
       for (final map in maps)
-        if (normalized.contains(map.name.trim())) map.name.trim(): map,
+        if (normalized.contains(normalizeMapNameKey(map.name)))
+          map.name.trim(): map,
     };
   }
 
@@ -103,15 +106,16 @@ class LanSyncPackageBuilder {
     Map<String, GameMap> scopedMaps,
   ) async {
     if (scopedMaps.isEmpty) return const {};
-    final candidates = <({
+    final perMapItems = <String,
+        ({
       String rawKey,
       String scopedKey,
       String mapName,
+      String normalizedMapName,
       String digest,
       int updatedAtMs,
       Map<String, dynamic> payload,
-    })>[];
-    final mapKeysByRawKey = <String, Set<String>>{};
+    })>{};
 
     for (final map in scopedMaps.values) {
       final tags = await isar.tags.filter().mapIdEqualTo(map.id).findAll();
@@ -130,22 +134,31 @@ class LanSyncPackageBuilder {
           updatedAt: tag.updatedAt.millisecondsSinceEpoch,
         ).toJson();
         final scopedKey = scopedTagUuidKey(map.name, tagUuid);
-        mapKeysByRawKey.putIfAbsent(tagUuid, () => <String>{}).add(
-              normalizedMapName,
-            );
-        candidates.add((
-          rawKey: tagUuid,
-          scopedKey: scopedKey,
-          mapName: map.name,
-          digest: digestJsonValue(normalizePayloadForSyncDigest(payload)),
-          updatedAtMs: tag.updatedAt.millisecondsSinceEpoch,
-          payload: payload,
-        ));
+        final updatedAtMs = tag.updatedAt.millisecondsSinceEpoch;
+        final current = perMapItems[scopedKey];
+        if (current == null || updatedAtMs >= current.updatedAtMs) {
+          perMapItems[scopedKey] = (
+            rawKey: tagUuid,
+            scopedKey: scopedKey,
+            mapName: map.name,
+            normalizedMapName: normalizedMapName,
+            digest: digestJsonValue(normalizePayloadForSyncDigest(payload)),
+            updatedAtMs: updatedAtMs,
+            payload: payload,
+          );
+        }
       }
     }
 
+    final mapKeysByRawKey = <String, Set<String>>{};
+    for (final item in perMapItems.values) {
+      mapKeysByRawKey
+          .putIfAbsent(item.rawKey, () => <String>{})
+          .add(item.normalizedMapName);
+    }
+
     final result = <String, LanSyncManifestItem>{};
-    for (final item in candidates) {
+    for (final item in perMapItems.values) {
       final hasCrossMapConflict =
           (mapKeysByRawKey[item.rawKey]?.length ?? 0) > 1;
       final manifestKey = hasCrossMapConflict ? item.scopedKey : item.rawKey;
@@ -567,8 +580,11 @@ class LanSyncPackageBuilder {
       throw StateError('当前范围没有可同步的增量变更');
     }
     final tempDir = await getTemporaryDirectory();
-    final exportDirPath = p.join(tempDir.path, 'lan_sync_export_temp');
-    final zipPath = p.join(tempDir.path, 'lan_sync_data.cs2pkg');
+    final tempToken =
+        '${DateTime.now().microsecondsSinceEpoch}_${++_lanTempSeq}';
+    final exportDirPath =
+        p.join(tempDir.path, 'lan_sync_export_temp_$tempToken');
+    final zipPath = p.join(tempDir.path, 'lan_sync_data_$tempToken.cs2pkg');
 
     await compute(
       packageFilesInIsolate,
@@ -692,27 +708,27 @@ class LanSyncPackageBuilder {
   Future<Map<String, Map<String, String>>> buildGrenadeDigestByMap({
     required Set<String> mapKeys,
   }) async {
-    final normalized =
-        mapKeys.map((e) => e.trim()).where((e) => e.isNotEmpty).toSet();
-    if (normalized.isEmpty) return const {};
-
-    final result = <String, Map<String, String>>{
-      for (final mapKey in normalized) mapKey: <String, String>{},
-    };
-
-    final mapByName = <String, GameMap>{};
-    final allMaps = await isar.gameMaps.where().findAll();
-    for (final map in allMaps) {
-      final name = map.name.trim();
-      if (name.isNotEmpty && normalized.contains(name)) {
-        mapByName[name] = map;
+    final requestedKeyByNorm = <String, String>{};
+    for (final raw in mapKeys) {
+      final trimmed = raw.trim();
+      final norm = normalizeMapNameKey(trimmed);
+      if (norm.isNotEmpty) {
+        requestedKeyByNorm.putIfAbsent(norm, () => trimmed);
       }
     }
+    if (requestedKeyByNorm.isEmpty) return const {};
 
+    final result = <String, Map<String, String>>{
+      for (final mapKey in requestedKeyByNorm.values)
+        mapKey: <String, String>{},
+    };
+
+    final allMaps = await isar.gameMaps.where().findAll();
     final scopedGrenades = <Grenade>[];
-    for (final mapKey in normalized) {
-      final map = mapByName[mapKey];
-      if (map == null) continue;
+    for (final map in allMaps) {
+      if (!requestedKeyByNorm.containsKey(normalizeMapNameKey(map.name))) {
+        continue;
+      }
       await map.layers.load();
       for (final layer in map.layers) {
         await layer.grenades.load();
@@ -725,11 +741,12 @@ class LanSyncPackageBuilder {
     for (final raw in exportBundle.grenades) {
       final item = Map<String, dynamic>.from(raw);
       final mapName = (item['mapName'] as String? ?? '').trim();
-      if (!normalized.contains(mapName)) continue;
+      final requestedKey = requestedKeyByNorm[normalizeMapNameKey(mapName)];
+      if (requestedKey == null) continue;
       final uniqueId = (item['uniqueId'] as String? ?? '').trim();
       if (uniqueId.isEmpty) continue;
-      result.putIfAbsent(mapName, () => <String, String>{});
-      result[mapName]![uniqueId] = digestJsonValue(item);
+      result.putIfAbsent(requestedKey, () => <String, String>{});
+      result[requestedKey]![uniqueId] = digestJsonValue(item);
     }
 
     return result;

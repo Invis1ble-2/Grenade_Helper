@@ -1,0 +1,1181 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:ffi' show Abi;
+import 'dart:io';
+
+import 'package:chewie/chewie.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:grenade_helper/models.dart';
+import 'package:grenade_helper/models/grenade_tag.dart';
+import 'package:grenade_helper/models/map_area.dart';
+import 'package:grenade_helper/models/tag.dart';
+import 'package:grenade_helper/screens/grenade_detail/detail_dialogs.dart'
+    as detail_dialogs;
+import 'package:grenade_helper/screens/grenade_detail/video_player_widget.dart';
+import 'package:grenade_helper/screens/lan_sync/lan_sync_send_sections.dart';
+import 'package:grenade_helper/screens/map/map_clustering.dart';
+import 'package:grenade_helper/screens/map/map_favorites_and_tags_sheets.dart'
+    as map_sheets;
+import 'package:grenade_helper/screens/map/map_impact_dialogs.dart';
+import 'package:grenade_helper/services/favorite_folder_service.dart';
+import 'package:grenade_helper/services/media_handle_service.dart';
+import 'package:grenade_helper/services/tag_service.dart';
+import 'package:grenade_helper/theme/app_design_system.dart';
+import 'package:grenade_helper/widgets/color_picker_widget.dart';
+import 'package:grenade_helper/widgets/grenade_tag_editor.dart';
+import 'package:grenade_helper/widgets/instant_hide_desktop_video_controls.dart';
+import 'package:grenade_helper/widgets/map_icon.dart';
+import 'package:grenade_helper/widgets/path_image_provider.dart';
+import 'package:grenade_helper/widgets/radar_mini_map.dart';
+import 'package:grenade_helper/widgets/video_controls/desktop_video_bottom_bar.dart';
+import 'package:isar_community/isar.dart';
+import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:video_player/video_player.dart';
+
+const List<int> _kValid1x1PngBytes = [
+  0x89,
+  0x50,
+  0x4E,
+  0x47,
+  0x0D,
+  0x0A,
+  0x1A,
+  0x0A,
+  0x00,
+  0x00,
+  0x00,
+  0x0D,
+  0x49,
+  0x48,
+  0x44,
+  0x52,
+  0x00,
+  0x00,
+  0x00,
+  0x01,
+  0x00,
+  0x00,
+  0x00,
+  0x01,
+  0x08,
+  0x06,
+  0x00,
+  0x00,
+  0x00,
+  0x1F,
+  0x15,
+  0xC4,
+  0x89,
+  0x00,
+  0x00,
+  0x00,
+  0x0A,
+  0x49,
+  0x44,
+  0x41,
+  0x54,
+  0x78,
+  0x9C,
+  0x63,
+  0x00,
+  0x01,
+  0x00,
+  0x00,
+  0x05,
+  0x00,
+  0x01,
+  0x0D,
+  0x0A,
+  0x2D,
+  0xB4,
+  0x00,
+  0x00,
+  0x00,
+  0x00,
+  0x49,
+  0x45,
+  0x4E,
+  0x44,
+  0xAE,
+  0x42,
+  0x60,
+  0x82,
+];
+
+Future<void> _initIsarCoreForUiTest() async {
+  final libraries = <Abi, String>{};
+  final packageConfigFile =
+      File(p.join(Directory.current.path, '.dart_tool', 'package_config.json'));
+  if (await packageConfigFile.exists()) {
+    final decoded = jsonDecode(await packageConfigFile.readAsString());
+    if (decoded is Map && decoded['packages'] is List) {
+      for (final pkg in decoded['packages'] as List) {
+        if (pkg is Map && pkg['name'] == 'isar_community_flutter_libs') {
+          final rootUri = pkg['rootUri'] as String?;
+          if (rootUri != null && rootUri.isNotEmpty) {
+            final rootPath = Uri.parse(rootUri).toFilePath();
+            final winDll = File(p.join(rootPath, 'windows', 'libisar.dll'));
+            if (await winDll.exists()) {
+              libraries[Abi.windowsX64] = winDll.path;
+            }
+          }
+          break;
+        }
+      }
+    }
+  }
+  await Isar.initializeIsarCore(libraries: libraries);
+}
+
+Future<Isar> _openTestIsar(Directory dir, String name) {
+  return Isar.open(
+    [
+      GameMapSchema,
+      MapLayerSchema,
+      GrenadeSchema,
+      GrenadeStepSchema,
+      StepMediaSchema,
+      ImportHistorySchema,
+      ImpactGroupSchema,
+      FavoriteFolderSchema,
+      TagSchema,
+      GrenadeTagSchema,
+      MapAreaSchema,
+    ],
+    directory: dir.path,
+    name: name,
+  );
+}
+
+Future<void> _closeAndDeleteDir(Directory dir, Isar isar) async {
+  if (isar.isOpen) {
+    await isar.close();
+  }
+  for (var i = 0; i < 15; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    if (!await dir.exists()) return;
+    final hasLock = await dir
+        .list(recursive: true, followLinks: false)
+        .any((e) => e.path.endsWith('.isar-lck') || e.path.endsWith('.tmp'));
+    if (!hasLock) break;
+  }
+  await Future<void>.delayed(const Duration(milliseconds: 30));
+  if (await dir.exists()) {
+    await dir.delete(recursive: true);
+  }
+}
+
+Future<void> _waitDialogDismissed(WidgetTester tester) async {
+  // 等待超过 200ms 的退场动画，确保控制器不会在动画期被提前释放
+  await tester.pump(const Duration(milliseconds: 60));
+  await tester.pump(const Duration(milliseconds: 260));
+  await tester.pumpAndSettle();
+}
+
+class _FakeVideoPlayerController extends VideoPlayerController {
+  int playCount = 0;
+  int pauseCount = 0;
+
+  _FakeVideoPlayerController() : super.file(File('fake_ui_video.mp4')) {
+    value = const VideoPlayerValue(
+      duration: Duration(seconds: 20),
+      position: Duration(seconds: 2),
+      size: Size(320, 180),
+      isInitialized: true,
+    );
+  }
+
+  @override
+  Future<void> initialize() async {
+    value = value.copyWith(isInitialized: true);
+  }
+
+  @override
+  Future<void> play() async {
+    playCount++;
+    value = value.copyWith(isPlaying: true);
+  }
+
+  @override
+  Future<void> pause() async {
+    pauseCount++;
+    value = value.copyWith(isPlaying: false);
+  }
+
+  @override
+  Future<void> seekTo(Duration position) async {
+    value = value.copyWith(position: position);
+  }
+
+  @override
+  Future<void> setVolume(double volume) async {
+    value = value.copyWith(volume: volume);
+  }
+
+  @override
+  Future<void> setLooping(bool looping) async {
+    value = value.copyWith(isLooping: looping);
+  }
+
+  @override
+  Future<void> setPlaybackSpeed(double speed) async {
+    value = value.copyWith(playbackSpeed: speed);
+  }
+}
+
+class _DelayedAndFailingTagService extends TagService {
+  bool throwOnCreate = false;
+  Completer<void>? pendingAddGate;
+
+  _DelayedAndFailingTagService(super.isar);
+
+  @override
+  Future<Tag> createTag(
+    int mapId,
+    String name,
+    int color, {
+    int dimension = TagDimension.custom,
+  }) {
+    if (throwOnCreate) {
+      throw StateError('模拟创建标签失败');
+    }
+    return super.createTag(mapId, name, color, dimension: dimension);
+  }
+
+  @override
+  Future<void> addTagToGrenade(int grenadeId, int tagId) async {
+    if (pendingAddGate != null) {
+      await pendingAddGate!.future;
+    }
+    await super.addTagToGrenade(grenadeId, tagId);
+  }
+}
+
+void main() {
+  setUpAll(() async {
+    await _initIsarCoreForUiTest();
+  });
+
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+  });
+
+  group('第六轮弹窗生命周期与收藏夹窄高适配回归', () {
+    testWidgets('showLanManualSendDialog 提交与取消等待 >200ms 退场无控制器异常',
+        (tester) async {
+      (String, int)? result;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () async {
+                  result = await showLanManualSendDialog(
+                    ctx,
+                    initialHost: '192.168.1.10',
+                    initialPort: '39527',
+                  );
+                },
+                child: const Text('打开手动发送'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('打开手动发送'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).first, '10.0.0.5');
+      await tester.enterText(find.byType(TextField).last, '40001');
+      await tester.tap(find.text('连接并发送'));
+      await _waitDialogDismissed(tester);
+      expect(result, ('10.0.0.5', 40001));
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.text('打开手动发送'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('取消'));
+      await _waitDialogDismissed(tester);
+      expect(result, isNull);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('detail_dialogs 全部输入框弹窗关闭后等待 >200ms 退场无控制器释放异常',
+        (tester) async {
+      String? folderName;
+      detail_dialogs.AddStepResult? addStepRes;
+      detail_dialogs.EditStepResult? editStepRes;
+      String? authorRes;
+      detail_dialogs.EditSourceResult? sourceRes;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => Wrap(
+                children: [
+                  ElevatedButton(
+                    onPressed: () async {
+                      folderName = await detail_dialogs
+                          .showCreateFavoriteFolderDialog(ctx);
+                    },
+                    child: const Text('建夹'),
+                  ),
+                  ElevatedButton(
+                    onPressed: () async {
+                      addStepRes = await detail_dialogs.showAddStepBottomSheet(
+                        ctx,
+                        initialTitle: '标题1',
+                        initialDescription: '描述1',
+                      );
+                    },
+                    child: const Text('加步骤'),
+                  ),
+                  ElevatedButton(
+                    onPressed: () async {
+                      editStepRes =
+                          await detail_dialogs.showEditStepBottomSheet(
+                        ctx,
+                        initialTitle: '原题',
+                        initialDescription: '原述',
+                      );
+                    },
+                    child: const Text('改步骤'),
+                  ),
+                  ElevatedButton(
+                    onPressed: () async {
+                      authorRes =
+                          await detail_dialogs.showEditAuthorBottomSheet(
+                        ctx,
+                        initialAuthor: '作者A',
+                        authorHistory: const ['历史作者B'],
+                        defaultAuthor: '匿名',
+                      );
+                    },
+                    child: const Text('改作者'),
+                  ),
+                  ElevatedButton(
+                    onPressed: () async {
+                      sourceRes =
+                          await detail_dialogs.showEditSourceBottomSheet(
+                        ctx,
+                        initialUrl: 'https://example.com',
+                        initialNote: '原出处',
+                      );
+                    },
+                    child: const Text('改出处'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('建夹'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '  测试夹  ');
+      await tester.tap(find.text('创建'));
+      await _waitDialogDismissed(tester);
+      expect(folderName, '测试夹');
+
+      await tester.tap(find.text('加步骤'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('保存 (仅文字)'));
+      await _waitDialogDismissed(tester);
+      expect(addStepRes?.title, '标题1');
+
+      await tester.tap(find.text('改步骤'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).first, '新标题');
+      await tester.tap(find.text('保存修改'));
+      await _waitDialogDismissed(tester);
+      expect(editStepRes?.title, '新标题');
+
+      await tester.tap(find.text('改作者'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('历史作者B'));
+      await tester.pump();
+      await tester.tap(find.text('保存'));
+      await _waitDialogDismissed(tester);
+      expect(authorRes, '历史作者B');
+
+      await tester.tap(find.text('改出处'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).last, '新备注');
+      await tester.tap(find.text('保存'));
+      await _waitDialogDismissed(tester);
+      expect(sourceRes?.note, '新备注');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('map_favorites_and_tags_sheets 新建收藏夹内联 errorText 且窄高选夹/移动夹不溢出',
+        (tester) async {
+      tester.view.physicalSize = const Size(520, 320);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory dir;
+      late Isar isar;
+      late GameMap map;
+      late Grenade grenade;
+      late FavoriteFolderService folderService;
+      final extraFolders = <FavoriteFolder>[];
+
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_fav_sheets_ui_');
+        isar = await _openTestIsar(
+          dir,
+          'fav_sheets_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        grenade = Grenade(
+          title: '收藏测试烟',
+          type: GrenadeType.smoke,
+          xRatio: 0.2,
+          yRatio: 0.2,
+        );
+        isar.writeTxnSync(() {
+          isar.gameMaps.putSync(map);
+          isar.mapLayers.putSync(layer);
+          map.layers.add(layer);
+          map.layers.saveSync();
+          isar.grenades.putSync(grenade);
+          grenade.layer.value = layer;
+          grenade.layer.saveSync();
+        });
+        folderService = FavoriteFolderService(isar);
+        final def = await folderService.getOrCreateDefaultFolder(map.id);
+        extraFolders.add(def);
+        for (var i = 1; i <= 10; i++) {
+          extraFolders.add(await folderService.createFolder(map.id, '收藏夹_$i'));
+        }
+      });
+      addTearDown(() async {
+        await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+      });
+
+      int? pickedFolderId;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => Wrap(
+                children: [
+                  ElevatedButton(
+                    onPressed: () => map_sheets.showCreateFavoriteFolderDialog(
+                      hostContext: ctx,
+                      gameMap: map,
+                      folderService: folderService,
+                    ),
+                    child: const Text('新建收藏夹'),
+                  ),
+                  ElevatedButton(
+                    onPressed: () => map_sheets.showRenameFavoriteFolderDialog(
+                      hostContext: ctx,
+                      folderService: folderService,
+                      folder: extraFolders[1],
+                    ),
+                    child: const Text('重命名收藏夹'),
+                  ),
+                  ElevatedButton(
+                    onPressed: () async {
+                      pickedFolderId =
+                          await detail_dialogs.showFavoriteFolderPickerDialog(
+                        ctx,
+                        folderService: folderService,
+                        mapId: map.id,
+                      );
+                    },
+                    child: const Text('选夹'),
+                  ),
+                  ElevatedButton(
+                    onPressed: () => map_sheets.showMoveFavoriteDialog(
+                      hostContext: ctx,
+                      gameMap: map,
+                      folderService: folderService,
+                      grenade: grenade,
+                      currentFolderId: extraFolders.first.id,
+                    ),
+                    child: const Text('移夹'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // 1) 新建收藏夹：空名与重名均触发弹窗内联 errorText，而非关闭弹窗或崩溃
+      await tester.tap(find.text('新建收藏夹'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('创建'));
+      await tester.pumpAndSettle();
+      expect(find.text('收藏夹名称不能为空'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), '收藏夹_1');
+      await tester.tap(find.text('创建'));
+      for (var i = 0; i < 20; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        if (find.textContaining('已存在').evaluate().isNotEmpty) break;
+      }
+      expect(find.textContaining('已存在'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), '新自定义夹');
+      await tester.tap(find.text('创建'));
+      for (var i = 0; i < 20; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 25));
+        if (find.byType(AlertDialog).evaluate().isEmpty) break;
+      }
+      await _waitDialogDismissed(tester);
+      expect(tester.takeException(), isNull);
+
+      // 2) 重命名收藏夹等待 >200ms 退场无控制器异常
+      await tester.tap(find.text('重命名收藏夹'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '收藏夹_1_重命名');
+      await tester.tap(find.text('保存'));
+      for (var i = 0; i < 20; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 25));
+        if (find.byType(AlertDialog).evaluate().isEmpty) break;
+      }
+      await _waitDialogDismissed(tester);
+      expect(tester.takeException(), isNull);
+
+      // 3) 窄高 320px 下打开选夹弹窗与移动弹窗，验证可滚动且无 RenderFlex 溢出
+      await tester.tap(find.text('选夹'));
+      for (var i = 0; i < 20; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        if (find.text('选择收藏夹').evaluate().isNotEmpty) break;
+      }
+      await tester.pumpAndSettle();
+      expect(find.byType(SingleChildScrollView), findsOneWidget);
+      await tester.tap(find.text('确定'));
+      await _waitDialogDismissed(tester);
+      expect(pickedFolderId, isNotNull);
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.text('移夹'));
+      for (var i = 0; i < 20; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        if (find.text('移动到收藏夹').evaluate().isNotEmpty) break;
+      }
+      await tester.pumpAndSettle();
+      expect(find.byType(SingleChildScrollView), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await _waitDialogDismissed(tester);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('map_impact_dialogs 新建分组与重命名弹窗退场后无控制器释放异常', (tester) async {
+      late Directory dir;
+      late Isar isar;
+      late MapLayer layer;
+      late Grenade singleGrenade;
+      late ImpactGroup existingGroup;
+      late GrenadeCluster cluster;
+
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_impact_dlg_life_');
+        isar = await _openTestIsar(
+          dir,
+          'impact_dlg_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        final map = GameMap(name: 'Dust2', backgroundPath: '');
+        layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        singleGrenade = Grenade(
+          title: '单爆点烟',
+          type: GrenadeType.smoke,
+          xRatio: 0.2,
+          yRatio: 0.2,
+        )
+          ..description = '旧备注'
+          ..impactXRatio = 0.5
+          ..impactYRatio = 0.5;
+        existingGroup = ImpactGroup(
+          name: '原始分组',
+          type: GrenadeType.smoke,
+          impactXRatio: 0.5,
+          impactYRatio: 0.5,
+          layerId: 0,
+        );
+        isar.writeTxnSync(() {
+          isar.gameMaps.putSync(map);
+          isar.mapLayers.putSync(layer);
+          map.layers.add(layer);
+          map.layers.saveSync();
+          existingGroup.layerId = layer.id;
+          isar.impactGroups.putSync(existingGroup);
+          isar.grenades.putSync(singleGrenade);
+          singleGrenade.layer.value = layer;
+          singleGrenade.layer.saveSync();
+        });
+        cluster = GrenadeCluster(
+          xRatio: 0.5,
+          yRatio: 0.5,
+          grenades: [singleGrenade],
+        );
+      });
+      addTearDown(() async {
+        await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+      });
+
+      var createdCount = 0;
+      var renamedCount = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => Column(
+                children: [
+                  ElevatedButton(
+                    onPressed: () => showAddImpactGroupDialog(
+                      context: ctx,
+                      isar: isar,
+                      cluster: cluster,
+                      layerId: layer.id,
+                      setPanelState: (_) {},
+                      onCreated: () => createdCount++,
+                    ),
+                    child: const Text('新增分组'),
+                  ),
+                  ElevatedButton(
+                    onPressed: () => showRenameImpactPointDialog(
+                      context: ctx,
+                      isar: isar,
+                      group: existingGroup,
+                      onSuccess: () => renamedCount++,
+                    ),
+                    child: const Text('重命名分组'),
+                  ),
+                  ElevatedButton(
+                    onPressed: () => showRenameImpactPointDialog(
+                      context: ctx,
+                      isar: isar,
+                      grenade: singleGrenade,
+                      onSuccess: () => renamedCount++,
+                    ),
+                    child: const Text('重命名爆点'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('新增分组'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '新增测试分组');
+      await tester.tap(find.text('创建'));
+      for (var i = 0; i < 20 && createdCount == 0; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 25));
+      }
+      await _waitDialogDismissed(tester);
+      expect(createdCount, 1);
+
+      await tester.tap(find.text('重命名分组'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '改名分组');
+      await tester.tap(find.text('保存'));
+      for (var i = 0; i < 20 && renamedCount < 1; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 25));
+      }
+      await _waitDialogDismissed(tester);
+      expect(renamedCount, 1);
+
+      await tester.tap(find.text('重命名爆点'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '新爆点描述');
+      await tester.tap(find.text('保存'));
+      for (var i = 0; i < 20 && renamedCount < 2; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 25));
+      }
+      await _waitDialogDismissed(tester);
+      expect(renamedCount, 2);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('第六轮视频交互、标签编辑器、色板与图像指纹回归', () {
+    testWidgets(
+        'InstantHideDesktopVideoControls 空安全 errorDescription、暂停/拖拽保显、指针取消清理与底栏防穿透',
+        (tester) async {
+      final videoController = _FakeVideoPlayerController();
+      String? capturedErrorText;
+      final chewieController = ChewieController(
+        videoPlayerController: videoController,
+        autoInitialize: false,
+        autoPlay: false,
+        showControlsOnInitialize: true,
+        hideControlsTimer: const Duration(seconds: 2),
+        customControls: const InstantHideDesktopVideoControls(),
+        errorBuilder: (_, msg) {
+          capturedErrorText = msg;
+          return Text(msg);
+        },
+      );
+      addTearDown(() async {
+        chewieController.dispose();
+        await videoController.dispose();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: SizedBox(
+              width: 640,
+              height: 360,
+              child: Chewie(controller: chewieController),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      double bottomBarOpacity() {
+        final bottomBar = find.byType(DesktopVideoBottomBar);
+        final animated = tester.widget<AnimatedOpacity>(
+          find
+              .descendant(
+                of: bottomBar,
+                matching: find.byType(AnimatedOpacity),
+              )
+              .first,
+        );
+        return animated.opacity;
+      }
+
+      // 1) 暂停态下经过 200ms 初始化与超出 hideControlsTimer(2s) 仍保持控制条显示
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(bottomBarOpacity(), 1.0);
+
+      await tester.pump(const Duration(milliseconds: 2200));
+      expect(bottomBarOpacity(), 1.0);
+
+      // 2) 播放态下先鼠标悬停显隐控制条，点击底部空白区域不应穿透触发暂停
+      await videoController.play();
+      await tester.pump();
+      expect(videoController.value.isPlaying, isTrue);
+      final progressBar = find.byType(MaterialVideoProgressBar);
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: Offset.zero);
+      addTearDown(mouse.removePointer);
+      await mouse.moveTo(tester.getCenter(progressBar));
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(bottomBarOpacity(), 1.0);
+
+      final barRect = tester.getRect(find.byType(DesktopVideoBottomBar));
+      await tester.tapAt(Offset(barRect.center.dx, barRect.top + 12));
+      await tester.pump();
+      expect(videoController.value.isPlaying, isTrue);
+
+      // 3) 拖拽进度条期间保持显示，指针取消(onPointerCancel)清理拖拽态并在延时后自动隐藏
+      final dragGesture =
+          await tester.startGesture(tester.getCenter(progressBar));
+      await dragGesture.moveBy(const Offset(30, 0));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 2200));
+      expect(bottomBarOpacity(), 1.0);
+      await dragGesture.cancel();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 2100));
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(bottomBarOpacity(), 0.0);
+
+      // 4) hasError 为 true 且 errorDescription 为 null 时传递兜底错误文案不空异常
+      final nullErrChewie = ChewieController(
+        videoPlayerController: _NullErrorDescController(),
+        autoInitialize: false,
+        autoPlay: false,
+        customControls: const InstantHideDesktopVideoControls(),
+        errorBuilder: (_, msg) {
+          capturedErrorText = msg;
+          return Text(msg);
+        },
+      );
+      addTearDown(nullErrChewie.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: SizedBox(
+              width: 640,
+              height: 360,
+              child: Chewie(controller: nullErrChewie),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(capturedErrorText, '视频播放出错');
+      expect(find.text('视频播放出错'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('VideoPlayerWidget 在帧绘制窗口销毁仍延后释放不抛异常', (tester) async {
+      final fileA = File(p.join(Directory.current.path, 'vid_frame_a.mp4'));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: VideoPlayerWidget(file: fileA)),
+        ),
+      );
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 80));
+      await MediaHandleService.releaseLocalPaths([fileA.path]);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('GrenadeTagEditor 快速建标异常兜底且 didUpdateWidget 等待挂起写入后重读',
+        (tester) async {
+      late Directory dir;
+      late Isar isar;
+      late GameMap map;
+      late Grenade g1;
+      late Grenade g2;
+      late _DelayedAndFailingTagService tagService;
+
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_tag_editor_ui_');
+        isar = await _openTestIsar(
+          dir,
+          'tag_editor_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        g1 = Grenade(
+          title: '道具1',
+          type: GrenadeType.smoke,
+          team: TeamType.ct,
+          xRatio: 0.2,
+          yRatio: 0.2,
+        );
+        g2 = Grenade(
+          title: '道具2',
+          type: GrenadeType.flash,
+          team: TeamType.t,
+          xRatio: 0.4,
+          yRatio: 0.4,
+        );
+        isar.writeTxnSync(() {
+          isar.gameMaps.putSync(map);
+          isar.mapLayers.putSync(layer);
+          map.layers.add(layer);
+          map.layers.saveSync();
+          isar.grenades.putAllSync([g1, g2]);
+          g1.layer.value = layer;
+          g2.layer.value = layer;
+          g1.layer.saveSync();
+          g2.layer.saveSync();
+        });
+        tagService = _DelayedAndFailingTagService(isar);
+      });
+      addTearDown(() async {
+        await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+      });
+
+      var activeGrenadeId = g1.id;
+      var activeTeam = TeamType.ct;
+      late StateSetter rebuildParent;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (_, setState) {
+                rebuildParent = setState;
+                return GrenadeTagEditor(
+                  grenadeId: activeGrenadeId,
+                  mapId: map.id,
+                  tagService: tagService,
+                  grenadeTeam: activeTeam,
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 20; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        if (find.byTooltip('快速创建标签').evaluate().isNotEmpty) break;
+      }
+
+      // 1) _createQuickTag 失败时显示 SnackBar 错误兜底而不抛未捕获异常
+      tagService.throwOnCreate = true;
+      await tester.tap(find.byTooltip('快速创建标签'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '异常标签');
+      await tester.tap(find.text('创建'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('模拟创建标签失败'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // 2) 创建成功遇到挂起写入未完成期间，didUpdateWidget 应等待挂起写入结束后再重读
+      tagService.throwOnCreate = false;
+      tagService.pendingAddGate = Completer<void>();
+      await tester.tap(find.byTooltip('快速创建标签'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '排队标签');
+      await tester.tap(find.text('创建'));
+      await tester.pump(const Duration(milliseconds: 300));
+      for (var i = 0; i < 10; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      // 在 g1 写入尚在等待 gate 期间触发 didUpdateWidget（切换团队并等待写入完成后重读）
+      rebuildParent(() => activeTeam = TeamType.t);
+      await tester.pump();
+      tagService.pendingAddGate!.complete();
+      for (var i = 0; i < 25; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 25));
+        if (find
+                .descendant(
+                  of: find.byType(GrenadeTagEditor),
+                  matching: find.text('排队标签'),
+                )
+                .evaluate()
+                .isNotEmpty &&
+            find.text('1 个已选').evaluate().isNotEmpty) {
+          break;
+        }
+      }
+      expect(
+        find.descendant(
+          of: find.byType(GrenadeTagEditor),
+          matching: find.text('排队标签'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('1 个已选'), findsOneWidget);
+      // 再次切换 grenadeId 并等待加载完成，验证切道具后不会错选旧道具标签且无挂起查询
+      rebuildParent(() => activeGrenadeId = g2.id);
+      await tester.pump();
+      for (var i = 0; i < 30; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+        if (find.byType(CircularProgressIndicator).evaluate().isEmpty &&
+            find
+                .descendant(
+                  of: find.byType(GrenadeTagEditor),
+                  matching: find.text('排队标签'),
+                )
+                .evaluate()
+                .isNotEmpty) {
+          break;
+        }
+      }
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(find.text('1 个已选'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+      for (var i = 0; i < 4; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('TagColorPicker 在 didUpdateWidget 更新 initialColor 时同步刷新选中态',
+        (tester) async {
+      var initialColor = presetColors[0];
+      late StateSetter setOuterState;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (_, setState) {
+                setOuterState = setState;
+                return TagColorPicker(
+                  initialColor: initialColor,
+                  onColorSelected: (_) {},
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.byIcon(Icons.check), findsOneWidget);
+
+      setOuterState(() => initialColor = presetColors[4]);
+      await tester.pump();
+      final checkedTile = tester.widget<AnimatedContainer>(
+        find.ancestor(
+          of: find.byIcon(Icons.check),
+          matching: find.byType(AnimatedContainer),
+        ),
+      );
+      final decoration = checkedTile.decoration! as BoxDecoration;
+      expect(decoration.color, Color(presetColors[4]));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('VersionedFileImage/MapIcon 同路径内容变化更新指纹键，RadarMiniMap 空缓存重载',
+        (tester) async {
+      late Directory dir;
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_img_fingerprint_');
+      });
+      addTearDown(() async {
+        await tester.runAsync(() async {
+          if (await dir.exists()) await dir.delete(recursive: true);
+        });
+      });
+
+      final pngFile = File(p.join(dir.path, 'radar.png'));
+      final svgFile = File(p.join(dir.path, 'icon.svg'));
+      expect(readFileVersionFingerprint(pngFile), isNull);
+      expect(imageProviderFromPath(pngFile.path), isNull);
+
+      // 1) 写入初始 SVG 与 PNG 后指纹有效，改写文件体积/内容后 VersionedFileImage 与 MapIcon 键更新
+      await tester.runAsync(() async {
+        await pngFile.writeAsBytes(_kValid1x1PngBytes, flush: true);
+        await svgFile.writeAsString(
+          '<svg viewBox="0 0 10 10"></svg>',
+          flush: true,
+        );
+      });
+      final p1 = imageProviderFromPath(pngFile.path) as VersionedFileImage;
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        await pngFile.writeAsBytes([..._kValid1x1PngBytes, 0x00], flush: true);
+      });
+      final p2 = imageProviderFromPath(pngFile.path) as VersionedFileImage;
+      expect(p1 == p2, isFalse);
+      expect(p1.fileSize, isNot(p2.fileSize));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: MapIcon(path: svgFile.path, size: 32)),
+        ),
+      );
+      await tester.pump();
+      final firstSvgKey =
+          tester.widget<SvgPicture>(find.byType(SvgPicture)).key;
+
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        await svgFile.writeAsString(
+          '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/></svg>',
+          flush: true,
+        );
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: MapIcon(path: svgFile.path, size: 32)),
+        ),
+      );
+      await tester.pump();
+      final secondSvgKey =
+          tester.widget<SvgPicture>(find.byType(SvgPicture)).key;
+      expect(secondSvgKey, isNot(equals(firstSvgKey)));
+
+      // 2) RadarMiniMap 初始文件缺失(_cachedMapImageProvider == null)，文件落地后同路径 rebuild 重载
+      final delayedMapPath = p.join(dir.path, 'delayed_radar.png');
+      late StateSetter rebuildRadar;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (_, setState) {
+                rebuildRadar = setState;
+                return RadarMiniMap(
+                  key: const ValueKey('radar_fixed'),
+                  mapAssetPath: delayedMapPath,
+                  currentGrenade: null,
+                  allGrenades: const [],
+                  crosshairX: 0.5,
+                  crosshairY: 0.5,
+                  isSnapped: false,
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.byType(Image), findsNothing);
+
+      await tester.runAsync(() async {
+        await File(delayedMapPath)
+            .writeAsBytes(_kValid1x1PngBytes, flush: true);
+      });
+      // 保持同 key 与同路径字符串触发 didUpdateWidget 校验空缓存重载路径
+      rebuildRadar(() {});
+      await tester.pump();
+      expect(find.byType(Image), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    });
+  });
+}
+
+class _NullErrorDescController extends _FakeVideoPlayerController {
+  @override
+  VideoPlayerValue get value => const _NullErrorDescValue();
+}
+
+class _NullErrorDescValue extends VideoPlayerValue {
+  const _NullErrorDescValue()
+      : super(
+          duration: const Duration(seconds: 10),
+          isInitialized: true,
+          errorDescription: null,
+        );
+
+  @override
+  bool get hasError => true;
+
+  @override
+  String? get errorDescription => null;
+}

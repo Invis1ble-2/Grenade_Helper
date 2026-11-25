@@ -709,6 +709,15 @@ class PackageExportEngine {
     }
   }
 
+  String _sanitizeExportFileName(String rawName) {
+    var sanitized =
+        rawName.trim().replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
+    while (sanitized.toLowerCase().endsWith('.cs2pkg')) {
+      sanitized = sanitized.substring(0, sanitized.length - 7).trim();
+    }
+    return sanitized;
+  }
+
   Future<void> _saveToFolderWithCustomName(
     BuildContext context,
     String sourcePath,
@@ -718,44 +727,17 @@ class PackageExportEngine {
       final defaultFileName =
           'cs2_tactics_${DateTime.now().year}${DateTime.now().month.toString().padLeft(2, '0')}${DateTime.now().day.toString().padLeft(2, '0')}';
 
-      final fileNameController = TextEditingController(text: defaultFileName);
       final customFileName = await showDialog<String>(
         context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('导出文件'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text('请输入文件名：'),
-              const SizedBox(height: 16),
-              TextField(
-                controller: fileNameController,
-                decoration: const InputDecoration(
-                  suffixText: '.cs2pkg',
-                  border: OutlineInputBorder(),
-                ),
-                autofocus: true,
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('取消'),
-            ),
-            ElevatedButton(
-              onPressed: () => Navigator.pop(ctx, fileNameController.text),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.green,
-                foregroundColor: Colors.white,
-              ),
-              child: const Text('选择位置'),
-            ),
-          ],
+        builder: (_) => _ExportFileNameDialog(
+          defaultFileName: defaultFileName,
+          sanitizeFileName: _sanitizeExportFileName,
         ),
       );
 
-      if (customFileName == null || customFileName.isEmpty) return;
+      final sanitizedName =
+          customFileName == null ? '' : _sanitizeExportFileName(customFileName);
+      if (sanitizedName.isEmpty) return;
       if (!context.mounted) return;
 
       final outputDirectory =
@@ -763,7 +745,7 @@ class PackageExportEngine {
       if (outputDirectory == null) return;
 
       try {
-        final fileName = '$customFileName.cs2pkg';
+        final fileName = '$sanitizedName.cs2pkg';
         final targetPath = p.join(outputDirectory, fileName);
         destination = targetPath;
 
@@ -797,5 +779,87 @@ class PackageExportEngine {
         } catch (_) {}
       }
     }
+  }
+}
+
+class _ExportFileNameDialog extends StatefulWidget {
+  final String defaultFileName;
+  final String Function(String rawName) sanitizeFileName;
+
+  const _ExportFileNameDialog({
+    required this.defaultFileName,
+    required this.sanitizeFileName,
+  });
+
+  @override
+  State<_ExportFileNameDialog> createState() => _ExportFileNameDialogState();
+}
+
+class _ExportFileNameDialogState extends State<_ExportFileNameDialog> {
+  late final TextEditingController _controller;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.defaultFileName);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final sanitized = widget.sanitizeFileName(_controller.text);
+    if (sanitized.isEmpty) {
+      setState(() => _errorText = '请输入有效的文件名');
+      return;
+    }
+    Navigator.pop(context, sanitized);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('导出文件'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Text('请输入文件名：'),
+          const SizedBox(height: 16),
+          TextField(
+            controller: _controller,
+            decoration: InputDecoration(
+              suffixText: '.cs2pkg',
+              border: const OutlineInputBorder(),
+              errorText: _errorText,
+            ),
+            autofocus: true,
+            onChanged: (_) {
+              if (_errorText != null) {
+                setState(() => _errorText = null);
+              }
+            },
+            onSubmitted: (_) => _submit(),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        ElevatedButton(
+          onPressed: _submit,
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Colors.green,
+            foregroundColor: Colors.white,
+          ),
+          child: const Text('选择位置'),
+        ),
+      ],
+    );
   }
 }

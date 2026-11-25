@@ -61,7 +61,6 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.grenadeId != widget.grenadeId ||
         oldWidget.mapId != widget.mapId) {
-      _activeWrite = null;
       _loadData();
     } else if (oldWidget.grenadeTeam != widget.grenadeTeam) {
       _loadData(showLoading: false);
@@ -87,6 +86,14 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
     final generation = ++_loadGeneration;
     if (showLoading && mounted) {
       setState(() => _isLoading = true);
+    }
+    while (true) {
+      final pendingWrite = _activeWrite;
+      if (pendingWrite == null) break;
+      try {
+        await pendingWrite;
+      } catch (_) {}
+      if (!mounted || generation != _loadGeneration) return;
     }
     final allTags = await widget.tagService.getAllTags(widget.mapId);
     final selectedIds =
@@ -235,14 +242,22 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
       builder: (_) => const QuickCreateTagDialog(),
     );
     if (result == null) return;
-    await _enqueueWrite(() async {
-      final tag = await widget.tagService
-          .createTag(targetMapId, result.name, result.color);
-      await widget.tagService.addTagToGrenade(targetGrenadeId, tag.id);
+    try {
+      await _enqueueWrite(() async {
+        final tag = await widget.tagService
+            .createTag(targetMapId, result.name, result.color);
+        await widget.tagService.addTagToGrenade(targetGrenadeId, tag.id);
+      });
       if (!mounted || widget.grenadeId != targetGrenadeId) return;
       await _loadData(showLoading: false);
       widget.onTagsChanged?.call();
-    });
+    } catch (e) {
+      if (!mounted) return;
+      final message = e is StateError ? e.message : '创建标签失败: $e';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(message), backgroundColor: Colors.red),
+      );
+    }
   }
 
   @override

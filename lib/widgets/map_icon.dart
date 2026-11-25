@@ -3,6 +3,33 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
+import 'path_image_provider.dart';
+
+class _VersionedSvgFileLoader extends SvgFileLoader {
+  final int fileSize;
+  final int modifiedMicroseconds;
+
+  const _VersionedSvgFileLoader(
+    super.file, {
+    required this.fileSize,
+    required this.modifiedMicroseconds,
+  });
+
+  @override
+  bool operator ==(Object other) {
+    return other is _VersionedSvgFileLoader &&
+        other.file.path == file.path &&
+        other.fileSize == fileSize &&
+        other.modifiedMicroseconds == modifiedMicroseconds &&
+        other.theme == theme &&
+        other.colorMapper == colorMapper;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+      file.path, fileSize, modifiedMicroseconds, theme, colorMapper);
+}
+
 /// 地图图标渲染组件，兼容 SVG/位图及内置资源/本地文件。
 class MapIcon extends StatelessWidget {
   final String path;
@@ -48,20 +75,33 @@ class MapIcon extends StatelessWidget {
     }
 
     final file = File(normalized);
-    if (!file.existsSync()) {
+    final fingerprint = readFileVersionFingerprint(file);
+    if (fingerprint == null) {
       return _buildFallbackIcon();
     }
 
     if (isSvg) {
-      return SvgPicture.file(
-        file,
+      return SvgPicture(
+        _VersionedSvgFileLoader(
+          file,
+          fileSize: fingerprint.size,
+          modifiedMicroseconds: fingerprint.modifiedMicroseconds,
+        ),
+        key: ValueKey(
+          '${file.path}:${fingerprint.size}:${fingerprint.modifiedMicroseconds}',
+        ),
         width: size,
         height: size,
         placeholderBuilder: (_) => _buildFallbackIcon(),
+        errorBuilder: (_, __, ___) => _buildFallbackIcon(),
       );
     }
-    return Image.file(
-      file,
+    final provider = imageProviderFromPath(normalized);
+    if (provider == null) {
+      return _buildFallbackIcon();
+    }
+    return Image(
+      image: provider,
       width: size,
       height: size,
       fit: BoxFit.contain,

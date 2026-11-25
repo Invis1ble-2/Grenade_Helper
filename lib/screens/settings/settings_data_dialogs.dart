@@ -12,6 +12,7 @@ import '../../providers.dart';
 import '../../services/data_service.dart';
 import '../../services/map_management_service.dart';
 import '../../services/media_handle_service.dart';
+import '../../services/settings/desktop_settings_storage.dart';
 import '../../services/settings_service.dart';
 import '../../services/tag_service.dart';
 import 'hotkey_editor_dialog.dart';
@@ -561,30 +562,54 @@ class SettingsDataActions {
     required ValueChanged<String> onPathUpdated,
     WidgetRef? ref,
   }) async {
-    final effectiveOldPath = currentDataPath.trim().isEmpty
-        ? await settingsService.getEffectiveDataPath()
-        : currentDataPath;
-    final oldNorm = _normalizePathForCompare(effectiveOldPath);
+    final activeIsar = ref?.read(isarProvider);
+    final activeDir = activeIsar?.directory?.trim();
+    final pendingConfigRaw =
+        (await settingsService.getEffectiveDataPath()).trim();
+    final pendingConfigPath =
+        pendingConfigRaw.isNotEmpty ? pendingConfigRaw : currentDataPath.trim();
+    // 未重启二次切换时须以当前活跃 Isar 目录为真实源目录，避免空目录覆盖迁移
+    final activeSourcePath = (activeIsar != null &&
+            activeIsar.isOpen &&
+            activeDir != null &&
+            activeDir.isNotEmpty)
+        ? activeDir
+        : pendingConfigPath;
+
+    final pendingNorm = _normalizePathForCompare(pendingConfigPath);
+    final sourceNorm = _normalizePathForCompare(activeSourcePath);
     final targetNorm = _normalizePathForCompare(targetPath);
 
-    if (oldNorm.isNotEmpty && oldNorm == targetNorm) {
+    if (pendingNorm.isNotEmpty && pendingNorm == targetNorm) {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('目标目录与当前数据目录相同，无需更改')),
+          const SnackBar(content: Text('目标目录与当前配置目录相同，无需更改')),
         );
       }
       return;
     }
 
-    if (oldNorm.isNotEmpty &&
+    if (sourceNorm.isNotEmpty &&
         targetNorm.isNotEmpty &&
-        (p.isWithin(oldNorm, targetNorm) || p.isWithin(targetNorm, oldNorm))) {
+        (p.isWithin(sourceNorm, targetNorm) ||
+            p.isWithin(targetNorm, sourceNorm))) {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('目标目录不能位于当前数据目录内部或包含当前目录'),
             backgroundColor: Colors.red,
           ),
+        );
+      }
+      return;
+    }
+
+    if (sourceNorm.isNotEmpty && sourceNorm == targetNorm) {
+      await settingsService.setCustomDataPath(customPathToSave);
+      onPathUpdated(targetPath);
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('已切回当前正在使用的数据目录，无需重启')),
         );
       }
       return;
@@ -597,8 +622,12 @@ class SettingsDataActions {
     if (choice == _DataMigrationChoice.migrate) {
       _showBlockingProgressDialog(context, '正在迁移数据...');
       try {
-        await _releaseMediaHandlesBeforeMigration(effectiveOldPath, ref: ref);
-        await SettingsService.moveData(effectiveOldPath, targetPath);
+        await _releaseMediaHandlesBeforeMigration(activeSourcePath, ref: ref);
+        await DesktopSettingsStorage.moveData(
+          activeSourcePath,
+          targetPath,
+          activeIsar: activeIsar,
+        );
       } catch (e) {
         if (context.mounted) {
           Navigator.pop(context);

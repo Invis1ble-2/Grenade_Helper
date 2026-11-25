@@ -400,13 +400,24 @@ class TagService {
       }
     }
 
+    final affectedGrenadeIds = <int>{};
     await isar.writeTxn(() async {
-      await isar.grenadeTags.filter().tagIdEqualTo(tagId).deleteAll();
+      final links =
+          await isar.grenadeTags.filter().tagIdEqualTo(tagId).findAll();
+      for (final link in links) {
+        affectedGrenadeIds.add(link.grenadeId);
+      }
+      if (links.isNotEmpty) {
+        await isar.grenadeTags.deleteAll(
+          links.map((link) => link.id).toList(growable: false),
+        );
+      }
       if (shouldDeleteRelatedAreas) {
         await isar.mapAreas.filter().tagIdEqualTo(tagId).deleteAll();
       }
       await isar.tags.delete(tagId);
     });
+    await _touchGrenadesForTagRelationChanges(affectedGrenadeIds);
 
     if (tombstones.isNotEmpty) {
       await LanSyncLocalStore().upsertEntityTombstones(tombstones);

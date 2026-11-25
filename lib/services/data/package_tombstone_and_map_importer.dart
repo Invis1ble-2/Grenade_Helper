@@ -117,11 +117,11 @@ class PackageTombstoneAndMapImporter {
 
     final mapByName = <String, GameMap>{};
     Future<GameMap?> resolveMap(String mapName) async {
-      final key = mapName.trim();
+      final key = normalizeMapNameKey(mapName);
       if (key.isEmpty) return null;
       final existing = mapByName[key];
       if (existing != null) return existing;
-      final map = await isar.gameMaps.filter().nameEqualTo(key).findFirst();
+      final map = await findGameMapByNameIgnoreCase(isar, mapName);
       if (map != null) {
         mapByName[key] = map;
       }
@@ -195,9 +195,13 @@ class PackageTombstoneAndMapImporter {
               .findFirst();
           if (tag == null || tag.mapId != map.id) break;
           await map.layers.load();
+          final layerLower = layerName.toLowerCase();
           final layer = map.layers
-              .where((item) => item.name.trim() == layerName)
-              .firstOrNull;
+                  .where((item) => item.name.trim() == layerName)
+                  .firstOrNull ??
+              map.layers
+                  .where((item) => item.name.trim().toLowerCase() == layerLower)
+                  .firstOrNull;
           final List<MapArea> matchedAreas;
           if (layer != null) {
             matchedAreas = await isar.mapAreas
@@ -380,9 +384,13 @@ class PackageTombstoneAndMapImporter {
           final map = await resolveMap(mapName);
           if (map == null) break;
           await map.layers.load();
+          final layerLower = layerName.toLowerCase();
           final layer = map.layers
-              .where((item) => item.name.trim() == layerName)
-              .firstOrNull;
+                  .where((item) => item.name.trim() == layerName)
+                  .firstOrNull ??
+              map.layers
+                  .where((item) => item.name.trim().toLowerCase() == layerLower)
+                  .firstOrNull;
           if (layer == null) break;
           final groups = await isar.impactGroups
               .filter()
@@ -580,18 +588,19 @@ class PackageTombstoneAndMapImporter {
   }) async {
     if (preview.maps.isEmpty) return 0;
     var changedCount = 0;
-    final localByName = <String, GameMap>{};
+    final mapByNormName = <String, GameMap>{};
 
     for (final shared in preview.maps) {
       final mapName = shared.mapName.trim();
       if (mapName.isEmpty) continue;
-      if (allowedMapNames != null && !allowedMapNames.contains(mapName)) {
+      if (!isMapNameAllowed(allowedMapNames, mapName)) {
         continue;
       }
-      final existing = localByName[mapName] ??
-          await isar.gameMaps.filter().nameEqualTo(mapName).findFirst();
+      final normMap = normalizeMapNameKey(mapName);
+      final existing = mapByNormName[normMap] ??
+          await findGameMapByNameIgnoreCase(isar, mapName);
       if (existing != null && isBuiltinAssetMap(existing)) {
-        localByName[mapName] = existing;
+        mapByNormName[normMap] = existing;
         continue;
       }
 
@@ -652,12 +661,12 @@ class PackageTombstoneAndMapImporter {
             await created.layers.save();
           }
         });
-        localByName[mapName] = created;
+        mapByNormName[normMap] = created;
         changedCount++;
         continue;
       }
 
-      localByName[mapName] = existing;
+      mapByNormName[normMap] = existing;
       final replacedMapAssetPaths = <String>{};
       var mapChanged = false;
       if (nextBackgroundPath != null &&
@@ -681,6 +690,11 @@ class PackageTombstoneAndMapImporter {
         for (final layer in existing.layers)
           if (layer.name.trim().isNotEmpty) layer.name.trim(): layer,
       };
+      final layerByLowerName = <String, MapLayer>{
+        for (final layer in existing.layers)
+          if (layer.name.trim().isNotEmpty)
+            layer.name.trim().toLowerCase(): layer,
+      };
       final toCreate = <MapLayer>[];
       final toUpdate = <MapLayer>[];
       final sharedLayers = shared.layers.toList(growable: false)
@@ -693,7 +707,8 @@ class PackageTombstoneAndMapImporter {
       for (final sharedLayer in sharedLayers) {
         final layerName = sharedLayer.name.trim();
         if (layerName.isEmpty || !seenLayerNames.add(layerName)) continue;
-        final localLayer = layerByName[layerName];
+        final localLayer =
+            layerByName[layerName] ?? layerByLowerName[layerName.toLowerCase()];
         final nextAssetPath = await resolveImportedMapPath(
           preview: preview,
           packageArchive: packageArchive,

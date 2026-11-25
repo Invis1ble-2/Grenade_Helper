@@ -1,4 +1,4 @@
-#ifndef RUNNER_FLUTTER_WINDOW_H_
+﻿#ifndef RUNNER_FLUTTER_WINDOW_H_
 #define RUNNER_FLUTTER_WINDOW_H_
 
 #include <flutter/dart_project.h>
@@ -37,6 +37,14 @@ class FlutterWindow : public Win32Window {
     bool repeat = false;
   };
 
+  // 当前修饰键按下状态快照
+  struct ModifierState {
+    bool alt_down = false;
+    bool ctrl_down = false;
+    bool shift_down = false;
+    bool meta_down = false;
+  };
+
   void HandleHotkeyMethodCall(
       const flutter::MethodCall<flutter::EncodableValue>& method_call,
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
@@ -48,8 +56,9 @@ class FlutterWindow : public Win32Window {
   void StopHotkeyTimer();
   void PollHotkeys();
   void EmitHotkeyEvent(const std::string& action, bool pressed);
-  bool IsBindingPressed(const HotkeyBinding& binding, bool alt_down,
-                        bool ctrl_down, bool shift_down, bool meta_down) const;
+  static ModifierState ReadModifierState();
+  bool IsBindingPressed(const HotkeyBinding& binding,
+                        const ModifierState& modifiers) const;
 
   flutter::DartProject project_;
   bool is_overlay_ = false;

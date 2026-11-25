@@ -25,6 +25,8 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
     with SingleTickerProviderStateMixin {
   bool _isDragging = false;
   bool _isUrlImporting = false;
+  int _urlDownloadSeq = 0;
+  String? _activeUrlDownloadKey;
   List<ImportHistory> _histories = [];
   late final TabController _tabController;
   final TextEditingController _urlController = TextEditingController();
@@ -41,6 +43,11 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
 
   @override
   void dispose() {
+    final activeKey = _activeUrlDownloadKey;
+    _activeUrlDownloadKey = null;
+    if (activeKey != null) {
+      CloudPackageService.cancelDownload(activeKey);
+    }
     _tabController.dispose();
     _urlController.dispose();
     super.dispose();
@@ -85,9 +92,19 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
     final result = await FilePicker.platform.pickFiles(
       dialogTitle: '选择要导入的 .cs2pkg 文件',
     );
-    if (result == null) return;
+    if (result == null || result.files.isEmpty) return;
 
-    final filePath = result.files.single.path!;
+    final filePath = result.files.first.path?.trim();
+    if (filePath == null || filePath.isEmpty) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('无法获取所选文件路径'),
+          backgroundColor: Colors.orange,
+        ),
+      );
+      return;
+    }
     if (!filePath.toLowerCase().endsWith('.cs2pkg')) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -104,6 +121,7 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
 
   Future<void> _handleFileDrop(List<String> filePaths) async {
     for (final filePath in filePaths) {
+      if (!mounted) return;
       if (filePath.toLowerCase().endsWith('.cs2pkg')) {
         await _openPreviewAndHandleResult(filePath);
       }
@@ -111,6 +129,7 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
   }
 
   Future<void> _handleUrlImport() async {
+    if (_isUrlImporting) return;
     final url = _urlController.text.trim();
     if (url.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -131,20 +150,30 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
       return;
     }
 
+    final downloadKey = 'import_url_${++_urlDownloadSeq}';
+    _activeUrlDownloadKey = downloadKey;
     setState(() => _isUrlImporting = true);
     String? downloadedFilePath;
 
     try {
-      final filePath = await CloudPackageService.downloadFromUrl(url);
+      final filePath = await CloudPackageService.downloadFromUrl(
+        url,
+        taskKey: downloadKey,
+      );
+      if (_activeUrlDownloadKey == downloadKey) {
+        _activeUrlDownloadKey = null;
+      }
+      if (!mounted) {
+        downloadedFilePath = filePath;
+        return;
+      }
       if (filePath == null) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('下载失败，请检查 URL'),
-              backgroundColor: Colors.red,
-            ),
-          );
-        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('下载失败，请检查 URL'),
+            backgroundColor: Colors.red,
+          ),
+        );
         return;
       }
       downloadedFilePath = filePath;
@@ -163,14 +192,10 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
         );
       }
     } finally {
-      if (downloadedFilePath != null) {
-        try {
-          final file = File(downloadedFilePath);
-          if (await file.exists()) {
-            await file.delete();
-          }
-        } catch (_) {}
+      if (_activeUrlDownloadKey == downloadKey) {
+        _activeUrlDownloadKey = null;
       }
+      await CloudPackageService.cleanupDownloadedFile(downloadedFilePath);
       if (mounted) {
         setState(() => _isUrlImporting = false);
       }
@@ -323,13 +348,15 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
             ),
             const SizedBox(height: 24),
             OutlinedButton.icon(
-              onPressed: () {
-                Navigator.push(
+              onPressed: () async {
+                await Navigator.push(
                   context,
                   MaterialPageRoute(
                     builder: (_) => const CloudPackagesScreen(),
                   ),
                 );
+                if (!mounted) return;
+                await _loadHistories();
               },
               icon: const Icon(Icons.cloud_download),
               label: const Text('浏览在线道具库', style: TextStyle(fontSize: 14)),
@@ -348,9 +375,16 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
     if (!_isDesktop) return content;
 
     return DropTarget(
-      onDragEntered: (_) => setState(() => _isDragging = true),
-      onDragExited: (_) => setState(() => _isDragging = false),
+      onDragEntered: (_) {
+        if (!mounted) return;
+        setState(() => _isDragging = true);
+      },
+      onDragExited: (_) {
+        if (!mounted) return;
+        setState(() => _isDragging = false);
+      },
       onDragDone: (details) async {
+        if (!mounted) return;
         setState(() => _isDragging = false);
         await _handleFileDrop(details.files.map((f) => f.path).toList());
       },

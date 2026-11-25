@@ -196,8 +196,12 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
     final result = await Navigator.push<bool>(
       context,
       MaterialPageRoute(
-        builder: (_) =>
-            AreaDrawScreen(gameMap: widget.gameMap, layer: layer, area: area),
+        builder: (_) => AreaDrawScreen(
+          gameMap: widget.gameMap,
+          layer: layer,
+          area: area,
+          existingTagId: area.tagId,
+        ),
       ),
     );
     if (result == true) _loadAreas();

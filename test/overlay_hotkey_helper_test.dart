@@ -1,9 +1,14 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grenade_helper/screens/overlay/overlay_hotkey_helper.dart';
+import 'package:grenade_helper/services/hotkey_service.dart';
 import 'package:grenade_helper/services/overlay_state_service.dart';
 import 'package:grenade_helper/services/settings_service.dart';
+import 'package:grenade_helper/services/windows_navigation_polling_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   group('OverlayHotkeyHelper 修饰键、方向停止与备用热键边界', () {
@@ -245,6 +250,182 @@ void main() {
         await dispatchCombo(reboundHotkeys, LogicalKeyboardKey.f11),
         HotkeyAction.toggleMediaFullscreenPreview,
       );
+    });
+  });
+
+  group('WindowsHotkeyPollingService 键位映射与 HotkeyService 录键暂停回归', () {
+    test('numpadEnter 映射为 0x0D 且全部 Shift 移位字符键支持并下发正确虚拟键码', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      const navChannel = MethodChannel('grenade_helper/windows_navigation');
+      Map<dynamic, dynamic>? lastBindings;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(navChannel, (call) async {
+        if (call.method == 'setHotkeyBindings') {
+          lastBindings = call.arguments as Map<dynamic, dynamic>;
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(navChannel, null);
+      });
+
+      final shiftedExpectations = <(LogicalKeyboardKey, int)>[
+        (LogicalKeyboardKey.numpadEnter, 0x0D),
+        (LogicalKeyboardKey.exclamation, 0x31),
+        (LogicalKeyboardKey.at, 0x32),
+        (LogicalKeyboardKey.numberSign, 0x33),
+        (LogicalKeyboardKey.dollar, 0x34),
+        (LogicalKeyboardKey.percent, 0x35),
+        (LogicalKeyboardKey.caret, 0x36),
+        (LogicalKeyboardKey.ampersand, 0x37),
+        (LogicalKeyboardKey.asterisk, 0x38),
+        (LogicalKeyboardKey.parenthesisLeft, 0x39),
+        (LogicalKeyboardKey.parenthesisRight, 0x30),
+        (LogicalKeyboardKey.tilde, 0xC0),
+        (LogicalKeyboardKey.underscore, 0xBD),
+        (LogicalKeyboardKey.add, 0xBB),
+        (LogicalKeyboardKey.braceLeft, 0xDB),
+        (LogicalKeyboardKey.braceRight, 0xDD),
+        (LogicalKeyboardKey.bar, 0xDC),
+        (LogicalKeyboardKey.colon, 0xBA),
+        (LogicalKeyboardKey.less, 0xBC),
+        (LogicalKeyboardKey.greater, 0xBE),
+        (LogicalKeyboardKey.question, 0xBF),
+      ];
+      for (final (key, _) in shiftedExpectations) {
+        expect(
+          WindowsHotkeyPollingService.isSupportedLogicalKey(key),
+          isTrue,
+          reason: 'key=${key.debugName}',
+        );
+      }
+
+      if (!Platform.isWindows) return;
+      final tmpDir = await Directory.systemTemp.createTemp('gh_win_nav_vk_');
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+      addTearDown(() async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+
+      final settings = SettingsService();
+      await settings.init();
+      await settings.saveHotkey(
+        HotkeyAction.toggleOverlay,
+        const HotkeyConfig(key: LogicalKeyboardKey.numpadEnter),
+      );
+      await settings.saveHotkey(
+        HotkeyAction.hideOverlay,
+        HotkeyConfig(
+          key: LogicalKeyboardKey.question,
+          modifiers: {LogicalKeyboardKey.shift},
+        ),
+      );
+
+      final polling = WindowsHotkeyPollingService(
+        settings,
+        onKeyDown: (_) {},
+      );
+      addTearDown(polling.dispose);
+      await polling.init();
+
+      expect(lastBindings, isNotNull);
+      expect(
+          lastBindings![HotkeyAction.toggleOverlay.name]['virtualKey'], 0x0D);
+      expect(lastBindings![HotkeyAction.hideOverlay.name]['virtualKey'], 0xBF);
+      expect(
+        lastBindings![HotkeyAction.hideOverlay.name]['requiresShift'],
+        isTrue,
+      );
+    });
+
+    test('HotkeyService.setRecordingPaused 暂停/恢复热键响应并序列化启停状态', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      final tmpDir = await Directory.systemTemp.createTemp('gh_hk_pause_');
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      const navChannel = MethodChannel('grenade_helper/windows_navigation');
+      final overlayToggleHistory = <bool>[];
+      var setBindingsCount = 0;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(navChannel, (call) async {
+        if (call.method == 'setOverlayHotkeysEnabled') {
+          overlayToggleHistory.add(call.arguments as bool);
+        } else if (call.method == 'setHotkeyBindings') {
+          setBindingsCount++;
+        }
+        return null;
+      });
+      addTearDown(() async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(navChannel, null);
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+
+      final settings = SettingsService();
+      await settings.init();
+      final hotkeyService = HotkeyService(settings);
+      addTearDown(hotkeyService.dispose);
+
+      var nextHits = 0;
+      hotkeyService.registerHandler(HotkeyAction.nextGrenade, () => nextHits++);
+      await hotkeyService.init();
+
+      // 并发交替启停，序列化最终收口为 true
+      await Future.wait([
+        hotkeyService.registerOverlayHotkeys(),
+        hotkeyService.unregisterOverlayHotkeys(),
+        hotkeyService.registerOverlayHotkeys(),
+      ]);
+      expect(overlayToggleHistory.last, isTrue);
+
+      Future<void> emitNativeNextGrenade() async {
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        final data = const StandardMethodCodec().encodeMethodCall(
+          MethodCall('onHotkeyEvent', {
+            'action': HotkeyAction.nextGrenade.name,
+            'pressed': true,
+          }),
+        );
+        await messenger.handlePlatformMessage(
+          navChannel.name,
+          data,
+          (_) {},
+        );
+      }
+
+      await emitNativeNextGrenade();
+      expect(nextHits, 1);
+
+      // 录制暂停期间关闭底层热键并屏蔽事件分发
+      hotkeyService.setRecordingPaused(true);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(overlayToggleHistory.last, isFalse);
+      await emitNativeNextGrenade();
+      expect(nextHits, 1);
+
+      // 恢复录制后重新加载绑定并恢复悬浮窗热键启用状态与分发
+      final bindingsBeforeResume = setBindingsCount;
+      hotkeyService.setRecordingPaused(false);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(setBindingsCount, greaterThan(bindingsBeforeResume));
+      expect(overlayToggleHistory.last, isTrue);
+      await emitNativeNextGrenade();
+      expect(nextHits, 2);
     });
   });
 }

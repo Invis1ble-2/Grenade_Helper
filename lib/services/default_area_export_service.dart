@@ -49,10 +49,7 @@ class DefaultAreaExportService {
 
       final key = '${area.tagId}_$layerId';
       final previous = deduped[key];
-      if (previous == null ||
-          area.createdAt.isAfter(previous.createdAt) ||
-          (area.createdAt.isAtSameMomentAs(previous.createdAt) &&
-              area.id > previous.id)) {
+      if (previous == null || _isAreaNewer(area, previous)) {
         deduped[key] = area;
       }
     }
@@ -167,6 +164,14 @@ class DefaultAreaExportService {
     sb.writeln('  },');
     sb.writeln('};');
     return sb.toString();
+  }
+
+  bool _isAreaNewer(MapArea a, MapArea b) {
+    if (a.updatedAt.isAfter(b.updatedAt)) return true;
+    if (a.updatedAt.isBefore(b.updatedAt)) return false;
+    if (a.createdAt.isAfter(b.createdAt)) return true;
+    if (a.createdAt.isBefore(b.createdAt)) return false;
+    return a.id > b.id;
   }
 
   bool _hasValidStrokes(String strokesJson) {

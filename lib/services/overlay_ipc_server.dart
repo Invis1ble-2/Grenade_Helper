@@ -14,7 +14,7 @@ import 'settings_service.dart';
 class OverlayIpcServer {
   static const Duration _releaseMediaTimeout = Duration(seconds: 2);
   static const Duration _processReadyTimeout = Duration(seconds: 10);
-  static const Duration _gracefulCloseTimeout = Duration(milliseconds: 300);
+  static const Duration _gracefulCloseTimeout = Duration(milliseconds: 800);
   static const Duration _snapshotDebounceDuration = Duration(milliseconds: 50);
 
   final Isar isar;
@@ -27,6 +27,8 @@ class OverlayIpcServer {
   String? _token;
   Completer<void>? _readyCompleter;
   Future<void>? _startingFuture;
+  Future<void>? _disposingFuture;
+  Future<void> _pendingPersistence = Future<void>.value();
   bool _disposed = false;
   int _nextRequestId = 0;
   final Map<int, Completer<void>> _pendingReleaseAcks = {};
@@ -65,11 +67,12 @@ class OverlayIpcServer {
   }
 
   Future<void> ensureRunning() async {
-    if (_disposed || isConnected) return;
+    if (_disposed) return;
     if (_startingFuture != null) {
       await _startingFuture;
       return;
     }
+    if (isConnected) return;
 
     final completer = Completer<void>();
     _startingFuture = completer.future;
@@ -129,11 +132,26 @@ class OverlayIpcServer {
     }
   }
 
-  Future<void> dispose() async {
+  Future<void> dispose() {
+    final existing = _disposingFuture;
+    if (existing != null) return existing;
+    final future = _performDispose();
+    _disposingFuture = future;
+    return future;
+  }
+
+  Future<void> _performDispose() async {
     _disposed = true;
     _completePendingReleaseAcks();
     _cancelGrenadeWatcher();
     _snapshotDebounce?.cancel();
+
+    final starting = _startingFuture;
+    if (starting != null) {
+      try {
+        await starting.timeout(_gracefulCloseTimeout);
+      } catch (_) {}
+    }
 
     final process = _process;
     if (isConnected) {
@@ -155,6 +173,8 @@ class OverlayIpcServer {
       await _server?.close(force: true);
     } catch (_) {}
     _server = null;
+
+    await _waitForPendingPersistence();
   }
 
   Future<void> _startServerIfNeeded() async {
@@ -275,13 +295,15 @@ class OverlayIpcServer {
       case 'bounds_changed':
         final x = (args?['x'] as num?)?.toDouble();
         final y = (args?['y'] as num?)?.toDouble();
-        if (x != null && y != null) {
-          unawaited(settingsService.setOverlayPosition(x, y));
+        if (x != null && y != null && x.isFinite && y.isFinite) {
+          _enqueuePersistence(() => settingsService.setOverlayPosition(x, y));
         }
       case 'nav_speed_changed':
         final speed = (args?['speed'] as num?)?.toInt();
         if (speed != null) {
-          unawaited(settingsService.setOverlayNavSpeed(speed));
+          _enqueuePersistence(
+            () => settingsService.setOverlayNavSpeed(speed.clamp(1, 5)),
+          );
         }
       case 'media_released':
         final requestId = (args?['requestId'] as num?)?.toInt();
@@ -365,20 +387,39 @@ class OverlayIpcServer {
     return OverlayMapSnapshot.fromIsar(map, layer);
   }
 
+  void _enqueuePersistence(Future<void> Function() task) {
+    final next = _pendingPersistence
+        .catchError((Object _) {})
+        .then((_) => task())
+        .catchError((Object e) {
+      debugPrint('[OverlayIpcServer] Failed to persist overlay setting: $e');
+    });
+    _pendingPersistence = next;
+  }
+
+  Future<void> _waitForPendingPersistence() async {
+    while (true) {
+      final pending = _pendingPersistence;
+      await pending.timeout(const Duration(seconds: 2), onTimeout: () {});
+      if (identical(pending, _pendingPersistence)) break;
+    }
+  }
+
   OverlayInitConfig _buildInitConfig() {
     final sizeIndex = settingsService.getOverlaySize();
     final size = SettingsService.calculateSizePixels(sizeIndex);
     final savedX = settingsService.getOverlayX();
     final savedY = settingsService.getOverlayY();
+    final hasValidSaved =
+        savedX != null && savedY != null && savedX.isFinite && savedY.isFinite;
     // 兼容历史右下角停靠残留坐标，避免窗口在屏幕外初始化
-    final legacyParked = savedX != null &&
-        savedY != null &&
+    final legacyParked = hasValidSaved &&
         (savedX - (1.0 - size.$1)).abs() < 0.5 &&
         (savedY - (1.0 - size.$2)).abs() < 0.5;
 
     return OverlayInitConfig(
-      x: legacyParked ? 100.0 : (savedX ?? 100.0),
-      y: legacyParked ? 100.0 : (savedY ?? 100.0),
+      x: (!hasValidSaved || legacyParked) ? 100.0 : savedX,
+      y: (!hasValidSaved || legacyParked) ? 100.0 : savedY,
       sizeIndex: sizeIndex,
       opacity: settingsService.getOverlayOpacity(),
       navSpeedLevel: settingsService.getOverlayNavSpeed(),

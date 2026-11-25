@@ -24,6 +24,7 @@ class DesktopVideoBottomBar extends StatelessWidget {
   final VoidCallback onDragStart;
   final VoidCallback onDragUpdate;
   final VoidCallback onDragEnd;
+  final VoidCallback? onDragCancel;
 
   const DesktopVideoBottomBar({
     super.key,
@@ -41,6 +42,7 @@ class DesktopVideoBottomBar extends StatelessWidget {
     required this.onDragStart,
     required this.onDragUpdate,
     required this.onDragEnd,
+    this.onDragCancel,
   });
 
   @override
@@ -53,107 +55,118 @@ class DesktopVideoBottomBar extends StatelessWidget {
     return AnimatedOpacity(
       opacity: hideStuff ? 0.0 : 1.0,
       duration: const Duration(milliseconds: 300),
-      child: Container(
-        height: barHeight + (isFullScreen ? 20.0 : 0),
-        padding: EdgeInsets.only(bottom: isFullScreen ? 10.0 : 15),
-        child: SafeArea(
-          bottom: isFullScreen,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            mainAxisAlignment: MainAxisAlignment.center,
-            verticalDirection: VerticalDirection.up,
-            children: [
-              Flexible(
-                child: Row(
-                  children: <Widget>[
-                    _PlayPauseButton(
-                      barHeight: barHeight,
-                      isPlaying: controller.value.isPlaying,
-                      onTap: onPlayPause,
-                    ),
-                    if (chewieController.allowMuting)
-                      _MuteButton(
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () {},
+        child: Container(
+          height: barHeight + (isFullScreen ? 20.0 : 0),
+          padding: EdgeInsets.only(bottom: isFullScreen ? 10.0 : 15),
+          child: SafeArea(
+            bottom: isFullScreen,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              verticalDirection: VerticalDirection.up,
+              children: [
+                Flexible(
+                  child: Row(
+                    children: <Widget>[
+                      _PlayPauseButton(
                         barHeight: barHeight,
-                        hideStuff: hideStuff,
-                        isMuted: latestValue.volume == 0,
-                        onTap: onToggleMute,
+                        isPlaying: controller.value.isPlaying,
+                        onTap: onPlayPause,
                       ),
-                    if (chewieController.isLive)
-                      const Expanded(child: Text('LIVE'))
-                    else
-                      _PositionLabel(
-                        position: latestValue.position,
-                        duration: latestValue.duration,
-                      ),
-                    const Spacer(),
-                    if (hasSubtitles)
-                      IconButton(
-                        padding: EdgeInsets.zero,
-                        icon: Icon(
-                          Icons.subtitles,
-                          color: subtitleOn ? Colors.white : Colors.grey[700],
+                      if (chewieController.allowMuting)
+                        _MuteButton(
+                          barHeight: barHeight,
+                          hideStuff: hideStuff,
+                          isMuted: latestValue.volume == 0,
+                          onTap: onToggleMute,
                         ),
-                        onPressed: onToggleSubtitle,
-                      ),
-                    if (chewieController.showOptions)
-                      AnimatedOpacity(
-                        opacity: hideStuff ? 0.0 : 1.0,
-                        duration: const Duration(milliseconds: 250),
-                        child: IconButton(
+                      if (chewieController.isLive)
+                        const Expanded(child: Text('LIVE'))
+                      else
+                        _PositionLabel(
+                          position: latestValue.position,
+                          duration: latestValue.duration,
+                        ),
+                      const Spacer(),
+                      if (hasSubtitles)
+                        IconButton(
                           padding: EdgeInsets.zero,
-                          onPressed: onOpenOptions,
-                          icon: const Icon(Icons.settings, color: Colors.white),
+                          icon: Icon(
+                            Icons.subtitles,
+                            color: subtitleOn ? Colors.white : Colors.grey[700],
+                          ),
+                          onPressed: onToggleSubtitle,
                         ),
-                      ),
-                    if (chewieController.allowFullScreen)
-                      _ExpandButton(
-                        barHeight: barHeight,
-                        hideStuff: hideStuff,
-                        isFullScreen: isFullScreen,
-                        onTap: onExpandCollapse,
-                      ),
-                  ],
-                ),
-              ),
-              if (!chewieController.isLive)
-                Expanded(
-                  child: Container(
-                    padding: EdgeInsets.only(
-                      right: 20,
-                      left: 20,
-                      bottom: isFullScreen ? 5.0 : 0,
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: MaterialVideoProgressBar(
-                            controller,
-                            onDragStart: onDragStart,
-                            onDragUpdate: onDragUpdate,
-                            onDragEnd: onDragEnd,
-                            colors: chewieController.materialProgressColors ??
-                                ChewieProgressColors(
-                                  playedColor:
-                                      Theme.of(context).colorScheme.secondary,
-                                  handleColor:
-                                      Theme.of(context).colorScheme.secondary,
-                                  bufferedColor: Theme.of(context)
-                                      .colorScheme
-                                      .surface
-                                      .withValues(alpha: 0.5),
-                                  backgroundColor: Theme.of(context)
-                                      .disabledColor
-                                      .withValues(alpha: 0.5),
-                                ),
-                            draggableProgressBar:
-                                chewieController.draggableProgressBar,
+                      if (chewieController.showOptions)
+                        AnimatedOpacity(
+                          opacity: hideStuff ? 0.0 : 1.0,
+                          duration: const Duration(milliseconds: 250),
+                          child: IconButton(
+                            padding: EdgeInsets.zero,
+                            onPressed: onOpenOptions,
+                            icon:
+                                const Icon(Icons.settings, color: Colors.white),
                           ),
                         ),
-                      ],
-                    ),
+                      if (chewieController.allowFullScreen)
+                        _ExpandButton(
+                          barHeight: barHeight,
+                          hideStuff: hideStuff,
+                          isFullScreen: isFullScreen,
+                          onTap: onExpandCollapse,
+                        ),
+                    ],
                   ),
                 ),
-            ],
+                if (!chewieController.isLive)
+                  Expanded(
+                    child: Container(
+                      padding: EdgeInsets.only(
+                        right: 20,
+                        left: 20,
+                        bottom: isFullScreen ? 5.0 : 0,
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Listener(
+                              onPointerCancel: (_) => onDragCancel?.call(),
+                              child: MaterialVideoProgressBar(
+                                controller,
+                                onDragStart: onDragStart,
+                                onDragUpdate: onDragUpdate,
+                                onDragEnd: onDragEnd,
+                                colors:
+                                    chewieController.materialProgressColors ??
+                                        ChewieProgressColors(
+                                          playedColor: Theme.of(context)
+                                              .colorScheme
+                                              .secondary,
+                                          handleColor: Theme.of(context)
+                                              .colorScheme
+                                              .secondary,
+                                          bufferedColor: Theme.of(context)
+                                              .colorScheme
+                                              .surface
+                                              .withValues(alpha: 0.5),
+                                          backgroundColor: Theme.of(context)
+                                              .disabledColor
+                                              .withValues(alpha: 0.5),
+                                        ),
+                                draggableProgressBar:
+                                    chewieController.draggableProgressBar,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            ),
           ),
         ),
       ),

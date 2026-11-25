@@ -38,6 +38,7 @@ class _AppShellState extends State<AppShell> {
           settingsService: widget.settingsService,
           onHotkeyChanged: widget.onHotkeyChanged,
           onHotkeysReset: widget.onHotkeysReset,
+          isActiveTab: _index == 2,
         ),
       ];
 

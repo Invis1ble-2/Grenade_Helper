@@ -158,6 +158,11 @@ class LanSyncReceiveController extends ChangeNotifier {
         );
       }
 
+      if (_disposed) {
+        await server.close(force: true);
+        return;
+      }
+
       _server = server;
       server.listen(
         (request) => unawaited(_router.handleRequest(request)),

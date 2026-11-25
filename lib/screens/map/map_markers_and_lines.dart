@@ -128,6 +128,7 @@ class MapImpactClusterMarker extends StatelessWidget {
   final double markerScale;
   final MapImageBounds imageBounds;
   final bool denseStyle;
+  final bool useLegacyMarkers;
   final double? overrideX;
   final double? overrideY;
   final bool isSelected;
@@ -138,6 +139,7 @@ class MapImpactClusterMarker extends StatelessWidget {
   final GestureLongPressStartCallback? onLongPressStart;
   final GestureLongPressMoveUpdateCallback? onLongPressMoveUpdate;
   final GestureLongPressEndCallback? onLongPressEnd;
+  final VoidCallback? onLongPressCancel;
 
   const MapImpactClusterMarker({
     super.key,
@@ -145,6 +147,7 @@ class MapImpactClusterMarker extends StatelessWidget {
     required this.markerScale,
     required this.imageBounds,
     required this.denseStyle,
+    this.useLegacyMarkers = false,
     this.overrideX,
     this.overrideY,
     required this.isSelected,
@@ -155,6 +158,7 @@ class MapImpactClusterMarker extends StatelessWidget {
     this.onLongPressStart,
     this.onLongPressMoveUpdate,
     this.onLongPressEnd,
+    this.onLongPressCancel,
   });
 
   @override
@@ -191,9 +195,11 @@ class MapImpactClusterMarker extends StatelessWidget {
             onLongPressStart: onLongPressStart,
             onLongPressMoveUpdate: onLongPressMoveUpdate,
             onLongPressEnd: onLongPressEnd,
+            onLongPressCancel: onLongPressCancel,
             child: Container(
               width: size,
               height: size,
+              alignment: Alignment.center,
               decoration: BoxDecoration(
                 color: (isDragging || isJoystickMoving)
                     ? Colors.cyan.withValues(alpha: 0.6)
@@ -231,15 +237,23 @@ class MapImpactClusterMarker extends StatelessWidget {
                               ]
                     : null,
               ),
-              child: Icon(
-                (isDragging || isJoystickMoving)
-                    ? Icons.open_with
-                    : Icons.close,
-                size: size * 0.6,
-                color: (isDragging || isJoystickMoving)
-                    ? Colors.white
-                    : (isSelected ? Colors.white : impactColor),
-              ),
+              child: (isDragging || isJoystickMoving)
+                  ? Icon(
+                      Icons.open_with,
+                      size: size * 0.6,
+                      color: Colors.white,
+                    )
+                  : (cluster.grenades.length == 1
+                      ? GrenadeTypeIcon(
+                          type: cluster.primaryType,
+                          size: useLegacyMarkers ? 11 : 12.5,
+                          color: impactColor,
+                        )
+                      : Icon(
+                          Icons.close,
+                          size: size * 0.6,
+                          color: isSelected ? Colors.white : impactColor,
+                        )),
             ),
           ),
         ),
@@ -261,6 +275,7 @@ class MapThrowClusterMarker extends StatelessWidget {
   final GestureLongPressStartCallback? onLongPressStart;
   final GestureLongPressMoveUpdateCallback? onLongPressMoveUpdate;
   final GestureLongPressEndCallback? onLongPressEnd;
+  final VoidCallback? onLongPressCancel;
 
   const MapThrowClusterMarker({
     super.key,
@@ -276,6 +291,7 @@ class MapThrowClusterMarker extends StatelessWidget {
     this.onLongPressStart,
     this.onLongPressMoveUpdate,
     this.onLongPressEnd,
+    this.onLongPressCancel,
   });
 
   @override
@@ -306,6 +322,7 @@ class MapThrowClusterMarker extends StatelessWidget {
             onLongPressStart: onLongPressStart,
             onLongPressMoveUpdate: onLongPressMoveUpdate,
             onLongPressEnd: onLongPressEnd,
+            onLongPressCancel: onLongPressCancel,
             child: Stack(
               clipBehavior: Clip.none,
               children: [

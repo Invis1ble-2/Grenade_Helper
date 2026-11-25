@@ -23,14 +23,16 @@ class OverlayIpcClient {
   OverlayCommandHandler? _onCommand;
   final List<(String, Map<String, dynamic>?)> _pendingCommands = [];
   bool _isReplaying = false;
+  bool _drainScheduled = false;
+  bool _closed = false;
   VoidCallback? onDisconnected;
 
   OverlayCommandHandler? get onCommand => _onCommand;
 
   set onCommand(OverlayCommandHandler? value) {
     _onCommand = value;
-    if (value != null && _pendingCommands.isNotEmpty && !_isReplaying) {
-      unawaited(_drainPendingCommands());
+    if (value != null && _pendingCommands.isNotEmpty) {
+      _scheduleDrain();
     }
   }
 
@@ -88,6 +90,7 @@ class OverlayIpcClient {
   }
 
   Future<void> close() async {
+    _closed = true;
     _pendingCommands.clear();
     try {
       await _socket?.close();
@@ -99,7 +102,7 @@ class OverlayIpcClient {
     dynamic raw,
     Completer<OverlayInitConfig> initCompleter,
   ) {
-    if (raw is! String) return;
+    if (_closed || raw is! String) return;
     final dynamic decoded = jsonDecode(raw);
     if (decoded is! Map) return;
     final cmd = decoded['cmd'] as String?;
@@ -114,11 +117,17 @@ class OverlayIpcClient {
       }
       return;
     }
-    if (_onCommand == null || _isReplaying) {
-      _pendingCommands.add((cmd, args));
-      return;
+    // 所有非 init 指令统一入队串行执行，防止异步指令并发交错
+    _pendingCommands.add((cmd, args));
+    if (_onCommand != null) {
+      _scheduleDrain();
     }
-    _onCommand!.call(cmd, args);
+  }
+
+  void _scheduleDrain() {
+    if (_closed || _isReplaying || _drainScheduled) return;
+    _drainScheduled = true;
+    unawaited(_drainPendingCommands());
   }
 
   Future<void> _drainPendingCommands() async {
@@ -127,7 +136,8 @@ class OverlayIpcClient {
     try {
       // 让出当前同步执行栈，避免阻塞 onCommand setter 赋值
       await Future<void>.value();
-      while (_pendingCommands.isNotEmpty && _onCommand != null) {
+      _drainScheduled = false;
+      while (!_closed && _pendingCommands.isNotEmpty && _onCommand != null) {
         final handler = _onCommand!;
         final (cmd, args) = _pendingCommands.removeAt(0);
         try {
@@ -138,7 +148,11 @@ class OverlayIpcClient {
         }
       }
     } finally {
+      _drainScheduled = false;
       _isReplaying = false;
+      if (!_closed && _pendingCommands.isNotEmpty && _onCommand != null) {
+        _scheduleDrain();
+      }
     }
   }
 

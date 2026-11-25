@@ -1,15 +1,51 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi' show Abi;
 import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grenade_helper/models.dart';
+import 'package:grenade_helper/models/grenade_tag.dart';
+import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/overlay_snapshot.dart';
+import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/services/grenade_cluster_service.dart';
 import 'package:grenade_helper/services/media_handle_service.dart';
+import 'package:grenade_helper/services/overlay/overlay_snap_coordinator.dart';
 import 'package:grenade_helper/services/overlay_ipc_client.dart';
+import 'package:grenade_helper/services/overlay_ipc_server.dart';
 import 'package:grenade_helper/services/overlay_state_service.dart';
+import 'package:grenade_helper/services/settings_service.dart';
+import 'package:grenade_helper/services/window_service.dart';
+import 'package:isar_community/isar.dart';
+import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
+
+Future<void> _initIsarCoreForOverlayTest() async {
+  final libraries = <Abi, String>{};
+  final packageConfigFile =
+      File(p.join(Directory.current.path, '.dart_tool', 'package_config.json'));
+  if (await packageConfigFile.exists()) {
+    final decoded = jsonDecode(await packageConfigFile.readAsString());
+    if (decoded is Map && decoded['packages'] is List) {
+      for (final pkg in decoded['packages'] as List) {
+        if (pkg is Map && pkg['name'] == 'isar_community_flutter_libs') {
+          final rootUri = pkg['rootUri'] as String?;
+          if (rootUri != null && rootUri.isNotEmpty) {
+            final rootPath = Uri.parse(rootUri).toFilePath();
+            final winDll = File(p.join(rootPath, 'windows', 'libisar.dll'));
+            if (await winDll.exists()) {
+              libraries[Abi.windowsX64] = winDll.path;
+            }
+          }
+          break;
+        }
+      }
+    }
+  }
+  await Isar.initializeIsarCore(libraries: libraries);
+}
 
 OverlayGrenadeItem _makeGrenade({
   required int id,
@@ -805,6 +841,223 @@ void main() {
       expect(state.overlaySizeIndex, 0);
       expect(notifyCount, 0);
       expect(methodCalls, isEmpty);
+    });
+
+    test('OverlayIpcClient 严格串行投递异步命令，前条未完成时不并发启动下一条', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final sockets = <WebSocket>[];
+      addTearDown(() async {
+        for (final ws in sockets) {
+          await ws.close();
+        }
+        await server.close(force: true);
+      });
+
+      final clientConnected = Completer<WebSocket>();
+      server.listen((HttpRequest req) async {
+        final ws = await WebSocketTransformer.upgrade(req);
+        sockets.add(ws);
+        ws.add(jsonEncode({
+          'cmd': 'init',
+          'args': {
+            'x': 100.0,
+            'y': 100.0,
+            'sizeIndex': 1,
+            'opacity': 0.9,
+            'navSpeedLevel': 3,
+            'useLegacyIcons': false,
+          },
+        }));
+        if (!clientConnected.isCompleted) {
+          clientConnected.complete(ws);
+        }
+      });
+
+      final client = OverlayIpcClient(port: server.port, token: 'tok-serial');
+      addTearDown(client.close);
+
+      final firstGate = Completer<void>();
+      final firstStarted = Completer<void>();
+      final allDone = Completer<void>();
+      final timeline = <String>[];
+      client.onCommand = (cmd, args) async {
+        timeline.add('start:$cmd');
+        if (cmd == 'first') {
+          if (!firstStarted.isCompleted) firstStarted.complete();
+          await firstGate.future;
+        }
+        timeline.add('end:$cmd');
+        if (cmd == 'third' && !allDone.isCompleted) {
+          allDone.complete();
+        }
+      };
+
+      await client.connectAndAwaitInit();
+      final ws = await clientConnected.future;
+      ws.add(jsonEncode({'cmd': 'first'}));
+      await firstStarted.future;
+      ws.add(jsonEncode({'cmd': 'second'}));
+      ws.add(jsonEncode({'cmd': 'third'}));
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      // 第一条阻塞期间，后续命令必须保持在队列中不得提前开始
+      expect(timeline, equals(['start:first']));
+      firstGate.complete();
+      await allDone.future.timeout(const Duration(seconds: 2));
+      expect(
+        timeline,
+        equals([
+          'start:first',
+          'end:first',
+          'start:second',
+          'end:second',
+          'start:third',
+          'end:third',
+        ]),
+      );
+    });
+
+    test('WindowService 并发显隐串口收口至最终意图且 forceExitApp 防重入', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      const trayChannel = MethodChannel('tray_manager');
+      const winChannel = MethodChannel('window_manager');
+      final menuGate = Completer<void>();
+      var setMenuCount = 0;
+      var winCloseCount = 0;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(trayChannel, (call) async {
+        if (call.method == 'setContextMenu') {
+          setMenuCount++;
+          if (setMenuCount == 1) {
+            await menuGate.future;
+          }
+        }
+        return true;
+      });
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(winChannel, (call) async {
+        if (call.method == 'close') {
+          winCloseCount++;
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(trayChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(winChannel, null);
+      });
+
+      final settings = SettingsService();
+      final service = WindowService(settings);
+      addTearDown(service.dispose);
+      var showCallbacks = 0;
+      var hideCallbacks = 0;
+      var exitCallbacks = 0;
+      service.onShowOverlay = () => showCallbacks++;
+      service.onHideOverlay = () => hideCallbacks++;
+      service.onExitApp = () async {
+        exitCallbacks++;
+      };
+
+      final showFuture = service.showOverlay();
+      final hideFuture = service.hideOverlay();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      menuGate.complete();
+      await Future.wait([showFuture, hideFuture]);
+
+      // 过期显示态不得覆盖最终隐藏意图
+      expect(service.isOverlayVisible, isFalse);
+      expect(showCallbacks, 0);
+      expect(hideCallbacks, 1);
+
+      // 并发调用 forceExitApp 返回同一任务且只执行一次退出清理
+      final f1 = service.forceExitApp();
+      final f2 = service.forceExitApp();
+      expect(identical(f1, f2), isTrue);
+      await Future.wait([f1, f2]);
+      expect(exitCallbacks, 1);
+      expect(winCloseCount, 1);
+    });
+
+    test('OverlayIpcServer.dispose 幂等返回并阻止已销毁后 ensureRunning 启动进程', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      await _initIsarCoreForOverlayTest();
+      SharedPreferences.setMockInitialValues({});
+      final tmpDir = await Directory.systemTemp.createTemp('gh_ovl_ipc_srv_');
+      addTearDown(() async {
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+      final isar = await Isar.open(
+        [
+          GameMapSchema,
+          MapLayerSchema,
+          GrenadeSchema,
+          GrenadeStepSchema,
+          StepMediaSchema,
+          ImportHistorySchema,
+          ImpactGroupSchema,
+          FavoriteFolderSchema,
+          TagSchema,
+          GrenadeTagSchema,
+          MapAreaSchema,
+        ],
+        directory: tmpDir.path,
+        name: 'ovl_srv_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async => isar.close());
+
+      final server = OverlayIpcServer(
+        isar: isar,
+        settingsService: SettingsService(),
+      );
+      final d1 = server.dispose();
+      final d2 = server.dispose();
+      expect(identical(d1, d2), isTrue);
+      await Future.wait([d1, d2]);
+      await server.ensureRunning();
+      expect(server.isConnected, isFalse);
+    });
+
+    test('OverlaySnapCoordinator 更换锁定锚点后重建 100ms 确认定时器并触发 onSnapConfirmed',
+        () async {
+      final coordinator = OverlaySnapCoordinator();
+      addTearDown(coordinator.dispose);
+      final g1 = _makeGrenade(id: 101, x: 0.30, y: 0.30);
+      final g2 = _makeGrenade(id: 202, x: 0.70, y: 0.70);
+      final cluster1 = GrenadeCluster([g1]);
+      final cluster2 = GrenadeCluster([g2]);
+
+      var confirmCount = 0;
+      // 从自由准星出发直接静态吸附到 cluster1，避免触发原位置抑制
+      coordinator.initForGrenade(const [], null);
+      coordinator.moveBy(-0.21, -0.20);
+      coordinator.evaluateSnap(
+        clusters: [cluster1, cluster2],
+        currentGrenade: null,
+        snapThreshold: 0.1,
+        isMoving: false,
+        ignoreCurrent: false,
+        onSelectGrenade: (_) {},
+        onSnapConfirmed: () => confirmCount++,
+      );
+      expect(coordinator.isSnapped, isTrue);
+      expect(coordinator.isSnapConfirmed, isFalse);
+
+      // 确认定时器到达前更换锁定锚点到 cluster2，应重建 100ms 确认定时器并最终触发回调
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      coordinator.syncWithClusters(
+        [cluster2],
+        g2,
+        onSnapConfirmed: () => confirmCount++,
+      );
+      expect(coordinator.isSnapConfirmed, isFalse);
+      await Future<void>.delayed(const Duration(milliseconds: 140));
+      expect(coordinator.isSnapConfirmed, isTrue);
+      expect(confirmCount, 1);
     });
   });
 }

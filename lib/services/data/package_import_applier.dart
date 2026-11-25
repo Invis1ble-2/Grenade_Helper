@@ -10,6 +10,7 @@ import '../../models.dart';
 import '../../models/grenade_tag.dart';
 import '../../models/map_area.dart';
 import '../../models/tag.dart';
+import '../favorite_folder_service.dart';
 import '../lan_sync/lan_sync_local_store.dart';
 import '../lan_sync/store/lan_sync_store_codec.dart';
 import 'data_package_models.dart';
@@ -50,9 +51,10 @@ class PackageImportApplier {
     final result = await FilePicker.platform.pickFiles(
       dialogTitle: '选择要导入的 .cs2pkg 文件',
     );
-    if (result == null) return '取消导入';
+    if (result == null || result.files.isEmpty) return '取消导入';
 
-    final filePath = result.files.single.path!;
+    final filePath = result.files.first.path?.trim();
+    if (filePath == null || filePath.isEmpty) return '无法获取文件路径';
     return importFromPath(filePath);
   }
 
@@ -64,14 +66,7 @@ class PackageImportApplier {
     final preview = await previewParser.previewPackage(filePath);
     if (preview == null) return '文件格式错误或无数据';
 
-    final selected = <String>{};
-    for (final mapGrenades in preview.grenadesByMap.values) {
-      for (final item in mapGrenades) {
-        if (item.status != ImportStatus.skip) {
-          selected.add(item.uniqueId);
-        }
-      }
-    }
+    final selected = collectImportableGrenadeIds(preview);
 
     return importFromPreview(
       preview,
@@ -88,6 +83,11 @@ class PackageImportApplier {
     Map<String, ImportAreaConflictResolution> areaResolutions = const {},
     ImportPackageMode mode = ImportPackageMode.normal,
   }) async {
+    if (mode == ImportPackageMode.normal &&
+        preview.totalCount > 0 &&
+        selectedUniqueIds.isEmpty) {
+      return '未选择任何道具';
+    }
     final allowAppliedTombstones =
         mode == ImportPackageMode.lanSync && preview.canApplyTombstones;
     final hasGrenadeSelection = selectedUniqueIds.isNotEmpty;
@@ -105,9 +105,12 @@ class PackageImportApplier {
     final importFileName = p.basename(preview.filePath);
     final dataPath = isar.directory ?? '';
 
+    final importableIds = collectImportableGrenadeIds(preview);
+    final hasExcludedImportable =
+        importableIds.any((id) => !selectedUniqueIds.contains(id));
     final isPartialNormalSelection = mode == ImportPackageMode.normal &&
-        selectedUniqueIds.isNotEmpty &&
-        selectedUniqueIds.length < preview.totalCount;
+        (hasExcludedImportable ||
+            (preview.totalCount > 0 && selectedUniqueIds.isEmpty));
     final allowedMapNames = isPartialNormalSelection
         ? collectSelectedMapNames(preview, selectedUniqueIds)
         : null;
@@ -186,20 +189,24 @@ class PackageImportApplier {
             if (!selectedUniqueIds.contains(previewItem.uniqueId)) continue;
 
             final item = previewItem.rawData;
-            final mapName = item['mapName'];
-            final layerName = item['layerName'];
+            final rawMapName =
+                (item['mapName'] as String? ?? previewItem.mapName).trim();
+            final mapName = rawMapName.isEmpty ? 'Unknown' : rawMapName;
+            final rawLayerName =
+                (item['layerName'] as String? ?? previewItem.layerName).trim();
+            final layerName = rawLayerName.isEmpty ? 'Default' : rawLayerName;
 
-            final map =
-                await isar.gameMaps.filter().nameEqualTo(mapName).findFirst();
+            final map = await findGameMapByNameIgnoreCase(isar, mapName);
             if (map == null) continue;
 
             final layer = await resolveTargetLayerForImport(map, layerName);
             if (layer == null) continue;
 
-            final importedUniqueId = item['uniqueId'] as String?;
-            final title = item['title'] as String;
-            final xRatio = (item['x'] as num).toDouble();
-            final yRatio = (item['y'] as num).toDouble();
+            final importedUniqueId =
+                item['uniqueId'] is String ? item['uniqueId'] as String : null;
+            final title = item['title'] as String? ?? previewItem.title;
+            final xRatio = (item['x'] as num?)?.toDouble() ?? 0.0;
+            final yRatio = (item['y'] as num?)?.toDouble() ?? 0.0;
             final tagUuids = readTagUuids(item);
 
             final existing = await findExistingGrenadeForImport(
@@ -229,12 +236,14 @@ class PackageImportApplier {
                 await _replaceGrenadeTags(
                   existing.id,
                   mapName: map.name,
+                  targetMapId: map.id,
                   tagUuids: tagUuids,
                   tagIdByUuid: tagIdByUuid,
                 );
                 await _applyLanSyncRefsToGrenade(
                   existing,
                   item,
+                  targetMapId: map.id,
                   targetLayerId: layer.id,
                   favoriteFolderIdByRef: favoriteFolderIdByRef,
                   impactGroupIdByRef: impactGroupIdByRef,
@@ -259,12 +268,14 @@ class PackageImportApplier {
               await _replaceGrenadeTags(
                 newGrenade.id,
                 mapName: map.name,
+                targetMapId: map.id,
                 tagUuids: tagUuids,
                 tagIdByUuid: tagIdByUuid,
               );
               await _applyLanSyncRefsToGrenade(
                 newGrenade,
                 item,
+                targetMapId: map.id,
                 targetLayerId: layer.id,
                 favoriteFolderIdByRef: favoriteFolderIdByRef,
                 impactGroupIdByRef: impactGroupIdByRef,
@@ -346,7 +357,7 @@ class PackageImportApplier {
     if (syncedMapCount > 0) {
       messages.add('地图同步 $syncedMapCount 张');
     }
-    if (!hasGrenadeSelection) {
+    if (!hasGrenadeSelection && !isPartialNormalSelection) {
       if (preview.changedTagCount > 0) {
         messages.add('标签同步 ${preview.changedTagCount} 条');
       }
@@ -424,6 +435,7 @@ class PackageImportApplier {
   Future<void> _applyLanSyncRefsToGrenade(
     Grenade grenade,
     Map<String, dynamic> item, {
+    required int targetMapId,
     required int targetLayerId,
     required Map<String, int> favoriteFolderIdByRef,
     required Map<String, int> impactGroupIdByRef,
@@ -460,6 +472,26 @@ class PackageImportApplier {
         grenade.favoriteFolderId = favoriteFolderId;
         changed = true;
       }
+    }
+
+    if (grenade.isFavorite) {
+      final currentFolder = grenade.favoriteFolderId == null
+          ? null
+          : await isar.favoriteFolders.get(grenade.favoriteFolderId!);
+      if (currentFolder == null || currentFolder.mapId != targetMapId) {
+        // 跨图更新或原收藏夹缺失时，修正为目标地图默认收藏夹
+        final defaultFolder =
+            await FavoriteFolderService(isar).getOrCreateDefaultFolder(
+          targetMapId,
+        );
+        if (grenade.favoriteFolderId != defaultFolder.id) {
+          grenade.favoriteFolderId = defaultFolder.id;
+          changed = true;
+        }
+      }
+    } else if (grenade.favoriteFolderId != null) {
+      grenade.favoriteFolderId = null;
+      changed = true;
     }
 
     if (item.containsKey('impactGroupRef')) {
@@ -519,15 +551,26 @@ class PackageImportApplier {
   Future<void> _replaceGrenadeTags(
     int grenadeId, {
     required String mapName,
+    required int targetMapId,
     required List<String> tagUuids,
     required Map<String, int> tagIdByUuid,
   }) async {
     final targetTagIds = <int>{};
     for (final uuid in tagUuids) {
-      final tagId =
-          tagIdByUuid[scopedTagUuidKey(mapName, uuid)] ?? tagIdByUuid[uuid];
-      if (tagId != null) {
-        targetTagIds.add(tagId);
+      final scopedId = tagIdByUuid[scopedTagUuidKey(mapName, uuid)];
+      int? resolvedTagId = scopedId;
+      if (resolvedTagId == null) {
+        final fallbackId = tagIdByUuid[uuid];
+        if (fallbackId != null) {
+          // 裸键回退必须核查归属地图，禁止跨图挂标
+          final tag = await isar.tags.get(fallbackId);
+          if (tag != null && tag.mapId == targetMapId) {
+            resolvedTagId = fallbackId;
+          }
+        }
+      }
+      if (resolvedTagId != null) {
+        targetTagIds.add(resolvedTagId);
       }
     }
 
@@ -590,7 +633,7 @@ class PackageImportApplier {
             final sortOrder = (mItem['sortOrder'] as num?)?.toInt() ?? mediaIdx;
             mediasToCreate.add(StepMedia(
               localPath: savePath,
-              type: mItem['type'] as int? ?? MediaType.image,
+              type: (mItem['type'] as num?)?.toInt() ?? MediaType.image,
               sortOrder: sortOrder,
             ));
           }
@@ -675,9 +718,9 @@ class PackageImportApplier {
         }
       }
 
-      existing.title = item['title'];
-      existing.type = item['type'];
-      existing.team = item['team'];
+      existing.title = item['title'] as String? ?? existing.title;
+      existing.type = (item['type'] as num?)?.toInt() ?? existing.type;
+      existing.team = (item['team'] as num?)?.toInt() ?? existing.team;
       existing.author = item['author'] as String?;
       existing.sourceUrl = item['sourceUrl'] as String?;
       existing.sourceNote = item['sourceNote'] as String?;
@@ -686,13 +729,14 @@ class PackageImportApplier {
       }
       existing.hasLocalEdits = false;
       existing.isImported = true;
-      existing.xRatio = (item['x'] as num).toDouble();
-      existing.yRatio = (item['y'] as num).toDouble();
+      existing.xRatio = (item['x'] as num?)?.toDouble() ?? existing.xRatio;
+      existing.yRatio = (item['y'] as num?)?.toDouble() ?? existing.yRatio;
       existing.impactXRatio = (item['impactX'] as num?)?.toDouble();
       existing.impactYRatio = (item['impactY'] as num?)?.toDouble();
       existing.impactAreaStrokes = item['impactAreaStrokes'] as String?;
-      existing.updatedAt = item['updatedAt'] != null
-          ? DateTime.fromMillisecondsSinceEpoch(item['updatedAt'] as int)
+      final updatedAtMs = (item['updatedAt'] as num?)?.toInt();
+      existing.updatedAt = updatedAtMs != null
+          ? DateTime.fromMillisecondsSinceEpoch(updatedAtMs)
           : DateTime.now();
       existing.isNewImport = true;
       _sanitizeImportedGrenadeFields(existing);
@@ -760,21 +804,25 @@ class PackageImportApplier {
       importedMediaPathCache,
     );
 
+    final createdAtMs = (item['createdAt'] as num?)?.toInt();
+    final updatedAtMs = (item['updatedAt'] as num?)?.toInt();
     final g = Grenade(
-      title: item['title'],
-      type: item['type'],
-      team: item['team'],
-      xRatio: (item['x'] as num).toDouble(),
-      yRatio: (item['y'] as num).toDouble(),
+      title: item['title'] as String? ?? '',
+      type: (item['type'] as num?)?.toInt() ?? GrenadeType.smoke,
+      team: (item['team'] as num?)?.toInt() ?? TeamType.all,
+      xRatio: (item['x'] as num?)?.toDouble() ?? 0.0,
+      yRatio: (item['y'] as num?)?.toDouble() ?? 0.0,
       isNewImport: true,
       hasLocalEdits: false,
       isImported: true,
-      uniqueId: uniqueId ?? const Uuid().v4(),
-      created: item['createdAt'] != null
-          ? DateTime.fromMillisecondsSinceEpoch(item['createdAt'])
+      uniqueId: (uniqueId != null && uniqueId.isNotEmpty)
+          ? uniqueId
+          : const Uuid().v4(),
+      created: createdAtMs != null
+          ? DateTime.fromMillisecondsSinceEpoch(createdAtMs)
           : DateTime.now(),
-      updated: item['updatedAt'] != null
-          ? DateTime.fromMillisecondsSinceEpoch(item['updatedAt'])
+      updated: updatedAtMs != null
+          ? DateTime.fromMillisecondsSinceEpoch(updatedAtMs)
           : DateTime.now(),
     );
     g.author = item['author'] as String?;
@@ -864,6 +912,27 @@ class PackageImportApplier {
       }
     }
 
+    final mapByName = <String, GameMap>{};
+    final layerIdByMapAndName = <String, int>{};
+    final layerIdByNormMapAndLowerName = <String, int>{};
+    Future<GameMap?> resolveMapWithLayers(String mapName) async {
+      final normMap = normalizeMapNameKey(mapName);
+      if (normMap.isEmpty) return null;
+      final existing = mapByName[normMap];
+      if (existing != null) return existing;
+      final map = await findGameMapByNameIgnoreCase(isar, mapName);
+      if (map != null) {
+        mapByName[normMap] = map;
+        await map.layers.load();
+        for (final layer in map.layers) {
+          layerIdByMapAndName['$normMap|${layer.name.trim()}'] = layer.id;
+          layerIdByNormMapAndLowerName[
+              '$normMap|${layer.name.trim().toLowerCase()}'] = layer.id;
+        }
+      }
+      return map;
+    }
+
     final scopedTags = collectScopedImportTags(
       preview,
       selectedTagUuids,
@@ -873,11 +942,15 @@ class PackageImportApplier {
     for (final shared in scopedTags) {
       final mapName = shared.mapName.trim();
       final tagUuid = shared.tagUuid.trim();
-      final tagId = tagIdByUuid[scopedTagUuidKey(mapName, tagUuid)] ??
-          tagIdByUuid[tagUuid];
+      final scopedId = tagIdByUuid[scopedTagUuidKey(mapName, tagUuid)];
+      final tagId = scopedId ?? tagIdByUuid[tagUuid];
       if (tagId == null) continue;
       final localTag = localTagById[tagId] ?? await isar.tags.get(tagId);
       if (localTag == null) continue;
+      if (scopedId == null) {
+        final map = await resolveMapWithLayers(mapName);
+        if (map == null || localTag.mapId != map.id) continue;
+      }
       localTagById[tagId] = localTag;
       final updatedAtMs = localTag.updatedAt.millisecondsSinceEpoch;
       addEntityCleanupKey(
@@ -886,35 +959,11 @@ class PackageImportApplier {
         mapName: mapName,
         updatedAtMs: updatedAtMs,
       );
-      if (localTag.tagUuid.trim() != tagUuid) {
-        addEntityCleanupKey(
-          entityType: LanSyncEntityTombstoneType.tag,
-          entityKey: tagUuid,
-          mapName: mapName,
-          updatedAtMs: updatedAtMs,
-        );
-      }
-    }
-
-    final mapByName = <String, GameMap>{};
-    final layerIdByMapAndName = <String, int>{};
-    Future<GameMap?> resolveMapWithLayers(String mapName) async {
-      final existing = mapByName[mapName];
-      if (existing != null) return existing;
-      final map = await isar.gameMaps.filter().nameEqualTo(mapName).findFirst();
-      if (map != null) {
-        mapByName[mapName] = map;
-        await map.layers.load();
-        for (final layer in map.layers) {
-          layerIdByMapAndName['$mapName|${layer.name}'] = layer.id;
-        }
-      }
-      return map;
     }
 
     for (final area in preview.areas) {
       final mapName = area.mapName.trim();
-      if (allowedMapNames != null && !allowedMapNames.contains(mapName)) {
+      if (!isMapNameAllowed(allowedMapNames, mapName)) {
         continue;
       }
       final tagUuid = area.tagUuid.trim();
@@ -928,8 +977,17 @@ class PackageImportApplier {
       if (tagId == null) continue;
       final localTag = localTagById[tagId] ?? await isar.tags.get(tagId);
       final map = await resolveMapWithLayers(mapName);
-      final layerId = layerIdByMapAndName['$mapName|${area.layerName}'];
-      if (localTag == null || map == null || layerId == null) continue;
+      final normMap = normalizeMapNameKey(mapName);
+      final trimmedLayer = area.layerName.trim();
+      final layerId = layerIdByMapAndName['$normMap|$trimmedLayer'] ??
+          layerIdByNormMapAndLowerName[
+              '$normMap|${trimmedLayer.toLowerCase()}'];
+      if (localTag == null ||
+          map == null ||
+          localTag.mapId != map.id ||
+          layerId == null) {
+        continue;
+      }
       localTagById[tagId] = localTag;
       final sameLayer = await isar.mapAreas
           .filter()
@@ -953,22 +1011,11 @@ class PackageImportApplier {
         mapName: mapName,
         updatedAtMs: maxUpdatedAtMs,
       );
-      if (localTag.tagUuid.trim() != tagUuid) {
-        addEntityCleanupKey(
-          entityType: LanSyncEntityTombstoneType.area,
-          entityKey: buildAreaTombstoneKey(
-            tagUuid: tagUuid,
-            layerName: area.layerName,
-          ),
-          mapName: mapName,
-          updatedAtMs: maxUpdatedAtMs,
-        );
-      }
     }
 
     for (final folder in preview.favoriteFolders) {
       final mapName = folder.mapName.trim();
-      if (allowedMapNames != null && !allowedMapNames.contains(mapName)) {
+      if (!isMapNameAllowed(allowedMapNames, mapName)) {
         continue;
       }
       final nameKey = folder.nameKey.trim().isEmpty
@@ -993,7 +1040,7 @@ class PackageImportApplier {
 
     for (final group in preview.impactGroups) {
       final mapName = group.mapName.trim();
-      if (allowedMapNames != null && !allowedMapNames.contains(mapName)) {
+      if (!isMapNameAllowed(allowedMapNames, mapName)) {
         continue;
       }
       final semanticKey = buildImpactGroupTombstoneKey(

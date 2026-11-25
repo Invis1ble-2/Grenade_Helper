@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:isar_community/isar.dart';
@@ -10,6 +11,7 @@ import 'package:path_provider/path_provider.dart';
 import '../../data/data_package_models.dart';
 import '../../data_service.dart';
 import '../lan_sync_auth.dart';
+import '../lan_sync_local_store.dart';
 import 'lan_receive_models.dart';
 import 'lan_receive_signature_verifier.dart';
 
@@ -47,6 +49,9 @@ abstract interface class LanReceiveRouterDelegate {
 
 /// 局域网接收服务 HTTP 请求路由处理器
 class LanReceiveRequestRouter {
+  static const int _maxJsonBodyBytes = 2 * 1024 * 1024;
+  static const Duration _uploadChunkTimeout = Duration(seconds: 30);
+  static const Duration _maxClockSkew = Duration(minutes: 5);
   static const String healthPath = '/v1/health';
   static const String pairPath = '/v1/pair/request';
   static const String transferRequestPath = '/v1/transfer/request';
@@ -239,9 +244,31 @@ class LanReceiveRequestRouter {
     final manifest = await DataService(_delegate.isar).buildLanSyncManifest(
       mapKeys: scopeMapKeys,
     );
+    Map<String, dynamic> encodeEntityMap(
+      Map<String, LanSyncManifestItem> items,
+    ) {
+      return {
+        for (final entry in items.entries)
+          entry.key: {
+            ...entry.value.toManifestJson(),
+            'mapName': entry.value.mapName,
+          },
+      };
+    }
+
+    final manifestJson = manifest.toManifestJson();
+    manifestJson['entitiesByType'] = {
+      LanSyncEntityTombstoneType.tag: encodeEntityMap(manifest.tags),
+      LanSyncEntityTombstoneType.area: encodeEntityMap(manifest.areas),
+      'map': encodeEntityMap(manifest.maps),
+      LanSyncEntityTombstoneType.favoriteFolder:
+          encodeEntityMap(manifest.favoriteFolders),
+      LanSyncEntityTombstoneType.impactGroup:
+          encodeEntityMap(manifest.impactGroups),
+    };
     writeJson(request.response, HttpStatus.ok, {
       'ok': true,
-      ...manifest.toManifestJson(),
+      ...manifestJson,
     });
   }
 
@@ -309,16 +336,35 @@ class LanReceiveRequestRouter {
       return;
     }
 
+    final previousStatus = incoming.status;
+    final signedBodyMode = _delegate.requireAuthForUpload ||
+        (request.headers.value('x-lan-sign')?.trim().isNotEmpty == true);
+    if (signedBodyMode) {
+      // 先初验必填签名头、已知 peer 与时间窗，再切换为 uploading
+      final precheckError = _precheckSignedUploadHeaders(
+        request.headers,
+        _delegate.trustedPeerSecrets,
+      );
+      if (precheckError != null) {
+        writeJson(request.response, HttpStatus.unauthorized, {
+          'ok': false,
+          'error': precheckError,
+        });
+        return;
+      }
+    }
+
     _delegate.updateIncomingRequest(
       incoming.id,
       LanIncomingTransferRequestStatus.uploading,
       clearMessage: true,
     );
 
-    final fileName = _normalizePackageFileName(
-      request.uri.queryParameters['filename'] ??
-          request.headers.value('x-file-name'),
-    );
+    final queryFileName = request.uri.queryParameters['filename']?.trim();
+    final rawFileName = (queryFileName != null && queryFileName.isNotEmpty)
+        ? queryFileName
+        : _decodeHeaderFileName(request.headers.value('x-file-name'));
+    final fileName = _normalizePackageFileName(rawFileName);
     final inboxDir = await _getInboxDir();
     final taskId = DateTime.now().microsecondsSinceEpoch.toString();
     final file = File(p.join(inboxDir.path, '${taskId}_$fileName'));
@@ -327,8 +373,6 @@ class LanReceiveRequestRouter {
         : int.tryParse(
             request.headers.value(HttpHeaders.contentLengthHeader) ?? '',
           );
-    final signedBodyMode = _delegate.requireAuthForUpload ||
-        (request.headers.value('x-lan-sign')?.trim().isNotEmpty == true);
 
     _delegate.prependTask(
       LanReceivedPackageTask(
@@ -347,6 +391,18 @@ class LanReceiveRequestRouter {
       ),
     );
 
+    if (expectedBytes != null && expectedBytes > maxImportPackageSizeBytes) {
+      _failUpload(
+        response: request.response,
+        taskId: taskId,
+        incomingId: incoming.id,
+        statusCode: HttpStatus.requestEntityTooLarge,
+        errorCode: 'file_too_large',
+        taskMessage: '文件超过大小上限',
+      );
+      return;
+    }
+
     var receivedBytes = 0;
     Digest? bodyDigest;
     final hashOutput = signedBodyMode
@@ -363,32 +419,36 @@ class LanReceiveRequestRouter {
     var uploadErrorStatus = HttpStatus.badRequest;
     var uploadTaskMessage = '';
     try {
-      if (expectedBytes != null && expectedBytes > maxImportPackageSizeBytes) {
-        uploadErrorCode = 'file_too_large';
-        uploadErrorStatus = HttpStatus.requestEntityTooLarge;
-        uploadTaskMessage = '文件超过大小上限';
-      } else {
-        await for (final chunk in request) {
-          final nextBytes = receivedBytes + chunk.length;
-          if (nextBytes > maxImportPackageSizeBytes) {
-            uploadErrorCode = 'file_too_large';
-            uploadErrorStatus = HttpStatus.requestEntityTooLarge;
-            uploadTaskMessage = '文件超过大小上限';
-            break;
-          }
-          sink.add(chunk);
-          hashInput?.add(chunk);
-          receivedBytes = nextBytes;
-          _delegate.updateTask(
-            taskId,
-            bytesReceived: receivedBytes,
-            sizeBytes: receivedBytes,
-          );
+      await for (final chunk in request.timeout(
+        _uploadChunkTimeout,
+        onTimeout: (streamSink) {
+          streamSink.addError(TimeoutException('上传数据块接收超时'));
+          streamSink.close();
+        },
+      )) {
+        final nextBytes = receivedBytes + chunk.length;
+        if (nextBytes > maxImportPackageSizeBytes) {
+          uploadErrorCode = 'file_too_large';
+          uploadErrorStatus = HttpStatus.requestEntityTooLarge;
+          uploadTaskMessage = '文件超过大小上限';
+          break;
         }
+        sink.add(chunk);
+        hashInput?.add(chunk);
+        receivedBytes = nextBytes;
+        _delegate.updateTask(
+          taskId,
+          bytesReceived: receivedBytes,
+          sizeBytes: receivedBytes,
+        );
       }
       if (uploadErrorCode.isEmpty) {
         await sink.flush();
       }
+    } on TimeoutException {
+      uploadErrorCode = 'upload_timeout';
+      uploadErrorStatus = HttpStatus.requestTimeout;
+      uploadTaskMessage = '接收数据超时';
     } catch (e) {
       uploadErrorCode = 'upload_stream_error';
       uploadErrorStatus = HttpStatus.badRequest;
@@ -404,6 +464,8 @@ class LanReceiveRequestRouter {
 
     if (uploadErrorCode.isNotEmpty) {
       await _deleteFileQuietly(file);
+      final shouldRestoreApproved = uploadErrorCode == 'upload_stream_error' ||
+          uploadErrorCode == 'upload_timeout';
       _failUpload(
         response: request.response,
         taskId: taskId,
@@ -412,6 +474,9 @@ class LanReceiveRequestRouter {
         errorCode: uploadErrorCode,
         taskMessage: uploadTaskMessage,
         receivedBytes: receivedBytes,
+        incomingStatus: shouldRestoreApproved
+            ? previousStatus
+            : LanIncomingTransferRequestStatus.importFailed,
       );
       return;
     }
@@ -434,6 +499,7 @@ class LanReceiveRequestRouter {
           errorCode: verifyError,
           taskMessage: verifyError,
           receivedBytes: receivedBytes,
+          incomingStatus: previousStatus,
         );
         return;
       }
@@ -491,6 +557,46 @@ class LanReceiveRequestRouter {
     });
   }
 
+  String? _precheckSignedUploadHeaders(
+    HttpHeaders headers,
+    Map<String, String> trustedPeerSecrets,
+  ) {
+    final peerId = headers.value('x-lan-peer-id')?.trim() ?? '';
+    final tsRaw = headers.value('x-lan-ts')?.trim() ?? '';
+    final nonce = headers.value('x-lan-nonce')?.trim() ?? '';
+    final bodyShaHeader = headers.value('x-lan-body-sha256')?.trim() ?? '';
+    final sign = headers.value('x-lan-sign')?.trim() ?? '';
+    if (peerId.isEmpty ||
+        tsRaw.isEmpty ||
+        nonce.isEmpty ||
+        bodyShaHeader.isEmpty ||
+        sign.isEmpty) {
+      return 'missing_signature_headers';
+    }
+    final ts = int.tryParse(tsRaw);
+    if (ts == null) return 'invalid_timestamp';
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if ((now - ts).abs() > _maxClockSkew.inMilliseconds) {
+      return 'timestamp_out_of_range';
+    }
+    final secret = trustedPeerSecrets[peerId];
+    if (secret == null || secret.trim().isEmpty) {
+      return 'unknown_peer';
+    }
+    return null;
+  }
+
+  String? _decodeHeaderFileName(String? rawHeader) {
+    if (rawHeader == null) return null;
+    final trimmed = rawHeader.trim();
+    if (trimmed.isEmpty) return null;
+    try {
+      return Uri.decodeComponent(trimmed);
+    } catch (_) {
+      return trimmed;
+    }
+  }
+
   Future<void> _deleteFileQuietly(File file) async {
     try {
       if (await file.exists()) {
@@ -507,6 +613,8 @@ class LanReceiveRequestRouter {
     required String errorCode,
     required String taskMessage,
     int? receivedBytes,
+    LanIncomingTransferRequestStatus incomingStatus =
+        LanIncomingTransferRequestStatus.importFailed,
   }) {
     _delegate.updateTask(
       taskId,
@@ -517,7 +625,7 @@ class LanReceiveRequestRouter {
     );
     _delegate.updateIncomingRequest(
       incomingId,
-      LanIncomingTransferRequestStatus.importFailed,
+      incomingStatus,
       message: taskMessage,
     );
     writeJson(response, statusCode, {
@@ -527,13 +635,44 @@ class LanReceiveRequestRouter {
   }
 
   Future<Map<String, dynamic>?> _decodeJsonBody(HttpRequest request) async {
-    final rawBody = await utf8.decoder.bind(request).join();
+    final declaredLength = request.contentLength;
+    if (declaredLength > _maxJsonBodyBytes) {
+      writeJson(request.response, HttpStatus.requestEntityTooLarge, {
+        'ok': false,
+        'error': 'body_too_large',
+      });
+      return null;
+    }
+    final builder = BytesBuilder(copy: false);
     try {
+      await for (final chunk in request.timeout(
+        _uploadChunkTimeout,
+        onTimeout: (streamSink) {
+          streamSink.addError(TimeoutException('请求体读取超时'));
+          streamSink.close();
+        },
+      )) {
+        if (builder.length + chunk.length > _maxJsonBodyBytes) {
+          writeJson(request.response, HttpStatus.requestEntityTooLarge, {
+            'ok': false,
+            'error': 'body_too_large',
+          });
+          return null;
+        }
+        builder.add(chunk);
+      }
+      final rawBody = utf8.decode(builder.takeBytes());
       final decoded = jsonDecode(rawBody);
       if (decoded is! Map) {
         throw const FormatException('bad_body');
       }
       return Map<String, dynamic>.from(decoded);
+    } on TimeoutException {
+      writeJson(request.response, HttpStatus.requestTimeout, {
+        'ok': false,
+        'error': 'request_timeout',
+      });
+      return null;
     } catch (_) {
       writeJson(request.response, HttpStatus.badRequest, {
         'ok': false,
@@ -575,8 +714,11 @@ class LanReceiveRequestRouter {
 
   String _normalizePackageFileName(String? fileName) {
     final raw = (fileName ?? '').trim();
-    final base = raw.isEmpty ? 'sync_package.cs2pkg' : p.basename(raw);
-    final sanitized = base.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+    final base = raw.isEmpty
+        ? 'sync_package.cs2pkg'
+        : p.posix.basename(raw.replaceAll('\\', '/')).trim();
+    final sanitized = (base.isEmpty ? 'sync_package.cs2pkg' : base)
+        .replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
     return sanitized.toLowerCase().endsWith('.cs2pkg')
         ? sanitized
         : '$sanitized.cs2pkg';

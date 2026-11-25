@@ -77,6 +77,17 @@ Future<void> runOverlayProcess(List<String> args) async {
   final overlayAppKey = GlobalKey<OverlayWindowAppState>();
   final isOverlayVisibleNotifier = ValueNotifier<bool>(false);
   const overlayWindowChannel = MethodChannel('grenade_helper/overlay_window');
+  // 显隐串口队列与代次状态，保证 show/hide/close 与坐标落盘不并发交错
+  Future<void> visibilityQueue = Future<void>.value();
+  var visibilityEpoch = 0;
+  var desiredVisible = false;
+  var isClosingProcess = false;
+
+  Future<void> enqueueVisibilityOp(Future<void> Function() task) {
+    final next = visibilityQueue.then((_) => task(), onError: (_) {});
+    visibilityQueue = next;
+    return next;
+  }
 
   Future<void> showNativeOverlay() async {
     if (Platform.isWindows) {
@@ -99,6 +110,7 @@ Future<void> runOverlayProcess(List<String> args) async {
         .currentState?.overlayWindowKey.currentState?.persistedWindowPosition;
     final position =
         preferredPosition ?? (await windowManager.getBounds()).topLeft;
+    if (!position.dx.isFinite || !position.dy.isFinite) return;
     client.sendEvent('bounds_changed', {
       'x': position.dx,
       'y': position.dy,
@@ -116,23 +128,69 @@ Future<void> runOverlayProcess(List<String> args) async {
         true;
   }
 
-  Future<void> hideOverlay({bool notifyMain = false}) async {
-    if (!isOverlayVisibleNotifier.value) return;
-    await pauseOverlayVideoPlayback();
-    await overlayAppKey.currentState?.overlayWindowKey.currentState
-        ?.exitFullscreenPreviewIfNeeded();
-    await persistOverlayBounds();
-    overlayState.stopAllNavigation();
-    isOverlayVisibleNotifier.value = false;
-    await hideNativeOverlay();
-    if (notifyMain) {
-      client.sendEvent('hidden');
-    }
+  Future<void> hideOverlay({bool notifyMain = false}) {
+    if (isClosingProcess) return Future<void>.value();
+    final epoch = ++visibilityEpoch;
+    desiredVisible = false;
+    return enqueueVisibilityOp(() async {
+      if (isClosingProcess || epoch != visibilityEpoch || desiredVisible) {
+        return;
+      }
+      if (!isOverlayVisibleNotifier.value) return;
+      await pauseOverlayVideoPlayback();
+      await overlayAppKey.currentState?.overlayWindowKey.currentState
+          ?.exitFullscreenPreviewIfNeeded();
+      if (isClosingProcess || epoch != visibilityEpoch || desiredVisible) {
+        return;
+      }
+      if (isOverlayVisibleNotifier.value) {
+        await persistOverlayBounds();
+      }
+      if (isClosingProcess || epoch != visibilityEpoch || desiredVisible) {
+        return;
+      }
+      overlayState.stopAllNavigation();
+      isOverlayVisibleNotifier.value = false;
+      await hideNativeOverlay();
+      if (notifyMain &&
+          !isClosingProcess &&
+          epoch == visibilityEpoch &&
+          !desiredVisible) {
+        client.sendEvent('hidden');
+      }
+    });
   }
 
-  Future<void> showOverlay() async {
-    isOverlayVisibleNotifier.value = true;
-    await showNativeOverlay();
+  Future<void> showOverlay() {
+    if (isClosingProcess) return Future<void>.value();
+    final epoch = ++visibilityEpoch;
+    desiredVisible = true;
+    return enqueueVisibilityOp(() async {
+      if (isClosingProcess || epoch != visibilityEpoch || !desiredVisible) {
+        return;
+      }
+      isOverlayVisibleNotifier.value = true;
+      await showNativeOverlay();
+    });
+  }
+
+  Future<void> closeOverlayProcess() {
+    isClosingProcess = true;
+    ++visibilityEpoch;
+    desiredVisible = false;
+    return enqueueVisibilityOp(() async {
+      await pauseOverlayVideoPlayback();
+      await overlayAppKey.currentState?.overlayWindowKey.currentState
+          ?.exitFullscreenPreviewIfNeeded();
+      if (isOverlayVisibleNotifier.value) {
+        await persistOverlayBounds();
+      }
+      overlayState.stopAllNavigation();
+      isOverlayVisibleNotifier.value = false;
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      await client.close();
+      exit(0);
+    });
   }
 
   runApp(
@@ -169,11 +227,10 @@ Future<void> runOverlayProcess(List<String> args) async {
       client: client,
       overlayState: overlayState,
       overlayAppKey: overlayAppKey,
-      isOverlayVisibleNotifier: isOverlayVisibleNotifier,
       showOverlay: showOverlay,
       hideOverlay: hideOverlay,
-      pauseOverlayVideoPlayback: pauseOverlayVideoPlayback,
-      persistOverlayBounds: persistOverlayBounds,
+      closeOverlayProcess: closeOverlayProcess,
+      enqueueVisibilityOp: enqueueVisibilityOp,
       blocksDirectionalNavigation: blocksDirectionalNavigation,
     );
   };
@@ -187,11 +244,11 @@ Future<void> _handleOverlayCommand({
   required OverlayIpcClient client,
   required OverlayStateService overlayState,
   required GlobalKey<OverlayWindowAppState> overlayAppKey,
-  required ValueNotifier<bool> isOverlayVisibleNotifier,
   required Future<void> Function() showOverlay,
   required Future<void> Function({bool notifyMain}) hideOverlay,
-  required Future<void> Function() pauseOverlayVideoPlayback,
-  required Future<void> Function() persistOverlayBounds,
+  required Future<void> Function() closeOverlayProcess,
+  required Future<void> Function(Future<void> Function() task)
+      enqueueVisibilityOp,
   required bool Function() blocksDirectionalNavigation,
 }) async {
   switch (command) {
@@ -210,15 +267,8 @@ Future<void> _handleOverlayCommand({
       await hideOverlay();
       break;
     case 'close':
-      await pauseOverlayVideoPlayback();
-      await overlayAppKey.currentState?.overlayWindowKey.currentState
-          ?.exitFullscreenPreviewIfNeeded();
-      if (isOverlayVisibleNotifier.value) {
-        await persistOverlayBounds();
-      }
-      await Future<void>.delayed(const Duration(milliseconds: 30));
-      await client.close();
-      exit(0);
+      await closeOverlayProcess();
+      break;
     case 'prev_grenade':
       overlayState.prevGrenade();
       break;
@@ -285,8 +335,10 @@ Future<void> _handleOverlayCommand({
       overlayState.triggerVideoTogglePlayPause();
       break;
     case 'toggle_media_fullscreen_preview':
-      await overlayAppKey.currentState?.overlayWindowKey.currentState
-          ?.toggleMediaFullscreenPreview();
+      await enqueueVisibilityOp(() async {
+        await overlayAppKey.currentState?.overlayWindowKey.currentState
+            ?.toggleMediaFullscreenPreview();
+      });
       break;
     case 'update_opacity':
       final opacity = (cmdArgs?['opacity'] as num?)?.toDouble() ?? 0.9;

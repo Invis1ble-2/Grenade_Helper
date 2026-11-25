@@ -157,7 +157,7 @@ class MigrationService {
     return grenadesToFix.length;
   }
 
-  /// 将迁出当前数据目录的本地媒体路径重定向回当前目录同名文件。
+  /// 将迁出当前数据目录的本地媒体路径重定向回当前目录对应文件。
   Future<int> migrateMediaPathsToCurrentDirectory() async {
     final dataDir = (isar.directory ?? '').trim();
     if (dataDir.isEmpty) return 0;
@@ -165,17 +165,100 @@ class MigrationService {
     final normalizedDataDir = MediaHandleService.normalizePath(dataDir);
     if (normalizedDataDir.isEmpty) return 0;
 
+    final filesByBaseName = <String, List<String>>{};
+    final relativeSegmentsByFile = <String, List<String>>{};
+    final rootDir = Directory(dataDir);
+    if (rootDir.existsSync()) {
+      for (final entity
+          in rootDir.listSync(recursive: true, followLinks: false)) {
+        if (entity is! File) continue;
+        final rel = p.relative(entity.path, from: dataDir);
+        final segments = p
+            .split(rel)
+            .where((s) => s.isNotEmpty && s != '.')
+            .toList(growable: false);
+        if (segments.isEmpty) continue;
+        if (segments.any((s) => s.toLowerCase() == 'flutter_assets')) continue;
+        final baseName = p.basename(entity.path);
+        final baseKey = Platform.isWindows ? baseName.toLowerCase() : baseName;
+        filesByBaseName.putIfAbsent(baseKey, () => <String>[]).add(entity.path);
+        relativeSegmentsByFile[entity.path] = Platform.isWindows
+            ? segments.map((s) => s.toLowerCase()).toList(growable: false)
+            : segments;
+      }
+    }
+
+    List<String> splitOldSegments(String rawPath) {
+      final parts = rawPath
+          .trim()
+          .replaceAll('\\', '/')
+          .split('/')
+          .where((s) => s.isNotEmpty && s != '.')
+          .toList();
+      if (parts.isNotEmpty && RegExp(r'^[A-Za-z]:$').hasMatch(parts.first)) {
+        parts.removeAt(0);
+      }
+      return Platform.isWindows
+          ? parts.map((s) => s.toLowerCase()).toList(growable: false)
+          : parts;
+    }
+
+    bool listEquals(List<String> a, List<String> b) {
+      if (a.length != b.length) return false;
+      for (var i = 0; i < a.length; i++) {
+        if (a[i] != b[i]) return false;
+      }
+      return true;
+    }
+
+    bool endsWithSegments(List<String> full, List<String> suffix) {
+      if (full.length < suffix.length) return false;
+      final offset = full.length - suffix.length;
+      for (var i = 0; i < suffix.length; i++) {
+        if (full[offset + i] != suffix[i]) return false;
+      }
+      return true;
+    }
+
     String? relocateIfNeeded(String rawPath) {
       final trimmed = rawPath.trim();
-      if (trimmed.isEmpty || trimmed.startsWith('assets/')) return null;
+      if (trimmed.isEmpty ||
+          trimmed.replaceAll('\\', '/').toLowerCase().startsWith('assets/')) {
+        return null;
+      }
       final normalized = MediaHandleService.normalizePath(trimmed);
       if (normalized.isEmpty || p.isWithin(normalizedDataDir, normalized)) {
         return null;
       }
       final fileName = p.posix.basename(trimmed.replaceAll('\\', '/')).trim();
       if (fileName.isEmpty) return null;
-      final candidate = p.join(dataDir, fileName);
-      return File(candidate).existsSync() ? candidate : null;
+      final baseKey = Platform.isWindows ? fileName.toLowerCase() : fileName;
+      final candidates = filesByBaseName[baseKey];
+      if (candidates == null || candidates.isEmpty) return null;
+
+      // 多候选时优先按多级子路径消歧，再回退顶层或唯一同名文件
+      if (candidates.length > 1) {
+        final oldSegments = splitOldSegments(trimmed);
+        for (var len = oldSegments.length; len >= 2; len--) {
+          final suffix = oldSegments.sublist(oldSegments.length - len);
+          final exactMatches = <String>[];
+          final suffixMatches = <String>[];
+          for (final path in candidates) {
+            final relSegments = relativeSegmentsByFile[path] ?? const [];
+            if (listEquals(relSegments, suffix)) {
+              exactMatches.add(path);
+            } else if (endsWithSegments(relSegments, suffix)) {
+              suffixMatches.add(path);
+            }
+          }
+          if (exactMatches.length == 1) return exactMatches.single;
+          if (suffixMatches.length == 1) return suffixMatches.single;
+        }
+        final directCandidate = p.join(dataDir, fileName);
+        return File(directCandidate).existsSync() ? directCandidate : null;
+      }
+
+      return candidates.single;
     }
 
     final mediasToUpdate = <StepMedia>[];

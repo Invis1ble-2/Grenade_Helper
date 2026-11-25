@@ -13,7 +13,10 @@ class WindowService with TrayListener, WindowListener {
   HotkeyService? _hotkeyService;
 
   bool _isOverlayVisible = false;
+  bool _targetOverlayVisible = false;
   bool _isMainWindowVisible = true;
+  Future<void> _overlaySyncQueue = Future<void>.value();
+  Future<void>? _exitFuture;
 
   void Function()? onShowMainWindow;
   void Function()? onShowOverlay;
@@ -28,7 +31,11 @@ class WindowService with TrayListener, WindowListener {
   }
 
   bool get isOverlayVisible => _isOverlayVisible;
-  set isOverlayVisible(bool value) => _isOverlayVisible = value;
+  set isOverlayVisible(bool value) {
+    _isOverlayVisible = value;
+    _targetOverlayVisible = value;
+  }
+
   bool get isMainWindowVisible => _isMainWindowVisible;
 
   Future<void> init() async {
@@ -78,7 +85,11 @@ class WindowService with TrayListener, WindowListener {
         MenuItem(key: 'exit', label: '退出程序'),
       ],
     );
-    await trayManager.setContextMenu(menu);
+    try {
+      await trayManager.setContextMenu(menu);
+    } catch (e) {
+      debugPrint('[WindowService] Failed to update tray menu: $e');
+    }
   }
 
   @override
@@ -87,7 +98,7 @@ class WindowService with TrayListener, WindowListener {
       case 'show_main':
         showMainWindow();
       case 'show_overlay':
-        if (_isOverlayVisible) {
+        if (_targetOverlayVisible) {
           hideOverlay();
         } else {
           showOverlay();
@@ -129,29 +140,66 @@ class WindowService with TrayListener, WindowListener {
     _isMainWindowVisible = false;
   }
 
-  Future<void> showOverlay() async {
+  Future<void> showOverlay() {
+    if (_exitFuture != null) return Future<void>.value();
+    _targetOverlayVisible = true;
     _isOverlayVisible = true;
-    await _updateTrayMenu();
-    await _hotkeyService?.registerOverlayHotkeys();
-    onShowOverlay?.call();
+    return _enqueueOverlayTransition(
+      () => _applyOverlayVisibility(expectedVisible: true),
+    );
   }
 
-  Future<void> hideOverlay() async {
+  Future<void> hideOverlay() {
+    _targetOverlayVisible = false;
     _isOverlayVisible = false;
-    await _updateTrayMenu();
-    await _hotkeyService?.unregisterOverlayHotkeys();
-    onHideOverlay?.call();
+    return _enqueueOverlayTransition(
+      () => _applyOverlayVisibility(expectedVisible: false),
+    );
   }
 
-  Future<void> toggleOverlay() async {
-    if (_isOverlayVisible) {
-      await hideOverlay();
+  Future<void> toggleOverlay() {
+    if (_targetOverlayVisible) {
+      return hideOverlay();
+    }
+    return showOverlay();
+  }
+
+  Future<void> _enqueueOverlayTransition(Future<void> Function() task) {
+    final next = _overlaySyncQueue.then((_) => task(), onError: (_) {});
+    _overlaySyncQueue = next;
+    return next;
+  }
+
+  Future<void> _applyOverlayVisibility({required bool expectedVisible}) async {
+    // 每次异步节点后重检目标态，防止过期显示/隐藏操作覆盖最新意图
+    if (_targetOverlayVisible != expectedVisible) return;
+    if (expectedVisible && _exitFuture != null) return;
+    _isOverlayVisible = expectedVisible;
+    await _updateTrayMenu();
+    if (_targetOverlayVisible != expectedVisible) return;
+    if (expectedVisible) {
+      if (_exitFuture != null) return;
+      await _hotkeyService?.registerOverlayHotkeys();
+      if (_targetOverlayVisible != expectedVisible || _exitFuture != null) {
+        return;
+      }
+      onShowOverlay?.call();
     } else {
-      await showOverlay();
+      await _hotkeyService?.unregisterOverlayHotkeys();
+      if (_targetOverlayVisible != expectedVisible) return;
+      onHideOverlay?.call();
     }
   }
 
-  Future<void> forceExitApp() async {
+  Future<void> forceExitApp() {
+    final existing = _exitFuture;
+    if (existing != null) return existing;
+    final future = _performForceExit();
+    _exitFuture = future;
+    return future;
+  }
+
+  Future<void> _performForceExit() async {
     await onExitApp?.call();
     _removeListeners();
     await trayManager.destroy();

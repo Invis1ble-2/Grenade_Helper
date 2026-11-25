@@ -174,7 +174,8 @@ class PackagePreviewParser {
       final entityTombstones = <PackageEntityTombstoneData>[];
       final decoded = jsonDecode(utf8.decode(dataBytes));
       if (decoded is Map<String, dynamic>) {
-        schemaVersion = decoded['schemaVersion'] as int? ?? schemaVersion;
+        schemaVersion =
+            (decoded['schemaVersion'] as num?)?.toInt() ?? schemaVersion;
         final grenadesRaw = decoded['grenades'];
         if (grenadesRaw is List) {
           grenadesData = grenadesRaw;
@@ -196,8 +197,9 @@ class PackagePreviewParser {
         final areasRaw = decoded['areas'];
         if (areasRaw is List) {
           for (final raw in areasRaw) {
-            if (raw is! Map<String, dynamic>) continue;
-            final area = PackageAreaData.fromJson(raw);
+            if (raw is! Map) continue;
+            final area =
+                PackageAreaData.fromJson(Map<String, dynamic>.from(raw));
             if (area.tagUuid.isEmpty) continue;
             areas.add(area);
           }
@@ -205,8 +207,10 @@ class PackagePreviewParser {
         final favoriteFoldersRaw = decoded['favoriteFolders'];
         if (favoriteFoldersRaw is List) {
           for (final raw in favoriteFoldersRaw) {
-            if (raw is! Map<String, dynamic>) continue;
-            final folder = PackageFavoriteFolderData.fromJson(raw);
+            if (raw is! Map) continue;
+            final folder = PackageFavoriteFolderData.fromJson(
+              Map<String, dynamic>.from(raw),
+            );
             if (folder.mapName.isEmpty || folder.nameKey.isEmpty) continue;
             favoriteFolders.add(folder);
           }
@@ -214,8 +218,10 @@ class PackagePreviewParser {
         final impactGroupsRaw = decoded['impactGroups'];
         if (impactGroupsRaw is List) {
           for (final raw in impactGroupsRaw) {
-            if (raw is! Map<String, dynamic>) continue;
-            final group = PackageImpactGroupData.fromJson(raw);
+            if (raw is! Map) continue;
+            final group = PackageImpactGroupData.fromJson(
+              Map<String, dynamic>.from(raw),
+            );
             if (group.mapName.isEmpty ||
                 group.layerName.isEmpty ||
                 group.name.isEmpty) {
@@ -233,7 +239,7 @@ class PackagePreviewParser {
               Map<String, dynamic>.from(raw),
             );
             if (mapData.mapName.isEmpty) continue;
-            byName[mapData.mapName] = mapData;
+            byName[normalizeMapNameKey(mapData.mapName)] = mapData;
           }
           maps.addAll(byName.values);
         }
@@ -242,8 +248,10 @@ class PackagePreviewParser {
         final grenadeTombstonesRaw = decoded['grenadeTombstones'];
         if (allowTombstonesInPreview && grenadeTombstonesRaw is List) {
           for (final raw in grenadeTombstonesRaw) {
-            if (raw is! Map<String, dynamic>) continue;
-            final tombstone = PackageGrenadeTombstoneData.fromJson(raw);
+            if (raw is! Map) continue;
+            final tombstone = PackageGrenadeTombstoneData.fromJson(
+              Map<String, dynamic>.from(raw),
+            );
             if (tombstone.uniqueId.isEmpty || tombstone.mapName.isEmpty) {
               continue;
             }
@@ -253,8 +261,10 @@ class PackagePreviewParser {
         final entityTombstonesRaw = decoded['entityTombstones'];
         if (allowTombstonesInPreview && entityTombstonesRaw is List) {
           for (final raw in entityTombstonesRaw) {
-            if (raw is! Map<String, dynamic>) continue;
-            final tombstone = PackageEntityTombstoneData.fromJson(raw);
+            if (raw is! Map) continue;
+            final tombstone = PackageEntityTombstoneData.fromJson(
+              Map<String, dynamic>.from(raw),
+            );
             if (!LanSyncEntityTombstoneType.values
                     .contains(tombstone.entityType) ||
                 tombstone.entityKey.isEmpty ||
@@ -286,10 +296,8 @@ class PackagePreviewParser {
       if (maps.isNotEmpty) {
         final filteredMaps = <PackageMapData>[];
         for (final mapData in maps) {
-          final local = await isar.gameMaps
-              .filter()
-              .nameEqualTo(mapData.mapName)
-              .findFirst();
+          final local =
+              await findGameMapByNameIgnoreCase(isar, mapData.mapName);
           if (local != null && isBuiltinAssetMap(local)) continue;
           filteredMaps.add(mapData);
         }
@@ -300,25 +308,30 @@ class PackagePreviewParser {
 
       final grenadesByMap = <String, List<GrenadePreviewItem>>{};
 
-      for (final item in grenadesData) {
-        final mapName = item['mapName'] as String? ?? 'Unknown';
-        final layerName = item['layerName'] as String? ?? 'Default';
+      for (final rawItem in grenadesData) {
+        if (rawItem is! Map) continue;
+        final item = Map<String, dynamic>.from(rawItem);
+        final rawMapName = (item['mapName'] as String? ?? '').trim();
+        final mapName = rawMapName.isEmpty ? 'Unknown' : rawMapName;
+        final rawLayerName = (item['layerName'] as String? ?? '').trim();
+        final layerName = rawLayerName.isEmpty ? 'Default' : rawLayerName;
         final title = item['title'] as String? ?? '';
-        final type = item['type'] as int? ?? 0;
+        final type = (item['type'] as num?)?.toInt() ?? GrenadeType.smoke;
         final author = item['author'] as String?;
-        final importedUniqueId = item['uniqueId'] as String?;
+        final importedUniqueId =
+            item['uniqueId'] is String ? item['uniqueId'] as String : null;
         final xRatio = (item['x'] as num?)?.toDouble() ?? 0.0;
         final yRatio = (item['y'] as num?)?.toDouble() ?? 0.0;
-        final importedUpdatedAt = item['updatedAt'] != null
-            ? DateTime.fromMillisecondsSinceEpoch(item['updatedAt'])
+        final updatedAtMs = (item['updatedAt'] as num?)?.toInt();
+        final importedUpdatedAt = updatedAtMs != null
+            ? DateTime.fromMillisecondsSinceEpoch(updatedAtMs)
             : DateTime.now();
 
         final uniqueId =
             importedUniqueId ?? '${mapName}_${title}_${xRatio}_$yRatio';
         var status = ImportStatus.newItem;
 
-        final map =
-            await isar.gameMaps.filter().nameEqualTo(mapName).findFirst();
+        final map = await findGameMapByNameIgnoreCase(isar, mapName);
         if (map != null) {
           final layer = await resolveTargetLayerForImport(map, layerName);
           if (layer != null) {
@@ -436,7 +449,7 @@ class PackagePreviewParser {
       if (shared.tagUuid.trim().isEmpty || shared.mapName.trim().isEmpty) {
         continue;
       }
-      final map = context.mapByName[shared.mapName];
+      final map = context.mapByName[shared.mapName.trim()];
       if (map == null) {
         count++;
         continue;
@@ -484,7 +497,7 @@ class PackagePreviewParser {
     final dedupedShared = <String, PackageAreaData>{};
     for (final area in areas) {
       final key =
-          '${scopedTagUuidKey(area.mapName, area.tagUuid)}|${area.layerName}';
+          '${scopedTagUuidKey(area.mapName, area.tagUuid)}|${area.layerName.trim().toLowerCase()}';
       final previous = dedupedShared[key];
       if (previous == null || area.updatedAt >= previous.updatedAt) {
         dedupedShared[key] = area;
@@ -500,17 +513,23 @@ class PackagePreviewParser {
         .toSet();
     final tagContext = await buildLocalTagContext(isar, mapNames);
     final layerIdByMapAndName = <String, int>{};
-    for (final entry in tagContext.mapByName.entries) {
-      await entry.value.layers.load();
-      for (final layer in entry.value.layers) {
-        layerIdByMapAndName['${entry.key}|${layer.name}'] = layer.id;
+    final layerIdByNormMapAndLowerName = <String, int>{};
+    final seenMapIds = <int>{};
+    for (final map in tagContext.mapByName.values) {
+      if (!seenMapIds.add(map.id)) continue;
+      final normMap = normalizeMapNameKey(map.name);
+      await map.layers.load();
+      for (final layer in map.layers) {
+        layerIdByMapAndName['$normMap|${layer.name.trim()}'] = layer.id;
+        layerIdByNormMapAndLowerName[
+            '$normMap|${layer.name.trim().toLowerCase()}'] = layer.id;
       }
     }
 
     final existingAreasByMapAndTag = <String, List<MapArea>>{};
     var count = 0;
     for (final shared in dedupedShared.values) {
-      final map = tagContext.mapByName[shared.mapName];
+      final map = tagContext.mapByName[shared.mapName.trim()];
       Tag? localTag = map == null
           ? null
           : tagContext.findByMapAndUuid(map.id, shared.tagUuid);
@@ -526,8 +545,11 @@ class PackagePreviewParser {
               semanticTagKey(map.id, TagDimension.area, shared.name)];
         }
       }
-      final layerId =
-          layerIdByMapAndName['${shared.mapName}|${shared.layerName}'];
+      final normMap = normalizeMapNameKey(shared.mapName);
+      final trimmedLayer = shared.layerName.trim();
+      final layerId = layerIdByMapAndName['$normMap|$trimmedLayer'] ??
+          layerIdByNormMapAndLowerName[
+              '$normMap|${trimmedLayer.toLowerCase()}'];
       if (map == null || localTag == null || layerId == null) {
         count++;
         continue;
@@ -590,12 +612,14 @@ class PackagePreviewParser {
       }
     }
 
-    final mapByName = <String, GameMap>{};
+    final mapByNormName = await buildGameMapByNormalizedName(
+      isar,
+      sharedByKey.values.map((e) => e.mapName),
+    );
     final localByMapIdAndNameKey = <String, FavoriteFolder>{};
-    for (final mapName in sharedByKey.values.map((e) => e.mapName).toSet()) {
-      final map = await isar.gameMaps.filter().nameEqualTo(mapName).findFirst();
-      if (map == null) continue;
-      mapByName[mapName] = map;
+    final seenMapIds = <int>{};
+    for (final map in mapByNormName.values) {
+      if (!seenMapIds.add(map.id)) continue;
       final folders =
           await isar.favoriteFolders.filter().mapIdEqualTo(map.id).findAll();
       for (final folder in folders) {
@@ -609,7 +633,7 @@ class PackagePreviewParser {
     var count = 0;
     for (final entry in sharedByKey.entries) {
       final shared = entry.value;
-      final map = mapByName[shared.mapName];
+      final map = mapByNormName[normalizeMapNameKey(shared.mapName)];
       if (map == null) {
         count++;
         continue;
@@ -658,21 +682,33 @@ class PackagePreviewParser {
       }
     }
 
+    final mapByNormName = await buildGameMapByNormalizedName(
+      isar,
+      sharedByKey.values.map((e) => e.mapName),
+    );
     final layerByMapAndName = <String, MapLayer>{};
-    for (final shared in sharedByKey.values) {
-      final map =
-          await isar.gameMaps.filter().nameEqualTo(shared.mapName).findFirst();
-      if (map == null) continue;
+    final layerByNormMapAndLowerName = <String, MapLayer>{};
+    for (final map in mapByNormName.values) {
+      final normMap = normalizeMapNameKey(map.name);
       await map.layers.load();
       for (final layer in map.layers) {
-        layerByMapAndName['${map.name}|${layer.name}'] = layer;
+        layerByMapAndName['$normMap|${layer.name.trim()}'] = layer;
+        layerByNormMapAndLowerName[
+            '$normMap|${layer.name.trim().toLowerCase()}'] = layer;
       }
+    }
+
+    MapLayer? resolveLayer(String mapName, String layerName) {
+      final normMap = normalizeMapNameKey(mapName);
+      final trimmedLayer = layerName.trim();
+      return layerByMapAndName['$normMap|$trimmedLayer'] ??
+          layerByNormMapAndLowerName['$normMap|${trimmedLayer.toLowerCase()}'];
     }
 
     final localBySemanticKey = <String, ImpactGroup>{};
     final neededLayerIds = <int>{};
     for (final shared in sharedByKey.values) {
-      final layer = layerByMapAndName['${shared.mapName}|${shared.layerName}'];
+      final layer = resolveLayer(shared.mapName, shared.layerName);
       if (layer != null) neededLayerIds.add(layer.id);
     }
     for (final layerId in neededLayerIds) {
@@ -698,8 +734,7 @@ class PackagePreviewParser {
 
     var count = 0;
     for (final entry in sharedByKey.entries) {
-      final layer =
-          layerByMapAndName['${entry.value.mapName}|${entry.value.layerName}'];
+      final layer = resolveLayer(entry.value.mapName, entry.value.layerName);
       if (layer == null || !localBySemanticKey.containsKey(entry.key)) {
         count++;
       }
@@ -714,8 +749,7 @@ class PackagePreviewParser {
     if (maps.isEmpty) return 0;
     var count = 0;
     for (final shared in maps) {
-      final local =
-          await isar.gameMaps.filter().nameEqualTo(shared.mapName).findFirst();
+      final local = await findGameMapByNameIgnoreCase(isar, shared.mapName);
       if (local != null && isBuiltinAssetMap(local)) continue;
       if (local == null ||
           !await isSharedMapEquivalentToLocal(

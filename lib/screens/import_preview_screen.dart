@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../providers.dart';
+import '../services/data/package_sync_helpers.dart';
 import '../services/data_service.dart';
 import 'grenade_preview_screen.dart';
 import 'import_preview/import_conflict_dialogs.dart';
@@ -67,14 +68,7 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
       }
 
       // 默认选中非跳过状态的全部道具
-      final allIds = <String>{};
-      for (final grenades in preview.grenadesByMap.values) {
-        for (final g in grenades) {
-          if (g.status != ImportStatus.skip) {
-            allIds.add(g.uniqueId);
-          }
-        }
-      }
+      final allIds = collectImportableGrenadeIds(preview);
 
       final localTombstoneItems =
           widget.importMode != ImportPackageMode.lanSync ||
@@ -122,10 +116,11 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
         !_preview!.canApplyTombstones) {
       return const [];
     }
-    final selectedMap = _selectedMap?.trim();
+    final selectedMap =
+        _selectedMap == null ? null : normalizeMapNameKey(_selectedMap!);
     final filtered = source.where((item) {
       if (selectedMap == null) return true;
-      return mapNameOf(item).trim() == selectedMap;
+      return normalizeMapNameKey(mapNameOf(item)) == selectedMap;
     }).toList(growable: false)
       ..sort((a, b) => deletedAtOf(b).compareTo(deletedAtOf(a)));
     return filtered;
@@ -160,17 +155,12 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
     });
   }
 
-  String _scopedResolutionKey(String mapName, String tagUuid) =>
-      '${mapName.trim().toLowerCase()}|${tagUuid.trim()}';
-
   Future<void> _doImport() async {
     final preview = _preview;
     if (preview == null) return;
-    if (_selectedIds.isEmpty &&
-        _metadataChangeCount() == 0 &&
-        (widget.importMode != ImportPackageMode.lanSync ||
-            (preview.grenadeTombstones.isEmpty &&
-                preview.entityTombstones.isEmpty))) {
+    if (widget.importMode != ImportPackageMode.lanSync &&
+        _selectedIds.isEmpty &&
+        _metadataChangeCount() == 0) {
       return;
     }
 
@@ -198,8 +188,11 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
       ImportTagConflictResolution? tagResolutionForRemaining;
       ImportAreaConflictResolution? areaResolutionForRemaining;
 
-      final tagConflictBundle =
-          await dataService.collectTagConflicts(preview, _selectedIds);
+      final tagConflictBundle = await dataService.collectTagConflicts(
+        preview,
+        _selectedIds,
+        mode: widget.importMode,
+      );
       final tagConflicts = tagConflictBundle.tagConflicts;
       for (var i = 0; i < tagConflicts.length; i++) {
         if (!mounted) return;
@@ -219,10 +212,8 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
           return;
         }
         final tagUuid = conflict.sharedTag.tagUuid;
-        tagResolutions[
-                _scopedResolutionKey(conflict.sharedTag.mapName, tagUuid)] =
+        tagResolutions[scopedTagUuidKey(conflict.sharedTag.mapName, tagUuid)] =
             dialogResult.resolution;
-        tagResolutions[tagUuid] = dialogResult.resolution;
         if (dialogResult.applyToRemaining) {
           tagResolutionForRemaining = dialogResult.resolution;
         }
@@ -232,6 +223,7 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
         preview,
         _selectedIds,
         tagResolutions: tagResolutions,
+        mode: widget.importMode,
       );
       for (var i = 0; i < areaConflicts.length; i++) {
         if (!mounted) return;
@@ -250,10 +242,8 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
         if (dialogResult == null) {
           return;
         }
-        areaResolutions[
-                _scopedResolutionKey(conflict.mapName, conflict.tagUuid)] =
+        areaResolutions[scopedTagUuidKey(conflict.mapName, conflict.tagUuid)] =
             dialogResult.resolution;
-        areaResolutions[conflict.tagUuid] = dialogResult.resolution;
         if (dialogResult.applyToRemaining) {
           areaResolutionForRemaining = dialogResult.resolution;
         }
@@ -518,6 +508,7 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
       grenadeCount: _selectedIds.length,
       metadataCount: _metadataChangeCount(),
       tombstoneCount: tombstoneCount,
+      allowEmptyConfirm: widget.importMode == ImportPackageMode.lanSync,
       isImporting: _isImporting,
       onImport: _doImport,
     );

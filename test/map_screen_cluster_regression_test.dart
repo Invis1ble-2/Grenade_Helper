@@ -10,9 +10,11 @@ import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/providers.dart';
+import 'package:grenade_helper/screens/area_draw/area_draw_models.dart';
 import 'package:grenade_helper/screens/area_draw_screen.dart';
 import 'package:grenade_helper/screens/export_select/export_select_views.dart';
 import 'package:grenade_helper/screens/grenade_detail_screen.dart';
+import 'package:grenade_helper/screens/grenade_select_delete_screen.dart';
 import 'package:grenade_helper/screens/map/map_canvas_overlays.dart';
 import 'package:grenade_helper/screens/map/map_cluster_and_impact_dialogs.dart';
 import 'package:grenade_helper/screens/map/map_clustering.dart';
@@ -27,6 +29,7 @@ import 'package:grenade_helper/services/favorite_folder_service.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_local_store.dart';
 import 'package:grenade_helper/services/tag_service.dart';
 import 'package:grenade_helper/theme/app_design_system.dart';
+import 'package:grenade_helper/widgets/grenade_type_icon.dart';
 import 'package:grenade_helper/widgets/joystick/joystick_pad.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
@@ -3148,6 +3151,844 @@ void main() {
       final mixedResult =
           await container.read(tagMatchedGrenadeIdsProvider.future);
       expect(mixedResult, equals({g1.id}));
+    });
+  });
+
+  group('第六轮爆点模式创建、区域同步、批删与防误触回归', () {
+    test(
+        'translateImpactAreaStrokes 平移与 clamp，detachAndDeleteEmptyImpactGroupInTxn 删空分组写墓碑',
+        () async {
+      // 1) translateImpactAreaStrokes 对多边形点与中心点平移并 clamp 至 [0, 1]，零位移原样返回
+      final sampleJson = AreaDrawCodec.encodeStrokes([
+        DrawStroke(
+          points: const [Offset(0.1, 0.2), Offset(0.9, 0.85)],
+          widthRatio: 0.05,
+          isEraser: false,
+          isShape: true,
+          shapeType: 1,
+          center: const Offset(0.85, 0.15),
+        ),
+      ]);
+      expect(translateImpactAreaStrokes(null, 0.1, 0.1), isNull);
+      expect(translateImpactAreaStrokes(sampleJson, 0, 0), sampleJson);
+      final shiftedJson = translateImpactAreaStrokes(sampleJson, 0.25, -0.3)!;
+      final decoded = AreaDrawCodec.decodeStrokes(shiftedJson);
+      expect(decoded, hasLength(1));
+      expect(decoded.first.points[0].dx, closeTo(0.35, 1e-6));
+      expect(decoded.first.points[0].dy, closeTo(0.0, 1e-6));
+      expect(decoded.first.points[1].dx, closeTo(1.0, 1e-6));
+      expect(decoded.first.points[1].dy, closeTo(0.55, 1e-6));
+      expect(decoded.first.center!.dx, closeTo(1.0, 1e-6));
+      expect(decoded.first.center!.dy, closeTo(0.0, 1e-6));
+
+      // 2) detachAndDeleteEmptyImpactGroupInTxn：原处仍有同位置爆点时不删；原处无任何爆点时删空分组并写墓碑
+      SharedPreferences.setMockInitialValues({});
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_detach_empty_group_');
+      final isar = await _openTestIsar(
+        tempDir,
+        'detach_empty_group_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        await isar.close();
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(name: 'Mirage', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      late ImpactGroup groupKeep;
+      late ImpactGroup groupDelete;
+      late Grenade gKeepStay;
+      late Grenade gMovedAway;
+
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        layer.map.value = map;
+        await layer.map.save();
+        map.layers.add(layer);
+        await map.layers.save();
+
+        groupKeep = ImpactGroup(
+          name: '保留分组',
+          type: GrenadeType.smoke,
+          impactXRatio: 0.3,
+          impactYRatio: 0.3,
+          layerId: layer.id,
+        );
+        groupDelete = ImpactGroup(
+          name: '孤立空分组',
+          type: GrenadeType.smoke,
+          impactXRatio: 0.7,
+          impactYRatio: 0.7,
+          layerId: layer.id,
+        );
+        await isar.impactGroups.putAll([groupKeep, groupDelete]);
+
+        // gKeepStay 脱组后仍留在 (0.3, 0.3) 原处未组，阻断删除 groupKeep
+        gKeepStay = Grenade(
+          title: '原处保留烟',
+          type: GrenadeType.smoke,
+          xRatio: 0.1,
+          yRatio: 0.1,
+        )
+          ..impactXRatio = 0.305
+          ..impactYRatio = 0.305;
+        // gMovedAway 已移走且无其他点位留在 (0.7, 0.7)，应删掉 groupDelete 并返回墓碑快照
+        gMovedAway = Grenade(
+          title: '移走孤立烟',
+          type: GrenadeType.smoke,
+          xRatio: 0.1,
+          yRatio: 0.2,
+        )
+          ..impactXRatio = 0.9
+          ..impactYRatio = 0.9;
+        await isar.grenades.putAll([gKeepStay, gMovedAway]);
+        for (final g in [gKeepStay, gMovedAway]) {
+          g.layer.value = layer;
+          await g.layer.save();
+        }
+      });
+
+      DeletedImpactGroupSnapshot? snapKeep;
+      DeletedImpactGroupSnapshot? snapDelete;
+      await isar.writeTxn(() async {
+        snapKeep =
+            await detachAndDeleteEmptyImpactGroupInTxn(isar, groupKeep.id);
+        snapDelete =
+            await detachAndDeleteEmptyImpactGroupInTxn(isar, groupDelete.id);
+      });
+      expect(snapKeep, isNull);
+      expect(await isar.impactGroups.get(groupKeep.id), isNotNull);
+      expect(snapDelete, isNotNull);
+      expect(snapDelete!.name, '孤立空分组');
+      expect(await isar.impactGroups.get(groupDelete.id), isNull);
+
+      await recordDeletedImpactGroupTombstone(snapDelete!);
+      final tombstones = await LanSyncLocalStore().loadEntityTombstones();
+      expect(
+        tombstones.values.any(
+          (e) =>
+              e.entityType == LanSyncEntityTombstoneType.impactGroup &&
+              e.payload['name'] == '孤立空分组',
+        ),
+        isTrue,
+      );
+    });
+
+    testWidgets('爆点模式新建写入爆点坐标与 pickThrowPoint，分组内新建继承 impactGroupId 与类型',
+        timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      late Directory tempDir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layer;
+      late ImpactGroup moloGroup;
+      late Grenade g1;
+      late Grenade g2;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_impact_create_');
+        isar = await _openTestIsar(tempDir, 'impact_create_test');
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        isar.writeTxnSync(() {
+          isar.gameMaps.putSync(map);
+          isar.mapLayers.putSync(layer);
+          map.layers.add(layer);
+          map.layers.saveSync();
+          moloGroup = ImpactGroup(
+            name: 'A包火分组',
+            type: GrenadeType.molotov,
+            impactXRatio: 0.60,
+            impactYRatio: 0.50,
+            layerId: layer.id,
+          );
+          isar.impactGroups.putSync(moloGroup);
+          g1 = Grenade(
+            title: '原有火1',
+            type: GrenadeType.molotov,
+            team: TeamType.t,
+            xRatio: 0.15,
+            yRatio: 0.20,
+          )
+            ..impactXRatio = 0.60
+            ..impactYRatio = 0.50
+            ..impactGroupId = moloGroup.id;
+          g2 = Grenade(
+            title: '未归组烟',
+            type: GrenadeType.smoke,
+            team: TeamType.t,
+            xRatio: 0.18,
+            yRatio: 0.25,
+          )
+            ..impactXRatio = 0.60
+            ..impactYRatio = 0.50;
+          isar.grenades.putAllSync([g1, g2]);
+          for (final g in [g1, g2]) {
+            g.layer.value = layer;
+            g.layer.saveSync();
+          }
+        });
+        await TagService(isar).initializeSystemTags(map.id, map.name);
+      });
+
+      try {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: MapScreen(gameMap: map),
+            ),
+          ),
+        );
+        await _waitForMapReady(tester, isar: isar);
+
+        await tester.tap(find.text('编辑'));
+        await tester.pump();
+        await _pumpUntil(
+          tester,
+          () => find.textContaining('当前为编辑模式').evaluate().isNotEmpty,
+        );
+        await _dismissShortSnackBar(tester);
+
+        await tester.tap(find.byTooltip('开启爆点浏览模式'));
+        await tester.pump();
+        await _pumpUntil(
+          tester,
+          () => find.text('已开启爆点浏览模式').evaluate().isNotEmpty,
+        );
+        await _dismissShortSnackBar(tester);
+
+        // 1) 空白点击创建道具应同时写 impactXRatio/impactYRatio 并打开拾取投掷点详情页
+        await _tapMapAtRatio(tester, 0.35, 0.45);
+        await _pumpUntil(
+          tester,
+          () =>
+              find.byType(GrenadeDetailScreen).evaluate().isNotEmpty &&
+              find.byTooltip('保存标题').evaluate().isNotEmpty,
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+        final createdDirect = isar.grenades
+            .where()
+            .findAllSync()
+            .where((g) => g.id != g1.id && g.id != g2.id)
+            .single;
+        expect(createdDirect.impactXRatio, closeTo(0.35, 0.03));
+        expect(createdDirect.impactYRatio, closeTo(0.45, 0.03));
+        final directDetail = tester.widget<GrenadeDetailScreen>(
+          find.byType(GrenadeDetailScreen),
+        );
+        expect(directDetail.pickThrowPoint, isTrue);
+
+        await tester.pageBack();
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await _pumpUntil(
+          tester,
+          () =>
+              find.byType(GrenadeDetailScreen).evaluate().isEmpty &&
+              find.byType(MapScreen).evaluate().isNotEmpty,
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+
+        // 2) 进入分组子视图内点「添加道具」应继承 impactGroupId 与分组类型(molotov)
+        await _tapMapAndOpenPanel(
+          tester,
+          0.60,
+          0.50,
+          () => find.text('A包火分组').evaluate().isNotEmpty,
+        );
+        await tester.tap(find.text('A包火分组'));
+        await tester.pump();
+        await _pumpUntil(
+          tester,
+          () => find.byTooltip('添加道具').evaluate().isNotEmpty,
+        );
+        await tester.tap(find.byTooltip('添加道具'));
+        await tester.pump();
+        await _pumpUntil(
+          tester,
+          () =>
+              find.byType(GrenadeDetailScreen).evaluate().isNotEmpty &&
+              find.byTooltip('保存标题').evaluate().isNotEmpty,
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+
+        final createdInGroup = isar.grenades
+            .where()
+            .findAllSync()
+            .where((g) =>
+                g.id != g1.id && g.id != g2.id && g.id != createdDirect.id)
+            .single;
+        expect(createdInGroup.impactGroupId, moloGroup.id);
+        expect(createdInGroup.type, GrenadeType.molotov);
+        expect(createdInGroup.impactXRatio, closeTo(0.60, 1e-6));
+        expect(createdInGroup.impactYRatio, closeTo(0.50, 1e-6));
+        final groupDetail = tester.widget<GrenadeDetailScreen>(
+          find.byType(GrenadeDetailScreen),
+        );
+        expect(groupDetail.pickThrowPoint, isTrue);
+        await tester.pageBack();
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await _pumpUntil(
+          tester,
+          () =>
+              find.byType(GrenadeDetailScreen).evaluate().isEmpty &&
+              find.byType(MapScreen).evaluate().isNotEmpty,
+        );
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        for (var i = 0; i < 20; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump();
+        }
+        await _closeTestIsarSafely(tester, isar, tempDir);
+      }
+    });
+
+    testWidgets('删空分组子视图清类型筛选、删光聚簇超阈值关闭面板及空分组画笔提示',
+        timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      late Directory tempDir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layer;
+      late ImpactGroup smokeGroup;
+      late ImpactGroup moloGroup;
+      late ImpactGroup emptySmokeGroup;
+      late Grenade gSmoke;
+      late Grenade gMolo;
+      late Grenade gFar;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_empty_subview_');
+        isar = await _openTestIsar(tempDir, 'empty_subview_test');
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        isar.writeTxnSync(() {
+          isar.gameMaps.putSync(map);
+          isar.mapLayers.putSync(layer);
+          map.layers.add(layer);
+          map.layers.saveSync();
+          smokeGroup = ImpactGroup(
+            name: '烟分组',
+            type: GrenadeType.smoke,
+            impactXRatio: 0.65,
+            impactYRatio: 0.50,
+            layerId: layer.id,
+          );
+          moloGroup = ImpactGroup(
+            name: '火分组',
+            type: GrenadeType.molotov,
+            impactXRatio: 0.65,
+            impactYRatio: 0.50,
+            layerId: layer.id,
+          );
+          emptySmokeGroup = ImpactGroup(
+            name: '空画笔烟分组',
+            type: GrenadeType.smoke,
+            impactXRatio: 0.65,
+            impactYRatio: 0.50,
+            layerId: layer.id,
+          );
+          isar.impactGroups
+              .putAllSync([smokeGroup, moloGroup, emptySmokeGroup]);
+          gSmoke = Grenade(
+            title: '待删组烟',
+            type: GrenadeType.smoke,
+            xRatio: 0.20,
+            yRatio: 0.20,
+          )
+            ..impactXRatio = 0.65
+            ..impactYRatio = 0.50
+            ..impactGroupId = smokeGroup.id;
+          gMolo = Grenade(
+            title: '留守异类火',
+            type: GrenadeType.molotov,
+            xRatio: 0.20,
+            yRatio: 0.40,
+          )
+            ..impactXRatio = 0.65
+            ..impactYRatio = 0.50
+            ..impactGroupId = moloGroup.id;
+          gFar = Grenade(
+            title: '远处点位',
+            type: GrenadeType.smoke,
+            xRatio: 0.15,
+            yRatio: 0.80,
+          )
+            ..impactXRatio = 0.15
+            ..impactYRatio = 0.15;
+          isar.grenades.putAllSync([gSmoke, gMolo, gFar]);
+          for (final g in [gSmoke, gMolo, gFar]) {
+            g.layer.value = layer;
+            g.layer.saveSync();
+          }
+        });
+        await TagService(isar).initializeSystemTags(map.id, map.name);
+      });
+
+      try {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: MapScreen(gameMap: map),
+            ),
+          ),
+        );
+        await _waitForMapReady(tester, isar: isar);
+
+        await tester.tap(find.text('编辑'));
+        await tester.pump();
+        await _pumpUntil(
+          tester,
+          () => find.textContaining('当前为编辑模式').evaluate().isNotEmpty,
+        );
+        await _dismissShortSnackBar(tester);
+
+        await tester.tap(find.byTooltip('开启爆点浏览模式'));
+        await tester.pump();
+        await _pumpUntil(
+          tester,
+          () => find.text('已开启爆点浏览模式').evaluate().isNotEmpty,
+        );
+        await _dismissShortSnackBar(tester);
+
+        // 1) 点击空分组画笔按钮弹出友好提示而不跳转 AreaDrawScreen
+        await _tapMapAndOpenPanel(
+          tester,
+          0.65,
+          0.50,
+          () => find.text('烟分组').evaluate().isNotEmpty,
+        );
+        final panelScrollable = find.descendant(
+          of: find.byType(MapClusterListPanel),
+          matching: find.byType(Scrollable),
+        );
+        await tester.scrollUntilVisible(
+          find.text('空画笔烟分组'),
+          80,
+          scrollable: panelScrollable,
+        );
+        await tester.pump();
+        final emptyGroupTile = find.ancestor(
+          of: find.text('空画笔烟分组'),
+          matching: find.byType(ListTile),
+        );
+        await tester.tap(
+          find.descendant(
+            of: emptyGroupTile,
+            matching: find.byTooltip('绘制分组爆点范围'),
+          ),
+        );
+        await tester.pump();
+        expect(find.text('该分组暂无道具，请先往分组分配道具后再绘制爆点区域'), findsOneWidget);
+        expect(find.byType(AreaDrawScreen), findsNothing);
+        await _dismissShortSnackBar(tester);
+
+        // 2) 进入烟分组子视图后批量删除「待删组烟」，清类型与分组筛选后仍留在同爆点且可见「留守异类火」
+        await tester.scrollUntilVisible(
+          find.text('烟分组'),
+          -80,
+          scrollable: panelScrollable,
+        );
+        await tester.pump();
+        await tester.tap(find.text('烟分组'));
+        await tester.pump();
+        await _pumpUntil(
+          tester,
+          () => find.byTooltip('批量删除').evaluate().isNotEmpty,
+        );
+        await tester.tap(find.byTooltip('批量删除'));
+        await tester.pump();
+        await tester.tap(find.byType(Checkbox).first);
+        await tester.pump();
+        await tester.tap(find.text('删除(1)'));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text('删除'),
+          ),
+        );
+        await _pumpUntil(
+          tester,
+          () =>
+              isar.grenades.getSync(gSmoke.id) == null &&
+              find.text('留守异类火').evaluate().isNotEmpty &&
+              find.byTooltip('批量删除').evaluate().isNotEmpty,
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.byType(MapClusterListPanel), findsOneWidget);
+        expect(find.text('留守异类火'), findsOneWidget);
+
+        // 3) 继续删空最后一个「留守异类火」后，远处点位超出 maxDistance，自动关闭聚合面板
+        await tester.tap(find.byTooltip('批量删除'));
+        await tester.pump();
+        await tester.tap(find.byType(Checkbox).first);
+        await tester.pump();
+        await tester.tap(find.text('删除(1)'));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text('删除'),
+          ),
+        );
+        await _pumpUntil(
+          tester,
+          () => isar.grenades.getSync(gMolo.id) == null,
+        );
+        for (var i = 0; i < 20; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+          if (find.byType(MapClusterListPanel).evaluate().isEmpty) break;
+        }
+        expect(find.byType(MapClusterListPanel), findsNothing);
+        expect(find.text('远处点位'), findsNothing);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await _closeTestIsarSafely(tester, isar, tempDir);
+      }
+    });
+
+    testWidgets(
+        'MapImpactClusterMarker 单道具对齐 GrenadeTypeIcon，MapScreen 长按取消清理拖拽锁',
+        timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      // 1) 单道具爆点 useLegacyMarkers 尺寸对齐，多道具爆点渲染 Icons.close
+      final singleCluster = GrenadeCluster(
+        xRatio: 0.5,
+        yRatio: 0.5,
+        grenades: [_makeGrenade(id: 1, xRatio: 0.1, yRatio: 0.1)],
+      );
+      final multiCluster = GrenadeCluster(
+        xRatio: 0.6,
+        yRatio: 0.6,
+        grenades: [
+          _makeGrenade(id: 2, xRatio: 0.1, yRatio: 0.1),
+          _makeGrenade(id: 3, xRatio: 0.2, yRatio: 0.2),
+        ],
+      );
+      final bounds = computeMapImageBounds(500, 500);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Stack(
+              children: [
+                MapImpactClusterMarker(
+                  cluster: singleCluster,
+                  markerScale: 1.0,
+                  imageBounds: bounds,
+                  denseStyle: false,
+                  useLegacyMarkers: true,
+                  isSelected: false,
+                  isDragging: false,
+                  isJoystickMoving: false,
+                  onTap: () {},
+                ),
+                MapImpactClusterMarker(
+                  cluster: singleCluster,
+                  markerScale: 1.0,
+                  imageBounds: bounds,
+                  denseStyle: false,
+                  useLegacyMarkers: false,
+                  isSelected: false,
+                  isDragging: false,
+                  isJoystickMoving: false,
+                  onTap: () {},
+                ),
+                MapImpactClusterMarker(
+                  cluster: multiCluster,
+                  markerScale: 1.0,
+                  imageBounds: bounds,
+                  denseStyle: false,
+                  isSelected: false,
+                  isDragging: false,
+                  isJoystickMoving: false,
+                  onTap: () {},
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      final typeIcons = tester
+          .widgetList<GrenadeTypeIcon>(find.byType(GrenadeTypeIcon))
+          .toList();
+      expect(typeIcons, hasLength(2));
+      expect(typeIcons[0].size, 11);
+      expect(typeIcons[1].size, 12.5);
+      expect(find.byIcon(Icons.close), findsOneWidget);
+
+      // 2) MapScreen 长按触发拖拽锁后 pointer cancel 清理状态，后续点击点位仍能打开面板
+      late Directory tempDir;
+      late Isar isar;
+      late GameMap map;
+      late Grenade smoke;
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_drag_cancel_lock_');
+        isar = await _openTestIsar(tempDir, 'drag_cancel_lock_test');
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        smoke = Grenade(
+          title: '取消拖拽烟',
+          type: GrenadeType.smoke,
+          xRatio: 0.45,
+          yRatio: 0.45,
+        );
+        isar.writeTxnSync(() {
+          isar.gameMaps.putSync(map);
+          isar.mapLayers.putSync(layer);
+          map.layers.add(layer);
+          map.layers.saveSync();
+          isar.grenades.putSync(smoke);
+          smoke.layer.value = layer;
+          smoke.layer.saveSync();
+        });
+        await TagService(isar).initializeSystemTags(map.id, map.name);
+      });
+
+      try {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: MapScreen(gameMap: map),
+            ),
+          ),
+        );
+        await _waitForMapReady(tester, isar: isar);
+
+        await tester.tap(find.text('编辑'));
+        await tester.pump();
+        await _pumpUntil(
+          tester,
+          () => find.textContaining('当前为编辑模式').evaluate().isNotEmpty,
+        );
+        await _dismissShortSnackBar(tester);
+
+        final gesture =
+            await tester.startGesture(_ratioToMapGlobal(tester, 0.45, 0.45));
+        await tester.pump(const Duration(milliseconds: 650));
+        await gesture.moveTo(_ratioToMapGlobal(tester, 0.55, 0.55));
+        await tester.pump();
+        await gesture.cancel();
+        await tester.pump();
+
+        // 拖拽取消后原坐标应保持不变且点击可打开点位面板
+        expect(isar.grenades.getSync(smoke.id)!.xRatio, closeTo(0.45, 1e-6));
+        await _tapMapAndOpenPanel(
+          tester,
+          0.45,
+          0.45,
+          () => find.text('取消拖拽烟').evaluate().isNotEmpty,
+        );
+        expect(find.text('取消拖拽烟'), findsOneWidget);
+        await tester.tap(find.byIcon(Icons.close).last);
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 80)),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 5));
+        for (var i = 0; i < 25; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump();
+        }
+        await _closeTestIsarSafely(tester, isar, tempDir);
+      }
+    });
+
+    testWidgets('GrenadeSelectDeleteScreen 非切图刷新保留有效勾选且进度弹窗使用 PopScope',
+        timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      late Directory tempDir;
+      late Isar isar;
+      late GameMap mapA;
+      late GameMap mapB;
+      late Grenade gA;
+      late Grenade gB;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_sel_delete_keep_');
+        isar = await _openTestIsar(tempDir, 'sel_delete_keep_test');
+        mapA = GameMap(name: 'Mirage', backgroundPath: '');
+        mapB = GameMap(name: 'Dust2', backgroundPath: '');
+        final layerA = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        final layerB = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        gA = Grenade(
+          title: '保留勾选A',
+          type: GrenadeType.smoke,
+          xRatio: 0.2,
+          yRatio: 0.2,
+        );
+        gB = Grenade(
+          title: '失效勾选B',
+          type: GrenadeType.flash,
+          xRatio: 0.3,
+          yRatio: 0.3,
+        );
+        isar.writeTxnSync(() {
+          isar.gameMaps.putAllSync([mapA, mapB]);
+          isar.mapLayers.putAllSync([layerA, layerB]);
+          layerA.map.value = mapA;
+          layerB.map.value = mapB;
+          layerA.map.saveSync();
+          layerB.map.saveSync();
+          mapA.layers.add(layerA);
+          mapB.layers.add(layerB);
+          mapA.layers.saveSync();
+          mapB.layers.saveSync();
+          isar.grenades.putAllSync([gA, gB]);
+          gA.layer.value = layerA;
+          gB.layer.value = layerA;
+          gA.layer.saveSync();
+          gB.layer.saveSync();
+        });
+      });
+
+      try {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: const GrenadeSelectDeleteScreen(),
+            ),
+          ),
+        );
+        await _pumpUntil(
+          tester,
+          () => find.text('Mirage').evaluate().isNotEmpty,
+        );
+
+        await tester.tap(find.byType(DropdownButtonFormField<GameMap>));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Mirage').last);
+        await _pumpUntil(
+          tester,
+          () => find.text('保留勾选A').evaluate().isNotEmpty,
+        );
+
+        await tester.tap(find.text('全选'));
+        await tester.pump();
+        expect(find.text('删除选中 (2)'), findsOneWidget);
+
+        // 从预览返回时同步删掉库内 gB，非切图重载应保留 gA 有效勾选并剔除失效 gB
+        await tester.tap(find.byTooltip('预览').first);
+        await tester.pump();
+        await _pumpUntil(
+          tester,
+          () =>
+              find.byType(GrenadeDetailScreen).evaluate().isNotEmpty &&
+              find.byType(CircularProgressIndicator).evaluate().isEmpty,
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+        isar.writeTxnSync(() => isar.grenades.deleteSync(gB.id));
+        await tester.pageBack();
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await _pumpUntil(
+          tester,
+          () =>
+              find.byType(GrenadeDetailScreen).evaluate().isEmpty &&
+              find.text('删除选中 (1)').evaluate().isNotEmpty,
+        );
+        expect(find.text('删除选中 (1)'), findsOneWidget);
+
+        // 切图到 Dust2 清空勾选，切回 Mirage 重选后确认删除弹出 PopScope(canPop: false) 进度框
+        await tester.tap(find.byType(DropdownButtonFormField<GameMap>));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Dust2').last);
+        await _pumpUntil(
+          tester,
+          () => find.text('该地图暂无道具').evaluate().isNotEmpty,
+        );
+        expect(find.textContaining('删除选中'), findsNothing);
+
+        await tester.tap(find.byType(DropdownButtonFormField<GameMap>));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Mirage').last);
+        await _pumpUntil(
+          tester,
+          () => find.text('保留勾选A').evaluate().isNotEmpty,
+        );
+        await tester.tap(find.text('保留勾选A'));
+        await tester.pump();
+        await tester.tap(find.text('删除选中 (1)'));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text('删除'),
+          ),
+        );
+        await tester.pump();
+        final popScopeFinder = find.ancestor(
+          of: find.text('正在删除...'),
+          matching: find.byType(PopScope),
+        );
+        if (popScopeFinder.evaluate().isNotEmpty) {
+          expect(tester.widget<PopScope>(popScopeFinder).canPop, isFalse);
+        }
+        await _pumpUntil(
+          tester,
+          () =>
+              isar.grenades.getSync(gA.id) == null &&
+              find.text('正在删除...').evaluate().isEmpty,
+        );
+        expect(isar.grenades.getSync(gA.id), isNull);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await _closeTestIsarSafely(tester, isar, tempDir);
+      }
     });
   });
 }

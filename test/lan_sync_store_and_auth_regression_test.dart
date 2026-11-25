@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
+import 'package:archive/archive_io.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -13,10 +14,16 @@ import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/providers.dart';
+import 'package:grenade_helper/screens/import_preview/import_preview_items.dart';
+import 'package:grenade_helper/screens/import_preview_screen.dart';
 import 'package:grenade_helper/screens/lan_sync/lan_sync_send_sections.dart';
 import 'package:grenade_helper/screens/lan_sync/lan_sync_shared.dart';
 import 'package:grenade_helper/screens/lan_sync_screen.dart';
 import 'package:grenade_helper/services/cloud_package_service.dart';
+import 'package:grenade_helper/services/data/data_package_models.dart';
+import 'package:grenade_helper/services/data/lan_sync_package_builder.dart';
+import 'package:grenade_helper/services/data/package_export_engine.dart';
+import 'package:grenade_helper/services/data/package_sync_helpers.dart';
 import 'package:grenade_helper/services/data_service.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_auth.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_discovery_service.dart';
@@ -1058,6 +1065,720 @@ void main() {
       expect(service.isNewerVersion('v2.0', '1.9.9.9'), isTrue);
       expect(service.isNewerVersion('', '1.0.0'), isFalse);
       expect(service.isNewerVersion('invalid', '1.0.0'), isFalse);
+    });
+  });
+
+  group('第六轮局域网路由、跨图同步清单与空变更放行回归', () {
+    test(
+        'LanReceiveRequestRouter 覆盖 entitiesByType.mapName、x-file-name 编解码、上传失败恢复 approved 与超大 JSON 413',
+        () async {
+      final dbDir = await Directory.systemTemp.createTemp('gh_lan_r6_db_');
+      final tmpDir = await Directory.systemTemp.createTemp('gh_lan_r6_tmp_');
+      final isar = await _openTestIsar(
+        dbDir,
+        'lan_r6_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      _mockTempPathProvider(tmpDir);
+      addTearDown(() async {
+        await isar.close();
+        if (await dbDir.exists()) {
+          await dbDir.delete(recursive: true);
+        }
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+
+      final now = DateTime(2026, 11, 25, 10);
+      await isar.writeTxn(() async {
+        final map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        layer.map.value = map;
+        await layer.map.save();
+        map.layers.add(layer);
+        await map.layers.save();
+
+        final tag = Tag(
+          tagUuid: 'r6-manifest-tag-uuid',
+          name: 'A点',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          mapId: map.id,
+          updated: now,
+        );
+        await isar.tags.put(tag);
+        await isar.mapAreas.put(
+          MapArea(
+            name: 'A点',
+            colorValue: 0xFF4CAF50,
+            strokes: '[{"isShape":true,"points":[{"x":0.2,"y":0.2}]}]',
+            mapId: map.id,
+            layerId: layer.id,
+            tagId: tag.id,
+            createdAt: now,
+            updated: now,
+          ),
+        );
+        await isar.favoriteFolders.put(
+          FavoriteFolder(
+            name: '常用',
+            nameKey: '常用',
+            mapId: map.id,
+            created: now,
+            updated: now,
+          ),
+        );
+        await isar.impactGroups.put(
+          ImpactGroup(
+            name: 'VIP烟',
+            type: GrenadeType.smoke,
+            impactXRatio: 0.4,
+            impactYRatio: 0.5,
+            layerId: layer.id,
+            created: now,
+            updated: now,
+          ),
+        );
+      });
+
+      await HttpOverrides.runWithHttpOverrides(() async {
+        const peerId = 'trusted-peer-1';
+        const secret = 'trusted-secret-key';
+        final controller = LanSyncReceiveController(isar: isar);
+        controller.setRequireAuthForUpload(true);
+        controller.setTrustedPeerSecrets({peerId: secret});
+        addTearDown(controller.dispose);
+        await controller.start(preferredPort: 0);
+        final port = controller.port!;
+
+        // 1) 核查 /v1/transfer/manifest 返回的 entitiesByType 每项带 mapName
+        final client = HttpClient();
+        addTearDown(client.close);
+        final manifestReq = await client.postUrl(
+          Uri.parse('http://127.0.0.1:$port${controller.transferManifestPath}'),
+        );
+        manifestReq.headers.contentType = ContentType.json;
+        manifestReq.write(
+          jsonEncode({
+            'manifestSchemaVersion': 1,
+            'scopeType': 'all',
+            'scopeMapKeys': ['Mirage'],
+          }),
+        );
+        final manifestResp = await manifestReq.close();
+        expect(manifestResp.statusCode, HttpStatus.ok);
+        final manifestJson = jsonDecode(await utf8.decodeStream(manifestResp))
+            as Map<String, dynamic>;
+        final entitiesByType =
+            manifestJson['entitiesByType'] as Map<String, dynamic>;
+        for (final typeKey in [
+          LanSyncEntityTombstoneType.tag,
+          LanSyncEntityTombstoneType.area,
+          'map',
+          LanSyncEntityTombstoneType.favoriteFolder,
+          LanSyncEntityTombstoneType.impactGroup,
+        ]) {
+          final items = entitiesByType[typeKey] as Map<String, dynamic>;
+          expect(items, isNotEmpty, reason: 'type=$typeKey');
+          for (final item in items.values) {
+            expect((item as Map<String, dynamic>)['mapName'], 'Mirage');
+          }
+        }
+
+        // 2) 超大 JSON 请求体（> 2MB）返回 HTTP 413
+        final oversizeBytes =
+            utf8.encode('{"pad":"${'a' * (2 * 1024 * 1024 + 1024)}"}');
+        final oversizeClient = HttpClient();
+        addTearDown(() => oversizeClient.close(force: true));
+        final oversizeReq = await oversizeClient.postUrl(
+          Uri.parse('http://127.0.0.1:$port${controller.transferRequestPath}'),
+        );
+        oversizeReq.persistentConnection = false;
+        oversizeReq.headers.contentType = ContentType.json;
+        oversizeReq.contentLength = oversizeBytes.length;
+        oversizeReq.add(oversizeBytes);
+        final oversizeResp = await oversizeReq.close();
+        expect(oversizeResp.statusCode, HttpStatus.requestEntityTooLarge);
+        oversizeClient.close(force: true);
+
+        // 3) 发起传输请求并批准后，预验失败保持 approved，体哈希篡改失败从 uploading 恢复 approved
+        final reqResp = await LanSyncTransferClient.requestTransfer(
+          host: '127.0.0.1',
+          port: port,
+          fileName: '测试 包#1&.cs2pkg',
+          sizeBytes: 32,
+        );
+        expect(reqResp.ok, isTrue);
+        await controller.approveIncomingRequest(reqResp.requestId);
+
+        final pkgFile = File(p.join(tmpDir.path, '测试 包#1&.cs2pkg'))
+          ..writeAsBytesSync(utf8.encode('payload-for-chinese-header-retry'));
+
+        // 3a) 无签名头预验拒绝 401，状态保持 approved
+        final noAuthReq = await client.postUrl(
+          Uri.parse('http://127.0.0.1:$port${controller.uploadPath}'),
+        );
+        noAuthReq.headers.contentType = ContentType.binary;
+        noAuthReq.headers.set('x-transfer-request-id', reqResp.requestId);
+        noAuthReq.headers
+            .set('x-file-name', Uri.encodeComponent('测试 包#1&.cs2pkg'));
+        noAuthReq.add(await pkgFile.readAsBytes());
+        final noAuthResp = await noAuthReq.close();
+        await noAuthResp.drain<void>();
+        expect(noAuthResp.statusCode, HttpStatus.unauthorized);
+        expect(
+          controller.incomingRequests
+              .firstWhere((r) => r.id == reqResp.requestId)
+              .status,
+          LanIncomingTransferRequestStatus.approved,
+        );
+
+        // 3b) 头部通过预验但声明的 body sha256 与实际包体不一致，后验失败后恢复为 approved
+        final ts = DateTime.now().millisecondsSinceEpoch.toString();
+        final badNonce = LanSyncAuth.generateNonce();
+        final fakeHash = LanSyncAuth.sha256Hex(utf8.encode('wrong-body'));
+        final badPayload = LanSyncAuth.buildSigningPayload(
+          method: 'POST',
+          path: controller.uploadPath,
+          timestampMs: ts,
+          nonce: badNonce,
+          bodySha256: fakeHash,
+          peerId: peerId,
+        );
+        final badSign =
+            LanSyncAuth.hmacSha256Hex(secret: secret, payload: badPayload);
+        final badHashReq = await client.postUrl(
+          Uri.parse('http://127.0.0.1:$port${controller.uploadPath}'),
+        );
+        badHashReq.headers.contentType = ContentType.binary;
+        badHashReq.headers
+          ..set('x-transfer-request-id', reqResp.requestId)
+          ..set('x-file-name', Uri.encodeComponent('测试 包#1&.cs2pkg'))
+          ..set('x-lan-peer-id', peerId)
+          ..set('x-lan-ts', ts)
+          ..set('x-lan-nonce', badNonce)
+          ..set('x-lan-body-sha256', fakeHash)
+          ..set('x-lan-sign', badSign);
+        badHashReq.add(await pkgFile.readAsBytes());
+        final badHashResp = await badHashReq.close();
+        await badHashResp.drain<void>();
+        expect(badHashResp.statusCode, HttpStatus.unauthorized);
+        expect(
+          controller.incomingRequests
+              .firstWhere((r) => r.id == reqResp.requestId)
+              .status,
+          LanIncomingTransferRequestStatus.approved,
+        );
+
+        // 3c) 恢复 approved 后以正确签名与中文/特殊字符文件名的 x-file-name 重试上传成功
+        final okResp = await LanSyncTransferClient.sendPackage(
+          host: '127.0.0.1',
+          port: port,
+          filePath: pkgFile.path,
+          peerId: peerId,
+          sharedSecret: secret,
+          transferRequestId: reqResp.requestId,
+        );
+        expect(okResp.isSuccess, isTrue);
+        final receivedTask = controller.tasks.first;
+        expect(receivedTask.status, LanReceiveTaskStatus.pending);
+        expect(receivedTask.fileName, '测试 包#1&.cs2pkg');
+
+        // 3d) 不传 query filename，仅靠 URL 编码的 x-file-name 请求头也应正确解码中文及特殊字符
+        final reqResp2 = await LanSyncTransferClient.requestTransfer(
+          host: '127.0.0.1',
+          port: port,
+          fileName: '只靠头解码 包#2&.cs2pkg',
+          sizeBytes: pkgFile.lengthSync(),
+        );
+        await controller.approveIncomingRequest(reqResp2.requestId);
+        final bodyBytes = await pkgFile.readAsBytes();
+        final bodySha = LanSyncAuth.sha256Hex(bodyBytes);
+        final ts2 = DateTime.now().millisecondsSinceEpoch.toString();
+        final nonce2 = LanSyncAuth.generateNonce();
+        final sign2 = LanSyncAuth.hmacSha256Hex(
+          secret: secret,
+          payload: LanSyncAuth.buildSigningPayload(
+            method: 'POST',
+            path: controller.uploadPath,
+            timestampMs: ts2,
+            nonce: nonce2,
+            bodySha256: bodySha,
+            peerId: peerId,
+          ),
+        );
+        final headerOnlyReq = await client.postUrl(
+          Uri.parse('http://127.0.0.1:$port${controller.uploadPath}'),
+        );
+        headerOnlyReq.headers.contentType = ContentType.binary;
+        headerOnlyReq.headers
+          ..set('x-transfer-request-id', reqResp2.requestId)
+          ..set('x-file-name', Uri.encodeComponent('只靠头解码 包#2&.cs2pkg'))
+          ..set('x-lan-peer-id', peerId)
+          ..set('x-lan-ts', ts2)
+          ..set('x-lan-nonce', nonce2)
+          ..set('x-lan-body-sha256', bodySha)
+          ..set('x-lan-sign', sign2);
+        headerOnlyReq.add(bodyBytes);
+        final headerOnlyResp = await headerOnlyReq.close();
+        await headerOnlyResp.drain<void>();
+        expect(headerOnlyResp.statusCode, HttpStatus.ok);
+        expect(controller.tasks.first.fileName, '只靠头解码 包#2&.cs2pkg');
+      }, _DirectHttpOverrides());
+    });
+
+    test(
+        'LanSyncPackageBuilder.buildLanSyncPackageToTemp 生成唯一定位临时包且墓碑存储忽略 mapKeys 大小写',
+        () async {
+      final dbDir = await Directory.systemTemp.createTemp('gh_lan_uniq_db_');
+      final tmpDir = await Directory.systemTemp.createTemp('gh_lan_uniq_tmp_');
+      final isar = await _openTestIsar(
+        dbDir,
+        'lan_uniq_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      _mockTempPathProvider(tmpDir);
+      addTearDown(() async {
+        await isar.close();
+        if (await dbDir.exists()) {
+          await dbDir.delete(recursive: true);
+        }
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+
+      final now = DateTime(2026, 11, 25, 11);
+      late GameMap map;
+      late Grenade grenade;
+      await isar.writeTxn(() async {
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        layer.map.value = map;
+        await layer.map.save();
+        map.layers.add(layer);
+        await map.layers.save();
+        grenade = Grenade(
+          title: '并发隔离烟',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          xRatio: 0.3,
+          yRatio: 0.4,
+          uniqueId: 'uniq-temp-grenade',
+          created: now,
+          updated: now,
+        );
+        grenade.layer.value = layer;
+        await isar.grenades.put(grenade);
+        await grenade.layer.save();
+        layer.grenades.add(grenade);
+        await layer.grenades.save();
+      });
+
+      final builder = LanSyncPackageBuilder(isar, PackageExportEngine(isar));
+      final paths = await Future.wait([
+        builder.buildLanSyncPackageToTemp(
+            scopeType: 2, explicitGrenades: [grenade]),
+        builder.buildLanSyncPackageToTemp(
+            scopeType: 2, explicitGrenades: [grenade]),
+      ]);
+      expect(paths[0], isNot(paths[1]));
+      expect(File(paths[0]).existsSync(), isTrue);
+      expect(File(paths[1]).existsSync(), isTrue);
+
+      final store = LanSyncLocalStore();
+      await store.upsertGrenadeTombstones([
+        LanSyncGrenadeTombstoneEntry(
+          uniqueId: 'g-case-1',
+          mapName: 'De_Mirage',
+          deletedAt: now.millisecondsSinceEpoch,
+        ),
+      ]);
+      await store.upsertEntityTombstones([
+        LanSyncEntityTombstoneEntry(
+          entityType: LanSyncEntityTombstoneType.tag,
+          entityKey: 'tag-case-1',
+          mapName: 'De_Mirage',
+          deletedAt: now.millisecondsSinceEpoch,
+        ),
+      ]);
+      final loadedGrenades =
+          await store.loadGrenadeTombstones(mapKeys: ['de_mirage']);
+      final loadedEntities =
+          await store.loadEntityTombstones(mapKeys: ['DE_MIRAGE']);
+      expect(loadedGrenades.containsKey('g-case-1'), isTrue);
+      expect(loadedEntities, hasLength(1));
+    });
+
+    testWidgets('LanSyncScreen 跨图同 tagUuid 增量同步精确匹配 mapName|entityKey 与墓碑且不串图',
+        (tester) async {
+      late Directory dbDir;
+      late Directory tmpDir;
+      late Isar isar;
+      await tester.runAsync(() async {
+        dbDir = await Directory.systemTemp.createTemp('gh_lan_xmap_db_');
+        tmpDir = await Directory.systemTemp.createTemp('gh_lan_xmap_tmp_');
+        isar = await _openTestIsar(
+          dbDir,
+          'lan_xmap_${DateTime.now().microsecondsSinceEpoch}',
+        );
+      });
+      _mockTempPathProvider(tmpDir);
+      addTearDown(() async {
+        await tester.runAsync(() async {
+          await isar.close();
+          if (await dbDir.exists()) {
+            await dbDir.delete(recursive: true);
+          }
+          if (await tmpDir.exists()) {
+            await tmpDir.delete(recursive: true);
+          }
+        });
+      });
+
+      const sharedUuid = 'shared-tag-uuid-across-maps';
+      final tRemote = DateTime(2026, 11, 24, 10);
+      final tNewer = tRemote.add(const Duration(hours: 1));
+      final tDelete = tRemote.add(const Duration(hours: 2));
+
+      late String sameDigestB;
+      await tester.runAsync(() async {
+        Future<void> seedMapWithTag(
+          String mapName,
+          String tagName,
+          DateTime updated,
+        ) async {
+          final map = GameMap(name: mapName, backgroundPath: '');
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            layer.map.value = map;
+            await layer.map.save();
+            map.layers.add(layer);
+            await map.layers.save();
+            await isar.tags.put(
+              Tag(
+                tagUuid: sharedUuid,
+                name: tagName,
+                colorValue: 0xFF4CAF50,
+                dimension: TagDimension.custom,
+                mapId: map.id,
+                updated: updated,
+              ),
+            );
+          });
+        }
+
+        await seedMapWithTag('MapA', 'A新本地名', tNewer);
+        await seedMapWithTag('MapB', 'B未变更名', tRemote);
+        // 预先写入 MapC 上同 UUID 的本地墓碑，验证远端多图同 UUID 时仅对 MapC 生成墓碑
+        await LanSyncLocalStore().upsertEntityTombstones([
+          LanSyncEntityTombstoneEntry(
+            entityType: LanSyncEntityTombstoneType.tag,
+            entityKey: sharedUuid,
+            mapName: 'MapC',
+            deletedAt: tDelete.millisecondsSinceEpoch,
+          ),
+        ]);
+
+        final manifestB = await DataService(isar).buildLanSyncManifest(
+          mapKeys: {'MapB'},
+        );
+        sameDigestB = manifestB.tags.values.single.digest;
+      });
+
+      await HttpOverrides.runWithHttpOverrides(() async {
+        List<int>? uploadedBytes;
+        final uploadedDone = Completer<void>();
+        final server = await tester.runAsync(
+          () => HttpServer.bind(InternetAddress.loopbackIPv4, 0),
+        );
+        addTearDown(() async {
+          await tester.runAsync(() => server!.close(force: true));
+        });
+
+        server!.listen((req) async {
+          if (req.uri.path == '/v1/transfer/manifest') {
+            await req.drain<void>();
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode({
+                'ok': true,
+                'manifestSchemaVersion': 1,
+                'generatedAtMs': DateTime.now().millisecondsSinceEpoch,
+                'grenadesByMap': const {},
+                'entitiesByType': {
+                  'tag': {
+                    scopedTagUuidKey('MapA', sharedUuid): {
+                      'digest': 'old-remote-digest-a',
+                      'updatedAtMs': tRemote.millisecondsSinceEpoch,
+                      'mapName': 'MapA',
+                    },
+                    scopedTagUuidKey('MapB', sharedUuid): {
+                      'digest': sameDigestB,
+                      'updatedAtMs': tRemote.millisecondsSinceEpoch,
+                      'mapName': 'MapB',
+                    },
+                    scopedTagUuidKey('MapC', sharedUuid): {
+                      'digest': 'remote-alive-on-c',
+                      'updatedAtMs': tRemote.millisecondsSinceEpoch,
+                      'mapName': 'MapC',
+                    },
+                  },
+                  'area': const {},
+                  'map': const {},
+                  'favoriteFolder': const {},
+                  'impactGroup': const {},
+                },
+              }),
+            );
+            await req.response.close();
+            return;
+          }
+          if (req.uri.path == '/v1/transfer/request') {
+            await req.drain<void>();
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode({
+                'ok': true,
+                'requestId': 'req-xmap-1',
+                'status': 'pending',
+              }),
+            );
+            await req.response.close();
+            return;
+          }
+          if (req.uri.path == '/v1/transfer/request_status') {
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode({
+                'ok': true,
+                'requestId': 'req-xmap-1',
+                'status': uploadedDone.isCompleted ? 'imported' : 'approved',
+              }),
+            );
+            await req.response.close();
+            return;
+          }
+          if (req.uri.path == '/v1/transfer/package') {
+            final bytes = <int>[];
+            await for (final chunk in req) {
+              bytes.addAll(chunk);
+            }
+            uploadedBytes = bytes;
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode({'ok': true, 'syncEnvelopeId': 'env-xmap-1'}),
+            );
+            await req.response.close();
+            if (!uploadedDone.isCompleted) {
+              uploadedDone.complete();
+            }
+            return;
+          }
+          req.response.statusCode = HttpStatus.notFound;
+          await req.response.close();
+        });
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: const MaterialApp(home: LanSyncScreen()),
+          ),
+        );
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)),
+          );
+          await tester.pump(const Duration(milliseconds: 100));
+          if (find.text('增量').evaluate().isNotEmpty) break;
+        }
+        await tester.tap(find.text('增量'));
+        await tester.pump();
+
+        final sendSection = tester.widget<LanSyncSendSection>(
+          find.byType(LanSyncSendSection),
+        );
+        sendSection.onSendToHostPort('127.0.0.1', server.port);
+        await tester.pump();
+
+        for (var i = 0; i < 120 && !uploadedDone.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)),
+          );
+          await tester.pump(const Duration(milliseconds: 200));
+        }
+
+        expect(uploadedDone.isCompleted, isTrue);
+        final uploadedFile = File(p.join(tmpDir.path, 'uploaded_xmap.cs2pkg'))
+          ..writeAsBytesSync(uploadedBytes!);
+        final preview = await tester.runAsync(
+          () => DataService(isar).previewPackage(
+            uploadedFile.path,
+            mode: ImportPackageMode.lanSync,
+          ),
+        );
+        expect(preview, isNotNull);
+        expect(preview!.tags.map((e) => e.mapName).toList(), equals(['MapA']));
+        expect(preview.entityTombstones, hasLength(1));
+        expect(preview.entityTombstones.single.mapName, 'MapC');
+        expect(preview.entityTombstones.single.entityKey, sharedUuid);
+
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)),
+          );
+          await tester.pump(const Duration(milliseconds: 200));
+          final currentSection = tester.widget<LanSyncSendSection>(
+            find.byType(LanSyncSendSection),
+          );
+          if (!currentSection.isSendingAll &&
+              !currentSection.isScanningDevices) {
+            break;
+          }
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 2));
+      }, _DirectHttpOverrides());
+    });
+
+    testWidgets('ImportPreviewScreen 在 lanSync 空变更下显示确认同步文案并放行完成导入',
+        (tester) async {
+      late Directory dbDir;
+      late Directory tmpDir;
+      late Isar isar;
+      late String emptyPkgPath;
+      await tester.runAsync(() async {
+        dbDir = await Directory.systemTemp.createTemp('gh_lan_empty_ok_db_');
+        tmpDir = await Directory.systemTemp.createTemp('gh_lan_empty_ok_tmp_');
+        isar = await _openTestIsar(
+          dbDir,
+          'lan_empty_ok_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        final tLocalNew = DateTime(2026, 11, 25, 12);
+        final tPkgOld = DateTime(2026, 11, 25, 10);
+        await isar.writeTxn(() async {
+          final map = GameMap(name: 'Mirage', backgroundPath: '');
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.put(layer);
+          layer.map.value = map;
+          await layer.map.save();
+          map.layers.add(layer);
+          await map.layers.save();
+          final g = Grenade(
+            title: '已是最新烟',
+            type: GrenadeType.smoke,
+            team: TeamType.t,
+            xRatio: 0.3,
+            yRatio: 0.4,
+            uniqueId: 'skip-only-grenade',
+            created: tPkgOld,
+            updated: tLocalNew,
+          );
+          g.layer.value = layer;
+          await isar.grenades.put(g);
+          await g.layer.save();
+          layer.grenades.add(g);
+          await layer.grenades.save();
+        });
+        emptyPkgPath = p.join(tmpDir.path, 'empty_lan_sync.cs2pkg');
+        final encoder = ZipFileEncoder();
+        encoder.create(emptyPkgPath);
+        encoder.addArchiveFile(
+          ArchiveFile.string(
+            'data.json',
+            jsonEncode({
+              'schemaVersion': lanSyncSchemaVersion,
+              'packageType': packageTypeLanSync,
+              'grenades': [
+                {
+                  'uniqueId': 'skip-only-grenade',
+                  'title': '已是最新烟',
+                  'type': GrenadeType.smoke,
+                  'team': TeamType.t,
+                  'mapName': 'Mirage',
+                  'layerName': 'Default',
+                  'x': 0.3,
+                  'y': 0.4,
+                  'createdAt': tPkgOld.millisecondsSinceEpoch,
+                  'updatedAt': tPkgOld.millisecondsSinceEpoch,
+                  'steps': const [],
+                },
+              ],
+            }),
+          ),
+        );
+        await encoder.close();
+      });
+      addTearDown(() async {
+        await tester.runAsync(() async {
+          await isar.close();
+          if (await dbDir.exists()) {
+            await dbDir.delete(recursive: true);
+          }
+          if (await tmpDir.exists()) {
+            await tmpDir.delete(recursive: true);
+          }
+        });
+      });
+
+      String? poppedResult;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            home: Builder(
+              builder: (context) => ElevatedButton(
+                onPressed: () async {
+                  poppedResult = await Navigator.push<String>(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => ImportPreviewScreen(
+                        filePath: emptyPkgPath,
+                        importMode: ImportPackageMode.lanSync,
+                      ),
+                    ),
+                  );
+                },
+                child: const Text('打开空同步预览'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('打开空同步预览'));
+      await tester.pump();
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 30)),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+        if (find.byType(ImportPreviewBottomActionBar).evaluate().isNotEmpty) {
+          break;
+        }
+      }
+
+      expect(find.text('确认同步（数据已是最新）'), findsOneWidget);
+      await tester.tap(find.text('确认同步（数据已是最新）'));
+      await tester.pump();
+      for (var i = 0; i < 40 && poppedResult == null; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 30)),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+
+      expect(poppedResult, '同步成功：数据已是最新');
     });
   });
 }

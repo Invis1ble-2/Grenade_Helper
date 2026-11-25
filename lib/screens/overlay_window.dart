@@ -373,34 +373,40 @@ class OverlayWindowState extends State<OverlayWindow> {
       } catch (_) {}
     }
     if (!mounted) return;
-    if (!_isMediaFullscreenPreview && !_canShowFullscreenPreview) {
+    if (!_isMediaFullscreenPreview &&
+        (!widget.isVisible || !_canShowFullscreenPreview)) {
       return;
     }
 
     final transition = _performToggleMediaFullscreenPreview();
     _fullscreenTransitionFuture = transition;
+    var succeeded = false;
     try {
-      await transition;
+      succeeded = await transition;
     } finally {
       if (identical(_fullscreenTransitionFuture, transition)) {
         _fullscreenTransitionFuture = null;
       }
     }
-    if (mounted && _isMediaFullscreenPreview && !_canShowFullscreenPreview) {
+    // 仅在切换成功后自检，避免失败时陷入无限异步递归
+    if (succeeded &&
+        mounted &&
+        _isMediaFullscreenPreview &&
+        !_canShowFullscreenPreview) {
       unawaited(exitFullscreenPreviewIfNeeded());
     }
   }
 
-  Future<void> _performToggleMediaFullscreenPreview() async {
+  Future<bool> _performToggleMediaFullscreenPreview() async {
     if (_isMediaFullscreenPreview) {
       try {
         await windowManager.setFullScreen(false);
       } catch (e) {
-        // 退出全屏失败时保留全屏状态与备份坐标，避免丢坐标或解错锁
+        // 退出全屏失败时保留状态并返回 false，由外层中止重复递归
         debugPrint(
           '[OverlayWindow] Failed to exit media fullscreen preview: $e',
         );
-        return;
+        return false;
       }
 
       final prevBounds = _normalWindowBoundsBeforePreview;
@@ -436,41 +442,54 @@ class OverlayWindowState extends State<OverlayWindow> {
       } else {
         _isMediaFullscreenPreview = false;
       }
-      return;
+      return true;
+    }
+
+    // 隐藏态直接拦截进入全屏，避免不可见窗口抢占原生全屏状态
+    if (!widget.isVisible || !_canShowFullscreenPreview) {
+      return false;
     }
 
     try {
       _sizeIndexBeforePreview = widget.overlayState.overlaySizeIndex;
       widget.overlayState.setFullscreenPreviewActive(true);
       _normalWindowBoundsBeforePreview ??= await windowManager.getBounds();
+      if (!mounted || !widget.isVisible) {
+        _resetFullscreenPreviewState();
+        return false;
+      }
       widget.overlayState.setNavigationLocked(true);
       await windowManager.setFullScreen(true);
 
       if (!mounted) {
-        widget.overlayState.setFullscreenPreviewActive(false);
-        widget.overlayState.setNavigationLocked(false);
-        _normalWindowBoundsBeforePreview = null;
-        _sizeIndexBeforePreview = null;
-        return;
+        // 异步等待原生全屏期间组件已卸载，立即回退原生全屏状态
+        unawaited(windowManager.setFullScreen(false).catchError((Object _) {}));
+        _resetFullscreenPreviewState();
+        return false;
       }
       setState(() {
         _isMediaFullscreenPreview = true;
       });
+      return true;
     } catch (e) {
       debugPrint(
         '[OverlayWindow] Failed to enter media fullscreen preview: $e',
       );
-      widget.overlayState.setFullscreenPreviewActive(false);
-      widget.overlayState.setNavigationLocked(false);
-      _normalWindowBoundsBeforePreview = null;
-      _sizeIndexBeforePreview = null;
+      _resetFullscreenPreviewState();
       if (mounted) {
         setState(() {
           _isMediaFullscreenPreview = false;
         });
-      } else {
-        _isMediaFullscreenPreview = false;
       }
+      return false;
     }
+  }
+
+  void _resetFullscreenPreviewState() {
+    widget.overlayState.setFullscreenPreviewActive(false);
+    widget.overlayState.setNavigationLocked(false);
+    _normalWindowBoundsBeforePreview = null;
+    _sizeIndexBeforePreview = null;
+    _isMediaFullscreenPreview = false;
   }
 }

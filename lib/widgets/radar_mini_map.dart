@@ -63,7 +63,9 @@ class _RadarMiniMapState extends State<RadarMiniMap>
     if (!identical(oldWidget.allGrenades, widget.allGrenades)) {
       _cachedClusters = GrenadeClusterService.buildClusters(widget.allGrenades);
     }
-    if (oldWidget.mapAssetPath != widget.mapAssetPath) {
+    if (oldWidget.mapAssetPath != widget.mapAssetPath ||
+        (_cachedMapImageProvider == null &&
+            widget.mapAssetPath.trim().isNotEmpty)) {
       _cachedMapImageProvider = imageProviderFromPath(widget.mapAssetPath);
     }
     if ((widget.crosshairX - _animatedX).abs() >= 0.001 ||

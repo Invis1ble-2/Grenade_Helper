@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -266,25 +267,96 @@ class DesktopSettingsStorage {
 
   static Future<void> copyDirectory(
     Directory source,
-    Directory destination,
-  ) async {
+    Directory destination, {
+    Set<String> excludedRootEntries = const {},
+  }) async {
     if (!destination.existsSync()) {
       await destination.create(recursive: true);
     }
+
+    final excludedNames =
+        excludedRootEntries.map((name) => name.trim().toLowerCase()).toSet();
 
     await for (final entity in source.list(recursive: false)) {
       final baseName = path.basename(entity.path);
       final lowerName = baseName.toLowerCase();
       if (_ignoredMigrationEntries.contains(lowerName) ||
-          lowerName.endsWith('.tmp')) {
+          lowerName.endsWith('.tmp') ||
+          excludedNames.contains(lowerName)) {
         continue;
       }
       final targetPath = path.join(destination.absolute.path, baseName);
       if (entity is Directory) {
         await copyDirectory(entity, Directory(targetPath));
       } else if (entity is File) {
-        await entity.copy(targetPath);
+        await _copyFileSafely(entity, File(targetPath));
       }
+    }
+  }
+
+  static Future<void> _copyFileSafely(
+    File sourceFile,
+    File targetFile,
+  ) async {
+    final existedBefore = await targetFile.exists();
+    try {
+      await sourceFile.copy(targetFile.path);
+    } catch (_) {
+      if (!existedBefore && await targetFile.exists()) {
+        try {
+          await targetFile.delete();
+        } catch (_) {}
+      }
+      rethrow;
+    }
+  }
+
+  static Future<void> _copyActiveIsarSafely(
+    Isar activeIsar,
+    String targetDbPath,
+  ) async {
+    final targetFile = File(targetDbPath);
+    final backupFile = File('$targetDbPath.migrating.bak');
+    final tempFile = File('$targetDbPath.migrating.tmp');
+    final existedBefore = await targetFile.exists();
+
+    if (await tempFile.exists()) {
+      await tempFile.delete();
+    }
+    if (await backupFile.exists()) {
+      await backupFile.delete();
+    }
+
+    try {
+      await activeIsar.copyToFile(tempFile.path);
+      if (existedBefore && await targetFile.exists()) {
+        await targetFile.rename(backupFile.path);
+      }
+      await tempFile.rename(targetFile.path);
+      if (await backupFile.exists()) {
+        try {
+          await backupFile.delete();
+        } catch (_) {}
+      }
+    } catch (_) {
+      // 失败时清理新建半截文件，若原本存在旧文件则尽量回滚恢复
+      if (await tempFile.exists()) {
+        try {
+          await tempFile.delete();
+        } catch (_) {}
+      }
+      if (!existedBefore && await targetFile.exists()) {
+        try {
+          await targetFile.delete();
+        } catch (_) {}
+      } else if (existedBefore &&
+          !await targetFile.exists() &&
+          await backupFile.exists()) {
+        try {
+          await backupFile.rename(targetFile.path);
+        } catch (_) {}
+      }
+      rethrow;
     }
   }
 
@@ -293,7 +365,11 @@ class DesktopSettingsStorage {
     return Platform.isWindows ? normalized.toLowerCase() : normalized;
   }
 
-  static Future<void> moveData(String fromPath, String toPath) async {
+  static Future<void> moveData(
+    String fromPath,
+    String toPath, {
+    Isar? activeIsar,
+  }) async {
     final fromNorm = _normalizeComparePath(fromPath);
     final toNorm = _normalizeComparePath(toPath);
     if (fromNorm == toNorm) return;
@@ -309,7 +385,32 @@ class DesktopSettingsStorage {
       await targetDir.create(recursive: true);
     }
 
+    final activeDir = activeIsar?.directory?.trim();
+    final useActiveIsarSnapshot = activeIsar != null &&
+        activeIsar.isOpen &&
+        activeDir != null &&
+        activeDir.isNotEmpty &&
+        _normalizeComparePath(activeDir) == fromNorm;
+    final activeDbFileName =
+        useActiveIsarSnapshot ? '${activeIsar.name}.isar' : null;
+
     debugPrint('[Settings] Copying data from $fromPath to $toPath');
-    await copyDirectory(sourceDir, targetDir);
+    // 活跃数据库跳过裸拷，改用 Isar.copyToFile 热备份避免锁冲突与损坏
+    await copyDirectory(
+      sourceDir,
+      targetDir,
+      excludedRootEntries:
+          activeDbFileName != null ? {activeDbFileName} : const {},
+    );
+
+    if (useActiveIsarSnapshot && activeDbFileName != null) {
+      final sourceDbFile = File(path.join(sourceDir.path, activeDbFileName));
+      if (await sourceDbFile.exists()) {
+        await _copyActiveIsarSafely(
+          activeIsar,
+          path.join(targetDir.absolute.path, activeDbFileName),
+        );
+      }
+    }
   }
 }

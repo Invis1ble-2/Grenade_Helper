@@ -28,7 +28,7 @@ class PackageImportEntityUpserter {
     final referencedMapNames = <String>{};
     for (final folder in preview.favoriteFolders) {
       final mapName = folder.mapName.trim();
-      if (allowedMapNames != null && !allowedMapNames.contains(mapName)) {
+      if (!isMapNameAllowed(allowedMapNames, mapName)) {
         continue;
       }
       final nameKey = folder.nameKey.trim().isEmpty
@@ -54,7 +54,7 @@ class PackageImportEntityUpserter {
         }
         final ref = readFavoriteFolderRef(previewItem.rawData);
         if (ref == null) continue;
-        if (allowedMapNames != null && !allowedMapNames.contains(ref.mapName)) {
+        if (!isMapNameAllowed(allowedMapNames, ref.mapName)) {
           continue;
         }
         referencedMapNames.add(ref.mapName);
@@ -71,7 +71,7 @@ class PackageImportEntityUpserter {
     final sharedByKey = <String, PackageFavoriteFolderData>{};
     for (final folder in preview.favoriteFolders) {
       final mapName = folder.mapName.trim();
-      if (allowedMapNames != null && !allowedMapNames.contains(mapName)) {
+      if (!isMapNameAllowed(allowedMapNames, mapName)) {
         continue;
       }
       final nameKey = folder.nameKey.trim().isEmpty
@@ -88,16 +88,12 @@ class PackageImportEntityUpserter {
       ...sharedByKey.values.map((e) => e.mapName),
       ...referencedMapNames,
     };
-    final mapByName = <String, GameMap>{};
-    for (final mapName in mapNames) {
-      final map = await isar.gameMaps.filter().nameEqualTo(mapName).findFirst();
-      if (map != null) {
-        mapByName[mapName] = map;
-      }
-    }
+    final mapByNormName = await buildGameMapByNormalizedName(isar, mapNames);
 
     final foldersByMapIdAndNameKey = <String, FavoriteFolder>{};
-    for (final map in mapByName.values) {
+    final seenMapIds = <int>{};
+    for (final map in mapByNormName.values) {
+      if (!seenMapIds.add(map.id)) continue;
       final folders =
           await isar.favoriteFolders.filter().mapIdEqualTo(map.id).findAll();
       for (final folder in folders) {
@@ -114,7 +110,7 @@ class PackageImportEntityUpserter {
 
     for (final entry in sharedByKey.entries) {
       final shared = entry.value;
-      final map = mapByName[shared.mapName];
+      final map = mapByNormName[normalizeMapNameKey(shared.mapName)];
       if (map == null) continue;
 
       final normalizedNameKey = shared.nameKey.trim().isEmpty
@@ -176,7 +172,7 @@ class PackageImportEntityUpserter {
     for (final compositeKey in referencedKeys) {
       final ref = referencedRefsByKey[compositeKey];
       if (ref == null) continue;
-      final map = mapByName[ref.mapName];
+      final map = mapByNormName[normalizeMapNameKey(ref.mapName)];
       if (map == null) continue;
       final local = foldersByMapIdAndNameKey['${map.id}|${ref.nameKey}'];
       if (local != null) {
@@ -185,7 +181,7 @@ class PackageImportEntityUpserter {
     }
     for (final entry in sharedByKey.entries) {
       final shared = entry.value;
-      final map = mapByName[shared.mapName];
+      final map = mapByNormName[normalizeMapNameKey(shared.mapName)];
       if (map == null) continue;
       final normalizedNameKey = shared.nameKey.trim().isEmpty
           ? normalizeFolderNameKey(shared.name)
@@ -210,8 +206,7 @@ class PackageImportEntityUpserter {
 
     final referencedKeys = <String>{};
     for (final group in preview.impactGroups) {
-      if (allowedMapNames != null &&
-          !allowedMapNames.contains(group.mapName.trim())) {
+      if (!isMapNameAllowed(allowedMapNames, group.mapName)) {
         continue;
       }
       referencedKeys.add(impactGroupSemanticKey(
@@ -231,7 +226,7 @@ class PackageImportEntityUpserter {
         }
         final ref = readImpactGroupRef(previewItem.rawData);
         if (ref == null) continue;
-        if (allowedMapNames != null && !allowedMapNames.contains(ref.mapName)) {
+        if (!isMapNameAllowed(allowedMapNames, ref.mapName)) {
           continue;
         }
         referencedKeys.add(impactGroupSemanticKey(
@@ -248,8 +243,7 @@ class PackageImportEntityUpserter {
 
     final sharedByKey = <String, PackageImpactGroupData>{};
     for (final group in preview.impactGroups) {
-      if (allowedMapNames != null &&
-          !allowedMapNames.contains(group.mapName.trim())) {
+      if (!isMapNameAllowed(allowedMapNames, group.mapName)) {
         continue;
       }
       final key = impactGroupSemanticKey(
@@ -270,22 +264,30 @@ class PackageImportEntityUpserter {
       ...sharedByKey.values.map((e) => e.mapName),
       ...(allowedMapNames ?? preview.grenadesByMap.keys),
     };
-    final mapByName = <String, GameMap>{};
+    final mapByNormName = await buildGameMapByNormalizedName(isar, mapNames);
     final layerByMapAndName = <String, MapLayer>{};
-    for (final mapName in mapNames) {
-      final map = await isar.gameMaps.filter().nameEqualTo(mapName).findFirst();
-      if (map == null) continue;
-      mapByName[mapName] = map;
+    final layerByNormMapAndLowerName = <String, MapLayer>{};
+    for (final map in mapByNormName.values) {
+      final normMap = normalizeMapNameKey(map.name);
       await map.layers.load();
       for (final layer in map.layers) {
-        layerByMapAndName['${map.name}|${layer.name}'] = layer;
+        layerByMapAndName['$normMap|${layer.name.trim()}'] = layer;
+        layerByNormMapAndLowerName[
+            '$normMap|${layer.name.trim().toLowerCase()}'] = layer;
       }
+    }
+
+    MapLayer? resolveLayer(String mapName, String layerName) {
+      final normMap = normalizeMapNameKey(mapName);
+      final trimmedLayer = layerName.trim();
+      return layerByMapAndName['$normMap|$trimmedLayer'] ??
+          layerByNormMapAndLowerName['$normMap|${trimmedLayer.toLowerCase()}'];
     }
 
     final localBySemanticKey = <String, ImpactGroup>{};
     final neededLayerIds = <int>{};
     for (final shared in sharedByKey.values) {
-      final layer = layerByMapAndName['${shared.mapName}|${shared.layerName}'];
+      final layer = resolveLayer(shared.mapName, shared.layerName);
       if (layer != null) neededLayerIds.add(layer.id);
     }
     for (final layerId in neededLayerIds) {
@@ -313,7 +315,7 @@ class PackageImportEntityUpserter {
     for (final entry in sharedByKey.entries) {
       if (localBySemanticKey.containsKey(entry.key)) continue;
       final shared = entry.value;
-      final layer = layerByMapAndName['${shared.mapName}|${shared.layerName}'];
+      final layer = resolveLayer(shared.mapName, shared.layerName);
       if (layer == null) continue;
       final created = ImpactGroup(
         name: shared.name,
@@ -358,7 +360,7 @@ class PackageImportEntityUpserter {
       final uuid = rawUuid.trim();
       if (mapName.isEmpty || uuid.isEmpty) return;
       if (!targetUuids.contains(uuid)) return;
-      if (allowedMapNames != null && !allowedMapNames.contains(mapName)) return;
+      if (!isMapNameAllowed(allowedMapNames, mapName)) return;
       final scoped = scopedTagUuidKey(mapName, uuid);
       if (seenScoped.add(scoped)) {
         refs.add((mapName: mapName, tagUuid: uuid));
@@ -406,20 +408,13 @@ class PackageImportEntityUpserter {
 
     if (effectiveTags.isEmpty) {
       final mapNames = allowedRefs.map((e) => e.mapName).toSet();
-      final mapIdByName = <String, int>{};
-      for (final mapName in mapNames) {
-        final map =
-            await isar.gameMaps.filter().nameEqualTo(mapName).findFirst();
-        if (map != null) {
-          mapIdByName[mapName] = map.id;
-        }
-      }
+      final mapByNormName = await buildGameMapByNormalizedName(isar, mapNames);
       final mapNamesByMapIdAndUuid = <String, List<String>>{};
       for (final ref in allowedRefs) {
-        final mapId = mapIdByName[ref.mapName];
-        if (mapId == null) continue;
+        final map = mapByNormName[normalizeMapNameKey(ref.mapName)];
+        if (map == null) continue;
         mapNamesByMapIdAndUuid
-            .putIfAbsent('$mapId|${ref.tagUuid}', () => <String>[])
+            .putIfAbsent('${map.id}|${ref.tagUuid}', () => <String>[])
             .add(ref.mapName);
       }
       final localTagIdByUuid = <String, int>{};
@@ -716,7 +711,7 @@ class PackageImportEntityUpserter {
     final mapNames = <String>{};
     for (final area in preview.areas) {
       final mapName = area.mapName.trim();
-      if (allowedMapNames != null && !allowedMapNames.contains(mapName)) {
+      if (!isMapNameAllowed(allowedMapNames, mapName)) {
         continue;
       }
       if (selectedTagUuids.contains(area.tagUuid.trim()) &&
@@ -726,11 +721,7 @@ class PackageImportEntityUpserter {
     }
     if (mapNames.isEmpty) return;
 
-    final mapByName = <String, GameMap>{};
-    for (final name in mapNames) {
-      final map = await isar.gameMaps.filter().nameEqualTo(name).findFirst();
-      if (map != null) mapByName[name] = map;
-    }
+    final mapByNormName = await buildGameMapByNormalizedName(isar, mapNames);
 
     final putAreas = <MapArea>[];
     final deleteAreaIds = <int>{};
@@ -739,12 +730,12 @@ class PackageImportEntityUpserter {
     final dedupedShared = <String, PackageAreaData>{};
     for (final area in preview.areas) {
       final mapName = area.mapName.trim();
-      if (allowedMapNames != null && !allowedMapNames.contains(mapName)) {
+      if (!isMapNameAllowed(allowedMapNames, mapName)) {
         continue;
       }
       if (!selectedTagUuids.contains(area.tagUuid.trim())) continue;
       final key =
-          '${scopedTagUuidKey(area.mapName, area.tagUuid)}|${area.layerName}';
+          '${scopedTagUuidKey(area.mapName, area.tagUuid)}|${area.layerName.trim().toLowerCase()}';
       final previous = dedupedShared[key];
       if (previous == null || area.updatedAt >= previous.updatedAt) {
         dedupedShared[key] = area;
@@ -755,21 +746,18 @@ class PackageImportEntityUpserter {
       final scopedKey = scopedTagUuidKey(shared.mapName, shared.tagUuid);
       final tagId = tagIdByUuid[scopedKey] ?? tagIdByUuid[shared.tagUuid];
       if (tagId == null) continue;
-      final map = mapByName[shared.mapName];
+      final map = mapByNormName[normalizeMapNameKey(shared.mapName)];
       if (map == null) continue;
       final finalTag = tagById[tagId] ?? await isar.tags.get(tagId);
       if (finalTag == null || finalTag.mapId != map.id) continue;
       tagById[tagId] = finalTag;
-      await map.layers.load();
-
-      MapLayer? layer;
-      for (final l in map.layers) {
-        if (l.name == shared.layerName) {
-          layer = l;
-          break;
-        }
+      final layer = await resolveTargetLayerForImport(map, shared.layerName);
+      if (layer == null ||
+          (layer.name.trim().toLowerCase() !=
+                  shared.layerName.trim().toLowerCase() &&
+              layer.name.trim() != shared.layerName.trim())) {
+        continue;
       }
-      if (layer == null) continue;
 
       final existing = await isar.mapAreas
           .filter()

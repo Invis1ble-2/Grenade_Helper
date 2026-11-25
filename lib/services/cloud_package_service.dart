@@ -85,6 +85,7 @@ class CloudPackageService {
         (taskKey != null && taskKey.trim().isNotEmpty) ? taskKey.trim() : url;
     http.Client? client;
     IOSink? sink;
+    Directory? workDir;
     File? tempPartFile;
     var succeeded = false;
     try {
@@ -123,10 +124,13 @@ class CloudPackageService {
       } else if (!fileName.toLowerCase().endsWith('.cs2pkg')) {
         fileName = '$fileName.cs2pkg';
       }
-      final uniquePrefix =
+      final uniqueDirName =
           '.dl_${DateTime.now().microsecondsSinceEpoch}_${++_downloadSeq}';
-      tempPartFile =
-          File(p.join(tempDir.path, '${uniquePrefix}_$fileName.part'));
+      workDir = Directory(p.join(tempDir.path, uniqueDirName));
+      if (!await workDir.exists()) {
+        await workDir.create(recursive: true);
+      }
+      tempPartFile = File(p.join(workDir.path, '$fileName.part'));
       sink = tempPartFile.openWrite();
       var received = 0;
 
@@ -144,7 +148,7 @@ class CloudPackageService {
       await sink.close();
       sink = null;
 
-      final targetFile = File(p.join(tempDir.path, fileName));
+      final targetFile = File(p.join(workDir.path, fileName));
       if (await targetFile.exists()) {
         await targetFile.delete();
       }
@@ -160,12 +164,21 @@ class CloudPackageService {
           await sink.close();
         } catch (_) {}
       }
-      if (!succeeded && tempPartFile != null) {
-        try {
-          if (await tempPartFile.exists()) {
-            await tempPartFile.delete();
-          }
-        } catch (_) {}
+      if (!succeeded) {
+        if (tempPartFile != null) {
+          try {
+            if (await tempPartFile.exists()) {
+              await tempPartFile.delete();
+            }
+          } catch (_) {}
+        }
+        if (workDir != null) {
+          try {
+            if (await workDir.exists()) {
+              await workDir.delete(recursive: true);
+            }
+          } catch (_) {}
+        }
       }
       if (client != null) {
         if (identical(_activeClients[activeKey], client)) {
@@ -181,6 +194,26 @@ class CloudPackageService {
         client.close();
       }
     }
+  }
+
+  // 清理下载落盘文件及其独占临时子目录
+  static Future<void> cleanupDownloadedFile(String? filePath) async {
+    final trimmed = filePath?.trim() ?? '';
+    if (trimmed.isEmpty) return;
+    final file = File(trimmed);
+    try {
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } catch (_) {}
+    try {
+      final parentDir = file.parent;
+      if (p.basename(parentDir.path).startsWith('.dl_') &&
+          await parentDir.exists() &&
+          await parentDir.list().isEmpty) {
+        await parentDir.delete();
+      }
+    } catch (_) {}
   }
 
   static Future<bool> isPackageUpToDate(

@@ -194,6 +194,16 @@ class _DefaultAreaTagDevEditorScreenState
   }
 
   Future<void> _openDrawForTag(Tag tag) async {
+    if (_layers.isEmpty) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('当前地图没有楼层数据，无法编辑'),
+          backgroundColor: Colors.red,
+        ),
+      );
+      return;
+    }
     final existingArea = _findPrimaryAreaForTag(tag.id);
     final layer = _findLayerById(existingArea?.layerId) ?? _layers.first;
 
@@ -208,6 +218,7 @@ class _DefaultAreaTagDevEditorScreenState
           existingTagId: tag.id,
           initialName: existingArea == null ? tag.name : null,
           initialColor: existingArea == null ? tag.colorValue : null,
+          lockName: true,
         ),
       ),
     );

@@ -1,3 +1,4 @@
+import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/tag.dart';
 import 'package:isar_community/isar.dart';
@@ -52,8 +53,22 @@ class MapManagementService {
     }
 
     final tags = await isar.tags.filter().mapIdEqualTo(map.id).findAll();
+    final systemTagIds = <int>[];
     for (final tag in tags) {
-      await _tagService.deleteTag(tag.id, deleteRelatedAreas: true);
+      if (tag.isSystem) {
+        systemTagIds.add(tag.id);
+      } else {
+        await _tagService.deleteTag(tag.id, deleteRelatedAreas: true);
+      }
+    }
+    if (systemTagIds.isNotEmpty) {
+      await isar.writeTxn(() async {
+        for (final tagId in systemTagIds) {
+          await isar.grenadeTags.filter().tagIdEqualTo(tagId).deleteAll();
+          await isar.mapAreas.filter().tagIdEqualTo(tagId).deleteAll();
+        }
+        await isar.tags.deleteAll(systemTagIds);
+      });
     }
 
     final remainingAreas =

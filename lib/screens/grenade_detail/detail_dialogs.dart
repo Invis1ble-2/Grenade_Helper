@@ -19,32 +19,57 @@ typedef EditStepResult = ({String title, String description});
 typedef EditSourceResult = ({String url, String note});
 
 /// 弹出新建收藏夹名称输入弹窗，取消返回 null。
-Future<String?> showCreateFavoriteFolderDialog(BuildContext context) async {
-  final controller = TextEditingController();
-  final ok = await showDialog<bool>(
+Future<String?> showCreateFavoriteFolderDialog(BuildContext context) {
+  return showDialog<String>(
     context: context,
-    builder: (ctx) => AlertDialog(
+    builder: (_) => const _CreateFavoriteFolderDialog(),
+  );
+}
+
+class _CreateFavoriteFolderDialog extends StatefulWidget {
+  const _CreateFavoriteFolderDialog();
+
+  @override
+  State<_CreateFavoriteFolderDialog> createState() =>
+      _CreateFavoriteFolderDialogState();
+}
+
+class _CreateFavoriteFolderDialogState
+    extends State<_CreateFavoriteFolderDialog> {
+  final TextEditingController _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    Navigator.pop(context, _controller.text.trim());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
       title: const Text('新建收藏夹'),
       content: TextField(
-        controller: controller,
+        controller: _controller,
         autofocus: true,
         decoration: const InputDecoration(hintText: '输入收藏夹名称'),
-        onSubmitted: (_) => Navigator.pop(ctx, true),
+        onSubmitted: (_) => _submit(),
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(ctx, false),
+          onPressed: () => Navigator.pop(context, null),
           child: const Text('取消'),
         ),
         ElevatedButton(
-          onPressed: () => Navigator.pop(ctx, true),
+          onPressed: _submit,
           child: const Text('创建'),
         ),
       ],
-    ),
-  );
-  if (ok != true) return null;
-  return controller.text.trim();
+    );
+  }
 }
 
 /// 弹出收藏夹单选与新建弹窗，取消返回 null。
@@ -68,53 +93,61 @@ Future<int?> showFavoriteFolderPickerDialog(
         title: const Text('选择收藏夹'),
         content: SizedBox(
           width: 360,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ...folders.map(
-                (f) => ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  leading: Icon(
-                    selectedFolderId == f.id
-                        ? Icons.radio_button_checked
-                        : Icons.radio_button_unchecked,
-                    size: 20,
-                    color: selectedFolderId == f.id
-                        ? Theme.of(ctx).colorScheme.primary
-                        : Theme.of(ctx).disabledColor,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.of(ctx).size.height * 0.5,
+            ),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ...folders.map(
+                    (f) => ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(
+                        selectedFolderId == f.id
+                            ? Icons.radio_button_checked
+                            : Icons.radio_button_unchecked,
+                        size: 20,
+                        color: selectedFolderId == f.id
+                            ? Theme.of(ctx).colorScheme.primary
+                            : Theme.of(ctx).disabledColor,
+                      ),
+                      title: Text(f.name, overflow: TextOverflow.ellipsis),
+                      onTap: () =>
+                          setDialogState(() => selectedFolderId = f.id),
+                    ),
                   ),
-                  title: Text(f.name, overflow: TextOverflow.ellipsis),
-                  onTap: () => setDialogState(() => selectedFolderId = f.id),
-                ),
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      onPressed: () async {
+                        final name = await showCreateFavoriteFolderDialog(ctx);
+                        if (name == null || name.isEmpty) return;
+                        try {
+                          final created =
+                              await folderService.createFolder(mapId, name);
+                          folders = await folderService.getFoldersByMap(mapId);
+                          if (!ctx.mounted) return;
+                          setDialogState(() {
+                            selectedFolderId = created.id;
+                          });
+                        } catch (e) {
+                          if (!context.mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('创建失败：$e')),
+                          );
+                        }
+                      },
+                      icon: const Icon(Icons.create_new_folder_outlined),
+                      label: const Text('新建收藏夹'),
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(height: 8),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: TextButton.icon(
-                  onPressed: () async {
-                    final name = await showCreateFavoriteFolderDialog(ctx);
-                    if (name == null || name.isEmpty) return;
-                    try {
-                      final created =
-                          await folderService.createFolder(mapId, name);
-                      folders = await folderService.getFoldersByMap(mapId);
-                      if (!ctx.mounted) return;
-                      setDialogState(() {
-                        selectedFolderId = created.id;
-                      });
-                    } catch (e) {
-                      if (!context.mounted) return;
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(content: Text('创建失败：$e')),
-                      );
-                    }
-                  },
-                  icon: const Icon(Icons.create_new_folder_outlined),
-                  label: const Text('新建收藏夹'),
-                ),
-              ),
-            ],
+            ),
           ),
         ),
         actions: [
@@ -214,16 +247,53 @@ Future<AddStepResult?> showAddStepBottomSheet(
   String initialTitle = '',
   String initialDescription = '',
 }) {
-  final titleController = TextEditingController(text: initialTitle);
-  final descController = TextEditingController(text: initialDescription);
-
   return showModalBottomSheet<AddStepResult>(
     context: context,
     isScrollControlled: true,
     backgroundColor: Theme.of(context).colorScheme.surface,
-    builder: (ctx) => Padding(
+    builder: (_) => _AddStepBottomSheet(
+      initialTitle: initialTitle,
+      initialDescription: initialDescription,
+    ),
+  );
+}
+
+class _AddStepBottomSheet extends StatefulWidget {
+  final String initialTitle;
+  final String initialDescription;
+
+  const _AddStepBottomSheet({
+    required this.initialTitle,
+    required this.initialDescription,
+  });
+
+  @override
+  State<_AddStepBottomSheet> createState() => _AddStepBottomSheetState();
+}
+
+class _AddStepBottomSheetState extends State<_AddStepBottomSheet> {
+  late final TextEditingController _titleController;
+  late final TextEditingController _descController;
+
+  @override
+  void initState() {
+    super.initState();
+    _titleController = TextEditingController(text: widget.initialTitle);
+    _descController = TextEditingController(text: widget.initialDescription);
+  }
+
+  @override
+  void dispose() {
+    _titleController.dispose();
+    _descController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
       padding: EdgeInsets.only(
-        bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
+        bottom: MediaQuery.of(context).viewInsets.bottom + 20,
         top: 20,
         left: 20,
         right: 20,
@@ -237,23 +307,23 @@ Future<AddStepResult?> showAddStepBottomSheet(
             style: TextStyle(
               fontSize: 18,
               fontWeight: FontWeight.bold,
-              color: Theme.of(ctx).textTheme.bodyLarge?.color,
+              color: Theme.of(context).textTheme.bodyLarge?.color,
             ),
           ),
           const SizedBox(height: 15),
           TextField(
-            controller: titleController,
+            controller: _titleController,
             decoration: InputDecoration(
               labelText: '步骤标题 (可选)',
               hintText: '例如：站位、瞄点',
               border: const OutlineInputBorder(),
               filled: true,
-              fillColor: Theme.of(ctx).colorScheme.surfaceContainerHighest,
+              fillColor: Theme.of(context).colorScheme.surfaceContainerHighest,
             ),
           ),
           const SizedBox(height: 10),
           TextField(
-            controller: descController,
+            controller: _descController,
             autofocus: true,
             maxLines: 3,
             decoration: InputDecoration(
@@ -261,25 +331,25 @@ Future<AddStepResult?> showAddStepBottomSheet(
               hintText: '在此输入详细操作说明...',
               border: const OutlineInputBorder(),
               filled: true,
-              fillColor: Theme.of(ctx).colorScheme.surfaceContainerHighest,
+              fillColor: Theme.of(context).colorScheme.surfaceContainerHighest,
             ),
           ),
           const SizedBox(height: 20),
           ElevatedButton(
             onPressed: () {
-              if (descController.text.trim().isEmpty &&
-                  titleController.text.trim().isEmpty) {
+              if (_descController.text.trim().isEmpty &&
+                  _titleController.text.trim().isEmpty) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(content: Text('请至少输入标题或说明')),
                 );
                 return;
               }
               Navigator.pop(
-                ctx,
+                context,
                 (
                   action: AddStepAction.textOnly,
-                  title: titleController.text,
-                  description: descController.text,
+                  title: _titleController.text,
+                  description: _descController.text,
                 ),
               );
             },
@@ -298,11 +368,11 @@ Future<AddStepResult?> showAddStepBottomSheet(
               Expanded(
                 child: ElevatedButton.icon(
                   onPressed: () => Navigator.pop(
-                    ctx,
+                    context,
                     (
                       action: AddStepAction.withImage,
-                      title: titleController.text,
-                      description: descController.text,
+                      title: _titleController.text,
+                      description: _descController.text,
                     ),
                   ),
                   icon: const Icon(Icons.image, color: Colors.black),
@@ -322,11 +392,11 @@ Future<AddStepResult?> showAddStepBottomSheet(
               Expanded(
                 child: ElevatedButton.icon(
                   onPressed: () => Navigator.pop(
-                    ctx,
+                    context,
                     (
                       action: AddStepAction.withVideo,
-                      title: titleController.text,
-                      description: descController.text,
+                      title: _titleController.text,
+                      description: _descController.text,
                     ),
                   ),
                   icon: const Icon(Icons.videocam, color: Colors.white),
@@ -343,8 +413,8 @@ Future<AddStepResult?> showAddStepBottomSheet(
           ),
         ],
       ),
-    ),
-  );
+    );
+  }
 }
 
 /// 弹出编辑步骤文字底部表单，取消返回 null。
@@ -353,16 +423,53 @@ Future<EditStepResult?> showEditStepBottomSheet(
   required String initialTitle,
   required String initialDescription,
 }) {
-  final titleController = TextEditingController(text: initialTitle);
-  final descController = TextEditingController(text: initialDescription);
-
   return showModalBottomSheet<EditStepResult>(
     context: context,
     isScrollControlled: true,
     backgroundColor: Theme.of(context).colorScheme.surface,
-    builder: (ctx) => Padding(
+    builder: (_) => _EditStepBottomSheet(
+      initialTitle: initialTitle,
+      initialDescription: initialDescription,
+    ),
+  );
+}
+
+class _EditStepBottomSheet extends StatefulWidget {
+  final String initialTitle;
+  final String initialDescription;
+
+  const _EditStepBottomSheet({
+    required this.initialTitle,
+    required this.initialDescription,
+  });
+
+  @override
+  State<_EditStepBottomSheet> createState() => _EditStepBottomSheetState();
+}
+
+class _EditStepBottomSheetState extends State<_EditStepBottomSheet> {
+  late final TextEditingController _titleController;
+  late final TextEditingController _descController;
+
+  @override
+  void initState() {
+    super.initState();
+    _titleController = TextEditingController(text: widget.initialTitle);
+    _descController = TextEditingController(text: widget.initialDescription);
+  }
+
+  @override
+  void dispose() {
+    _titleController.dispose();
+    _descController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
       padding: EdgeInsets.only(
-        bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
+        bottom: MediaQuery.of(context).viewInsets.bottom + 20,
         top: 20,
         left: 20,
         right: 20,
@@ -376,38 +483,38 @@ Future<EditStepResult?> showEditStepBottomSheet(
             style: TextStyle(
               fontSize: 18,
               fontWeight: FontWeight.bold,
-              color: Theme.of(ctx).textTheme.bodyLarge?.color,
+              color: Theme.of(context).textTheme.bodyLarge?.color,
             ),
           ),
           const SizedBox(height: 15),
           TextField(
-            controller: titleController,
+            controller: _titleController,
             decoration: InputDecoration(
               labelText: '步骤标题',
               border: const OutlineInputBorder(),
               filled: true,
-              fillColor: Theme.of(ctx).colorScheme.surfaceContainerHighest,
+              fillColor: Theme.of(context).colorScheme.surfaceContainerHighest,
             ),
           ),
           const SizedBox(height: 10),
           TextField(
-            controller: descController,
+            controller: _descController,
             autofocus: true,
             maxLines: 4,
             decoration: InputDecoration(
               labelText: '说明文字',
               border: const OutlineInputBorder(),
               filled: true,
-              fillColor: Theme.of(ctx).colorScheme.surfaceContainerHighest,
+              fillColor: Theme.of(context).colorScheme.surfaceContainerHighest,
             ),
           ),
           const SizedBox(height: 20),
           ElevatedButton(
             onPressed: () => Navigator.pop(
-              ctx,
+              context,
               (
-                title: titleController.text,
-                description: descController.text,
+                title: _titleController.text,
+                description: _descController.text,
               ),
             ),
             style: ElevatedButton.styleFrom(
@@ -424,8 +531,8 @@ Future<EditStepResult?> showEditStepBottomSheet(
           ),
         ],
       ),
-    ),
-  );
+    );
+  }
 }
 
 /// 弹出编辑作者底部表单，取消返回 null。
@@ -435,92 +542,129 @@ Future<String?> showEditAuthorBottomSheet(
   required List<String> authorHistory,
   required String defaultAuthor,
 }) {
-  final authorController = TextEditingController(text: initialAuthor);
-
   return showModalBottomSheet<String>(
     context: context,
     isScrollControlled: true,
     backgroundColor: Theme.of(context).colorScheme.surface,
-    builder: (ctx) => StatefulBuilder(
-      builder: (ctx, setModalState) => Padding(
-        padding: EdgeInsets.only(
-          bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
-          top: 20,
-          left: 20,
-          right: 20,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              '编辑作者',
-              style: TextStyle(
-                fontSize: 18,
-                fontWeight: FontWeight.bold,
-                color: Theme.of(ctx).textTheme.bodyLarge?.color,
-              ),
-            ),
-            const SizedBox(height: 15),
-            if (authorHistory.isNotEmpty) ...[
-              const Text(
-                '历史作者',
-                style: TextStyle(fontSize: 12, color: Colors.grey),
-              ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: authorHistory
-                    .map(
-                      (author) => ActionChip(
-                        label: Text(author),
-                        onPressed: () {
-                          setModalState(() {
-                            authorController.text = author;
-                          });
-                        },
-                        backgroundColor: authorController.text == author
-                            ? Colors.orange.withValues(alpha: 0.3)
-                            : null,
-                      ),
-                    )
-                    .toList(),
-              ),
-              const SizedBox(height: 15),
-            ],
-            TextField(
-              controller: authorController,
-              autofocus: true,
-              decoration: InputDecoration(
-                labelText: '作者名',
-                hintText: '留空则使用默认: $defaultAuthor',
-                border: const OutlineInputBorder(),
-                filled: true,
-                fillColor: Theme.of(ctx).colorScheme.surfaceContainerHighest,
-              ),
-              onChanged: (_) => setModalState(() {}),
-            ),
-            const SizedBox(height: 20),
-            ElevatedButton(
-              onPressed: () => Navigator.pop(ctx, authorController.text.trim()),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.orange,
-                padding: const EdgeInsets.symmetric(vertical: 14),
-              ),
-              child: const Text(
-                '保存',
-                style: TextStyle(
-                  color: Colors.black,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
+    builder: (_) => _EditAuthorBottomSheet(
+      initialAuthor: initialAuthor,
+      authorHistory: authorHistory,
+      defaultAuthor: defaultAuthor,
     ),
   );
+}
+
+class _EditAuthorBottomSheet extends StatefulWidget {
+  final String initialAuthor;
+  final List<String> authorHistory;
+  final String defaultAuthor;
+
+  const _EditAuthorBottomSheet({
+    required this.initialAuthor,
+    required this.authorHistory,
+    required this.defaultAuthor,
+  });
+
+  @override
+  State<_EditAuthorBottomSheet> createState() => _EditAuthorBottomSheetState();
+}
+
+class _EditAuthorBottomSheetState extends State<_EditAuthorBottomSheet> {
+  late final TextEditingController _authorController;
+
+  @override
+  void initState() {
+    super.initState();
+    _authorController = TextEditingController(text: widget.initialAuthor);
+  }
+
+  @override
+  void dispose() {
+    _authorController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.only(
+        bottom: MediaQuery.of(context).viewInsets.bottom + 20,
+        top: 20,
+        left: 20,
+        right: 20,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            '编辑作者',
+            style: TextStyle(
+              fontSize: 18,
+              fontWeight: FontWeight.bold,
+              color: Theme.of(context).textTheme.bodyLarge?.color,
+            ),
+          ),
+          const SizedBox(height: 15),
+          if (widget.authorHistory.isNotEmpty) ...[
+            const Text(
+              '历史作者',
+              style: TextStyle(fontSize: 12, color: Colors.grey),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: widget.authorHistory
+                  .map(
+                    (author) => ActionChip(
+                      label: Text(author),
+                      onPressed: () {
+                        setState(() {
+                          _authorController.text = author;
+                        });
+                      },
+                      backgroundColor: _authorController.text == author
+                          ? Colors.orange.withValues(alpha: 0.3)
+                          : null,
+                    ),
+                  )
+                  .toList(),
+            ),
+            const SizedBox(height: 15),
+          ],
+          TextField(
+            controller: _authorController,
+            autofocus: true,
+            decoration: InputDecoration(
+              labelText: '作者名',
+              hintText: '留空则使用默认: ${widget.defaultAuthor}',
+              border: const OutlineInputBorder(),
+              filled: true,
+              fillColor: Theme.of(context).colorScheme.surfaceContainerHighest,
+            ),
+            onChanged: (_) => setState(() {}),
+          ),
+          const SizedBox(height: 20),
+          ElevatedButton(
+            onPressed: () =>
+                Navigator.pop(context, _authorController.text.trim()),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.orange,
+              padding: const EdgeInsets.symmetric(vertical: 14),
+            ),
+            child: const Text(
+              '保存',
+              style: TextStyle(
+                color: Colors.black,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 /// 弹出编辑原始出处底部表单，取消返回 null。
@@ -529,9 +673,6 @@ Future<EditSourceResult?> showEditSourceBottomSheet(
   required String initialUrl,
   required String initialNote,
 }) {
-  final urlController = TextEditingController(text: initialUrl);
-  final noteController = TextEditingController(text: initialNote);
-
   return showModalBottomSheet<EditSourceResult>(
     context: context,
     isScrollControlled: true,
@@ -539,9 +680,49 @@ Future<EditSourceResult?> showEditSourceBottomSheet(
     shape: const RoundedRectangleBorder(
       borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
     ),
-    builder: (ctx) => Padding(
+    builder: (_) => _EditSourceBottomSheet(
+      initialUrl: initialUrl,
+      initialNote: initialNote,
+    ),
+  );
+}
+
+class _EditSourceBottomSheet extends StatefulWidget {
+  final String initialUrl;
+  final String initialNote;
+
+  const _EditSourceBottomSheet({
+    required this.initialUrl,
+    required this.initialNote,
+  });
+
+  @override
+  State<_EditSourceBottomSheet> createState() => _EditSourceBottomSheetState();
+}
+
+class _EditSourceBottomSheetState extends State<_EditSourceBottomSheet> {
+  late final TextEditingController _urlController;
+  late final TextEditingController _noteController;
+
+  @override
+  void initState() {
+    super.initState();
+    _urlController = TextEditingController(text: widget.initialUrl);
+    _noteController = TextEditingController(text: widget.initialNote);
+  }
+
+  @override
+  void dispose() {
+    _urlController.dispose();
+    _noteController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
       padding: EdgeInsets.only(
-        bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
+        bottom: MediaQuery.of(context).viewInsets.bottom + 20,
         top: 20,
         left: 20,
         right: 20,
@@ -555,7 +736,7 @@ Future<EditSourceResult?> showEditSourceBottomSheet(
             style: TextStyle(
               fontSize: 18,
               fontWeight: FontWeight.bold,
-              color: Theme.of(ctx).textTheme.bodyLarge?.color,
+              color: Theme.of(context).textTheme.bodyLarge?.color,
             ),
           ),
           const SizedBox(height: 8),
@@ -565,37 +746,37 @@ Future<EditSourceResult?> showEditSourceBottomSheet(
           ),
           const SizedBox(height: 15),
           TextField(
-            controller: urlController,
+            controller: _urlController,
             decoration: InputDecoration(
               labelText: '出处链接',
               hintText: '输入视频/帖子链接（可选）',
               prefixIcon: const Icon(Icons.link),
               border: const OutlineInputBorder(),
               filled: true,
-              fillColor: Theme.of(ctx).colorScheme.surfaceContainerHighest,
+              fillColor: Theme.of(context).colorScheme.surfaceContainerHighest,
             ),
             keyboardType: TextInputType.url,
           ),
           const SizedBox(height: 15),
           TextField(
-            controller: noteController,
+            controller: _noteController,
             decoration: InputDecoration(
               labelText: '备注',
               hintText: '例如：来源于xxx的教程（可选）',
               prefixIcon: const Icon(Icons.notes),
               border: const OutlineInputBorder(),
               filled: true,
-              fillColor: Theme.of(ctx).colorScheme.surfaceContainerHighest,
+              fillColor: Theme.of(context).colorScheme.surfaceContainerHighest,
             ),
             maxLines: 2,
           ),
           const SizedBox(height: 20),
           ElevatedButton(
             onPressed: () => Navigator.pop(
-              ctx,
+              context,
               (
-                url: urlController.text.trim(),
-                note: noteController.text.trim(),
+                url: _urlController.text.trim(),
+                note: _noteController.text.trim(),
               ),
             ),
             style: ElevatedButton.styleFrom(
@@ -612,6 +793,6 @@ Future<EditSourceResult?> showEditSourceBottomSheet(
           ),
         ],
       ),
-    ),
-  );
+    );
+  }
 }

@@ -126,6 +126,11 @@ class DataService {
   static Future<void> deleteMediaFiles(List<String> paths) =>
       MediaCleanupDelegate.deleteMediaFiles(paths);
 
+  static Set<String> collectImportableGrenadeIds(
+    PackagePreviewResult preview,
+  ) =>
+      sync_helpers.collectImportableGrenadeIds(preview);
+
   Future<ExportPackageEstimate> estimateExportPackage(
     List<Grenade> grenades,
   ) =>

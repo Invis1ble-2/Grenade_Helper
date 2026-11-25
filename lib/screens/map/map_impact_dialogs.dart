@@ -9,8 +9,127 @@ import '../../services/data/package_sync_helpers.dart';
 import '../../services/data_service.dart';
 import '../../services/lan_sync/lan_sync_local_store.dart';
 import '../../widgets/grenade_type_icon.dart';
+import '../area_draw/area_draw_models.dart';
 import 'map_clustering.dart';
 import 'map_markers_and_lines.dart';
+
+// 同步平移爆点区域笔画坐标并限制在 0..1 区间
+String? translateImpactAreaStrokes(String? strokesJson, double dx, double dy) {
+  if (strokesJson == null || strokesJson.isEmpty) return strokesJson;
+  if (dx.abs() < 1e-9 && dy.abs() < 1e-9) return strokesJson;
+  final decoded = AreaDrawCodec.decodeStrokes(strokesJson);
+  if (decoded.isEmpty) return strokesJson;
+  final shifted = decoded
+      .map(
+        (stroke) => DrawStroke(
+          points: stroke.points
+              .map(
+                (pt) => Offset(
+                  (pt.dx + dx).clamp(0.0, 1.0),
+                  (pt.dy + dy).clamp(0.0, 1.0),
+                ),
+              )
+              .toList(growable: false),
+          widthRatio: stroke.widthRatio,
+          isEraser: stroke.isEraser,
+          isShape: stroke.isShape,
+          shapeType: stroke.shapeType,
+          center: stroke.center == null
+              ? null
+              : Offset(
+                  (stroke.center!.dx + dx).clamp(0.0, 1.0),
+                  (stroke.center!.dy + dy).clamp(0.0, 1.0),
+                ),
+          isSquare: stroke.isSquare,
+        ),
+      )
+      .toList(growable: false);
+  return AreaDrawCodec.encodeStrokes(shifted);
+}
+
+// 已删除空爆点分组的墓碑快照数据
+typedef DeletedImpactGroupSnapshot = ({
+  String mapName,
+  String layerName,
+  int type,
+  String name,
+  double impactXRatio,
+  double impactYRatio,
+});
+
+// 事务内清理已孤立且原处无其他爆点的空分组并返回待写墓碑快照
+Future<DeletedImpactGroupSnapshot?> detachAndDeleteEmptyImpactGroupInTxn(
+  Isar isar,
+  int groupId,
+) async {
+  final oldGroup = await isar.impactGroups.get(groupId);
+  if (oldGroup == null) return null;
+  final memberCount =
+      await isar.grenades.filter().impactGroupIdEqualTo(groupId).count();
+  if (memberCount > 0) return null;
+  final layerGrenades = await isar.grenades
+      .filter()
+      .layer((q) => q.idEqualTo(oldGroup.layerId))
+      .findAll();
+  final hasPointAtOld = layerGrenades.any((g) {
+    if (g.type == GrenadeType.wallbang) return false;
+    final gx = g.impactXRatio;
+    final gy = g.impactYRatio;
+    if (gx == null || gy == null) return false;
+    final dx = gx - oldGroup.impactXRatio;
+    final dy = gy - oldGroup.impactYRatio;
+    return dx * dx + dy * dy < 0.02 * 0.02;
+  });
+  if (hasPointAtOld) return null;
+  DeletedImpactGroupSnapshot? snapshot;
+  final layer = await isar.mapLayers.get(oldGroup.layerId);
+  if (layer != null) {
+    await layer.map.load();
+    final map = layer.map.value;
+    if (map != null) {
+      snapshot = (
+        mapName: map.name,
+        layerName: layer.name,
+        type: oldGroup.type,
+        name: oldGroup.name,
+        impactXRatio: oldGroup.impactXRatio,
+        impactYRatio: oldGroup.impactYRatio,
+      );
+    }
+  }
+  await isar.impactGroups.delete(oldGroup.id);
+  return snapshot;
+}
+
+// 为事务内删除的空爆点分组写入同步墓碑
+Future<void> recordDeletedImpactGroupTombstone(
+  DeletedImpactGroupSnapshot snapshot, {
+  DateTime? deletedAt,
+}) async {
+  final entityKey = buildImpactGroupTombstoneKey(
+    mapName: snapshot.mapName,
+    layerName: snapshot.layerName,
+    type: snapshot.type,
+    name: snapshot.name,
+    impactXRatio: snapshot.impactXRatio,
+    impactYRatio: snapshot.impactYRatio,
+  );
+  await LanSyncLocalStore().upsertEntityTombstones([
+    LanSyncEntityTombstoneEntry(
+      entityType: LanSyncEntityTombstoneType.impactGroup,
+      entityKey: entityKey,
+      mapName: snapshot.mapName,
+      deletedAt: (deletedAt ?? DateTime.now()).millisecondsSinceEpoch,
+      payload: {
+        'name': snapshot.name,
+        'layerName': snapshot.layerName,
+        'type': snapshot.type,
+        'impactXRatio': snapshot.impactXRatio,
+        'impactYRatio': snapshot.impactYRatio,
+      },
+    ),
+  ]);
+}
 
 bool isGrenadeUnassignedToGroup(Grenade g, Set<int> validGroupIds) =>
     g.impactGroupId == null || !validGroupIds.contains(g.impactGroupId);
@@ -198,8 +317,25 @@ class MapImpactTypeSelector extends ConsumerWidget {
                         layerId != null &&
                         isEditMode)
                       IconButton(
-                        onPressed: () => onOpenGroupImpactAreaDrawing(
-                            group, groupGrenades, setPanelState),
+                        onPressed: () {
+                          if (groupGrenades.isEmpty) {
+                            ScaffoldMessenger.of(context).hideCurrentSnackBar();
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('该分组暂无道具，请先往分组分配道具后再绘制爆点区域'),
+                                backgroundColor: Colors.orange,
+                                behavior: SnackBarBehavior.floating,
+                                duration: Duration(seconds: 2),
+                              ),
+                            );
+                            return;
+                          }
+                          onOpenGroupImpactAreaDrawing(
+                            group,
+                            groupGrenades,
+                            setPanelState,
+                          );
+                        },
                         icon: const Icon(Icons.brush),
                         color: Colors.amber,
                         iconSize: 18,
@@ -318,176 +454,215 @@ void showAddImpactGroupDialog({
   required void Function(void Function()) setPanelState,
   required VoidCallback onCreated,
 }) {
-  final nameController = TextEditingController();
-  int selectedType = GrenadeType.smoke;
-  String? errorText;
-  bool isSubmitting = false;
-
   showDialog(
     context: context,
-    builder: (ctx) => StatefulBuilder(
-      builder: (ctx, setDialogState) => AlertDialog(
-        backgroundColor: Theme.of(ctx).colorScheme.surface,
-        title: Row(
-          children: [
-            const Icon(Icons.add_circle, color: Colors.purpleAccent),
-            const SizedBox(width: 8),
-            Text("添加爆点分组",
-                style:
-                    TextStyle(color: Theme.of(ctx).textTheme.bodyLarge?.color)),
-          ],
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text("选择道具类型",
-                style: TextStyle(
-                    color: Theme.of(ctx).textTheme.bodySmall?.color,
-                    fontSize: 12)),
-            const SizedBox(height: 12),
-            Row(
-              children: [
-                Expanded(
-                    child: _MapImpactTypeChip(
-                        type: GrenadeType.smoke,
-                        selectedType: selectedType,
-                        onTap: (type) {
-                          if (isSubmitting) return;
-                          setDialogState(() {
-                            selectedType = type;
-                            errorText = null;
-                          });
-                        })),
-                const SizedBox(width: 8),
-                Expanded(
-                    child: _MapImpactTypeChip(
-                        type: GrenadeType.flash,
-                        selectedType: selectedType,
-                        onTap: (type) {
-                          if (isSubmitting) return;
-                          setDialogState(() {
-                            selectedType = type;
-                            errorText = null;
-                          });
-                        })),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                    child: _MapImpactTypeChip(
-                        type: GrenadeType.molotov,
-                        selectedType: selectedType,
-                        onTap: (type) {
-                          if (isSubmitting) return;
-                          setDialogState(() {
-                            selectedType = type;
-                            errorText = null;
-                          });
-                        })),
-                const SizedBox(width: 8),
-                Expanded(
-                    child: _MapImpactTypeChip(
-                        type: GrenadeType.he,
-                        selectedType: selectedType,
-                        onTap: (type) {
-                          if (isSubmitting) return;
-                          setDialogState(() {
-                            selectedType = type;
-                            errorText = null;
-                          });
-                        })),
-              ],
-            ),
-            const SizedBox(height: 16),
-            Text("分组名称",
-                style: TextStyle(
-                    color: Theme.of(ctx).textTheme.bodySmall?.color,
-                    fontSize: 12)),
-            const SizedBox(height: 8),
-            TextField(
-              controller: nameController,
-              enabled: !isSubmitting,
-              decoration: InputDecoration(
-                hintText: "例如: 烟雾1、A点闪等",
-                errorText: errorText,
-                border: const OutlineInputBorder(),
-                isDense: true,
-              ),
-              autofocus: true,
-              onChanged: (_) {
-                if (errorText != null) {
-                  setDialogState(() => errorText = null);
-                }
-              },
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: isSubmitting ? null : () => Navigator.pop(ctx),
-            child: const Text("取消"),
+    builder: (_) => _AddImpactGroupDialog(
+      isar: isar,
+      cluster: cluster,
+      layerId: layerId,
+      setPanelState: setPanelState,
+      onCreated: onCreated,
+    ),
+  );
+}
+
+class _AddImpactGroupDialog extends StatefulWidget {
+  final Isar isar;
+  final GrenadeCluster cluster;
+  final int layerId;
+  final void Function(void Function()) setPanelState;
+  final VoidCallback onCreated;
+
+  const _AddImpactGroupDialog({
+    required this.isar,
+    required this.cluster,
+    required this.layerId,
+    required this.setPanelState,
+    required this.onCreated,
+  });
+
+  @override
+  State<_AddImpactGroupDialog> createState() => _AddImpactGroupDialogState();
+}
+
+class _AddImpactGroupDialogState extends State<_AddImpactGroupDialog> {
+  final TextEditingController _nameController = TextEditingController();
+  int _selectedType = GrenadeType.smoke;
+  String? _errorText;
+  bool _isSubmitting = false;
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_isSubmitting) return;
+    final name = _nameController.text.trim();
+    if (name.isEmpty) {
+      setState(() => _errorText = "请输入分组名称");
+      return;
+    }
+    setState(() => _isSubmitting = true);
+    try {
+      final normalizedName = name.toLowerCase();
+      final currentGroups = await loadImpactGroups(
+        widget.isar,
+        widget.cluster,
+        widget.layerId,
+      );
+      if (currentGroups.any((g) =>
+          g.type == _selectedType &&
+          g.name.trim().toLowerCase() == normalizedName)) {
+        if (mounted) {
+          setState(() {
+            _errorText = "该爆点下分组名称已存在";
+            _isSubmitting = false;
+          });
+        }
+        return;
+      }
+      final group = ImpactGroup(
+        name: name,
+        type: _selectedType,
+        impactXRatio: widget.cluster.xRatio,
+        impactYRatio: widget.cluster.yRatio,
+        layerId: widget.layerId,
+        updated: DateTime.now(),
+      );
+      await widget.isar.writeTxn(() async {
+        await widget.isar.impactGroups.put(group);
+      });
+      sendOverlayCommand('reload_data');
+      if (mounted) Navigator.pop(context);
+      widget.setPanelState(() {});
+      widget.onCreated();
+    } catch (_) {
+      if (mounted) {
+        setState(() => _isSubmitting = false);
+      }
+      rethrow;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: Theme.of(context).colorScheme.surface,
+      title: Row(
+        children: [
+          const Icon(Icons.add_circle, color: Colors.purpleAccent),
+          const SizedBox(width: 8),
+          Text("添加爆点分组",
+              style: TextStyle(
+                  color: Theme.of(context).textTheme.bodyLarge?.color)),
+        ],
+      ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text("选择道具类型",
+              style: TextStyle(
+                  color: Theme.of(context).textTheme.bodySmall?.color,
+                  fontSize: 12)),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                  child: _MapImpactTypeChip(
+                      type: GrenadeType.smoke,
+                      selectedType: _selectedType,
+                      onTap: (type) {
+                        if (_isSubmitting) return;
+                        setState(() {
+                          _selectedType = type;
+                          _errorText = null;
+                        });
+                      })),
+              const SizedBox(width: 8),
+              Expanded(
+                  child: _MapImpactTypeChip(
+                      type: GrenadeType.flash,
+                      selectedType: _selectedType,
+                      onTap: (type) {
+                        if (_isSubmitting) return;
+                        setState(() {
+                          _selectedType = type;
+                          _errorText = null;
+                        });
+                      })),
+            ],
           ),
-          ElevatedButton(
-            onPressed: isSubmitting
-                ? null
-                : () async {
-                    if (isSubmitting) return;
-                    final name = nameController.text.trim();
-                    if (name.isEmpty) {
-                      setDialogState(() => errorText = "请输入分组名称");
-                      return;
-                    }
-                    setDialogState(() => isSubmitting = true);
-                    try {
-                      final normalizedName = name.toLowerCase();
-                      final currentGroups =
-                          await loadImpactGroups(isar, cluster, layerId);
-                      if (currentGroups.any((g) =>
-                          g.type == selectedType &&
-                          g.name.trim().toLowerCase() == normalizedName)) {
-                        if (ctx.mounted) {
-                          setDialogState(() {
-                            errorText = "该爆点下分组名称已存在";
-                            isSubmitting = false;
-                          });
-                        }
-                        return;
-                      }
-                      final group = ImpactGroup(
-                        name: name,
-                        type: selectedType,
-                        impactXRatio: cluster.xRatio,
-                        impactYRatio: cluster.yRatio,
-                        layerId: layerId,
-                        updated: DateTime.now(),
-                      );
-                      await isar.writeTxn(() async {
-                        await isar.impactGroups.put(group);
-                      });
-                      sendOverlayCommand('reload_data');
-                      if (ctx.mounted) Navigator.pop(ctx);
-                      setPanelState(() {});
-                      onCreated();
-                    } catch (_) {
-                      if (ctx.mounted) {
-                        setDialogState(() => isSubmitting = false);
-                      }
-                      rethrow;
-                    }
-                  },
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.purpleAccent,
-              foregroundColor: Colors.white,
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                  child: _MapImpactTypeChip(
+                      type: GrenadeType.molotov,
+                      selectedType: _selectedType,
+                      onTap: (type) {
+                        if (_isSubmitting) return;
+                        setState(() {
+                          _selectedType = type;
+                          _errorText = null;
+                        });
+                      })),
+              const SizedBox(width: 8),
+              Expanded(
+                  child: _MapImpactTypeChip(
+                      type: GrenadeType.he,
+                      selectedType: _selectedType,
+                      onTap: (type) {
+                        if (_isSubmitting) return;
+                        setState(() {
+                          _selectedType = type;
+                          _errorText = null;
+                        });
+                      })),
+            ],
+          ),
+          const SizedBox(height: 16),
+          Text("分组名称",
+              style: TextStyle(
+                  color: Theme.of(context).textTheme.bodySmall?.color,
+                  fontSize: 12)),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _nameController,
+            enabled: !_isSubmitting,
+            decoration: InputDecoration(
+              hintText: "例如: 烟雾1、A点闪等",
+              errorText: _errorText,
+              border: const OutlineInputBorder(),
+              isDense: true,
             ),
-            child: const Text("创建"),
+            autofocus: true,
+            onChanged: (_) {
+              if (_errorText != null) {
+                setState(() => _errorText = null);
+              }
+            },
           ),
         ],
       ),
-    ),
-  );
+      actions: [
+        TextButton(
+          onPressed: _isSubmitting ? null : () => Navigator.pop(context),
+          child: const Text("取消"),
+        ),
+        ElevatedButton(
+          onPressed: _isSubmitting ? null : _submit,
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Colors.purpleAccent,
+            foregroundColor: Colors.white,
+          ),
+          child: const Text("创建"),
+        ),
+      ],
+    );
+  }
 }
 
 void showAssignGrenadesToGroupDialog({
@@ -682,195 +857,235 @@ Future<void> showRenameImpactPointDialog({
   Grenade? grenade,
   required VoidCallback onSuccess,
 }) async {
-  final isGroup = group != null;
-  final TextEditingController controller = TextEditingController(
-      text: isGroup ? group.name : (grenade?.description ?? ""));
-  String? errorText;
-  bool isSubmitting = false;
-
-  await showDialog(
+  await showDialog<void>(
     context: context,
-    builder: (dialogContext) => StatefulBuilder(
-      builder: (dialogContext, setDialogState) => AlertDialog(
-        title: Text(isGroup ? "重命名分组" : "重命名爆点"),
-        content: TextField(
-          controller: controller,
-          enabled: !isSubmitting,
-          decoration: InputDecoration(
-            labelText: "名称",
-            errorText: errorText,
-          ),
-          autofocus: true,
-          onChanged: (_) {
-            if (errorText != null) {
-              setDialogState(() => errorText = null);
-            }
-          },
-        ),
-        actions: [
-          TextButton(
-              onPressed:
-                  isSubmitting ? null : () => Navigator.pop(dialogContext),
-              child: const Text("取消")),
-          TextButton(
-            onPressed: isSubmitting
-                ? null
-                : () async {
-                    if (isSubmitting) return;
-                    final trimmed = controller.text.trim();
-                    if (isGroup && trimmed.isEmpty) {
-                      setDialogState(() => errorText = '分组名称不能为空');
-                      return;
-                    }
-                    setDialogState(() => isSubmitting = true);
-                    try {
-                      if (isGroup) {
-                        final sameLayerTypeGroups = await isar.impactGroups
-                            .filter()
-                            .layerIdEqualTo(group.layerId)
-                            .typeEqualTo(group.type)
-                            .findAll();
-                        final normalizedTarget = trimmed.toLowerCase();
-                        final hasDuplicate = sameLayerTypeGroups.any((other) {
-                          if (other.id == group.id) return false;
-                          final dx = other.impactXRatio - group.impactXRatio;
-                          final dy = other.impactYRatio - group.impactYRatio;
-                          if (dx * dx + dy * dy >= 0.02 * 0.02) return false;
-                          return other.name.trim().toLowerCase() ==
-                              normalizedTarget;
-                        });
-                        if (hasDuplicate) {
-                          if (!dialogContext.mounted) return;
-                          setDialogState(() {
-                            errorText = '同一爆点下已存在同名分组';
-                            isSubmitting = false;
-                          });
-                          return;
-                        }
-                        if (group.name.trim() == trimmed) {
-                          if (dialogContext.mounted) {
-                            Navigator.pop(dialogContext);
-                          }
-                          return;
-                        }
-
-                        final oldName = group.name;
-                        final now = DateTime.now();
-                        final linkedGrenades = await isar.grenades
-                            .filter()
-                            .impactGroupIdEqualTo(group.id)
-                            .findAll();
-                        await isar.writeTxn(() async {
-                          final targetGroup =
-                              await isar.impactGroups.get(group.id) ?? group;
-                          targetGroup.name = trimmed;
-                          targetGroup.updatedAt = now;
-                          await isar.impactGroups.put(targetGroup);
-                          group.name = trimmed;
-                          group.updatedAt = now;
-                          for (final g in linkedGrenades) {
-                            g.updatedAt = now;
-                            g.hasLocalEdits = true;
-                            await isar.grenades.put(g);
-                          }
-                        });
-
-                        // 仅当旧语义键已不再被同层同类型其他分组占用时写入旧名称墓碑
-                        if (oldName.trim().toLowerCase() != normalizedTarget) {
-                          final layer = await isar.mapLayers.get(group.layerId);
-                          if (layer != null) {
-                            await layer.map.load();
-                            final map = layer.map.value;
-                            if (map != null) {
-                              final oldEntityKey = buildImpactGroupTombstoneKey(
-                                mapName: map.name,
-                                layerName: layer.name,
-                                type: group.type,
-                                name: oldName,
-                                impactXRatio: group.impactXRatio,
-                                impactYRatio: group.impactYRatio,
-                              );
-                              final remainingGroups = await isar.impactGroups
-                                  .filter()
-                                  .layerIdEqualTo(group.layerId)
-                                  .typeEqualTo(group.type)
-                                  .findAll();
-                              final isOldKeyOccupied =
-                                  remainingGroups.any((other) {
-                                final otherKey = buildImpactGroupTombstoneKey(
-                                  mapName: map.name,
-                                  layerName: layer.name,
-                                  type: other.type,
-                                  name: other.name,
-                                  impactXRatio: other.impactXRatio,
-                                  impactYRatio: other.impactYRatio,
-                                );
-                                return otherKey == oldEntityKey;
-                              });
-                              if (!isOldKeyOccupied) {
-                                await LanSyncLocalStore()
-                                    .upsertEntityTombstones([
-                                  LanSyncEntityTombstoneEntry(
-                                    entityType:
-                                        LanSyncEntityTombstoneType.impactGroup,
-                                    entityKey: oldEntityKey,
-                                    mapName: map.name,
-                                    deletedAt: now.millisecondsSinceEpoch,
-                                    payload: {
-                                      'name': oldName,
-                                      'layerName': layer.name,
-                                      'type': group.type,
-                                      'impactXRatio': group.impactXRatio,
-                                      'impactYRatio': group.impactYRatio,
-                                    },
-                                  ),
-                                ]);
-                              }
-                            }
-                          }
-                        }
-
-                        sendOverlayCommand('reload_data');
-                        onSuccess();
-                        if (!dialogContext.mounted) return;
-                        Navigator.pop(dialogContext);
-                        return;
-                      }
-
-                      var updated = false;
-                      await isar.writeTxn(() async {
-                        if (grenade != null) {
-                          final fresh = await isar.grenades.get(grenade.id);
-                          if (fresh != null) {
-                            final now = DateTime.now();
-                            fresh.description = trimmed;
-                            fresh.updatedAt = now;
-                            fresh.hasLocalEdits = true;
-                            await isar.grenades.put(fresh);
-                            grenade.description = trimmed;
-                            grenade.updatedAt = now;
-                            grenade.hasLocalEdits = true;
-                            updated = true;
-                          }
-                        }
-                      });
-                      if (updated) {
-                        sendOverlayCommand('reload_data');
-                      }
-                      onSuccess();
-                      if (!dialogContext.mounted) return;
-                      Navigator.pop(dialogContext);
-                    } catch (_) {
-                      if (dialogContext.mounted) {
-                        setDialogState(() => isSubmitting = false);
-                      }
-                      rethrow;
-                    }
-                  },
-            child: const Text("保存"),
-          ),
-        ],
-      ),
+    builder: (_) => _RenameImpactPointDialog(
+      isar: isar,
+      group: group,
+      grenade: grenade,
+      onSuccess: onSuccess,
     ),
   );
+}
+
+class _RenameImpactPointDialog extends StatefulWidget {
+  final Isar isar;
+  final ImpactGroup? group;
+  final Grenade? grenade;
+  final VoidCallback onSuccess;
+
+  const _RenameImpactPointDialog({
+    required this.isar,
+    this.group,
+    this.grenade,
+    required this.onSuccess,
+  });
+
+  @override
+  State<_RenameImpactPointDialog> createState() =>
+      _RenameImpactPointDialogState();
+}
+
+class _RenameImpactPointDialogState extends State<_RenameImpactPointDialog> {
+  late final TextEditingController _controller;
+  String? _errorText;
+  bool _isSubmitting = false;
+
+  bool get _isGroup => widget.group != null;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(
+      text: _isGroup ? widget.group!.name : (widget.grenade?.description ?? ""),
+    );
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_isSubmitting) return;
+    final trimmed = _controller.text.trim();
+    if (_isGroup && trimmed.isEmpty) {
+      setState(() => _errorText = '分组名称不能为空');
+      return;
+    }
+    setState(() => _isSubmitting = true);
+    try {
+      final isar = widget.isar;
+      final group = widget.group;
+      if (group != null) {
+        final sameLayerTypeGroups = await isar.impactGroups
+            .filter()
+            .layerIdEqualTo(group.layerId)
+            .typeEqualTo(group.type)
+            .findAll();
+        final normalizedTarget = trimmed.toLowerCase();
+        final hasDuplicate = sameLayerTypeGroups.any((other) {
+          if (other.id == group.id) return false;
+          final dx = other.impactXRatio - group.impactXRatio;
+          final dy = other.impactYRatio - group.impactYRatio;
+          if (dx * dx + dy * dy >= 0.02 * 0.02) return false;
+          return other.name.trim().toLowerCase() == normalizedTarget;
+        });
+        if (hasDuplicate) {
+          if (!mounted) return;
+          setState(() {
+            _errorText = '同一爆点下已存在同名分组';
+            _isSubmitting = false;
+          });
+          return;
+        }
+        if (group.name.trim() == trimmed) {
+          if (mounted) {
+            Navigator.pop(context);
+          }
+          return;
+        }
+
+        final oldName = group.name;
+        final now = DateTime.now();
+        final linkedGrenades = await isar.grenades
+            .filter()
+            .impactGroupIdEqualTo(group.id)
+            .findAll();
+        await isar.writeTxn(() async {
+          final targetGroup = await isar.impactGroups.get(group.id) ?? group;
+          targetGroup.name = trimmed;
+          targetGroup.updatedAt = now;
+          await isar.impactGroups.put(targetGroup);
+          group.name = trimmed;
+          group.updatedAt = now;
+          for (final g in linkedGrenades) {
+            g.updatedAt = now;
+            g.hasLocalEdits = true;
+            await isar.grenades.put(g);
+          }
+        });
+
+        // 仅当旧语义键已不再被同层同类型其他分组占用时写入旧名称墓碑
+        if (oldName.trim().toLowerCase() != normalizedTarget) {
+          final layer = await isar.mapLayers.get(group.layerId);
+          if (layer != null) {
+            await layer.map.load();
+            final map = layer.map.value;
+            if (map != null) {
+              final oldEntityKey = buildImpactGroupTombstoneKey(
+                mapName: map.name,
+                layerName: layer.name,
+                type: group.type,
+                name: oldName,
+                impactXRatio: group.impactXRatio,
+                impactYRatio: group.impactYRatio,
+              );
+              final remainingGroups = await isar.impactGroups
+                  .filter()
+                  .layerIdEqualTo(group.layerId)
+                  .typeEqualTo(group.type)
+                  .findAll();
+              final isOldKeyOccupied = remainingGroups.any((other) {
+                final otherKey = buildImpactGroupTombstoneKey(
+                  mapName: map.name,
+                  layerName: layer.name,
+                  type: other.type,
+                  name: other.name,
+                  impactXRatio: other.impactXRatio,
+                  impactYRatio: other.impactYRatio,
+                );
+                return otherKey == oldEntityKey;
+              });
+              if (!isOldKeyOccupied) {
+                await LanSyncLocalStore().upsertEntityTombstones([
+                  LanSyncEntityTombstoneEntry(
+                    entityType: LanSyncEntityTombstoneType.impactGroup,
+                    entityKey: oldEntityKey,
+                    mapName: map.name,
+                    deletedAt: now.millisecondsSinceEpoch,
+                    payload: {
+                      'name': oldName,
+                      'layerName': layer.name,
+                      'type': group.type,
+                      'impactXRatio': group.impactXRatio,
+                      'impactYRatio': group.impactYRatio,
+                    },
+                  ),
+                ]);
+              }
+            }
+          }
+        }
+
+        sendOverlayCommand('reload_data');
+        widget.onSuccess();
+        if (!mounted) return;
+        Navigator.pop(context);
+        return;
+      }
+
+      var updated = false;
+      final grenade = widget.grenade;
+      await isar.writeTxn(() async {
+        if (grenade != null) {
+          final fresh = await isar.grenades.get(grenade.id);
+          if (fresh != null) {
+            final now = DateTime.now();
+            fresh.description = trimmed;
+            fresh.updatedAt = now;
+            fresh.hasLocalEdits = true;
+            await isar.grenades.put(fresh);
+            grenade.description = trimmed;
+            grenade.updatedAt = now;
+            grenade.hasLocalEdits = true;
+            updated = true;
+          }
+        }
+      });
+      if (updated) {
+        sendOverlayCommand('reload_data');
+      }
+      widget.onSuccess();
+      if (!mounted) return;
+      Navigator.pop(context);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _isSubmitting = false);
+      }
+      rethrow;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(_isGroup ? "重命名分组" : "重命名爆点"),
+      content: TextField(
+        controller: _controller,
+        enabled: !_isSubmitting,
+        decoration: InputDecoration(
+          labelText: "名称",
+          errorText: _errorText,
+        ),
+        autofocus: true,
+        onChanged: (_) {
+          if (_errorText != null) {
+            setState(() => _errorText = null);
+          }
+        },
+      ),
+      actions: [
+        TextButton(
+          onPressed: _isSubmitting ? null : () => Navigator.pop(context),
+          child: const Text("取消"),
+        ),
+        TextButton(
+          onPressed: _isSubmitting ? null : _submit,
+          child: const Text("保存"),
+        ),
+      ],
+    );
+  }
 }

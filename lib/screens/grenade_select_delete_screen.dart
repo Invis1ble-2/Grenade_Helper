@@ -26,6 +26,7 @@ class _GrenadeSelectDeleteScreenState
   List<Grenade> _grenades = [];
   final Set<int> _selectedIds = {};
   bool _isLoading = false;
+  bool _isDeleting = false;
   int _loadGen = 0;
 
   @override
@@ -40,11 +41,16 @@ class _GrenadeSelectDeleteScreenState
     if (mounted) setState(() => _maps = maps);
   }
 
-  Future<void> _loadGrenades() async {
+  Future<void> _loadGrenades({bool clearSelection = false}) async {
     final targetMap = _selectedMap;
     if (targetMap == null) return;
     final gen = ++_loadGen;
-    setState(() => _isLoading = true);
+    setState(() {
+      if (clearSelection) {
+        _selectedIds.clear();
+      }
+      _isLoading = true;
+    });
 
     await targetMap.layers.load();
     final grenades = <Grenade>[];
@@ -55,9 +61,14 @@ class _GrenadeSelectDeleteScreenState
     grenades.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
 
     if (!mounted || gen != _loadGen) return;
+    final validIds = grenades.map((g) => g.id).toSet();
     setState(() {
       _grenades = grenades;
-      _selectedIds.clear();
+      if (clearSelection) {
+        _selectedIds.clear();
+      } else {
+        _selectedIds.retainWhere(validIds.contains);
+      }
       _isLoading = false;
     });
   }
@@ -83,7 +94,7 @@ class _GrenadeSelectDeleteScreenState
   }
 
   Future<void> _deleteSelected() async {
-    if (_selectedIds.isEmpty) return;
+    if (_isDeleting || _selectedIds.isEmpty) return;
 
     final confirmed = await showDialog<bool>(
       context: context,
@@ -108,17 +119,21 @@ class _GrenadeSelectDeleteScreenState
     );
 
     if (confirmed != true || !mounted) return;
+    _isDeleting = true;
 
     showDialog(
       context: context,
       barrierDismissible: false,
-      builder: (ctx) => const AlertDialog(
-        content: Row(
-          children: [
-            CircularProgressIndicator(),
-            SizedBox(width: 16),
-            Text('正在删除...'),
-          ],
+      builder: (ctx) => const PopScope(
+        canPop: false,
+        child: AlertDialog(
+          content: Row(
+            children: [
+              CircularProgressIndicator(),
+              SizedBox(width: 16),
+              Text('正在删除...'),
+            ],
+          ),
         ),
       ),
     );
@@ -133,7 +148,7 @@ class _GrenadeSelectDeleteScreenState
       sendOverlayCommand('reload_data');
 
       if (mounted) {
-        Navigator.pop(context);
+        Navigator.of(context, rootNavigator: true).pop();
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text('已删除 $deletedCount 个道具'),
@@ -144,11 +159,13 @@ class _GrenadeSelectDeleteScreenState
       }
     } catch (e) {
       if (mounted) {
-        Navigator.pop(context);
+        Navigator.of(context, rootNavigator: true).pop();
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('删除失败: $e'), backgroundColor: Colors.red),
         );
       }
+    } finally {
+      _isDeleting = false;
     }
   }
 
@@ -217,8 +234,9 @@ class _GrenadeSelectDeleteScreenState
           );
         }).toList(),
         onChanged: (value) {
+          final changedMap = value?.id != _selectedMap?.id;
           setState(() => _selectedMap = value);
-          _loadGrenades();
+          _loadGrenades(clearSelection: changedMap);
         },
       ),
     );

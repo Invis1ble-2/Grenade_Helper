@@ -281,7 +281,9 @@ class LanSyncTombstoneBaselineStore {
           : LanSyncStoreCodec.normalizeNonEmptySet(uniqueIds);
       final targetMaps = mapKeys == null
           ? null
-          : LanSyncStoreCodec.normalizeNonEmptySet(mapKeys);
+          : LanSyncStoreCodec.normalizeNonEmptySet(mapKeys)
+              .map((e) => e.toLowerCase())
+              .toSet();
 
       final pruned = await _loadAndPruneTombstoneMap(
         storageKey: _grenadeTombstonesKey,
@@ -300,7 +302,8 @@ class LanSyncTombstoneBaselineStore {
           if (targetIds != null && !targetIds.contains(entry.uniqueId)) {
             continue;
           }
-          if (targetMaps != null && !targetMaps.contains(entry.mapName)) {
+          if (targetMaps != null &&
+              !targetMaps.contains(entry.mapName.trim().toLowerCase())) {
             continue;
           }
           result[entry.uniqueId] = entry;
@@ -470,7 +473,9 @@ class LanSyncTombstoneBaselineStore {
           : LanSyncStoreCodec.normalizeNonEmptySet(entityKeys);
       final targetMaps = mapKeys == null
           ? null
-          : LanSyncStoreCodec.normalizeNonEmptySet(mapKeys);
+          : LanSyncStoreCodec.normalizeNonEmptySet(mapKeys)
+              .map((e) => e.toLowerCase())
+              .toSet();
 
       final pruned = await _loadAndPruneTombstoneMap(
         storageKey: _entityTombstonesKey,
@@ -496,7 +501,8 @@ class LanSyncTombstoneBaselineStore {
         if (targetKeys != null && !targetKeys.contains(entry.entityKey)) {
           continue;
         }
-        if (targetMaps != null && !targetMaps.contains(entry.mapName)) {
+        if (targetMaps != null &&
+            !targetMaps.contains(entry.mapName.trim().toLowerCase())) {
           continue;
         }
         matched.add(entry);

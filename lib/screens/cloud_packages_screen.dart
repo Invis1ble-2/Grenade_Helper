@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -118,14 +116,7 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
 
       final isCancelledOrStale = _latestDownloadTokenById[pkg.id] != token;
       if (isCancelledOrStale || !mounted) {
-        if (filePath != null) {
-          try {
-            final file = File(filePath);
-            if (await file.exists()) {
-              await file.delete();
-            }
-          } catch (_) {}
-        }
+        await CloudPackageService.cleanupDownloadedFile(filePath);
         return;
       }
 
@@ -143,12 +134,7 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
           ),
         );
       } finally {
-        try {
-          final file = File(filePath);
-          if (await file.exists()) {
-            await file.delete();
-          }
-        } catch (_) {}
+        await CloudPackageService.cleanupDownloadedFile(filePath);
       }
 
       if (result != null) {
@@ -159,7 +145,9 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
                 !result.contains('失败');
         if (isImportSucceeded) {
           await CloudPackageService.markPackageImported(pkg.id, pkg.version);
-          _lastImportedDates[pkg.id] = pkg.version;
+          if (mounted) {
+            _lastImportedDates[pkg.id] = pkg.version;
+          }
         }
         if (mounted) _showMessage(result);
       }

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../main.dart' show globalHotkeyService;
 import '../../services/settings_service.dart';
 import '../../services/windows_navigation_polling_service.dart';
 import '../../widgets/map_icon.dart';
@@ -43,6 +44,7 @@ class HotkeyEditorDialog extends StatefulWidget {
   final String label;
   final HotkeyConfig? currentConfig;
   final Future<String?> Function(HotkeyConfig) onSave;
+  final ValueChanged<bool>? onListeningChanged;
 
   const HotkeyEditorDialog({
     super.key,
@@ -50,6 +52,7 @@ class HotkeyEditorDialog extends StatefulWidget {
     required this.label,
     required this.currentConfig,
     required this.onSave,
+    this.onListeningChanged,
   });
 
   @override
@@ -67,12 +70,26 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
   void initState() {
     super.initState();
     _newConfig = widget.currentConfig;
+    globalHotkeyService?.setRecordingPaused(true);
   }
 
   @override
   void dispose() {
+    if (_isListening) {
+      widget.onListeningChanged?.call(false);
+    }
+    globalHotkeyService?.setRecordingPaused(false);
     _focusNode.dispose();
     super.dispose();
+  }
+
+  void _setListening(bool listening) {
+    if (_isListening == listening) return;
+    _isListening = listening;
+    if (listening) {
+      globalHotkeyService?.setRecordingPaused(true);
+    }
+    widget.onListeningChanged?.call(listening);
   }
 
   @override
@@ -123,7 +140,7 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
                     key: event.logicalKey,
                     modifiers: modifiers,
                   );
-                  _isListening = false;
+                  _setListening(false);
                   _errorText = null;
                 });
               }
@@ -131,7 +148,7 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
             child: GestureDetector(
               onTap: () {
                 setState(() {
-                  _isListening = true;
+                  _setListening(true);
                   _errorText = null;
                 });
                 _focusNode.requestFocus();

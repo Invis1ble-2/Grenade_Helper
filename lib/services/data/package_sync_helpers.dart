@@ -235,10 +235,15 @@ Future<bool> isSharedMapEquivalentToLocal(
     for (final layer in local.layers)
       if (layer.name.trim().isNotEmpty) layer.name.trim(): layer,
   };
+  final localLayerByLowerName = <String, MapLayer>{
+    for (final layer in local.layers)
+      if (layer.name.trim().isNotEmpty) layer.name.trim().toLowerCase(): layer,
+  };
   for (final sharedLayer in shared.layers) {
     final layerName = sharedLayer.name.trim();
     if (layerName.isEmpty) continue;
-    final localLayer = localLayerByName[layerName];
+    final localLayer = localLayerByName[layerName] ??
+        localLayerByLowerName[layerName.toLowerCase()];
     if (localLayer == null) return false;
     if (localLayer.sortOrder != sharedLayer.sortOrder) return false;
     if (!await isLocalFileEquivalentToPackagePath(
@@ -373,6 +378,65 @@ PackageTagData? findSharedTagByMapAndUuid(
   return preview.tagsByUuid[normalizedUuid];
 }
 
+String normalizeMapNameKey(String value) {
+  return value.trim().toLowerCase();
+}
+
+bool isMapNameAllowed(Set<String>? allowedMapNames, String mapName) {
+  if (allowedMapNames == null) return true;
+  final target = normalizeMapNameKey(mapName);
+  if (target.isEmpty) return false;
+  return allowedMapNames.any((item) => normalizeMapNameKey(item) == target);
+}
+
+Future<GameMap?> findGameMapByNameIgnoreCase(
+  Isar isar,
+  String mapName,
+) async {
+  final target = normalizeMapNameKey(mapName);
+  if (target.isEmpty) return null;
+  final exact =
+      await isar.gameMaps.filter().nameEqualTo(mapName.trim()).findFirst();
+  if (exact != null) return exact;
+  final allMaps = await isar.gameMaps.where().findAll();
+  for (final map in allMaps) {
+    if (normalizeMapNameKey(map.name) == target) {
+      return map;
+    }
+  }
+  return null;
+}
+
+Future<Map<String, GameMap>> buildGameMapByNormalizedName(
+  Isar isar,
+  Iterable<String> mapNames,
+) async {
+  final targets =
+      mapNames.map(normalizeMapNameKey).where((e) => e.isNotEmpty).toSet();
+  if (targets.isEmpty) return const {};
+  final allMaps = await isar.gameMaps.where().findAll();
+  final result = <String, GameMap>{};
+  for (final map in allMaps) {
+    final key = normalizeMapNameKey(map.name);
+    if (targets.contains(key)) {
+      result.putIfAbsent(key, () => map);
+    }
+  }
+  return result;
+}
+
+Set<String> collectImportableGrenadeIds(PackagePreviewResult preview) {
+  final ids = <String>{};
+  for (final mapItems in preview.grenadesByMap.values) {
+    for (final item in mapItems) {
+      if (item.status != ImportStatus.skip && item.uniqueId.isNotEmpty) {
+        ids.add(item.uniqueId);
+      }
+    }
+  }
+  return ids;
+}
+
 Set<String> collectSelectedMapNames(
   PackagePreviewResult preview,
   Set<String> selectedUniqueIds,
@@ -421,15 +485,11 @@ Set<String> collectImportTagUuids(
   final uuids = <String>{
     ...selected,
     for (final tag in effectiveTags)
-      if (allowedMapNames == null ||
-          allowedMapNames.contains(tag.mapName.trim()))
-        tag.tagUuid.trim(),
+      if (isMapNameAllowed(allowedMapNames, tag.mapName)) tag.tagUuid.trim(),
     if (allowedMapNames == null)
       ...preview.tagsByUuid.keys.map((e) => e.trim()),
     for (final area in preview.areas)
-      if (allowedMapNames == null ||
-          allowedMapNames.contains(area.mapName.trim()))
-        area.tagUuid.trim(),
+      if (isMapNameAllowed(allowedMapNames, area.mapName)) area.tagUuid.trim(),
   };
   return uuids.map((e) => e.trim()).where((e) => e.isNotEmpty).toSet();
 }
@@ -447,7 +507,7 @@ List<PackageTagData> collectScopedImportTags(
     final mapName = tag.mapName.trim();
     if (uuid.isEmpty || mapName.isEmpty) continue;
     if (!selectedTagUuids.contains(uuid)) continue;
-    if (allowedMapNames != null && !allowedMapNames.contains(mapName)) {
+    if (!isMapNameAllowed(allowedMapNames, mapName)) {
       continue;
     }
     result.add(tag);
@@ -459,18 +519,25 @@ Future<LocalTagContext> buildLocalTagContext(
   Isar isar,
   Set<String> mapNames,
 ) async {
+  final mapByNorm = await buildGameMapByNormalizedName(isar, mapNames);
   final mapByName = <String, GameMap>{};
-  for (final mapName in mapNames) {
-    final map = await isar.gameMaps.filter().nameEqualTo(mapName).findFirst();
+  for (final rawName in mapNames) {
+    final trimmed = rawName.trim();
+    if (trimmed.isEmpty) continue;
+    final map = mapByNorm[normalizeMapNameKey(trimmed)];
     if (map != null) {
-      mapByName[mapName] = map;
+      mapByName[trimmed] = map;
+      mapByName.putIfAbsent(map.name.trim(), () => map);
     }
   }
 
   final localByUuid = <String, Tag>{};
   final localBySemantic = <String, Tag>{};
   final localByMapAndUuid = <String, Tag>{};
-  for (final map in mapByName.values) {
+  final uniqueMaps = <int, GameMap>{
+    for (final map in mapByName.values) map.id: map,
+  };
+  for (final map in uniqueMaps.values) {
     final tags = await isar.tags.filter().mapIdEqualTo(map.id).findAll();
     for (final tag in tags) {
       final uuid = tag.tagUuid.trim();
@@ -526,8 +593,15 @@ Future<MapLayer?> resolveTargetLayerForImport(
   String layerName,
 ) async {
   await map.layers.load();
+  final target = layerName.trim();
   for (final l in map.layers) {
-    if (l.name == layerName) {
+    if (l.name.trim() == target) {
+      return l;
+    }
+  }
+  final targetLower = target.toLowerCase();
+  for (final l in map.layers) {
+    if (l.name.trim().toLowerCase() == targetLower) {
       return l;
     }
   }

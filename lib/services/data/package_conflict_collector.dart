@@ -22,9 +22,16 @@ class PackageConflictCollector {
   ) {
     final isNormal = mode == ImportPackageMode.normal ||
         (mode == null && preview.packageType != packageTypeLanSync);
-    if (!isNormal ||
-        selectedUniqueIds.isEmpty ||
-        selectedUniqueIds.length >= preview.totalCount) {
+    if (!isNormal) {
+      return null;
+    }
+    if (preview.totalCount > 0 && selectedUniqueIds.isEmpty) {
+      return const <String>{};
+    }
+    final importableIds = collectImportableGrenadeIds(preview);
+    final hasExcludedImportable =
+        importableIds.any((id) => !selectedUniqueIds.contains(id));
+    if (!hasExcludedImportable) {
       return null;
     }
     return collectSelectedMapNames(preview, selectedUniqueIds);
@@ -66,7 +73,7 @@ class PackageConflictCollector {
 
     for (final shared in scopedTags) {
       final uuid = shared.tagUuid.trim();
-      final map = context.mapByName[shared.mapName];
+      final map = context.mapByName[shared.mapName.trim()];
       if (map == null) continue;
       final localByUuid = context.findByMapAndUuid(map.id, uuid);
       if (localByUuid != null) {
@@ -157,7 +164,7 @@ class PackageConflictCollector {
 
     for (final sharedTag in scopedAreaTags) {
       final tagUuid = sharedTag.tagUuid.trim();
-      final map = context.mapByName[sharedTag.mapName];
+      final map = context.mapByName[sharedTag.mapName.trim()];
       if (map == null) continue;
       Tag? localTag = context.findByMapAndUuid(map.id, tagUuid);
 
@@ -174,7 +181,10 @@ class PackageConflictCollector {
 
       await map.layers.load();
       final layerIdByName = <String, int>{
-        for (final l in map.layers) l.name: l.id,
+        for (final l in map.layers) l.name.trim(): l.id,
+      };
+      final layerIdByLowerName = <String, int>{
+        for (final l in map.layers) l.name.trim().toLowerCase(): l.id,
       };
 
       final existingAreas = await isar.mapAreas
@@ -189,7 +199,9 @@ class PackageConflictCollector {
           a.mapName.trim().toLowerCase() == normalizedMapName &&
           a.layerName.isNotEmpty);
       for (final area in tagAreas) {
-        final layerId = layerIdByName[area.layerName];
+        final trimmedLayer = area.layerName.trim();
+        final layerId = layerIdByName[trimmedLayer] ??
+            layerIdByLowerName[trimmedLayer.toLowerCase()];
         if (layerId == null) continue;
         final sameLayerAreas = existingAreas
             .where((a) => a.layerId == layerId)
@@ -287,18 +299,10 @@ class PackageConflictCollector {
             .toList(growable: false)
         : const <PackageEntityTombstoneData>[];
     if (favoriteFolderTombstones.isNotEmpty) {
-      final mapNames =
-          favoriteFolderTombstones.map((e) => e.mapName).toSet().toList();
-      final mapByName = <String, GameMap>{};
-      for (final mapName in mapNames) {
-        final map =
-            await isar.gameMaps.filter().nameEqualTo(mapName).findFirst();
-        if (map != null) {
-          mapByName[mapName] = map;
-        }
-      }
+      final mapNames = favoriteFolderTombstones.map((e) => e.mapName).toSet();
+      final mapByNormName = await buildGameMapByNormalizedName(isar, mapNames);
       for (final tombstone in favoriteFolderTombstones) {
-        final map = mapByName[tombstone.mapName];
+        final map = mapByNormName[normalizeMapNameKey(tombstone.mapName)];
         final nameKey = normalizeFolderNameKey(
             tombstone.payload['nameKey'] as String? ?? '');
         if (map == null || nameKey.isEmpty) continue;

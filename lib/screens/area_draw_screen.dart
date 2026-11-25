@@ -308,6 +308,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
       _strokes.clear();
       _currentStroke = [];
       _penPoints.clear();
+      _draggingPenPointIndex = null;
       _activeShape = null;
       _redoStack.clear();
 
@@ -588,14 +589,12 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
     DrawImageBounds imageBounds,
     double scale,
   ) {
+    _draggingPenPointIndex = null;
     final ratio = _localToRatio(details.localPosition, imageBounds);
     if (ratio == null) return;
 
     if (_activeTool == DrawTool.pen) {
-      final hitIdx = _hitTestPenVertex(ratio, imageBounds, scale);
-      if (hitIdx != null) {
-        _draggingPenPointIndex = hitIdx;
-      }
+      _draggingPenPointIndex = _hitTestPenVertex(ratio, imageBounds, scale);
       return;
     }
 
@@ -668,6 +667,14 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
     _finishFreehandStroke();
   }
 
+  void _cancelActiveDrawGesture() {
+    if (_currentStroke.isEmpty && _draggingPenPointIndex == null) return;
+    setState(() {
+      _currentStroke = [];
+      _draggingPenPointIndex = null;
+    });
+  }
+
   void _finishFreehandStroke() {
     if (_currentStroke.isNotEmpty) {
       setState(() {
@@ -687,6 +694,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
   void _switchTool(DrawTool nextTool) {
     if (_activeTool == nextTool) return;
     setState(() {
+      _draggingPenPointIndex = null;
       if (_activeTool == DrawTool.pen) {
         _commitPenPolygon();
       }
@@ -772,6 +780,10 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
     setState(() => _selectedLayer = selected);
   }
 
+  bool _hasValidStrokes(List<DrawStroke> strokes) {
+    return strokes.any((s) => !s.isEraser && s.points.isNotEmpty);
+  }
+
   Future<void> _save() async {
     if (_isSaving) return;
     setState(() => _isSaving = true);
@@ -785,8 +797,9 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
 
       if (widget.isImpactAreaMode) {
         Navigator.pop(context, {
-          'strokes':
-              _strokes.isEmpty ? null : AreaDrawCodec.encodeStrokes(_strokes),
+          'strokes': _hasValidStrokes(_strokes)
+              ? AreaDrawCodec.encodeStrokes(_strokes)
+              : null,
         });
         return;
       }
@@ -809,7 +822,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
       if (_isTagBoundMultiLayerMode) {
         _cacheCurrentLayerDraft();
         final hasAnyStroke =
-            _draftByLayerId.values.any((e) => e.strokes.isNotEmpty);
+            _draftByLayerId.values.any((e) => _hasValidStrokes(e.strokes));
         if (!hasAnyStroke) {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
@@ -820,30 +833,41 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
           return;
         }
 
-        final tagId = widget.existingTagId!;
-        final existingTag = await isar.tags.get(tagId);
+        var targetTagId = widget.existingTagId!;
+        final existingTag = await isar.tags.get(targetTagId);
         await areaService.ensureAreaTagNameUnique(
           mapId: widget.gameMap!.id,
           name: name,
           dimension: existingTag?.dimension ?? TagDimension.area,
-          excludingTagId: tagId,
+          excludingTagId: targetTagId,
         );
         var savedCount = 0;
         var deletedCount = 0;
 
+        final emptyLayerIds = <int>[];
+        final activeEntries = <MapEntry<int, LayerDraft>>[];
         for (final entry in _draftByLayerId.entries) {
+          if (!_hasValidStrokes(entry.value.strokes)) {
+            emptyLayerIds.add(entry.key);
+          } else {
+            activeEntries.add(entry);
+          }
+        }
+
+        // 先删清空笔画楼层，确保系统标签降级前保留原 UUID 记录删除黑名单与墓碑
+        for (final layerId in emptyLayerIds) {
+          final existing = _tagAreasByLayerId[layerId];
+          if (existing != null) {
+            await areaService.deleteArea(existing, deleteTag: false);
+            _tagAreasByLayerId.remove(layerId);
+            deletedCount++;
+          }
+        }
+
+        for (final entry in activeEntries) {
           final layerId = entry.key;
           final draft = entry.value;
           final existing = _tagAreasByLayerId[layerId];
-          if (draft.strokes.isEmpty) {
-            if (existing != null) {
-              await areaService.deleteArea(existing, deleteTag: false);
-              _tagAreasByLayerId.remove(layerId);
-              deletedCount++;
-            }
-            continue;
-          }
-
           final strokesJson = AreaDrawCodec.encodeStrokes(draft.strokes);
           if (existing == null) {
             final created = await areaService.createArea(
@@ -852,8 +876,9 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
               strokes: strokesJson,
               mapId: widget.gameMap!.id,
               layerId: layerId,
-              existingTagId: tagId,
+              existingTagId: targetTagId,
             );
+            targetTagId = created.tagId;
             _tagAreasByLayerId[layerId] = created;
             savedCount++;
             continue;
@@ -862,9 +887,11 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
           final changed = existing.name != name ||
               existing.colorValue != _selectedColor ||
               existing.strokes != strokesJson ||
-              existing.layerId != layerId;
+              existing.layerId != layerId ||
+              existing.tagId != targetTagId;
           if (!changed) continue;
 
+          existing.tagId = targetTagId;
           await areaService.updateArea(
             area: existing,
             name: name,
@@ -872,6 +899,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
             strokes: strokesJson,
             layerId: layerId,
           );
+          targetTagId = existing.tagId;
           savedCount++;
         }
 
@@ -885,7 +913,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
           ),
         );
       } else if (widget.area != null) {
-        if (_strokes.isEmpty) {
+        if (!_hasValidStrokes(_strokes)) {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
               content: Text('请绘制区域范围'),
@@ -910,7 +938,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
           ),
         );
       } else {
-        if (_strokes.isEmpty) {
+        if (!_hasValidStrokes(_strokes)) {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
               content: Text('请绘制区域范围'),
@@ -1084,6 +1112,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
                                         scale,
                                       ),
                                       onTapUp: _onCanvasTapUp,
+                                      onTapCancel: _cancelActiveDrawGesture,
                                       onPanStart: (d) => _onPanStart(
                                         d,
                                         imageBounds,
@@ -1092,6 +1121,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
                                       onPanUpdate: (d) =>
                                           _onPanUpdate(d, imageBounds),
                                       onPanEnd: _onPanEnd,
+                                      onPanCancel: _cancelActiveDrawGesture,
                                       child: CustomPaint(
                                         size: constraints.biggest,
                                         painter: AreaStrokePainter(

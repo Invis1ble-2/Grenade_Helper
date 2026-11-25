@@ -19,6 +19,12 @@ import 'grenade_detail/detail_dialogs.dart';
 import 'grenade_detail/detail_media_helpers.dart';
 import 'grenade_detail/detail_step_widgets.dart';
 import 'impact_point_picker_screen.dart';
+import 'map/map_impact_dialogs.dart'
+    show
+        DeletedImpactGroupSnapshot,
+        detachAndDeleteEmptyImpactGroupInTxn,
+        recordDeletedImpactGroupTombstone,
+        translateImpactAreaStrokes;
 
 export 'grenade_detail/video_player_widget.dart'
     show VideoPlayerWidget, VideoPlayerWidgetState;
@@ -167,21 +173,36 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
 
   // 事务内读取最新记录再修改目标字段，避免覆盖并行更新的 team 等字段
   Future<void> _mutateGrenadeFields(
-    void Function(Grenade target) updater,
-  ) async {
+    void Function(Grenade target) updater, {
+    bool cleanupOrphanedGroup = false,
+  }) async {
     if (grenade == null) return;
     final isar = ref.read(isarProvider);
     final now = DateTime.now();
     Grenade? persisted;
+    DeletedImpactGroupSnapshot? deletedGroupSnapshot;
     await isar.writeTxn(() async {
       final latest = await isar.grenades.get(grenade!.id);
       if (latest == null) return;
+      final prevGroupId = latest.impactGroupId;
       updater(latest);
       latest.updatedAt = now;
       latest.hasLocalEdits = true;
       await isar.grenades.put(latest);
+      if (cleanupOrphanedGroup &&
+          prevGroupId != null &&
+          latest.impactGroupId == null) {
+        deletedGroupSnapshot =
+            await detachAndDeleteEmptyImpactGroupInTxn(isar, prevGroupId);
+      }
       persisted = latest;
     });
+    if (deletedGroupSnapshot != null) {
+      await recordDeletedImpactGroupTombstone(
+        deletedGroupSnapshot!,
+        deletedAt: now,
+      );
+    }
     if (persisted != null && grenade != null) {
       updater(grenade!);
       grenade!.team = persisted!.team;
@@ -201,48 +222,51 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     if (title != null) {
       _originalTitle = title;
     }
-    await _mutateGrenadeFields((target) {
-      if (title != null) target.title = title;
-      if (type != null) {
-        final switchedWallbangBoundary =
-            (target.type == GrenadeType.wallbang) !=
-                (type == GrenadeType.wallbang);
-        if (target.type != type) {
-          target.impactGroupId = null;
-        }
-        target.type = type;
-        if (switchedWallbangBoundary) {
-          target.impactXRatio = null;
-          target.impactYRatio = null;
-          target.impactAreaStrokes = null;
-          target.impactGroupId = null;
-        } else if (type == GrenadeType.wallbang) {
-          target.impactAreaStrokes = null;
-          target.impactGroupId = null;
-          if (target.impactXRatio != null &&
-              target.impactYRatio != null &&
-              isZeroLengthPointPair(
-                target.xRatio,
-                target.yRatio,
-                target.impactXRatio!,
-                target.impactYRatio!,
-              )) {
+    await _mutateGrenadeFields(
+      (target) {
+        if (title != null) target.title = title;
+        if (type != null) {
+          final switchedWallbangBoundary =
+              (target.type == GrenadeType.wallbang) !=
+                  (type == GrenadeType.wallbang);
+          if (target.type != type) {
+            target.impactGroupId = null;
+          }
+          target.type = type;
+          if (switchedWallbangBoundary) {
             target.impactXRatio = null;
             target.impactYRatio = null;
+            target.impactAreaStrokes = null;
+            target.impactGroupId = null;
+          } else if (type == GrenadeType.wallbang) {
+            target.impactAreaStrokes = null;
+            target.impactGroupId = null;
+            if (target.impactXRatio != null &&
+                target.impactYRatio != null &&
+                isZeroLengthPointPair(
+                  target.xRatio,
+                  target.yRatio,
+                  target.impactXRatio!,
+                  target.impactYRatio!,
+                )) {
+              target.impactXRatio = null;
+              target.impactYRatio = null;
+            }
+          }
+          if (type != GrenadeType.smoke && type != GrenadeType.molotov) {
+            target.impactAreaStrokes = null;
           }
         }
-        if (type != GrenadeType.smoke && type != GrenadeType.molotov) {
-          target.impactAreaStrokes = null;
+        if (author != null) target.author = author.isEmpty ? null : author;
+        if (sourceUrl != null) {
+          target.sourceUrl = sourceUrl.isEmpty ? null : sourceUrl;
         }
-      }
-      if (author != null) target.author = author.isEmpty ? null : author;
-      if (sourceUrl != null) {
-        target.sourceUrl = sourceUrl.isEmpty ? null : sourceUrl;
-      }
-      if (sourceNote != null) {
-        target.sourceNote = sourceNote.isEmpty ? null : sourceNote;
-      }
-    });
+        if (sourceNote != null) {
+          target.sourceNote = sourceNote.isEmpty ? null : sourceNote;
+        }
+      },
+      cleanupOrphanedGroup: type != null,
+    );
     await _loadData(resetTitle: false);
     sendOverlayCommand('reload_data');
   }
@@ -332,31 +356,54 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     final isar = ref.read(isarProvider);
     final now = DateTime.now();
     Grenade? persisted;
+    DeletedImpactGroupSnapshot? deletedGroupSnapshot;
     await isar.writeTxn(() async {
       final target = await isar.grenades.get(grenade!.id);
       if (target == null) return;
+      final prevGroupId = target.impactGroupId;
+      final oldX = target.impactXRatio;
+      final oldY = target.impactYRatio;
       target.impactXRatio = x;
       target.impactYRatio = y;
       if (target.type == GrenadeType.wallbang) {
         target.impactAreaStrokes = null;
         target.impactGroupId = null;
-      } else if (target.impactGroupId != null) {
-        final group = await isar.impactGroups.get(target.impactGroupId!);
-        if (group == null || group.type != target.type) {
-          target.impactGroupId = null;
-        } else {
-          final dx = group.impactXRatio - x;
-          final dy = group.impactYRatio - y;
-          if (dx * dx + dy * dy >= 0.02 * 0.02) {
+      } else {
+        if (oldX != null && oldY != null) {
+          target.impactAreaStrokes = translateImpactAreaStrokes(
+            target.impactAreaStrokes,
+            x - oldX,
+            y - oldY,
+          );
+        }
+        if (target.impactGroupId != null) {
+          final group = await isar.impactGroups.get(target.impactGroupId!);
+          if (group == null || group.type != target.type) {
             target.impactGroupId = null;
+          } else {
+            final dx = group.impactXRatio - x;
+            final dy = group.impactYRatio - y;
+            if (dx * dx + dy * dy >= 0.02 * 0.02) {
+              target.impactGroupId = null;
+            }
           }
         }
       }
       target.updatedAt = now;
       target.hasLocalEdits = true;
       await isar.grenades.put(target);
+      if (prevGroupId != null && target.impactGroupId == null) {
+        deletedGroupSnapshot =
+            await detachAndDeleteEmptyImpactGroupInTxn(isar, prevGroupId);
+      }
       persisted = target;
     });
+    if (deletedGroupSnapshot != null) {
+      await recordDeletedImpactGroupTombstone(
+        deletedGroupSnapshot!,
+        deletedAt: now,
+      );
+    }
     if (persisted != null && grenade != null) {
       grenade!.impactXRatio = persisted!.impactXRatio;
       grenade!.impactYRatio = persisted!.impactYRatio;
@@ -528,12 +575,15 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     );
     if (confirm != true) return;
 
-    await _mutateGrenadeFields((target) {
-      target.impactXRatio = null;
-      target.impactYRatio = null;
-      target.impactAreaStrokes = null;
-      target.impactGroupId = null;
-    });
+    await _mutateGrenadeFields(
+      (target) {
+        target.impactXRatio = null;
+        target.impactYRatio = null;
+        target.impactAreaStrokes = null;
+        target.impactGroupId = null;
+      },
+      cleanupOrphanedGroup: true,
+    );
     await _loadData(resetTitle: false);
     sendOverlayCommand('reload_data');
     if (!mounted) return;

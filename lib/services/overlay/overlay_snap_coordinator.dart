@@ -30,6 +30,7 @@ class OverlaySnapCoordinator {
   int? _candidateClusterAnchorId;
   DateTime? _candidateSince;
   int? _lockedClusterAnchorId;
+  VoidCallback? _onSnapConfirmed;
 
   double get crosshairX => _crosshairX;
   double get crosshairY => _crosshairY;
@@ -118,10 +119,15 @@ class OverlaySnapCoordinator {
 
   void syncWithClusters(
     List<GrenadeCluster> clusters,
-    OverlayGrenadeItem? currentGrenade,
-  ) {
+    OverlayGrenadeItem? currentGrenade, {
+    VoidCallback? onSnapConfirmed,
+  }) {
+    if (onSnapConfirmed != null) {
+      _onSnapConfirmed = onSnapConfirmed;
+    }
     final wasSnapped = _isSnapped;
     final wasSnapConfirmed = _isSnapConfirmed;
+    final previousAnchorId = _lockedClusterAnchorId;
     final currentCluster = OverlayNavigationGeometry.resolveCurrentCluster(
       clusters,
       currentGrenade,
@@ -148,12 +154,20 @@ class OverlaySnapCoordinator {
       }
     }
     if (wasSnapped && currentCluster != null) {
+      final nextAnchorId = currentCluster.anchor.id;
       _isSnapped = true;
       _isSnapConfirmed = wasSnapConfirmed;
-      _lockedClusterAnchorId = currentCluster.anchor.id;
+      _lockedClusterAnchorId = nextAnchorId;
       _snapState = _SnapState.locked;
       _crosshairX = currentCluster.anchor.xRatio;
       _crosshairY = currentCluster.anchor.yRatio;
+      final timerInactive =
+          _snapConfirmTimer == null || !_snapConfirmTimer!.isActive;
+      // 锚点变更而未确认时重建 100ms 确认定时器，防止旧锚点校验失配卡死
+      if (!_isSnapConfirmed &&
+          (previousAnchorId != nextAnchorId || timerInactive)) {
+        _scheduleSnapConfirmTimer(nextAnchorId, onSnapConfirmed);
+      }
       return;
     }
     if (_lockedClusterAnchorId != null &&
@@ -183,7 +197,11 @@ class OverlaySnapCoordinator {
       return;
     }
 
-    syncWithClusters(clusters, currentGrenade);
+    syncWithClusters(
+      clusters,
+      currentGrenade,
+      onSnapConfirmed: onSnapConfirmed,
+    );
     _updateSuppressedClusterState(clusters, snapThreshold);
 
     final lockedReleaseRadiusSq =
@@ -311,14 +329,25 @@ class OverlaySnapCoordinator {
 
     if (!wasSnapped || previousGrenadeId != targetGrenade.id) {
       _isSnapConfirmed = false;
-      _snapConfirmTimer?.cancel();
-      _snapConfirmTimer = Timer(_snapConfirmDuration, () {
-        if (_isSnapped && _lockedClusterAnchorId == cluster.anchor.id) {
-          _isSnapConfirmed = true;
-          onSnapConfirmed();
-        }
-      });
+      _scheduleSnapConfirmTimer(cluster.anchor.id, onSnapConfirmed);
+    } else if (!_isSnapConfirmed &&
+        (_snapConfirmTimer == null || !_snapConfirmTimer!.isActive)) {
+      _scheduleSnapConfirmTimer(cluster.anchor.id, onSnapConfirmed);
     }
+  }
+
+  void _scheduleSnapConfirmTimer(int anchorId, VoidCallback? onSnapConfirmed) {
+    if (onSnapConfirmed != null) {
+      _onSnapConfirmed = onSnapConfirmed;
+    }
+    final callback = onSnapConfirmed ?? _onSnapConfirmed;
+    _snapConfirmTimer?.cancel();
+    _snapConfirmTimer = Timer(_snapConfirmDuration, () {
+      if (_isSnapped && _lockedClusterAnchorId == anchorId) {
+        _isSnapConfirmed = true;
+        callback?.call();
+      }
+    });
   }
 
   void _scheduleSuppressedSnapReset({
@@ -423,5 +452,6 @@ class OverlaySnapCoordinator {
     _snapConfirmTimer = null;
     _suppressedSnapTimer?.cancel();
     _suppressedSnapTimer = null;
+    _onSnapConfirmed = null;
   }
 }

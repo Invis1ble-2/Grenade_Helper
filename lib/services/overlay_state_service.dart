@@ -322,12 +322,20 @@ class OverlayStateService extends ChangeNotifier {
     }
 
     if (previousGrenadeFound) {
-      _snapCoordinator.syncWithClusters(_clusters, currentGrenade);
+      _snapCoordinator.syncWithClusters(
+        _clusters,
+        currentGrenade,
+        onSnapConfirmed: notifyListeners,
+      );
     } else if (currentGrenade != null) {
       if (wasSnapped || wasEmpty) {
         _snapCoordinator.initForGrenade(_clusters, currentGrenade);
       } else {
-        _snapCoordinator.syncWithClusters(_clusters, currentGrenade);
+        _snapCoordinator.syncWithClusters(
+          _clusters,
+          currentGrenade,
+          onSnapConfirmed: notifyListeners,
+        );
       }
     }
   }

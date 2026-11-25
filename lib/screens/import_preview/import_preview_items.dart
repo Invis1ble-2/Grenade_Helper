@@ -334,6 +334,7 @@ class ImportPreviewBottomActionBar extends StatelessWidget {
   final int grenadeCount;
   final int metadataCount;
   final int tombstoneCount;
+  final bool allowEmptyConfirm;
   final bool isImporting;
   final VoidCallback onImport;
 
@@ -342,21 +343,25 @@ class ImportPreviewBottomActionBar extends StatelessWidget {
     required this.grenadeCount,
     required this.metadataCount,
     required this.tombstoneCount,
+    this.allowEmptyConfirm = false,
     required this.isImporting,
     required this.onImport,
   });
 
   @override
   Widget build(BuildContext context) {
-    final canImport =
-        grenadeCount > 0 || metadataCount > 0 || tombstoneCount > 0;
+    final canImport = grenadeCount > 0 ||
+        metadataCount > 0 ||
+        tombstoneCount > 0 ||
+        allowEmptyConfirm;
     final labelParts = <String>[
       if (grenadeCount > 0) '$grenadeCount 个道具',
       if (metadataCount > 0) '元数据 $metadataCount 项',
       if (tombstoneCount > 0) '删除 $tombstoneCount 条',
     ];
-    final label =
-        labelParts.isEmpty ? '确认导入' : '确认导入 (${labelParts.join(' + ')})';
+    final label = labelParts.isNotEmpty
+        ? '确认导入 (${labelParts.join(' + ')})'
+        : (allowEmptyConfirm ? '确认同步（数据已是最新）' : '确认导入');
 
     return Container(
       padding: const EdgeInsets.all(16),

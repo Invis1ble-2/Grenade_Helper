@@ -10,8 +10,12 @@ import '../grenade_detail_screen.dart';
 // 首页全局道具搜索委托
 class GlobalSearchDelegate extends SearchDelegate {
   final WidgetRef ref;
+  final Set<int> excludedMapIds;
 
-  GlobalSearchDelegate(this.ref);
+  GlobalSearchDelegate(
+    this.ref, {
+    this.excludedMapIds = const <int>{},
+  });
 
   @override
   List<Widget>? buildActions(BuildContext context) =>
@@ -33,23 +37,45 @@ class GlobalSearchDelegate extends SearchDelegate {
     if (query.isEmpty) return const SizedBox();
 
     final isar = ref.read(isarProvider);
-    final results = isar.grenades
+    final rawResults = isar.grenades
         .filter()
         .titleContains(query, caseSensitive: false)
         .findAllSync();
+    final entries = <({Grenade grenade, String mapName})>[];
+    for (final grenade in rawResults) {
+      grenade.layer.loadSync();
+      final layer = grenade.layer.value;
+      layer?.map.loadSync();
+      final map = layer?.map.value;
+      if (map == null || excludedMapIds.contains(map.id)) {
+        continue;
+      }
+      entries.add((grenade: grenade, mapName: map.name));
+    }
 
     return ListView.builder(
-      itemCount: results.length,
+      itemCount: entries.length,
       itemBuilder: (ctx, index) {
-        final grenade = results[index];
-        grenade.layer.loadSync();
-        grenade.layer.value?.map.loadSync();
-        final mapName = grenade.layer.value?.map.value?.name ?? '';
+        final entry = entries[index];
+        final grenade = entry.grenade;
         return ListTile(
           leading: GrenadeTypeIcon(type: grenade.type),
           title: Text(grenade.title),
-          subtitle: Text(mapName, style: const TextStyle(color: Colors.orange)),
+          subtitle:
+              Text(entry.mapName, style: const TextStyle(color: Colors.orange)),
           onTap: () async {
+            final latest = isar.grenades.getSync(grenade.id);
+            if (latest == null) {
+              showResults(context);
+              return;
+            }
+            latest.layer.loadSync();
+            latest.layer.value?.map.loadSync();
+            final latestMap = latest.layer.value?.map.value;
+            if (latestMap == null || excludedMapIds.contains(latestMap.id)) {
+              showResults(context);
+              return;
+            }
             await Navigator.push(
               context,
               MaterialPageRoute(

@@ -15,6 +15,7 @@ import 'package:grenade_helper/services/data/package_export_engine.dart';
 import 'package:grenade_helper/services/data/package_import_entity_upserter.dart';
 import 'package:grenade_helper/services/data/package_sync_helpers.dart';
 import 'package:grenade_helper/services/data_service.dart';
+import 'package:grenade_helper/services/lan_sync/lan_sync_local_store.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -756,6 +757,547 @@ void main() {
     expect(
       (await dstIsar.mapAreas.get(dstAreaB.id))!.strokes,
       localConflictStrokesB,
+    );
+  });
+
+  test('collectImportableGrenadeIds 与含 ImportStatus.skip 及纯元数据包部分勾选判定精确一致',
+      () async {
+    final tempDir =
+        await Directory.systemTemp.createTemp('gh_skip_partial_check_');
+    final isar = await _openTestIsar(tempDir, 'skip_partial_check');
+    addTearDown(() async {
+      await isar.close(deleteFromDisk: true);
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    final (mirage, mirageLayer) =
+        await _createMapWithDefaultLayer(isar, 'Mirage');
+    final (inferno, _) = await _createMapWithDefaultLayer(isar, 'Inferno');
+    final (dust2, _) = await _createMapWithDefaultLayer(isar, 'Dust2');
+    final tOld = DateTime(2026, 11, 20, 10);
+    final tNew = tOld.add(const Duration(hours: 2));
+
+    // 本地 Mirage 已有更新时间更晚的同 uniqueId 道具以使包内该条目解析为 ImportStatus.skip
+    await isar.writeTxn(() async {
+      final localNewer = Grenade(
+        title: '本地更新版本',
+        type: GrenadeType.smoke,
+        team: TeamType.t,
+        xRatio: 0.2,
+        yRatio: 0.2,
+        uniqueId: 'g-skip-1',
+        created: tOld,
+        updated: tNew,
+      );
+      localNewer.layer.value = mirageLayer;
+      await isar.grenades.put(localNewer);
+      await localNewer.layer.save();
+      mirageLayer.grenades.add(localNewer);
+      await mirageLayer.grenades.save();
+
+      // Dust2 本地已有同时间但内容不同标签，用于检测全选可导入/部分勾选时冲突是否被过滤
+      final localDustTag = Tag(
+        tagUuid: 'dust-meta-tag-1',
+        name: 'Dust旧标签',
+        colorValue: 0xFF607D8B,
+        dimension: TagDimension.custom,
+        mapId: dust2.id,
+        updated: tOld,
+      );
+      await isar.tags.put(localDustTag);
+    });
+
+    final pkgPath = p.join(tempDir.path, 'skip_and_meta.cs2pkg');
+    final encoder = ZipFileEncoder();
+    encoder.create(pkgPath);
+    encoder.addArchiveFile(
+      ArchiveFile.string(
+        'data.json',
+        jsonEncode({
+          'schemaVersion': exportSchemaVersion,
+          'grenades': [
+            {
+              'uniqueId': 'g-skip-1',
+              'title': '包内较旧版本',
+              'type': GrenadeType.smoke,
+              'team': TeamType.t,
+              'mapName': 'Mirage',
+              'layerName': 'Default',
+              'x': 0.2,
+              'y': 0.2,
+              'createdAt': tOld.millisecondsSinceEpoch,
+              'updatedAt': tOld.millisecondsSinceEpoch,
+              'steps': const [],
+            },
+            {
+              'uniqueId': 'g-mirage-new',
+              'title': 'Mirage新增',
+              'type': GrenadeType.flash,
+              'team': TeamType.ct,
+              'mapName': 'Mirage',
+              'layerName': 'Default',
+              'x': 0.3,
+              'y': 0.3,
+              'createdAt': tNew.millisecondsSinceEpoch,
+              'updatedAt': tNew.millisecondsSinceEpoch,
+              'steps': const [],
+            },
+            {
+              'uniqueId': 'g-inferno-new',
+              'title': 'Inferno新增',
+              'type': GrenadeType.molotov,
+              'team': TeamType.t,
+              'mapName': 'Inferno',
+              'layerName': 'Default',
+              'x': 0.4,
+              'y': 0.4,
+              'createdAt': tNew.millisecondsSinceEpoch,
+              'updatedAt': tNew.millisecondsSinceEpoch,
+              'steps': const [],
+            },
+          ],
+          'tags': [
+            {
+              'tagUuid': 'dust-meta-tag-1',
+              'mapName': 'Dust2',
+              'name': 'Dust新冲突标签',
+              'dimension': TagDimension.custom,
+              'colorValue': 0xFFE91E63,
+              'isSystem': false,
+              'updatedAt': tOld.millisecondsSinceEpoch,
+            },
+            {
+              'tagUuid': 'dust-new-tag-2',
+              'mapName': 'Dust2',
+              'name': 'Dust纯元新增',
+              'dimension': TagDimension.custom,
+              'colorValue': 0xFF4CAF50,
+              'isSystem': false,
+              'updatedAt': tNew.millisecondsSinceEpoch,
+            },
+          ],
+          'areas': [
+            {
+              'tagUuid': 'dust-new-tag-2',
+              'mapName': 'Dust2',
+              'layerName': 'Default',
+              'name': 'Dust纯元新增',
+              'colorValue': 0xFF4CAF50,
+              'strokes': '[{"isShape":true,"points":[{"x":0.1,"y":0.1}]}]',
+              'createdAt': tNew.millisecondsSinceEpoch,
+              'updatedAt': tNew.millisecondsSinceEpoch,
+            },
+          ],
+        }),
+      ),
+    );
+    await encoder.close();
+
+    final dataService = DataService(isar);
+    final preview = await dataService.previewPackage(pkgPath);
+    expect(preview, isNotNull);
+    expect(preview!.totalCount, 3);
+
+    final importableIds = collectImportableGrenadeIds(preview);
+    expect(importableIds, equals({'g-mirage-new', 'g-inferno-new'}));
+    expect(
+      DataService.collectImportableGrenadeIds(preview),
+      equals(importableIds),
+    );
+
+    final builder = LanSyncPackageBuilder(isar, PackageExportEngine(isar));
+    final collector = PackageConflictCollector(isar, builder);
+
+    // 1) 全空勾选且 totalCount > 0：不收集冲突且拒绝导入未选地图元数据
+    final emptyConflicts = await collector.collectTagConflicts(
+      preview,
+      const {},
+      mode: ImportPackageMode.normal,
+    );
+    expect(emptyConflicts.tagConflicts, isEmpty);
+    final emptyMsg = await dataService.importFromPreview(
+      preview,
+      const {},
+      mode: ImportPackageMode.normal,
+    );
+    expect(emptyMsg, '未选择任何道具');
+    expect(
+      await isar.tags.filter().tagUuidEqualTo('dust-new-tag-2').findFirst(),
+      isNull,
+    );
+
+    // 2) 部分勾选可导入道具（排除了 g-inferno-new）：仅保留已选地图 Mirage，过滤 Dust2 元数据
+    final partialConflicts = await collector.collectTagConflicts(
+      preview,
+      const {'g-mirage-new'},
+      mode: ImportPackageMode.normal,
+    );
+    expect(partialConflicts.tagConflicts, isEmpty);
+
+    // 3) 全选所有可导入道具（包含 skip 项被排除）：不误判为部分勾选，完整包含 Dust2 冲突与元数据
+    final fullImportableConflicts = await collector.collectTagConflicts(
+      preview,
+      importableIds,
+      mode: ImportPackageMode.normal,
+    );
+    expect(fullImportableConflicts.tagConflicts, hasLength(1));
+    expect(
+        fullImportableConflicts.tagConflicts.single.sharedTag.mapName, 'Dust2');
+
+    await dataService.importFromPreview(
+      preview,
+      importableIds,
+      tagResolutions: {
+        scopedTagUuidKey('Dust2', 'dust-meta-tag-1'):
+            ImportTagConflictResolution.local,
+      },
+      mode: ImportPackageMode.normal,
+    );
+    expect(
+      await isar.tags.filter().tagUuidEqualTo('dust-new-tag-2').findFirst(),
+      isNotNull,
+    );
+    expect(
+      await isar.grenades.filter().uniqueIdEqualTo('g-inferno-new').findFirst(),
+      isNotNull,
+    );
+    expect(mirage.id, greaterThan(0));
+    expect(inferno.id, greaterThan(0));
+
+    // 4) 纯元数据包（totalCount == 0 && metadataChangeCount > 0）即使勾选为空仍全量导入元数据
+    final pureMetaPath = p.join(tempDir.path, 'pure_metadata.cs2pkg');
+    final metaEncoder = ZipFileEncoder();
+    metaEncoder.create(pureMetaPath);
+    metaEncoder.addArchiveFile(
+      ArchiveFile.string(
+        'data.json',
+        jsonEncode({
+          'schemaVersion': exportSchemaVersion,
+          'grenades': const [],
+          'tags': [
+            {
+              'tagUuid': 'mirage-pure-meta-tag',
+              'mapName': 'Mirage',
+              'name': '纯元标签',
+              'dimension': TagDimension.custom,
+              'colorValue': 0xFF009688,
+              'isSystem': false,
+              'updatedAt': tNew.millisecondsSinceEpoch,
+            },
+          ],
+          'favoriteFolders': [
+            {
+              'mapName': 'Mirage',
+              'name': '纯元收藏夹',
+              'nameKey': '纯元收藏夹',
+              'sortOrder': 1,
+              'isDefault': false,
+              'updatedAt': tNew.millisecondsSinceEpoch,
+            },
+          ],
+        }),
+      ),
+    );
+    await metaEncoder.close();
+
+    final metaPreview = await dataService.previewPackage(pureMetaPath);
+    expect(metaPreview, isNotNull);
+    expect(metaPreview!.totalCount, 0);
+    expect(metaPreview.metadataChangeCount, greaterThan(0));
+    await dataService.importFromPreview(
+      metaPreview,
+      const {},
+      mode: ImportPackageMode.normal,
+    );
+    expect(
+      await isar.tags
+          .filter()
+          .tagUuidEqualTo('mirage-pure-meta-tag')
+          .findFirst(),
+      isNotNull,
+    );
+    expect(
+      await isar.favoriteFolders
+          .filter()
+          .mapIdEqualTo(mirage.id)
+          .and()
+          .nameEqualTo('纯元收藏夹')
+          .findFirst(),
+      isNotNull,
+    );
+  });
+
+  test('跨图同 tagUuid 显式 mode 仅用作用域键决议不串图，且 _replaceGrenadeTags 严格校验 targetMapId',
+      () async {
+    final tempDir =
+        await Directory.systemTemp.createTemp('gh_scoped_mode_target_map_');
+    final isar = await _openTestIsar(tempDir, 'scoped_mode_target_map');
+    addTearDown(() async {
+      await isar.close(deleteFromDisk: true);
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    final (mapA, _) = await _createMapWithDefaultLayer(isar, 'MapA');
+    final (mapB, _) = await _createMapWithDefaultLayer(isar, 'MapB');
+    final tSame = DateTime(2026, 11, 24, 9);
+    const sharedUuid = 'cross-map-scoped-uuid';
+
+    late Tag localTagA;
+    late Tag localTagB;
+    await isar.writeTxn(() async {
+      localTagA = Tag(
+        tagUuid: sharedUuid,
+        name: 'A本地名',
+        colorValue: 0xFF4CAF50,
+        dimension: TagDimension.custom,
+        mapId: mapA.id,
+        updated: tSame,
+      );
+      localTagB = Tag(
+        tagUuid: sharedUuid,
+        name: 'B本地名',
+        colorValue: 0xFF2196F3,
+        dimension: TagDimension.custom,
+        mapId: mapB.id,
+        updated: tSame,
+      );
+      await isar.tags.putAll([localTagA, localTagB]);
+    });
+
+    final pkgPath = p.join(tempDir.path, 'cross_map_scoped_only.cs2pkg');
+    final encoder = ZipFileEncoder();
+    encoder.create(pkgPath);
+    encoder.addArchiveFile(
+      ArchiveFile.string(
+        'data.json',
+        jsonEncode({
+          'schemaVersion': lanSyncSchemaVersion,
+          'packageType': packageTypeLanSync,
+          'grenades': [
+            {
+              'uniqueId': 'g-a-cross-check',
+              'title': 'A图道具引用未定义UUID',
+              'type': GrenadeType.smoke,
+              'team': TeamType.t,
+              'mapName': 'MapA',
+              'layerName': 'Default',
+              'x': 0.2,
+              'y': 0.2,
+              'tagUuids': ['only-defined-on-b-uuid'],
+              'createdAt': tSame.millisecondsSinceEpoch,
+              'updatedAt': tSame.millisecondsSinceEpoch,
+              'steps': const [],
+            },
+          ],
+          'tags': [
+            {
+              'tagUuid': sharedUuid,
+              'mapName': 'MapA',
+              'name': 'A分享新名',
+              'dimension': TagDimension.custom,
+              'colorValue': 0xFFFF9800,
+              'isSystem': false,
+              'updatedAt': tSame.millisecondsSinceEpoch,
+            },
+            {
+              'tagUuid': sharedUuid,
+              'mapName': 'MapB',
+              'name': 'B分享新名',
+              'dimension': TagDimension.custom,
+              'colorValue': 0xFFE91E63,
+              'isSystem': false,
+              'updatedAt': tSame.millisecondsSinceEpoch,
+            },
+            {
+              'tagUuid': 'only-defined-on-b-uuid',
+              'mapName': 'MapB',
+              'name': 'B专属标签',
+              'dimension': TagDimension.custom,
+              'colorValue': 0xFF9C27B0,
+              'isSystem': false,
+              'updatedAt': tSame.millisecondsSinceEpoch,
+            },
+          ],
+        }),
+      ),
+    );
+    await encoder.close();
+
+    final dataService = DataService(isar);
+    final preview = await dataService.previewPackage(
+      pkgPath,
+      mode: ImportPackageMode.lanSync,
+    );
+    expect(preview, isNotNull);
+
+    final builder = LanSyncPackageBuilder(isar, PackageExportEngine(isar));
+    final collector = PackageConflictCollector(isar, builder);
+    final bundle = await collector.collectTagConflicts(
+      preview!,
+      const {'g-a-cross-check'},
+      mode: ImportPackageMode.lanSync,
+    );
+    expect(bundle.tagConflicts, hasLength(2));
+
+    // 仅传递作用域键，MapA 选 shared，MapB 选 local，验证互不串图
+    await dataService.importFromPreview(
+      preview,
+      const {'g-a-cross-check'},
+      mode: ImportPackageMode.lanSync,
+      tagResolutions: {
+        scopedTagUuidKey('MapA', sharedUuid):
+            ImportTagConflictResolution.shared,
+        scopedTagUuidKey('MapB', sharedUuid): ImportTagConflictResolution.local,
+      },
+    );
+
+    expect((await isar.tags.get(localTagA.id))!.name, 'A分享新名');
+    expect((await isar.tags.get(localTagB.id))!.name, 'B本地名');
+
+    // A 图道具引用的 only-defined-on-b-uuid 在裸键回退命中 MapB 标签时应被 targetMapId 校验拦截
+    final importedA = await isar.grenades
+        .filter()
+        .uniqueIdEqualTo('g-a-cross-check')
+        .findFirst();
+    expect(importedA, isNotNull);
+    final attachedTags = await isar.grenadeTags
+        .filter()
+        .grenadeIdEqualTo(importedA!.id)
+        .findAll();
+    expect(attachedTags, isEmpty);
+  });
+
+  test('_cleanupStaleTombstonesAfterImport 仅清理实际复活 UUID 墓碑且不误删旧 UUID 墓碑',
+      () async {
+    final tempDir =
+        await Directory.systemTemp.createTemp('gh_stale_tombstone_keep_');
+    final isar = await _openTestIsar(tempDir, 'stale_tombstone_keep');
+    addTearDown(() async {
+      await isar.close(deleteFromDisk: true);
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    final (mapA, _) = await _createMapWithDefaultLayer(isar, 'MapA');
+    final (mapB, _) = await _createMapWithDefaultLayer(isar, 'MapB');
+    final (mapC, _) = await _createMapWithDefaultLayer(isar, 'MapC');
+    final tOld = DateTime(2026, 11, 20, 8);
+    final tDelete = DateTime(2026, 11, 21, 8);
+    final tNew = DateTime(2026, 11, 22, 8);
+    const deadOldUuid = 'old-dead-tag-uuid';
+    const revivedUuid = 'revived-c-tag-uuid';
+
+    await isar.writeTxn(() async {
+      // MapA 上存在语义相同但不同 UUID 的本地标签；MapB 已占用 deadOldUuid
+      await isar.tags.putAll([
+        Tag(
+          tagUuid: 'local-kept-different-uuid',
+          name: '语义同名标签',
+          colorValue: 0xFF607D8B,
+          dimension: TagDimension.custom,
+          mapId: mapA.id,
+          updated: tOld,
+        ),
+        Tag(
+          tagUuid: deadOldUuid,
+          name: 'B占用该UUID',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.custom,
+          mapId: mapB.id,
+          updated: tOld,
+        ),
+      ]);
+    });
+
+    await LanSyncLocalStore().upsertEntityTombstones([
+      LanSyncEntityTombstoneEntry(
+        entityType: LanSyncEntityTombstoneType.tag,
+        entityKey: deadOldUuid,
+        mapName: 'MapA',
+        deletedAt: tDelete.millisecondsSinceEpoch,
+      ),
+      LanSyncEntityTombstoneEntry(
+        entityType: LanSyncEntityTombstoneType.tag,
+        entityKey: revivedUuid,
+        mapName: 'MapC',
+        deletedAt: tDelete.millisecondsSinceEpoch,
+      ),
+    ]);
+
+    final pkgPath = p.join(tempDir.path, 'cleanup_tombstone_check.cs2pkg');
+    final encoder = ZipFileEncoder();
+    encoder.create(pkgPath);
+    encoder.addArchiveFile(
+      ArchiveFile.string(
+        'data.json',
+        jsonEncode({
+          'schemaVersion': lanSyncSchemaVersion,
+          'packageType': packageTypeLanSync,
+          'grenades': const [],
+          'tags': [
+            {
+              'tagUuid': deadOldUuid,
+              'mapName': 'MapA',
+              'name': '语义同名标签',
+              'dimension': TagDimension.custom,
+              'colorValue': 0xFFFF9800,
+              'isSystem': false,
+              'updatedAt': tNew.millisecondsSinceEpoch,
+            },
+            {
+              'tagUuid': revivedUuid,
+              'mapName': 'MapC',
+              'name': 'C图复活标签',
+              'dimension': TagDimension.custom,
+              'colorValue': 0xFF2196F3,
+              'isSystem': false,
+              'updatedAt': tNew.millisecondsSinceEpoch,
+            },
+          ],
+        }),
+      ),
+    );
+    await encoder.close();
+
+    final dataService = DataService(isar);
+    final preview = await dataService.previewPackage(
+      pkgPath,
+      mode: ImportPackageMode.lanSync,
+    );
+    expect(preview, isNotNull);
+
+    // 对 MapA 选 shared（但因 deadOldUuid 被 MapB 占用或保留语义标签新 UUID），本地标签实际 UUID != deadOldUuid
+    await dataService.importFromPreview(
+      preview!,
+      const {},
+      mode: ImportPackageMode.lanSync,
+      tagResolutions: {
+        scopedTagUuidKey('MapA', deadOldUuid):
+            ImportTagConflictResolution.shared,
+      },
+    );
+
+    final mapATags = await isar.tags.filter().mapIdEqualTo(mapA.id).findAll();
+    expect(mapATags.single.tagUuid, isNot(deadOldUuid));
+    final mapCTags = await isar.tags.filter().mapIdEqualTo(mapC.id).findAll();
+    expect(mapCTags.single.tagUuid, revivedUuid);
+
+    final remainingTombstones =
+        await LanSyncLocalStore().loadEntityTombstones();
+    expect(
+      remainingTombstones.values
+          .any((e) => e.mapName == 'MapA' && e.entityKey == deadOldUuid),
+      isTrue,
+    );
+    expect(
+      remainingTombstones.values
+          .any((e) => e.mapName == 'MapC' && e.entityKey == revivedUuid),
+      isFalse,
     );
   });
 }

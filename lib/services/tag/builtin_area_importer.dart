@@ -261,8 +261,12 @@ class BuiltinAreaImporter {
         .firstOrNull;
     if (uuidMatched != null) return uuidMatched;
 
+    final normalizedName = name.trim().toLowerCase();
     return existingAreaTags
-        .where((tag) => tag.isSystem && tag.name == name)
+        .where(
+          (tag) =>
+              tag.isSystem && tag.name.trim().toLowerCase() == normalizedName,
+        )
         .cast<Tag?>()
         .firstOrNull;
   }
@@ -307,7 +311,9 @@ class BuiltinAreaImporter {
         .dimensionEqualTo(TagDimension.area)
         .isSystemEqualTo(true)
         .findAll();
-    final tagByName = <String, Tag>{for (final tag in areaTags) tag.name: tag};
+    final tagByName = <String, Tag>{
+      for (final tag in areaTags) tag.name.trim().toLowerCase(): tag,
+    };
     final deletedBuiltinAreaKeys = overwriteExisting
         ? const <String>{}
         : await SystemTagEnsurer(isar).loadDeletedBuiltinAreaKeys(map.id);
@@ -338,7 +344,7 @@ class BuiltinAreaImporter {
       MapLayer layer, {
       required String strokesJson,
     }) {
-      final tag = tagByName[preset.name];
+      final tag = tagByName[preset.name.trim().toLowerCase()];
       if (tag == null) return;
 
       final key = '${tag.id}:${layer.id}';

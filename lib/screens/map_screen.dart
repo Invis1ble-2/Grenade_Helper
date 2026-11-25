@@ -362,6 +362,30 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     }
   }
 
+  void _cancelActiveLongPressDrag() {
+    final hasDragLock = _isBatchedClusterLongPressDragActive ||
+        _dragAnchorOffset != null ||
+        _impactDragAnchorOffset != null ||
+        _frozenThrowBatchClusters != null ||
+        _frozenImpactBatchClusters != null;
+    if (!hasDragLock) return;
+    setState(() {
+      _isBatchedClusterLongPressDragActive = false;
+      _frozenThrowBatchClusters = null;
+      _frozenImpactBatchClusters = null;
+      if (_dragAnchorOffset != null) {
+        _draggingCluster = null;
+        _dragOffset = null;
+        _dragAnchorOffset = null;
+      }
+      if (_impactDragAnchorOffset != null) {
+        _draggingImpactCluster = null;
+        _impactDragOffset = null;
+        _impactDragAnchorOffset = null;
+      }
+    });
+  }
+
   List<GrenadeCluster> _getThrowClusters(
     List<Grenade> grenades, {
     required double threshold,
@@ -716,6 +740,15 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     required DateTime now,
   }) {
     if (isImpact) {
+      final oldX = target.impactXRatio;
+      final oldY = target.impactYRatio;
+      if (target.type != GrenadeType.wallbang && oldX != null && oldY != null) {
+        target.impactAreaStrokes = translateImpactAreaStrokes(
+          target.impactAreaStrokes,
+          x - oldX,
+          y - oldY,
+        );
+      }
       target.impactXRatio = x;
       target.impactYRatio = y;
       target.updatedAt = now;
@@ -733,6 +766,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     if (isImpact) {
       memory.impactXRatio = persisted.impactXRatio;
       memory.impactYRatio = persisted.impactYRatio;
+      memory.impactAreaStrokes = persisted.impactAreaStrokes;
       memory.impactGroupId = persisted.impactGroupId;
     } else {
       memory.xRatio = persisted.xRatio;
@@ -1310,6 +1344,9 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   }
 
   void _createGrenade(int layerId) async {
+    final tapPos = _tempTapPosition;
+    if (tapPos == null) return;
+    final impactMode = _isImpactMode;
     final isar = ref.read(isarProvider);
     final layer = await isar.mapLayers.get(layerId);
     if (layer == null) return;
@@ -1317,11 +1354,15 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       title: "新道具",
       type: GrenadeType.smoke,
       team: TeamType.all,
-      xRatio: _tempTapPosition!.dx,
-      yRatio: _tempTapPosition!.dy,
+      xRatio: tapPos.dx,
+      yRatio: tapPos.dy,
       isNewImport: false,
       uniqueId: const Uuid().v4(),
     );
+    if (impactMode) {
+      grenade.impactXRatio = tapPos.dx;
+      grenade.impactYRatio = tapPos.dy;
+    }
     int id = 0;
     await isar.writeTxn(() async {
       id = await isar.grenades.put(grenade);
@@ -1337,7 +1378,11 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     await Navigator.push(
       context,
       MaterialPageRoute(
-        builder: (_) => GrenadeDetailScreen(grenadeId: id, isEditing: true),
+        builder: (_) => GrenadeDetailScreen(
+          grenadeId: id,
+          isEditing: true,
+          pickThrowPoint: impactMode,
+        ),
       ),
     );
   }
@@ -1537,24 +1582,51 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     });
   }
 
-  void _createGrenadeAtCluster(GrenadeCluster cluster, int layerId) async {
+  void _createGrenadeAtCluster(
+    GrenadeCluster cluster,
+    int layerId, {
+    int? impactGroupId,
+    int? impactTypeFilter,
+  }) async {
+    final impactMode = _isImpactMode;
+    final selectedGroupId = impactGroupId ?? _selectedImpactGroupId;
+    final selectedTypeFilter = impactTypeFilter ?? _selectedImpactTypeFilter;
     final isar = ref.read(isarProvider);
     final layer = await isar.mapLayers.get(layerId);
     if (layer == null) return;
+    int? inheritedGroupId;
+    int inheritedType = GrenadeType.smoke;
+    var impactX = cluster.xRatio;
+    var impactY = cluster.yRatio;
+    if (impactMode) {
+      if (selectedGroupId != null && selectedGroupId > 0) {
+        final group = await isar.impactGroups.get(selectedGroupId);
+        if (group != null && group.layerId == layerId) {
+          inheritedGroupId = group.id;
+          inheritedType = group.type;
+          impactX = group.impactXRatio;
+          impactY = group.impactYRatio;
+        } else if (selectedTypeFilter != null) {
+          inheritedType = selectedTypeFilter;
+        }
+      } else if (selectedTypeFilter != null) {
+        inheritedType = selectedTypeFilter;
+      }
+    }
     // 爆点模式下先用爆点暂代投掷点坐标，再跳转详情页拾取真实投掷点
-    final impactMode = _isImpactMode;
     final grenade = Grenade(
       title: "新道具",
-      type: GrenadeType.smoke,
+      type: inheritedType,
       team: TeamType.all,
-      xRatio: cluster.xRatio,
-      yRatio: cluster.yRatio,
+      xRatio: impactMode ? impactX : cluster.xRatio,
+      yRatio: impactMode ? impactY : cluster.yRatio,
       isNewImport: false,
       uniqueId: const Uuid().v4(),
     );
     if (impactMode) {
-      grenade.impactXRatio = cluster.xRatio;
-      grenade.impactYRatio = cluster.yRatio;
+      grenade.impactXRatio = impactX;
+      grenade.impactYRatio = impactY;
+      grenade.impactGroupId = inheritedGroupId;
     }
     int id = 0;
     await isar.writeTxn(() async {
@@ -1580,8 +1652,9 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   GrenadeCluster? _pickNearestCluster(
     List<GrenadeCluster> clusters,
     double refX,
-    double refY,
-  ) {
+    double refY, {
+    double? maxDistance,
+  }) {
     if (clusters.isEmpty) return null;
     var best = clusters.first;
     var bestDistSq = (best.xRatio - refX) * (best.xRatio - refX) +
@@ -1595,6 +1668,9 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         bestDistSq = distSq;
         best = c;
       }
+    }
+    if (maxDistance != null && bestDistSq > maxDistance * maxDistance) {
+      return null;
     }
     return best;
   }
@@ -1629,8 +1705,12 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         final reclustered = _isImpactMode
             ? clusterGrenadesByImpact(remaining, threshold: threshold)
             : clusterGrenades(remaining, threshold: threshold);
-        updatedSelected =
-            _pickNearestCluster(reclustered, selected.xRatio, selected.yRatio);
+        updatedSelected = _pickNearestCluster(
+          reclustered,
+          selected.xRatio,
+          selected.yRatio,
+          maxDistance: threshold * 2.0,
+        );
         if (updatedSelected == null) {
           clearTypeFilter = true;
           clearGroupFilter = true;
@@ -1649,10 +1729,12 @@ class _MapScreenState extends ConsumerState<MapScreen> {
               if (!nextGrenades
                   .any((g) => isGrenadeUnassignedToGroup(g, validGroupIds))) {
                 clearGroupFilter = true;
+                clearTypeFilter = true;
               }
             } else if (!nextGrenades
                 .any((g) => g.impactGroupId == _selectedImpactGroupId)) {
               clearGroupFilter = true;
+              clearTypeFilter = true;
             }
           }
         }
@@ -1781,14 +1863,26 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     final shouldClearStrokes =
         clearImpactAreaStrokes || grenade.type == GrenadeType.wallbang;
     var clearedImpactGroup = false;
+    DeletedImpactGroupSnapshot? deletedGroupSnapshot;
+    var updatedAreaStrokes = grenade.impactAreaStrokes;
     await isar.writeTxn(() async {
       final g = await isar.grenades.get(grenade.id);
       if (g != null) {
-        g.impactXRatio = x;
-        g.impactYRatio = y;
+        final prevGroupId = g.impactGroupId;
+        final oldX = g.impactXRatio;
+        final oldY = g.impactYRatio;
         if (shouldClearStrokes || g.type == GrenadeType.wallbang) {
           g.impactAreaStrokes = null;
+        } else if (x != null && y != null && oldX != null && oldY != null) {
+          g.impactAreaStrokes = translateImpactAreaStrokes(
+            g.impactAreaStrokes,
+            x - oldX,
+            y - oldY,
+          );
         }
+        updatedAreaStrokes = g.impactAreaStrokes;
+        g.impactXRatio = x;
+        g.impactYRatio = y;
         if (x == null || y == null || g.type == GrenadeType.wallbang) {
           g.impactGroupId = null;
         } else if (g.impactGroupId != null) {
@@ -1807,13 +1901,21 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         g.hasLocalEdits = true;
         g.updatedAt = now;
         await isar.grenades.put(g);
+        if (prevGroupId != null && g.impactGroupId == null) {
+          deletedGroupSnapshot =
+              await detachAndDeleteEmptyImpactGroupInTxn(isar, prevGroupId);
+        }
       }
     });
+    if (deletedGroupSnapshot != null) {
+      await recordDeletedImpactGroupTombstone(
+        deletedGroupSnapshot!,
+        deletedAt: now,
+      );
+    }
     grenade.impactXRatio = x;
     grenade.impactYRatio = y;
-    if (shouldClearStrokes) {
-      grenade.impactAreaStrokes = null;
-    }
+    grenade.impactAreaStrokes = shouldClearStrokes ? null : updatedAreaStrokes;
     if (clearedImpactGroup ||
         x == null ||
         y == null ||
@@ -2277,6 +2379,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       markerScale: markerScale,
       imageBounds: imageBounds,
       denseStyle: denseStyle,
+      useLegacyMarkers: _useLegacyMapMarkers,
       overrideX: overrideX,
       overrideY: overrideY,
       isSelected: isSameCluster(_selectedClusterForImpact, cluster),
@@ -2303,6 +2406,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
             }
           : null,
       onLongPressEnd: isEditMode ? (_) => _onImpactClusterDragEnd() : null,
+      onLongPressCancel: isEditMode ? _cancelActiveLongPressDrag : null,
     );
   }
 
@@ -2352,6 +2456,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
             }
           : null,
       onLongPressEnd: isEditMode ? (_) => _onClusterDragEnd() : null,
+      onLongPressCancel: isEditMode ? _cancelActiveLongPressDrag : null,
     );
   }
 
@@ -2455,6 +2560,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     final allMapGrenades = _cachedAllMapGrenades;
     final allMapGrenadeEntries = _cachedAllMapGrenadeEntries;
     final isar = ref.read(isarProvider);
+    final activeImpactGroupId = _selectedImpactGroupId;
+    final activeImpactTypeFilter = _selectedImpactTypeFilter;
 
     void onSpawnPointTap(SpawnPoint spawn, bool isCT, bool isCasual) {
       if (_isInteractiveMoveOrPickActive) {
@@ -2597,6 +2704,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                         _handleBatchedClusterLongPressMoveUpdate(
                             event.position);
                       },
+                      onPointerCancel: (_) => _cancelActiveLongPressDrag(),
                       child: PhotoView.customChild(
                         key: ValueKey(currentLayer.id),
                         controller: _photoViewController,
@@ -2788,6 +2896,9 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                                 }
                                 _handleBatchedClusterLongPressEnd();
                               },
+                              onLongPressCancel: isEditMode
+                                  ? _cancelActiveLongPressDrag
+                                  : null,
                               child: Stack(
                                 key: _stackKey,
                                 children: [
@@ -3073,8 +3184,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                         isEditMode: isEditMode,
                         isImpactMode: _isImpactMode,
                         useLegacyMarkers: _useLegacyMapMarkers,
-                        selectedImpactTypeFilter: _selectedImpactTypeFilter,
-                        selectedImpactGroupId: _selectedImpactGroupId,
+                        selectedImpactTypeFilter: activeImpactTypeFilter,
+                        selectedImpactGroupId: activeImpactGroupId,
                         onClosePanel: _closeClusterPanel,
                         onSelectImpactFilter: (groupId, typeFilter) {
                           setState(() {
@@ -3086,7 +3197,11 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                         onStartMoveImpactCluster: _startMoveImpactCluster,
                         onCreateGrenadeAtCluster: (targetCluster) =>
                             _createGrenadeAtCluster(
-                                targetCluster, currentLayer.id),
+                          targetCluster,
+                          currentLayer.id,
+                          impactGroupId: activeImpactGroupId,
+                          impactTypeFilter: activeImpactTypeFilter,
+                        ),
                         onTapGrenade: (g) =>
                             _handleGrenadeTap(g, isEditing: isEditMode),
                         onStartMoveSingleGrenade: _startMoveSingleGrenade,

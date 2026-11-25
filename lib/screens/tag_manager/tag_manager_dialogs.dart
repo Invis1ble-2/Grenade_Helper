@@ -246,55 +246,38 @@ class _TagEditDialogState extends State<TagEditDialog> {
   }
 }
 
-/// 弹出删除标签确认对话框（可选同步删除关联区域数据）。
+/// 弹出删除标签确认对话框。
 Future<Map<String, dynamic>?> showDeleteTagConfirmDialog(
   BuildContext context,
   Tag tag,
   int relatedAreaCount,
 ) {
-  bool deleteRelatedAreas = relatedAreaCount > 0;
+  final deleteRelatedAreas = relatedAreaCount > 0;
+  final areaHint =
+      deleteRelatedAreas ? '\n关联的 $relatedAreaCount 条区域数据也将一并删除。' : '';
   return showDialog<Map<String, dynamic>>(
     context: context,
-    builder: (ctx) => StatefulBuilder(
-      builder: (ctx, setDialogState) => AlertDialog(
-        title: const Text('删除标签'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              '确定要删除标签 "${tag.name}" 吗？${tag.isSystem ? "\n(警告：这是一个系统预设标签)" : ""}\n关联的道具标签也将被移除。',
-            ),
-            if (relatedAreaCount > 0) ...[
-              const SizedBox(height: 12),
-              CheckboxListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                value: deleteRelatedAreas,
-                onChanged: (value) =>
-                    setDialogState(() => deleteRelatedAreas = value ?? false),
-                title: Text('同时删除区域数据（$relatedAreaCount 条）'),
-              ),
-            ],
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(ctx, {
-              'confirm': true,
-              'deleteRelatedAreas': deleteRelatedAreas,
-            }),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color.fromARGB(255, 248, 121, 121),
-            ),
-            child: const Text('删除'),
-          ),
-        ],
+    builder: (ctx) => AlertDialog(
+      title: const Text('删除标签'),
+      content: Text(
+        '确定要删除标签 "${tag.name}" 吗？${tag.isSystem ? "\n(警告：这是一个系统预设标签)" : ""}\n关联的道具标签也将被移除。$areaHint',
       ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx),
+          child: const Text('取消'),
+        ),
+        ElevatedButton(
+          onPressed: () => Navigator.pop(ctx, {
+            'confirm': true,
+            'deleteRelatedAreas': deleteRelatedAreas,
+          }),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: const Color.fromARGB(255, 248, 121, 121),
+          ),
+          child: const Text('删除'),
+        ),
+      ],
     ),
   );
 }

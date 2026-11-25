@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:chewie/chewie.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:video_player/video_player.dart';
 
 import '../../services/media_handle_service.dart';
@@ -73,6 +74,20 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
     _chewieController = null;
     _videoController = null;
     if (mounted && !_disposed) setState(() {});
+    if (chewie == null && video == null) return;
+    // 等待当前帧绘制完成后再释放底层播放器，避免渲染期访问已销毁控制器
+    SchedulerBinding.instance.ensureVisualUpdate();
+    final frameGate = Completer<void>();
+    final fallbackTimer = Timer(const Duration(milliseconds: 50), () {
+      if (!frameGate.isCompleted) frameGate.complete();
+    });
+    unawaited(
+      SchedulerBinding.instance.endOfFrame.whenComplete(() {
+        if (!frameGate.isCompleted) frameGate.complete();
+      }),
+    );
+    await frameGate.future;
+    fallbackTimer.cancel();
     chewie?.dispose();
     if (video != null) {
       await video.dispose();

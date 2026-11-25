@@ -957,4 +957,122 @@ void main() {
     await MediaHandleService.releaseLocalPaths([videoFile.path]);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('OverlayWindow 隐藏态拒绝进全屏且退出全屏失败时不触发无限异步递归', (tester) async {
+    tester.view.physicalSize = const Size(1200, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    const channel = MethodChannel('window_manager');
+    var enterCalls = 0;
+    var exitCalls = 0;
+    var throwOnExit = false;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'getBounds') {
+        return <String, dynamic>{
+          'x': 240.0,
+          'y': 140.0,
+          'width': 550.0,
+          'height': 850.0,
+        };
+      }
+      if (call.method == 'setFullScreen') {
+        final args = call.arguments;
+        final isFull =
+            args is Map ? args['isFullScreen'] == true : args == true;
+        if (isFull) {
+          enterCalls++;
+        } else {
+          exitCalls++;
+          if (throwOnExit) {
+            throw PlatformException(code: 'EXIT_FULLSCREEN_FAIL');
+          }
+        }
+      }
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    final overlayKey = GlobalKey<OverlayWindowState>();
+    final state = OverlayStateService();
+    addTearDown(state.dispose);
+    state.applyMapSnapshot(
+      const OverlayMapSnapshot(
+        mapId: 1,
+        mapName: 'Mirage',
+        layerId: 10,
+        layerAssetPath: '',
+        grenades: [
+          OverlayGrenadeItem(
+            id: 1,
+            title: 'A1烟',
+            type: GrenadeType.smoke,
+            xRatio: 0.4,
+            yRatio: 0.4,
+            steps: [
+              OverlayStepItem(
+                stepIndex: 0,
+                title: '瞄点',
+                description: '对准窗框',
+                medias: [
+                  OverlayMediaItem(
+                    localPath: 'missing_preview.png',
+                    type: MediaType.image,
+                    sortOrder: 0,
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+
+    // 1) isVisible == false 时直接拦截进入全屏，不调原生 setFullScreen(true)
+    await tester.pumpWidget(
+      _wrapOverlayApp(
+        overlayKey: overlayKey,
+        overlayState: state,
+        hotkeys: _createTestHotkeys(),
+        isVisible: false,
+      ),
+    );
+    await tester.pump();
+    await overlayKey.currentState!.toggleMediaFullscreenPreview();
+    await tester.pump();
+    expect(enterCalls, 0);
+    expect(state.isFullscreenPreviewActive, isFalse);
+    expect(state.navigationLocked, isFalse);
+
+    // 2) 切为可见并进入全屏后，模拟退出全屏抛异常且失配条件触发，验证不陷入无限递归
+    await tester.pumpWidget(
+      _wrapOverlayApp(
+        overlayKey: overlayKey,
+        overlayState: state,
+        hotkeys: _createTestHotkeys(),
+        isVisible: true,
+      ),
+    );
+    await tester.pump();
+    await overlayKey.currentState!.toggleMediaFullscreenPreview();
+    await tester.pump();
+    expect(enterCalls, 1);
+    expect(state.isFullscreenPreviewActive, isTrue);
+
+    throwOnExit = true;
+    state.clearMap();
+    await tester.pump();
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(exitCalls, 1);
+    expect(state.isFullscreenPreviewActive, isTrue);
+    expect(overlayKey.currentState!.persistedWindowPosition,
+        const Offset(240, 140));
+    expect(tester.takeException(), isNull);
+  });
 }

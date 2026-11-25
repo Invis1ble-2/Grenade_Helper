@@ -339,26 +339,33 @@ Future<void> showMoveFavoriteDialog({
         title: const Text('移动到收藏夹'),
         content: SizedBox(
           width: 360,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: targets
-                .map((f) => ListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      leading: Icon(
-                        selectedFolderId == f.id
-                            ? Icons.radio_button_checked
-                            : Icons.radio_button_unchecked,
-                        size: 20,
-                        color: selectedFolderId == f.id
-                            ? Theme.of(ctx).colorScheme.primary
-                            : Theme.of(ctx).disabledColor,
-                      ),
-                      title: Text(f.name, overflow: TextOverflow.ellipsis),
-                      onTap: () =>
-                          setDialogState(() => selectedFolderId = f.id),
-                    ))
-                .toList(),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.of(ctx).size.height * 0.5,
+            ),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: targets
+                    .map((f) => ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(
+                            selectedFolderId == f.id
+                                ? Icons.radio_button_checked
+                                : Icons.radio_button_unchecked,
+                            size: 20,
+                            color: selectedFolderId == f.id
+                                ? Theme.of(ctx).colorScheme.primary
+                                : Theme.of(ctx).disabledColor,
+                          ),
+                          title: Text(f.name, overflow: TextOverflow.ellipsis),
+                          onTap: () =>
+                              setDialogState(() => selectedFolderId = f.id),
+                        ))
+                    .toList(),
+              ),
+            ),
           ),
         ),
         actions: [
@@ -503,41 +510,97 @@ Future<void> showCreateFavoriteFolderDialog({
   BuildContext? dialogContext,
 }) async {
   final ctx = dialogContext ?? hostContext;
-  final controller = TextEditingController();
   final created = await showDialog<bool>(
     context: ctx,
-    builder: (dialogCtx) => AlertDialog(
-      title: const Text('新建收藏夹'),
-      content: TextField(
-        controller: controller,
-        autofocus: true,
-        decoration: const InputDecoration(
-          hintText: '输入收藏夹名称',
-        ),
-        onSubmitted: (_) => Navigator.pop(dialogCtx, true),
-      ),
-      actions: [
-        TextButton(
-            onPressed: () => Navigator.pop(dialogCtx, false),
-            child: const Text('取消')),
-        ElevatedButton(
-            onPressed: () => Navigator.pop(dialogCtx, true),
-            child: const Text('创建')),
-      ],
+    builder: (_) => _CreateFavoriteFolderDialog(
+      gameMap: gameMap,
+      folderService: folderService,
     ),
   );
 
-  if (created != true) return;
+  if (created != true || !hostContext.mounted) return;
+  ScaffoldMessenger.of(hostContext).showSnackBar(
+    const SnackBar(content: Text('收藏夹已创建'), duration: Duration(seconds: 1)),
+  );
+}
 
-  try {
-    await folderService.createFolder(gameMap.id, controller.text);
-    if (!hostContext.mounted) return;
-    ScaffoldMessenger.of(hostContext).showSnackBar(const SnackBar(
-        content: Text('收藏夹已创建'), duration: Duration(seconds: 1)));
-  } catch (e) {
-    if (!hostContext.mounted) return;
-    ScaffoldMessenger.of(hostContext).showSnackBar(
-        SnackBar(content: Text('创建失败：$e'), duration: Duration(seconds: 1)));
+class _CreateFavoriteFolderDialog extends StatefulWidget {
+  final GameMap gameMap;
+  final FavoriteFolderService folderService;
+
+  const _CreateFavoriteFolderDialog({
+    required this.gameMap,
+    required this.folderService,
+  });
+
+  @override
+  State<_CreateFavoriteFolderDialog> createState() =>
+      _CreateFavoriteFolderDialogState();
+}
+
+class _CreateFavoriteFolderDialogState
+    extends State<_CreateFavoriteFolderDialog> {
+  final TextEditingController _controller = TextEditingController();
+  String? _errorText;
+  bool _isSubmitting = false;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_isSubmitting) return;
+    final trimmed = _controller.text.trim();
+    if (trimmed.isEmpty) {
+      setState(() => _errorText = '收藏夹名称不能为空');
+      return;
+    }
+    setState(() => _isSubmitting = true);
+    try {
+      await widget.folderService.createFolder(widget.gameMap.id, trimmed);
+      if (mounted) Navigator.pop(context, true);
+    } catch (e) {
+      if (!mounted) return;
+      final message = e is StateError ? e.message : '创建失败：$e';
+      setState(() {
+        _errorText = message;
+        _isSubmitting = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('新建收藏夹'),
+      content: TextField(
+        controller: _controller,
+        enabled: !_isSubmitting,
+        autofocus: true,
+        decoration: InputDecoration(
+          hintText: '输入收藏夹名称',
+          errorText: _errorText,
+        ),
+        onChanged: (_) {
+          if (_errorText != null) {
+            setState(() => _errorText = null);
+          }
+        },
+        onSubmitted: (_) => _submit(),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _isSubmitting ? null : () => Navigator.pop(context, false),
+          child: const Text('取消'),
+        ),
+        ElevatedButton(
+          onPressed: _isSubmitting ? null : _submit,
+          child: const Text('创建'),
+        ),
+      ],
+    );
   }
 }
 
@@ -548,88 +611,123 @@ Future<void> showRenameFavoriteFolderDialog({
   BuildContext? dialogContext,
 }) async {
   final ctx = dialogContext ?? hostContext;
-  final controller = TextEditingController(text: folder.name);
-  String? errorText;
-  var isSubmitting = false;
-
   final renamed = await showDialog<bool>(
     context: ctx,
-    builder: (dialogCtx) => StatefulBuilder(
-      builder: (dialogCtx, setDialogState) {
-        Future<void> submit() async {
-          if (isSubmitting) return;
-          final trimmed = controller.text.trim();
-          if (trimmed.isEmpty) {
-            setDialogState(() => errorText = '收藏夹名称不能为空');
-            return;
-          }
-          // 允许仅大小写变化通过校验，仅完全未改变时跳过写库
-          if (trimmed == folder.name.trim()) {
-            Navigator.pop(dialogCtx, false);
-            return;
-          }
-          setDialogState(() => isSubmitting = true);
-          try {
-            final folders = await folderService.getFoldersByMap(folder.mapId);
-            final targetKey = folderService.normalizeFolderName(trimmed);
-            final hasDuplicate = folders.any(
-              (other) =>
-                  other.id != folder.id &&
-                  folderService.normalizeFolderName(other.name) == targetKey,
-            );
-            if (hasDuplicate) {
-              if (!dialogCtx.mounted) return;
-              setDialogState(() {
-                errorText = '收藏夹名称已存在';
-                isSubmitting = false;
-              });
-              return;
-            }
-            await folderService.renameFolder(folder.id, trimmed);
-            if (dialogCtx.mounted) Navigator.pop(dialogCtx, true);
-          } catch (e) {
-            if (!dialogCtx.mounted) return;
-            setDialogState(() {
-              errorText = '重命名失败：$e';
-              isSubmitting = false;
-            });
-          }
-        }
-
-        return AlertDialog(
-          title: const Text('重命名收藏夹'),
-          content: TextField(
-            controller: controller,
-            enabled: !isSubmitting,
-            autofocus: true,
-            decoration: InputDecoration(
-              hintText: '输入新名称',
-              errorText: errorText,
-            ),
-            onChanged: (_) {
-              if (errorText != null) {
-                setDialogState(() => errorText = null);
-              }
-            },
-            onSubmitted: (_) => submit(),
-          ),
-          actions: [
-            TextButton(
-                onPressed:
-                    isSubmitting ? null : () => Navigator.pop(dialogCtx, false),
-                child: const Text('取消')),
-            ElevatedButton(
-                onPressed: isSubmitting ? null : submit,
-                child: const Text('保存')),
-          ],
-        );
-      },
+    builder: (_) => _RenameFavoriteFolderDialog(
+      folderService: folderService,
+      folder: folder,
     ),
   );
 
   if (renamed != true || !hostContext.mounted) return;
   ScaffoldMessenger.of(hostContext).showSnackBar(
       const SnackBar(content: Text('收藏夹已重命名'), duration: Duration(seconds: 1)));
+}
+
+class _RenameFavoriteFolderDialog extends StatefulWidget {
+  final FavoriteFolderService folderService;
+  final FavoriteFolder folder;
+
+  const _RenameFavoriteFolderDialog({
+    required this.folderService,
+    required this.folder,
+  });
+
+  @override
+  State<_RenameFavoriteFolderDialog> createState() =>
+      _RenameFavoriteFolderDialogState();
+}
+
+class _RenameFavoriteFolderDialogState
+    extends State<_RenameFavoriteFolderDialog> {
+  late final TextEditingController _controller;
+  String? _errorText;
+  bool _isSubmitting = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.folder.name);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_isSubmitting) return;
+    final trimmed = _controller.text.trim();
+    if (trimmed.isEmpty) {
+      setState(() => _errorText = '收藏夹名称不能为空');
+      return;
+    }
+    // 允许仅大小写变化通过校验，仅完全未改变时跳过写库
+    if (trimmed == widget.folder.name.trim()) {
+      Navigator.pop(context, false);
+      return;
+    }
+    setState(() => _isSubmitting = true);
+    try {
+      final folders =
+          await widget.folderService.getFoldersByMap(widget.folder.mapId);
+      final targetKey = widget.folderService.normalizeFolderName(trimmed);
+      final hasDuplicate = folders.any(
+        (other) =>
+            other.id != widget.folder.id &&
+            widget.folderService.normalizeFolderName(other.name) == targetKey,
+      );
+      if (hasDuplicate) {
+        if (!mounted) return;
+        setState(() {
+          _errorText = '收藏夹名称已存在';
+          _isSubmitting = false;
+        });
+        return;
+      }
+      await widget.folderService.renameFolder(widget.folder.id, trimmed);
+      if (mounted) Navigator.pop(context, true);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorText = '重命名失败：$e';
+        _isSubmitting = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('重命名收藏夹'),
+      content: TextField(
+        controller: _controller,
+        enabled: !_isSubmitting,
+        autofocus: true,
+        decoration: InputDecoration(
+          hintText: '输入新名称',
+          errorText: _errorText,
+        ),
+        onChanged: (_) {
+          if (_errorText != null) {
+            setState(() => _errorText = null);
+          }
+        },
+        onSubmitted: (_) => _submit(),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _isSubmitting ? null : () => Navigator.pop(context, false),
+          child: const Text('取消'),
+        ),
+        ElevatedButton(
+          onPressed: _isSubmitting ? null : _submit,
+          child: const Text('保存'),
+        ),
+      ],
+    );
+  }
 }
 
 Future<void> showDeleteFavoriteFolderDialog({

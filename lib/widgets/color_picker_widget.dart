@@ -49,6 +49,16 @@ class _TagColorPickerState extends State<TagColorPicker> {
     _initHSL();
   }
 
+  @override
+  void didUpdateWidget(covariant TagColorPicker oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.initialColor != widget.initialColor &&
+        _selectedColor != widget.initialColor) {
+      _selectedColor = widget.initialColor;
+      _initHSL();
+    }
+  }
+
   void _initHSL() {
     final hslColor = HSLColor.fromColor(Color(_selectedColor));
     _hue = hslColor.hue;

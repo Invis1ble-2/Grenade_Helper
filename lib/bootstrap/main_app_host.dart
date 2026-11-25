@@ -152,16 +152,16 @@ class _MainAppState extends ConsumerState<MainApp> {
   Future<void> _initDesktopServices() async {
     if (!SettingsService.isDesktop) return;
 
-    await globalWindowService?.init();
     globalWindowService?.onShowOverlay = _showOverlay;
     globalWindowService?.onHideOverlay = _hideOverlay;
     globalWindowService?.onExitApp = _onExitApp;
+    await globalWindowService?.init();
 
-    await globalHotkeyService?.init();
     globalHotkeyService?.registerHandler(
       HotkeyAction.toggleOverlay,
       _toggleOverlay,
     );
+    await globalHotkeyService?.init();
   }
 
   Future<void> _toggleOverlay() async {
@@ -190,7 +190,7 @@ class _MainAppState extends ConsumerState<MainApp> {
     MediaHandleService.externalReleaser = null;
     await globalOverlayServer?.dispose();
     globalOverlayServer = null;
-    globalHotkeyService?.dispose();
+    await globalHotkeyService?.dispose();
   }
 
   @override

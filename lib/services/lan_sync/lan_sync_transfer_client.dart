@@ -263,7 +263,7 @@ class LanSyncTransferClient {
     return _withClient((client) async {
       final request = await client.postUrl(uri).timeout(_connectTimeout);
       request.headers.contentType = ContentType.binary;
-      request.headers.set('x-file-name', fileName);
+      request.headers.set('x-file-name', Uri.encodeComponent(fileName));
       request.headers.set('x-sync-schema', '3');
       if (transferRequestId != null && transferRequestId.trim().isNotEmpty) {
         request.headers.set('x-transfer-request-id', transferRequestId.trim());

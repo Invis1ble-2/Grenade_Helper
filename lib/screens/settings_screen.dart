@@ -5,7 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../main.dart' show sendOverlayCommand;
+import '../main.dart' show globalHotkeyService, sendOverlayCommand;
 import '../providers.dart';
 import '../services/settings_service.dart';
 import '../theme/app_design_system.dart';
@@ -21,12 +21,14 @@ class SettingsScreen extends ConsumerStatefulWidget {
   final SettingsService? settingsService;
   final Future<void> Function(HotkeyAction, HotkeyConfig)? onHotkeyChanged;
   final Future<void> Function()? onHotkeysReset;
+  final bool isActiveTab;
 
   const SettingsScreen({
     super.key,
     this.settingsService,
     this.onHotkeyChanged,
     this.onHotkeysReset,
+    this.isActiveTab = true,
   });
 
   @override
@@ -92,7 +94,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   @override
   void didUpdateWidget(SettingsScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.settingsService != widget.settingsService) {
+    if (oldWidget.settingsService != widget.settingsService ||
+        (!oldWidget.isActiveTab && widget.isActiveTab)) {
       _loadSettings();
     }
   }
@@ -557,51 +560,62 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     }
   }
 
-  void _showHotkeyEditor(HotkeyAction action, String label) {
-    showDialog(
-      context: context,
-      builder: (_) => HotkeyEditorDialog(
-        action: action,
-        label: label,
-        currentConfig: _hotkeys[action],
-        onSave: (newConfig) async {
-          final conflictAction = _findConflictingAction(action, newConfig);
-          if (conflictAction != null) {
-            final conflictLabel = _hotkeyLabel(conflictAction);
-            final conflictConfig = _hotkeys[conflictAction];
-            final display = conflictConfig?.toDisplayString() ?? '';
-            return display.isNotEmpty
-                ? '与“$conflictLabel”（$display）冲突，请更换按键'
-                : '与“$conflictLabel”冲突，请更换按键';
-          }
-
-          try {
-            _mutationEpoch++;
-            await widget.settingsService!.saveHotkey(action, newConfig);
-            final hotkeys = widget.settingsService!.getHotkeys();
-
-            if (mounted) {
-              setState(() => _hotkeys = hotkeys);
-            } else {
-              _hotkeys = hotkeys;
+  Future<void> _showHotkeyEditor(HotkeyAction action, String label) async {
+    globalHotkeyService?.setRecordingPaused(true);
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (_) => HotkeyEditorDialog(
+          action: action,
+          label: label,
+          currentConfig: _hotkeys[action],
+          onListeningChanged: (listening) {
+            if (listening) {
+              globalHotkeyService?.setRecordingPaused(true);
+            }
+          },
+          onSave: (newConfig) async {
+            final conflictAction = _findConflictingAction(action, newConfig);
+            if (conflictAction != null) {
+              final conflictLabel = _hotkeyLabel(conflictAction);
+              final conflictConfig = _hotkeys[conflictAction];
+              final display = conflictConfig?.toDisplayString() ?? '';
+              return display.isNotEmpty
+                  ? '与“$conflictLabel”（$display）冲突，请更换按键'
+                  : '与“$conflictLabel”冲突，请更换按键';
             }
 
-            if (widget.onHotkeyChanged != null) {
-              await widget.onHotkeyChanged!(action, newConfig);
-            }
+            try {
+              _mutationEpoch++;
+              await widget.settingsService!.saveHotkey(action, newConfig);
+              final hotkeys = widget.settingsService!.getHotkeys();
 
-            _notifyOverlayReloadHotkeys(hotkeys);
-            debugPrint('[Settings] Hotkey changed, notified overlay to reload');
-            return null;
-          } on HotkeyConflictException catch (e) {
-            return '与“${_hotkeyLabel(e.conflictingAction)}”冲突，请更换按键';
-          } catch (e) {
-            debugPrint('[Settings] Failed to save hotkey: $e');
-            return '保存失败，请重试';
-          }
-        },
-      ),
-    );
+              if (mounted) {
+                setState(() => _hotkeys = hotkeys);
+              } else {
+                _hotkeys = hotkeys;
+              }
+
+              if (widget.onHotkeyChanged != null) {
+                await widget.onHotkeyChanged!(action, newConfig);
+              }
+
+              _notifyOverlayReloadHotkeys(hotkeys);
+              debugPrint(
+                  '[Settings] Hotkey changed, notified overlay to reload');
+              return null;
+            } on HotkeyConflictException catch (e) {
+              return '与“${_hotkeyLabel(e.conflictingAction)}”冲突，请更换按键';
+            } catch (e) {
+              debugPrint('[Settings] Failed to save hotkey: $e');
+              return '保存失败，请重试';
+            }
+          },
+        ),
+      );
+    } finally {
+      globalHotkeyService?.setRecordingPaused(false);
+    }
   }
 
   void _notifyOverlayReloadHotkeys(Map<HotkeyAction, HotkeyConfig> hotkeys) {

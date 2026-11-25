@@ -9,6 +9,7 @@ import 'package:isar_community/isar.dart';
 
 import '../models.dart';
 import '../providers.dart';
+import '../services/data/package_sync_helpers.dart';
 import '../services/data_service.dart';
 import '../services/lan_sync/lan_sync_discovery_service.dart';
 import '../services/lan_sync/lan_sync_local_store.dart';
@@ -65,6 +66,8 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   final Set<String> _handledImportTaskIds = <String>{};
   Timer? _incomingExpireTimer;
   bool _isShowingApprovalDialog = false;
+  String? _activeApprovalDialogRequestId;
+  String? _activeImportTransferRequestId;
   bool _isAutoOpeningImportPreview = false;
   bool _isLoadingSyncDebug = false;
   bool _silentImportEnabled = false;
@@ -91,6 +94,27 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   @override
   void dispose() {
     _disposed = true;
+    final activeApprovalId = _activeApprovalDialogRequestId;
+    _activeApprovalDialogRequestId = null;
+    if (activeApprovalId != null && activeApprovalId.isNotEmpty) {
+      unawaited(
+        _receiveController.rejectIncomingRequest(
+          activeApprovalId,
+          message: '接收方已退出同步页面',
+        ),
+      );
+    }
+    final activeImportReqId = _activeImportTransferRequestId;
+    _activeImportTransferRequestId = null;
+    if (activeImportReqId != null && activeImportReqId.isNotEmpty) {
+      unawaited(
+        _receiveController.markIncomingRequestStatus(
+          activeImportReqId,
+          LanIncomingTransferRequestStatus.importCancelled,
+          message: '接收方已退出同步页面',
+        ),
+      );
+    }
     _incomingExpireTimer?.cancel();
     _incomingExpireTimer = null;
     _receiveController.removeListener(_onReceiveControllerChanged);
@@ -237,9 +261,13 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     }
 
     _isShowingApprovalDialog = true;
+    _activeApprovalDialogRequestId = requestId;
     try {
       final accepted =
           await showLanIncomingTransferApprovalDialog(context, req);
+      if (_activeApprovalDialogRequestId == requestId) {
+        _activeApprovalDialogRequestId = null;
+      }
       final latest = _receiveController.incomingRequests
           .where((e) => e.id == requestId)
           .cast<LanIncomingTransferRequest?>()
@@ -251,6 +279,14 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
             const SnackBar(content: Text('该传输请求已超时或已处理')),
           );
         }
+        return;
+      }
+
+      if (!mounted || _disposed) {
+        await _receiveController.rejectIncomingRequest(
+          requestId,
+          message: '接收方已退出同步页面',
+        );
         return;
       }
 
@@ -275,6 +311,9 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         );
       }
     } finally {
+      if (_activeApprovalDialogRequestId == requestId) {
+        _activeApprovalDialogRequestId = null;
+      }
       _isShowingApprovalDialog = false;
       if (mounted && !_disposed) {
         _maybeShowPendingApprovalDialog();
@@ -639,6 +678,54 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     return local.updatedAtMs >= remote.updatedAtMs;
   }
 
+  String _stripMapPrefix(String key, String normMap) {
+    final trimmed = key.trim();
+    if (normMap.isEmpty) return trimmed;
+    final prefix = '$normMap|';
+    if (trimmed.toLowerCase().startsWith(prefix)) {
+      return trimmed.substring(prefix.length).trim();
+    }
+    return trimmed;
+  }
+
+  String _extractLocalTagRawKey(
+    String manifestKey,
+    String normMap,
+    Map<String, dynamic> rawData,
+  ) {
+    final fromPayload = (rawData['tagUuid'] as String? ?? '').trim();
+    if (fromPayload.isNotEmpty) return fromPayload;
+    return _stripMapPrefix(manifestKey, normMap);
+  }
+
+  String _extractRemoteTagRawKey(String manifestKey, String normMap) {
+    return _stripMapPrefix(manifestKey, normMap);
+  }
+
+  String _extractLocalAreaRawKey(
+    String manifestKey,
+    String normMap,
+    Map<String, dynamic> rawData,
+  ) {
+    final tagUuid = (rawData['tagUuid'] as String? ?? '').trim();
+    final layerName = (rawData['layerName'] as String? ?? '').trim();
+    if (tagUuid.isNotEmpty && layerName.isNotEmpty) {
+      return buildAreaTombstoneKey(tagUuid: tagUuid, layerName: layerName);
+    }
+    return _extractRemoteAreaRawKey(manifestKey, normMap);
+  }
+
+  String _extractRemoteAreaRawKey(String manifestKey, String normMap) {
+    final trimmed = manifestKey.trim();
+    if (normMap.isEmpty) return trimmed;
+    final prefix = '$normMap|';
+    if (trimmed.toLowerCase().startsWith(prefix)) {
+      final candidate = trimmed.substring(prefix.length).trim();
+      if (candidate.contains('|')) return candidate;
+    }
+    return trimmed;
+  }
+
   Future<_IncrementalSyncPayload> _prepareIncrementalSyncPayload({
     required DataService dataService,
     required String host,
@@ -678,6 +765,84 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     final impactGroupPayloads = <Map<String, dynamic>>[];
     final filesToZip = <String>{};
 
+    // 使用 (normalizedMapName, rawEntityKey) 消解跨图条件键差异
+    final localTagsByCompareKey = <String,
+        ({
+      String normMap,
+      String rawKey,
+      LanSyncManifestItem item,
+    })>{};
+    for (final entry in localManifest.tags.entries) {
+      final normMap = normalizeMapNameKey(entry.value.mapName);
+      final rawKey =
+          _extractLocalTagRawKey(entry.key, normMap, entry.value.rawData);
+      if (rawKey.isEmpty) continue;
+      final compareKey = normMap.isEmpty ? rawKey : '$normMap|$rawKey';
+      localTagsByCompareKey[compareKey] = (
+        normMap: normMap,
+        rawKey: rawKey,
+        item: entry.value,
+      );
+    }
+    final remoteTagsByCompareKey = <String,
+        ({
+      String normMap,
+      String rawKey,
+      LanSyncRemoteManifestItem item,
+    })>{};
+    for (final entry in manifestResp.tags.entries) {
+      final normMap = normalizeMapNameKey(entry.value.mapName);
+      final rawKey = _extractRemoteTagRawKey(entry.key, normMap);
+      if (rawKey.isEmpty) continue;
+      final compareKey = normMap.isEmpty ? rawKey : '$normMap|$rawKey';
+      remoteTagsByCompareKey[compareKey] = (
+        normMap: normMap,
+        rawKey: rawKey,
+        item: entry.value,
+      );
+    }
+
+    final localAreasByCompareKey = <String,
+        ({
+      String normMap,
+      String rawKey,
+      LanSyncManifestItem item,
+    })>{};
+    for (final entry in localManifest.areas.entries) {
+      final normMap = normalizeMapNameKey(entry.value.mapName);
+      final rawKey =
+          _extractLocalAreaRawKey(entry.key, normMap, entry.value.rawData);
+      if (rawKey.isEmpty) continue;
+      final compareKey = normMap.isEmpty ? rawKey : '$normMap|$rawKey';
+      localAreasByCompareKey[compareKey] = (
+        normMap: normMap,
+        rawKey: rawKey,
+        item: entry.value,
+      );
+    }
+    final remoteAreasByCompareKey = <String,
+        ({
+      String normMap,
+      String rawKey,
+      LanSyncRemoteManifestItem item,
+    })>{};
+    for (final entry in manifestResp.areas.entries) {
+      final normMap = normalizeMapNameKey(entry.value.mapName);
+      final rawKey = _extractRemoteAreaRawKey(entry.key, normMap);
+      if (rawKey.isEmpty) continue;
+      final compareKey = normMap.isEmpty ? rawKey : '$normMap|$rawKey';
+      remoteAreasByCompareKey[compareKey] = (
+        normMap: normMap,
+        rawKey: rawKey,
+        item: entry.value,
+      );
+    }
+
+    final remoteMapsByNormName = <String, LanSyncRemoteManifestItem>{
+      for (final entry in manifestResp.maps.entries)
+        normalizeMapNameKey(entry.key): entry.value,
+    };
+
     for (final entry in localManifest.grenades.entries) {
       if (!_shouldSendIncrementalItem(
         entry.value,
@@ -688,27 +853,26 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       grenadePayloads.add(Map<String, dynamic>.from(entry.value.rawData));
       filesToZip.addAll(entry.value.filesToZip);
     }
-    for (final entry in localManifest.tags.entries) {
+    for (final entry in localTagsByCompareKey.entries) {
       if (_shouldSendIncrementalItem(
-        entry.value,
-        manifestResp.tags[entry.key],
+        entry.value.item,
+        remoteTagsByCompareKey[entry.key]?.item,
       )) {
-        tagPayloads.add(Map<String, dynamic>.from(entry.value.rawData));
+        tagPayloads.add(Map<String, dynamic>.from(entry.value.item.rawData));
       }
     }
-    for (final entry in localManifest.areas.entries) {
+    for (final entry in localAreasByCompareKey.entries) {
       if (_shouldSendIncrementalItem(
-        entry.value,
-        manifestResp.areas[entry.key],
+        entry.value.item,
+        remoteAreasByCompareKey[entry.key]?.item,
       )) {
-        areaPayloads.add(Map<String, dynamic>.from(entry.value.rawData));
+        areaPayloads.add(Map<String, dynamic>.from(entry.value.item.rawData));
       }
     }
     for (final entry in localManifest.maps.entries) {
-      if (!_shouldSendIncrementalItem(
-        entry.value,
-        manifestResp.maps[entry.key],
-      )) {
+      final remoteMap = manifestResp.maps[entry.key] ??
+          remoteMapsByNormName[normalizeMapNameKey(entry.key)];
+      if (!_shouldSendIncrementalItem(entry.value, remoteMap)) {
         continue;
       }
       mapPayloads.add(Map<String, dynamic>.from(entry.value.rawData));
@@ -755,83 +919,78 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         .whereType<PackageGrenadeTombstoneData>()
         .toList(growable: false);
 
-    final localEntityCompositeKeys = <String>{
-      ...localManifest.tags.keys.map(
-        (e) => dataService.entityTombstoneKey(
-          entityType: LanSyncEntityTombstoneType.tag,
-          entityKey: e,
-        ),
-      ),
-      ...localManifest.areas.keys.map(
-        (e) => dataService.entityTombstoneKey(
-          entityType: LanSyncEntityTombstoneType.area,
-          entityKey: e,
-        ),
-      ),
-      ...localManifest.favoriteFolders.keys.map(
-        (e) => dataService.entityTombstoneKey(
-          entityType: LanSyncEntityTombstoneType.favoriteFolder,
-          entityKey: e,
-        ),
-      ),
-      ...localManifest.impactGroups.keys.map(
-        (e) => dataService.entityTombstoneKey(
-          entityType: LanSyncEntityTombstoneType.impactGroup,
-          entityKey: e,
-        ),
-      ),
-    };
-    final remoteEntityItems = <String, LanSyncRemoteManifestItem>{
-      for (final entry in manifestResp.tags.entries)
-        dataService.entityTombstoneKey(
-          entityType: LanSyncEntityTombstoneType.tag,
-          entityKey: entry.key,
-        ): entry.value,
-      for (final entry in manifestResp.areas.entries)
-        dataService.entityTombstoneKey(
-          entityType: LanSyncEntityTombstoneType.area,
-          entityKey: entry.key,
-        ): entry.value,
+    final remoteOnlyEntityTargets = <({
+      String entityType,
+      String normMap,
+      String rawEntityKey,
+      LanSyncRemoteManifestItem remote,
+    })>[
+      for (final entry in remoteTagsByCompareKey.entries)
+        if (!localTagsByCompareKey.containsKey(entry.key))
+          (
+            entityType: LanSyncEntityTombstoneType.tag,
+            normMap: entry.value.normMap,
+            rawEntityKey: entry.value.rawKey,
+            remote: entry.value.item,
+          ),
+      for (final entry in remoteAreasByCompareKey.entries)
+        if (!localAreasByCompareKey.containsKey(entry.key))
+          (
+            entityType: LanSyncEntityTombstoneType.area,
+            normMap: entry.value.normMap,
+            rawEntityKey: entry.value.rawKey,
+            remote: entry.value.item,
+          ),
       for (final entry in manifestResp.favoriteFolders.entries)
-        dataService.entityTombstoneKey(
-          entityType: LanSyncEntityTombstoneType.favoriteFolder,
-          entityKey: entry.key,
-        ): entry.value,
+        if (!localManifest.favoriteFolders.containsKey(entry.key))
+          (
+            entityType: LanSyncEntityTombstoneType.favoriteFolder,
+            normMap: normalizeMapNameKey(entry.value.mapName),
+            rawEntityKey: entry.key.trim(),
+            remote: entry.value,
+          ),
       for (final entry in manifestResp.impactGroups.entries)
-        dataService.entityTombstoneKey(
-          entityType: LanSyncEntityTombstoneType.impactGroup,
-          entityKey: entry.key,
-        ): entry.value,
-    };
-    final remoteOnlyEntityKeys = remoteEntityItems.keys
-        .where((key) => !localEntityCompositeKeys.contains(key))
-        .toSet();
+        if (!localManifest.impactGroups.containsKey(entry.key))
+          (
+            entityType: LanSyncEntityTombstoneType.impactGroup,
+            normMap: normalizeMapNameKey(entry.value.mapName),
+            rawEntityKey: entry.key.trim(),
+            remote: entry.value,
+          ),
+    ];
+
     final entityTombstoneEntries = await _localStore.loadEntityTombstones(
       mapKeys: scopeMapList,
     );
-    final entityTombstonesByComposite = <String, LanSyncEntityTombstoneEntry>{};
     final entityTombstonesByScopedComposite =
         <String, LanSyncEntityTombstoneEntry>{};
+    final entityTombstonesByComposite =
+        <String, List<LanSyncEntityTombstoneEntry>>{};
     for (final entry in entityTombstoneEntries.values) {
-      final compositeKey = dataService.entityTombstoneKey(
-        entityType: entry.entityType,
-        entityKey: entry.entityKey,
-      );
-      entityTombstonesByComposite[compositeKey] = entry;
-      entityTombstonesByScopedComposite[
-          '$compositeKey|${entry.mapName.trim().toLowerCase()}'] = entry;
+      final type = entry.entityType.trim();
+      final rawKey = entry.entityKey.trim();
+      final normMap = normalizeMapNameKey(entry.mapName);
+      entityTombstonesByScopedComposite['$type|$normMap|$rawKey'] = entry;
+      entityTombstonesByComposite
+          .putIfAbsent('$type|$rawKey', () => <LanSyncEntityTombstoneEntry>[])
+          .add(entry);
     }
-    final entityTombstones = remoteOnlyEntityKeys
-        .map((compositeKey) {
-          final remote = remoteEntityItems[compositeKey];
-          if (remote == null) return null;
-          final scopedKey =
-              '$compositeKey|${remote.mapName.trim().toLowerCase()}';
-          final tombstone = entityTombstonesByScopedComposite[scopedKey] ??
-              entityTombstoneEntries[compositeKey] ??
-              entityTombstonesByComposite[compositeKey];
+
+    final entityTombstones = remoteOnlyEntityTargets
+        .map((target) {
+          LanSyncEntityTombstoneEntry? tombstone;
+          if (target.normMap.isNotEmpty) {
+            tombstone = entityTombstonesByScopedComposite[
+                '${target.entityType}|${target.normMap}|${target.rawEntityKey}'];
+          } else {
+            final candidates = entityTombstonesByComposite[
+                '${target.entityType}|${target.rawEntityKey}'];
+            if (candidates != null && candidates.length == 1) {
+              tombstone = candidates.single;
+            }
+          }
           if (tombstone == null) return null;
-          if (tombstone.deletedAt <= remote.updatedAtMs) return null;
+          if (tombstone.deletedAt <= target.remote.updatedAtMs) return null;
           return PackageEntityTombstoneData(
             entityType: tombstone.entityType,
             entityKey: tombstone.entityKey,
@@ -990,18 +1149,21 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       final scopeMapKeys = _resolveScopeMapKeys(isar);
       if (_sendScope == LanSendScope.all &&
           _sendMode == LanSyncMode.incremental) {
+        final seenScopeNorms = scopeMapKeys.map(normalizeMapNameKey).toSet();
         final localGrenadeTombstones =
             await _localStore.loadGrenadeTombstones();
         final localEntityTombstones = await _localStore.loadEntityTombstones();
         for (final entry in localGrenadeTombstones.values) {
           final mapName = entry.mapName.trim();
-          if (mapName.isNotEmpty) {
+          final norm = normalizeMapNameKey(mapName);
+          if (mapName.isNotEmpty && seenScopeNorms.add(norm)) {
             scopeMapKeys.add(mapName);
           }
         }
         for (final entry in localEntityTombstones.values) {
           final mapName = entry.mapName.trim();
-          if (mapName.isNotEmpty) {
+          final norm = normalizeMapNameKey(mapName);
+          if (mapName.isNotEmpty && seenScopeNorms.add(norm)) {
             scopeMapKeys.add(mapName);
           }
         }
@@ -1308,15 +1470,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   }
 
   Set<String> _buildSilentImportSelectedIds(PackagePreviewResult preview) {
-    final selected = <String>{};
-    for (final mapGrenades in preview.grenadesByMap.values) {
-      for (final item in mapGrenades) {
-        if (item.status != ImportStatus.skip) {
-          selected.add(item.uniqueId);
-        }
-      }
-    }
-    return selected;
+    return collectImportableGrenadeIds(preview);
   }
 
   Future<void> _beginImportTask(
@@ -1488,9 +1642,6 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     );
   }
 
-  String _scopedConflictKey(String mapName, String tagUuid) =>
-      '${mapName.trim().toLowerCase()}|${tagUuid.trim()}';
-
   Future<Map<String, TResolution>?>
       _resolveSilentImportConflicts<TConflict, TResolution>({
     required List<TConflict> conflicts,
@@ -1507,7 +1658,10 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     final resolutions = <String, TResolution>{};
     TResolution? resolutionForRemaining;
     for (var i = 0; i < conflicts.length; i++) {
-      if (!mounted) return null;
+      if (!mounted || _disposed) {
+        await _cancelImportTask(task, transferRequestId, cancelDetail);
+        return null;
+      }
       final conflict = conflicts[i];
       final dialogResult = resolutionForRemaining != null
           ? LanImportConflictDialogResult<TResolution>(
@@ -1515,7 +1669,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
               applyToRemaining: true,
             )
           : await showDialogFn(conflict, i + 1, conflicts.length);
-      if (dialogResult == null) {
+      if (!mounted || _disposed || dialogResult == null) {
         await _cancelImportTask(task, transferRequestId, cancelDetail);
         return null;
       }
@@ -1543,6 +1697,9 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     }
 
     await _beginImportTask(task, transferRequestId);
+    if (transferRequestId.isNotEmpty) {
+      _activeImportTransferRequestId = transferRequestId;
+    }
 
     try {
       final isar = ref.read(isarProvider);
@@ -1563,12 +1720,19 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         mode: ImportPackageMode.lanSync,
       );
       if (conflictNotice.hasConflicts) {
-        if (!mounted) return;
+        if (!mounted || _disposed) {
+          await _cancelImportTask(
+            task,
+            transferRequestId,
+            '${task.fileName} · 冲突处理已取消',
+          );
+          return;
+        }
         final continueImport = await showLanImportConflictNoticeDialog(
           context,
           conflictNotice,
         );
-        if (continueImport != true) {
+        if (!mounted || _disposed || continueImport != true) {
           await _cancelImportTask(
             task,
             transferRequestId,
@@ -1581,16 +1745,16 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       final tagConflictBundle = await dataService.collectTagConflicts(
         preview,
         selectedIds,
+        mode: ImportPackageMode.lanSync,
       );
       final tagResolutions = await _resolveSilentImportConflicts<
           TagConflictItem, ImportTagConflictResolution>(
         conflicts: tagConflictBundle.tagConflicts,
         keysOf: (conflict) => [
-          _scopedConflictKey(
+          scopedTagUuidKey(
             conflict.sharedTag.mapName,
             conflict.sharedTag.tagUuid,
           ),
-          conflict.sharedTag.tagUuid,
         ],
         showDialogFn: (conflict, index, total) => showLanTagConflictDialog(
           context,
@@ -1608,13 +1772,13 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         preview,
         selectedIds,
         tagResolutions: tagResolutions,
+        mode: ImportPackageMode.lanSync,
       );
       final areaResolutions = await _resolveSilentImportConflicts<
           AreaConflictGroup, ImportAreaConflictResolution>(
         conflicts: areaConflicts,
         keysOf: (conflict) => [
-          _scopedConflictKey(conflict.mapName, conflict.tagUuid),
-          conflict.tagUuid,
+          scopedTagUuidKey(conflict.mapName, conflict.tagUuid),
         ],
         showDialogFn: (conflict, index, total) => showLanAreaConflictDialog(
           context,
@@ -1651,6 +1815,10 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         detail: '${task.fileName} · $e',
         snackBarText: '静默导入失败: $e',
       );
+    } finally {
+      if (_activeImportTransferRequestId == transferRequestId) {
+        _activeImportTransferRequestId = null;
+      }
     }
   }
 
@@ -1665,9 +1833,15 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     }
 
     await _beginImportTask(task, transferRequestId);
+    if (transferRequestId.isNotEmpty) {
+      _activeImportTransferRequestId = transferRequestId;
+    }
 
     try {
-      if (!mounted) return;
+      if (!mounted || _disposed) {
+        await _cancelImportTask(task, transferRequestId, task.fileName);
+        return;
+      }
       final importResult = await Navigator.push<String>(
         context,
         MaterialPageRoute(
@@ -1699,6 +1873,10 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         detail: '${task.fileName} · $e',
         snackBarText: '打开导入预览失败: $e',
       );
+    } finally {
+      if (_activeImportTransferRequestId == transferRequestId) {
+        _activeImportTransferRequestId = null;
+      }
     }
   }
 

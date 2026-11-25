@@ -536,8 +536,9 @@ class _MapClusterListPanelContentState
                             if (!_isMultiSelectMode)
                               IconButton(
                                 onPressed: () {
-                                  widget.onClosePanel();
+                                  // 先触发创建以捕获当前子视图的分组与类型，再关闭面板
                                   widget.onCreateGrenadeAtCluster();
+                                  widget.onClosePanel();
                                 },
                                 icon: const Icon(Icons.add_circle),
                                 color: Colors.orange,
