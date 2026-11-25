@@ -3638,6 +3638,104 @@ void main() {
       await tester.pump();
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets(
+        'SettingsDataActions._switchDataDirectory 跨 await getEffectiveDataPath 期间卸载不抛 ref.read StateError',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory rootDir;
+      late Directory dirA;
+      late Directory dirB;
+      late Isar isar;
+      await tester.runAsync(() async {
+        rootDir = await Directory.systemTemp.createTemp('gh_set_switch_disp_');
+        dirA = Directory(p.join(rootDir.path, 'dirA'))..createSync();
+        dirB = Directory(p.join(rootDir.path, 'dirB'))..createSync();
+        isar = await _openTestIsar(dirA, 'default');
+      });
+
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => rootDir.path);
+      final picker = _FakeSettingsDirPicker()..nextDir = dirA.path;
+      FilePicker.platform = picker;
+      addTearDown(() async {
+        FilePicker.platform = FilePickerWindows();
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        await tester.runAsync(() async {
+          await isar.close(deleteFromDisk: true);
+          if (await rootDir.exists()) {
+            await rootDir.delete(recursive: true);
+          }
+        });
+      });
+
+      final dataPathGate = Completer<void>();
+      final settings = _SwitchAwaitControlledSettingsService(
+        dataPathGate: dataPathGate,
+        effectivePath: dirB.path,
+      );
+      await tester.runAsync(() async {
+        await settings.init();
+        await settings.setCustomDataPath(dirB.path);
+      });
+      settings.gateEnabled = true;
+
+      var showSettings = true;
+      late StateSetter rebuildHost;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: StatefulBuilder(
+              builder: (_, setState) {
+                rebuildHost = setState;
+                return showSettings
+                    ? SettingsScreen(
+                        settingsService: settings,
+                        isActiveTab: true,
+                      )
+                    : const Scaffold(body: Center(child: Text('已退出设置页')));
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('数据管理'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('更改目录'));
+
+      for (var i = 0; i < 40 && !settings.getEffectiveDataPathEntered; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      expect(settings.getEffectiveDataPathEntered, isTrue);
+
+      // 跨 getEffectiveDataPath 挂起窗口期卸载 SettingsScreen，使 ref 失效后再放行
+      rebuildHost(() => showSettings = false);
+      await tester.pumpAndSettle();
+      expect(find.text('已退出设置页'), findsOneWidget);
+
+      dataPathGate.complete();
+      for (var i = 0; i < 30 && !settings.customPathClearedOrUpdated; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      expect(settings.customPathClearedOrUpdated, isTrue);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    });
   });
 }
 
@@ -3712,5 +3810,36 @@ class _FakeSettingsDirPicker extends FilePicker {
     String? initialDirectory,
   }) async {
     return nextDir;
+  }
+}
+
+class _SwitchAwaitControlledSettingsService extends SettingsService {
+  final Completer<void> dataPathGate;
+  final String effectivePath;
+  bool gateEnabled = false;
+  bool getEffectiveDataPathEntered = false;
+  bool customPathClearedOrUpdated = false;
+
+  _SwitchAwaitControlledSettingsService({
+    required this.dataPathGate,
+    required this.effectivePath,
+  });
+
+  @override
+  Future<String> getEffectiveDataPath() async {
+    if (gateEnabled) {
+      getEffectiveDataPathEntered = true;
+      if (!dataPathGate.isCompleted) {
+        await dataPathGate.future;
+      }
+      return effectivePath;
+    }
+    return super.getEffectiveDataPath();
+  }
+
+  @override
+  Future<void> setCustomDataPath(String? path) async {
+    await super.setCustomDataPath(path);
+    customPathClearedOrUpdated = true;
   }
 }

@@ -31,6 +31,7 @@ class OverlayIpcServer {
   Future<void> _pendingPersistence = Future<void>.value();
   bool _disposed = false;
   int _nextRequestId = 0;
+  int _socketGeneration = 0;
   final Map<int, Completer<void>> _pendingReleaseAcks = {};
 
   GameMap? _activeMap;
@@ -188,43 +189,53 @@ class OverlayIpcServer {
   }
 
   Future<void> _startServerIfNeeded() async {
-    if (_server != null) return;
+    if (_server != null || _disposed) return;
     _token = _generateToken();
-    _server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    _server!.listen(_handleHttpRequest);
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    if (_disposed) {
+      await server.close(force: true);
+      return;
+    }
+    _server = server;
+    server.listen(_handleHttpRequest);
   }
 
   Future<void> _handleHttpRequest(HttpRequest request) async {
-    final token = request.uri.queryParameters['token'];
-    if (token != _token || !WebSocketTransformer.isUpgradeRequest(request)) {
-      request.response.statusCode = HttpStatus.forbidden;
-      await request.response.close();
-      return;
-    }
+    try {
+      final token = request.uri.queryParameters['token'];
+      if (token != _token || !WebSocketTransformer.isUpgradeRequest(request)) {
+        request.response.statusCode = HttpStatus.forbidden;
+        await request.response.close();
+        return;
+      }
 
-    final socket = await WebSocketTransformer.upgrade(request);
-    if (_disposed) {
-      await _closeWebSocketQuietly(socket);
-      return;
-    }
-    await _closeSocketQuietly();
-    if (_disposed) {
-      await _closeWebSocketQuietly(socket);
-      return;
-    }
-    _socket = socket;
+      final socket = await WebSocketTransformer.upgrade(request);
+      if (_disposed) {
+        await _closeWebSocketQuietly(socket);
+        return;
+      }
+      final generation = ++_socketGeneration;
+      await _closeSocketQuietly();
+      if (_disposed || generation != _socketGeneration) {
+        await _closeWebSocketQuietly(socket);
+        return;
+      }
+      _socket = socket;
 
-    socket.listen(
-      _handleClientMessage,
-      onDone: () => _handleSocketClosed(socket),
-      onError: (_) => _handleSocketClosed(socket),
-      cancelOnError: true,
-    );
+      socket.listen(
+        _handleClientMessage,
+        onDone: () => _handleSocketClosed(socket),
+        onError: (_) => _handleSocketClosed(socket),
+        cancelOnError: true,
+      );
 
-    _sendRaw({
-      'cmd': 'init',
-      'args': _buildInitConfig().toJson(),
-    });
+      _sendRaw({
+        'cmd': 'init',
+        'args': _buildInitConfig().toJson(),
+      });
+    } catch (e) {
+      debugPrint('[OverlayIpcServer] Request error: $e');
+    }
   }
 
   Future<void> _spawnOverlayProcess() async {
@@ -311,13 +322,19 @@ class OverlayIpcServer {
       return;
     }
     process.stdout
-        .transform(utf8.decoder)
+        .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
-        .listen((line) => debugPrint('[Overlay] $line'));
+        .listen(
+          (line) => debugPrint('[Overlay] $line'),
+          onError: (_) {},
+        );
     process.stderr
-        .transform(utf8.decoder)
+        .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
-        .listen((line) => debugPrint('[Overlay:err] $line'));
+        .listen(
+          (line) => debugPrint('[Overlay:err] $line'),
+          onError: (_) {},
+        );
   }
 
   void _handleClientMessage(dynamic raw) {
@@ -403,8 +420,9 @@ class OverlayIpcServer {
   }
 
   Future<void> _closeSocketQuietly() async {
-    await _closeWebSocketQuietly(_socket);
+    final socket = _socket;
     _socket = null;
+    await _closeWebSocketQuietly(socket);
   }
 
   Future<void> _closeWebSocketQuietly(WebSocket? socket) async {

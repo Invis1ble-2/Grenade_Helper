@@ -145,6 +145,7 @@ Future<void> showJoystickBottomSheet({
   required VoidCallback onCancel,
   String? clusterName,
   Color barrierColor = Colors.black54,
+  void Function(VoidCallback dismiss)? onDismissReady,
 }) {
   return showModalBottomSheet(
     context: context,
@@ -152,19 +153,32 @@ Future<void> showJoystickBottomSheet({
     barrierColor: barrierColor,
     isDismissible: false,
     enableDrag: false,
-    builder: (ctx) => JoystickBottomSheet(
-      opacity: opacity,
-      speedLevel: speedLevel,
-      onMove: onMove,
-      onConfirm: () {
-        Navigator.pop(ctx);
-        onConfirm();
-      },
-      onCancel: () {
-        Navigator.pop(ctx);
-        onCancel();
-      },
-      clusterName: clusterName,
-    ),
+    builder: (ctx) {
+      final route = ModalRoute.of(ctx);
+      void dismissRoute() {
+        if (!ctx.mounted || route == null || !route.isActive) return;
+        if (route.isCurrent) {
+          Navigator.of(ctx).pop();
+        } else {
+          Navigator.of(ctx).removeRoute(route);
+        }
+      }
+
+      onDismissReady?.call(dismissRoute);
+      return JoystickBottomSheet(
+        opacity: opacity,
+        speedLevel: speedLevel,
+        onMove: onMove,
+        onConfirm: () {
+          dismissRoute();
+          onConfirm();
+        },
+        onCancel: () {
+          dismissRoute();
+          onCancel();
+        },
+        clusterName: clusterName,
+      );
+    },
   );
 }

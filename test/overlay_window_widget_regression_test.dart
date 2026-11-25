@@ -24,12 +24,15 @@ import 'package:grenade_helper/screens/overlay/overlay_window_shared.dart';
 import 'package:grenade_helper/screens/overlay_window.dart';
 import 'package:grenade_helper/services/data_service.dart';
 import 'package:grenade_helper/services/media_handle_service.dart';
+import 'package:grenade_helper/services/overlay_ipc_client.dart';
+import 'package:grenade_helper/services/overlay_ipc_server.dart';
 import 'package:grenade_helper/services/overlay_state_service.dart';
 import 'package:grenade_helper/services/settings_service.dart';
 import 'package:grenade_helper/widgets/grenade_type_icon.dart';
 import 'package:grenade_helper/widgets/path_image_provider.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
 
 Future<void> _initIsarCoreForWidgetTest() async {
   final libraries = <Abi, String>{};
@@ -1705,5 +1708,374 @@ void main() {
         }
       });
     }
+  });
+
+  testWidgets('OverlayWindow 全屏媒体预览退出过渡期双击退出按钮或遮罩幂等退出且不重新拉起全屏', (tester) async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    tester.view.physicalSize = const Size(1280, 960);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    const validPng = <int>[
+      0x89,
+      0x50,
+      0x4E,
+      0x47,
+      0x0D,
+      0x0A,
+      0x1A,
+      0x0A,
+      0x00,
+      0x00,
+      0x00,
+      0x0D,
+      0x49,
+      0x48,
+      0x44,
+      0x52,
+      0x00,
+      0x00,
+      0x00,
+      0x01,
+      0x00,
+      0x00,
+      0x00,
+      0x01,
+      0x08,
+      0x06,
+      0x00,
+      0x00,
+      0x00,
+      0x1F,
+      0x15,
+      0xC4,
+      0x89,
+      0x00,
+      0x00,
+      0x00,
+      0x0A,
+      0x49,
+      0x44,
+      0x41,
+      0x54,
+      0x78,
+      0x9C,
+      0x63,
+      0x00,
+      0x01,
+      0x00,
+      0x00,
+      0x05,
+      0x00,
+      0x01,
+      0x0D,
+      0x0A,
+      0x2D,
+      0xB4,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x49,
+      0x45,
+      0x4E,
+      0x44,
+      0xAE,
+      0x42,
+      0x60,
+      0x82,
+    ];
+    late Directory tempDir;
+    late File stepImg;
+    await tester.runAsync(() async {
+      tempDir = await Directory.systemTemp.createTemp('gh_ovl_dbl_exit_');
+      stepImg = File(p.join(tempDir.path, 'fs_exit.png'))
+        ..writeAsBytesSync(validPng, flush: true);
+    });
+
+    const channel = MethodChannel('window_manager');
+    var enterCalls = 0;
+    var exitCalls = 0;
+    Completer<void>? exitGate;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'getBounds') {
+        return <String, dynamic>{
+          'x': 100.0,
+          'y': 100.0,
+          'width': 550.0,
+          'height': 850.0,
+        };
+      }
+      if (call.method == 'setFullScreen') {
+        final args = call.arguments;
+        final isFull =
+            args is Map ? args['isFullScreen'] == true : args == true;
+        if (isFull) {
+          enterCalls++;
+        } else {
+          exitCalls++;
+          final gate = exitGate;
+          if (gate != null && !gate.isCompleted) {
+            await gate.future;
+          }
+        }
+      }
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    final state = OverlayStateService();
+    addTearDown(state.dispose);
+    try {
+      state.applyMapSnapshot(
+        OverlayMapSnapshot(
+          mapId: 1,
+          mapName: 'Mirage',
+          layerId: 10,
+          layerAssetPath: '',
+          grenades: [
+            OverlayGrenadeItem(
+              id: 1,
+              title: '全屏双击幂等烟',
+              type: GrenadeType.smoke,
+              xRatio: 0.45,
+              yRatio: 0.45,
+              steps: [
+                OverlayStepItem(
+                  stepIndex: 0,
+                  title: '第一步',
+                  description: '参考图',
+                  medias: [
+                    OverlayMediaItem(
+                      localPath: stepImg.path,
+                      type: MediaType.image,
+                      sortOrder: 0,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+
+      final overlayKey = GlobalKey<OverlayWindowState>();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SizedBox(
+            width: 900,
+            height: 750,
+            child: OverlayWindow(
+              key: overlayKey,
+              initialHotkeys: _createTestHotkeys(),
+              overlayState: state,
+              isVisible: true,
+              onClose: () async {},
+              onMinimize: () async {},
+              onStartDrag: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // 1) 进入全屏预览后在延迟退出期内双击退出按钮：仅退出 1 次且不再拉起全屏
+      await overlayKey.currentState!.toggleMediaFullscreenPreview();
+      await tester.pump();
+      for (var i = 0;
+          i < 20 && find.byType(OverlayFullscreenPreview).evaluate().isEmpty;
+          i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      expect(enterCalls, 1);
+      expect(find.byIcon(Icons.fullscreen_exit), findsOneWidget);
+
+      exitGate = Completer<void>();
+      await tester.tap(find.byIcon(Icons.fullscreen_exit));
+      await tester.pump();
+      await tester.tap(find.byIcon(Icons.fullscreen_exit));
+      await tester.pump();
+      expect(exitCalls, 1);
+      expect(enterCalls, 1);
+
+      exitGate.complete();
+      for (var i = 0; i < 20 && state.isFullscreenPreviewActive; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      expect(exitCalls, 1);
+      expect(enterCalls, 1);
+      expect(state.isFullscreenPreviewActive, isFalse);
+      expect(find.byType(OverlayFullscreenPreview), findsNothing);
+
+      // 2) 再次进入全屏后在延迟退出期内双击背景遮罩：同样幂等退出不重拉起全屏
+      exitGate = null;
+      await overlayKey.currentState!.toggleMediaFullscreenPreview();
+      await tester.pump();
+      for (var i = 0;
+          i < 20 && find.byType(OverlayFullscreenPreview).evaluate().isEmpty;
+          i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      expect(enterCalls, 2);
+
+      exitGate = Completer<void>();
+      await tester.tapAt(const Offset(5, 5));
+      await tester.pump();
+      await tester.tapAt(const Offset(5, 5));
+      await tester.pump();
+
+      exitGate.complete();
+      for (var i = 0; i < 20 && state.isFullscreenPreviewActive; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      expect(exitCalls, 2);
+      expect(enterCalls, 2);
+      expect(state.isFullscreenPreviewActive, isFalse);
+      expect(find.byType(OverlayFullscreenPreview), findsNothing);
+      expect(tester.takeException(), isNull);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      for (var i = 0; i < 10; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump(const Duration(milliseconds: 25));
+      }
+      PaintingBinding.instance.imageCache.clear();
+      PaintingBinding.instance.imageCache.clearLiveImages();
+      await tester.runAsync(() async {
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+    }
+  });
+
+  test(
+      'OverlayIpcServer 并发启动销毁与客户端升级异常不泄露未捕获异步错误，allowMalformed 解码非 UTF-8 字节流不触发 FormatException',
+      () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    await _initIsarCoreForWidgetTest();
+    SharedPreferences.setMockInitialValues({});
+    final tmpDir = await Directory.systemTemp.createTemp('gh_ovl_ipc_pub_');
+    const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+    final isar = await _openWidgetTestIsar(
+      tmpDir,
+      'ovl_pub_${DateTime.now().microsecondsSinceEpoch}',
+    );
+    addTearDown(() async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, null);
+      await isar.close(deleteFromDisk: true);
+      if (await tmpDir.exists()) {
+        await tmpDir.delete(recursive: true);
+      }
+    });
+
+    final settings = SettingsService();
+    await settings.init();
+    final zoneErrors = <Object>[];
+
+    await runZonedGuarded(() async {
+      // 1) 真实 OverlayIpcServer 并发 ensureRunning / dispose 不泄露端口绑定与异步错误
+      final ipcServer = OverlayIpcServer(
+        isar: isar,
+        settingsService: settings,
+      );
+      addTearDown(ipcServer.dispose);
+      final f1 = ipcServer.ensureRunning().catchError((Object _) {});
+      final f2 = ipcServer.ensureRunning().catchError((Object _) {});
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await ipcServer.dispose();
+      await Future.wait([f1, f2]).timeout(const Duration(seconds: 4));
+      expect(ipcServer.isConnected, isFalse);
+
+      // 2) OverlayIpcClient 并发 WebSocket 升级与非法 HTTP 升级断连异常隔离不泄露
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      WebSocket? activeSocket;
+      addTearDown(() async {
+        await activeSocket?.close();
+      });
+      server.listen((request) async {
+        if (request.uri.queryParameters['token'] != 'ok-token' ||
+            !WebSocketTransformer.isUpgradeRequest(request)) {
+          request.response.statusCode = HttpStatus.forbidden;
+          await request.response.close();
+          return;
+        }
+        final ws = await WebSocketTransformer.upgrade(request);
+        final prev = activeSocket;
+        activeSocket = null;
+        await prev?.close();
+        activeSocket = ws;
+        ws.add(jsonEncode({
+          'cmd': 'init',
+          'args': OverlayInitConfig(
+            x: 100,
+            y: 100,
+            sizeIndex: 1,
+            opacity: 0.9,
+            navSpeedLevel: 2,
+            useLegacyIcons: false,
+            hotkeys: const {},
+            mapSnapshot: null,
+          ).toJson(),
+        }));
+      });
+
+      final badClient = OverlayIpcClient(port: server.port, token: 'bad');
+      addTearDown(badClient.close);
+      await expectLater(
+        badClient.connectAndAwaitInit(),
+        throwsA(isA<Object>()),
+      );
+
+      final c1 = OverlayIpcClient(port: server.port, token: 'ok-token');
+      final c2 = OverlayIpcClient(port: server.port, token: 'ok-token');
+      addTearDown(c1.close);
+      addTearDown(c2.close);
+      final results = await Future.wait([
+        c1.connectAndAwaitInit(),
+        c2.connectAndAwaitInit(),
+      ]);
+      expect(results, hasLength(2));
+      await c1.close();
+      await c2.close();
+
+      // 3) Debug 非 UTF-8 字节流经 Utf8Decoder(allowMalformed: true) 与 LineSplitter 不抛 FormatException
+      final decodedLines = await Stream<List<int>>.fromIterable([
+        [0x5B, 0x4F, 0x76, 0x6C, 0x5D, 0x20, 0xFF, 0xFE, 0x0A],
+        [0x6E, 0x65, 0x78, 0x74, 0x80, 0x0A],
+      ])
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .toList();
+      expect(decodedLines, hasLength(2));
+      expect(decodedLines.first, startsWith('[Ovl] '));
+      expect(decodedLines.last, startsWith('next'));
+    }, (error, _) {
+      zoneErrors.add(error);
+    });
+
+    expect(zoneErrors, isEmpty);
   });
 }

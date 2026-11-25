@@ -1,8 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' show Abi;
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grenade_helper/bootstrap/app_globals.dart' as globals;
@@ -20,9 +23,12 @@ import 'package:grenade_helper/providers.dart';
 import 'package:grenade_helper/screens/app_shell.dart';
 import 'package:grenade_helper/screens/home/global_search_delegate.dart'
     as home_search;
+import 'package:grenade_helper/screens/home/home_map_cards.dart';
 import 'package:grenade_helper/screens/home_screen.dart';
+import 'package:grenade_helper/services/hotkey_service.dart';
 import 'package:grenade_helper/services/overlay_state_service.dart';
 import 'package:grenade_helper/services/settings_service.dart';
+import 'package:grenade_helper/services/window_service.dart';
 import 'package:grenade_helper/theme/app_design_system.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
@@ -933,4 +939,196 @@ void main() {
       }
     });
   });
+
+  group('第十轮 WindowService 队列容错与首页添加弹窗生命周期回归', () {
+    test('WindowService 前驱显隐队列任务抛错后后续入队任务仍照常执行不被吞掉', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      final tmpDir = await Directory.systemTemp.createTemp('gh_win_q_err_');
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      const trayChannel = MethodChannel('tray_manager');
+      const navChannel = MethodChannel('grenade_helper/windows_navigation');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(trayChannel, (call) async => true);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(navChannel, (call) async => null);
+
+      final settings = SettingsService();
+      await settings.init();
+      final hotkeyService = _ThrowingOnceHotkeyService(settings);
+      await hotkeyService.init();
+      final windowService = WindowService(settings)
+        ..setHotkeyService(hotkeyService);
+      addTearDown(() async {
+        await windowService.dispose();
+        await hotkeyService.dispose();
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(trayChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(navChannel, null);
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+
+      var showCalls = 0;
+      var hideCalls = 0;
+      windowService.onShowOverlay = () => showCalls++;
+      windowService.onHideOverlay = () => hideCalls++;
+
+      hotkeyService.throwNextRegister = true;
+      await expectLater(
+        windowService.showOverlay(),
+        throwsA(isA<StateError>()),
+      );
+
+      // 前驱失败后后续入队 hideOverlay / showOverlay 仍必须正常执行完毕
+      await windowService.hideOverlay();
+      expect(hideCalls, 1);
+      await windowService.showOverlay();
+      expect(showCalls, 1);
+      expect(windowService.isOverlayVisible, isTrue);
+    });
+
+    testWidgets(
+        'HomeScreen._showAddCustomMapDialog 等待文件选择返回期间关闭弹窗不抛 setState after dispose',
+        (tester) async {
+      late Directory tempDir;
+      late Isar isar;
+      await tester.runAsync(() async {
+        tempDir =
+            await Directory.systemTemp.createTemp('gh_home_add_dlg_disp_');
+        isar = await _openTestIsar(tempDir, 'home_add_dlg_disp');
+        _seedSampleHomeDataSync(isar);
+      });
+
+      final picker = _DelayedCustomMapFilePicker();
+      FilePicker.platform = picker;
+      addTearDown(() async {
+        FilePicker.platform = FilePickerWindows();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        await tester.runAsync(() async {
+          await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            theme: AppTheme.light(),
+            home: const HomeScreen(isActiveTab: true),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 500));
+
+      await tester.scrollUntilVisible(
+        find.byType(AddCustomMapCard),
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.tap(find.byType(AddCustomMapCard));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('添加自定义地图'),
+        ),
+        findsOneWidget,
+      );
+
+      // 1) 雷达图选择挂起期间关闭弹窗再返回文件路径
+      final radarGate = Completer<FilePickerResult?>();
+      picker.nextGate = radarGate;
+      await tester.tap(find.text('选择图片'));
+      await tester.pump();
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      radarGate.complete(
+        FilePickerResult([
+          PlatformFile(
+            name: 'radar.png',
+            path: p.join(tempDir.path, 'radar.png'),
+            size: 10,
+          ),
+        ]),
+      );
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+
+      // 2) 背景图与地图图标选择挂起期间关闭弹窗再返回文件路径，均不抛异常
+      for (final buttonLabel in ['选择背景', '选择图标']) {
+        await tester.tap(find.byType(AddCustomMapCard));
+        await tester.pumpAndSettle();
+        final gate = Completer<FilePickerResult?>();
+        picker.nextGate = gate;
+        await tester.tap(find.text(buttonLabel));
+        await tester.pump();
+        await tester.tap(find.text('取消'));
+        await tester.pumpAndSettle();
+        gate.complete(
+          FilePickerResult([
+            PlatformFile(
+              name: 'asset.png',
+              path: p.join(tempDir.path, 'asset.png'),
+              size: 10,
+            ),
+          ]),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+      }
+    });
+  });
+}
+
+class _DelayedCustomMapFilePicker extends FilePicker {
+  Completer<FilePickerResult?>? nextGate;
+
+  @override
+  Future<FilePickerResult?> pickFiles({
+    String? dialogTitle,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    Function(FilePickerStatus)? onFileLoading,
+    bool allowCompression = false,
+    int compressionQuality = 0,
+    bool allowMultiple = false,
+    bool withData = false,
+    bool withReadStream = false,
+    bool lockParentWindow = false,
+    bool readSequential = false,
+  }) {
+    return nextGate?.future ?? Future<FilePickerResult?>.value(null);
+  }
+}
+
+class _ThrowingOnceHotkeyService extends HotkeyService {
+  bool throwNextRegister = false;
+
+  _ThrowingOnceHotkeyService(super.settings);
+
+  @override
+  Future<void> registerOverlayHotkeys() async {
+    if (throwNextRegister) {
+      throwNextRegister = false;
+      throw StateError('simulated register failure');
+    }
+    await super.registerOverlayHotkeys();
+  }
 }

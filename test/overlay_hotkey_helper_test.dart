@@ -671,25 +671,32 @@ void main() {
       expect(savedConfig, isNotNull);
       expect(savedConfig!.key, LogicalKeyboardKey.enter);
 
-      // 对移位符号键直接向 KeyboardListener 派发 KeyDownEvent 验证归一化保存
+      // 对移位符号键直接向录制 Focus 节点派发 KeyDownEvent 验证归一化保存
       savedConfig = null;
       await tester.tap(find.text('打开弹窗'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('点击此处开始设置'));
       await tester.pump();
-      final listener = tester.widget<KeyboardListener>(
+      final focusWidget = tester.widget<Focus>(
         find.descendant(
           of: find.byType(HotkeyEditorDialog),
-          matching: find.byType(KeyboardListener),
+          matching: find.byWidgetPredicate(
+            (widget) =>
+                widget is Focus &&
+                widget.onKeyEvent != null &&
+                widget.autofocus,
+          ),
         ),
       );
-      listener.onKeyEvent?.call(
+      final keyResult = focusWidget.onKeyEvent?.call(
+        focusWidget.focusNode!,
         const KeyDownEvent(
           physicalKey: PhysicalKeyboardKey.digit1,
           logicalKey: LogicalKeyboardKey.exclamation,
           timeStamp: Duration.zero,
         ),
       );
+      expect(keyResult, KeyEventResult.handled);
       await tester.pump();
       await tester.tap(find.text('保存'));
       await tester.pumpAndSettle();
@@ -880,4 +887,131 @@ void main() {
       expect(overlayEnabledCalls, equals([false, true]));
     });
   });
+
+  group('第十轮热键队列容错与录制按键消费回归', () {
+    test('HotkeyService 前驱队列任务抛错后后续入队任务仍照常执行不被吞掉', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      final tmpDir = await Directory.systemTemp.createTemp('gh_hk_q_err_');
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      const navChannel = MethodChannel('grenade_helper/windows_navigation');
+      final overlayEnabledCalls = <bool>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(navChannel, (call) async {
+        if (call.method == 'setOverlayHotkeysEnabled') {
+          overlayEnabledCalls.add(call.arguments as bool);
+        }
+        return null;
+      });
+      final settings = _ThrowingOnceHotkeysSettingsService();
+      await settings.init();
+      final hotkeyService = HotkeyService(settings);
+      addTearDown(() async {
+        await hotkeyService.dispose();
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(navChannel, null);
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+
+      await hotkeyService.init();
+      expect(overlayEnabledCalls, equals([false]));
+
+      // 触发前驱队列 reloadFromSettings 抛错后，后续入队任务仍必须照常执行不被吞掉
+      settings.throwOnNextGetHotkeys = true;
+      await expectLater(
+        hotkeyService.reloadFromSettings(),
+        throwsA(isA<StateError>()),
+      );
+
+      await hotkeyService.registerOverlayHotkeys();
+      await hotkeyService.unregisterOverlayHotkeys();
+      expect(overlayEnabledCalls, equals([false, true, false]));
+    });
+
+    testWidgets('HotkeyEditorDialog 录制态按下 Esc 与 Tab 均被消费且 Esc 可正常捕获保存',
+        (tester) async {
+      HotkeyConfig? savedConfig;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () => showDialog<void>(
+                  context: ctx,
+                  builder: (_) => HotkeyEditorDialog(
+                    action: HotkeyAction.toggleOverlay,
+                    label: '呼出',
+                    currentConfig: null,
+                    onSave: (cfg) async {
+                      savedConfig = cfg;
+                      return null;
+                    },
+                  ),
+                ),
+                child: const Text('打开弹窗'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('打开弹窗'));
+      await tester.pumpAndSettle();
+
+      // 1) 录制态按 Tab 被消费且焦点不切走
+      await tester.tap(find.text('点击此处开始设置'));
+      await tester.pump();
+      final focusWidget = tester.widget<Focus>(
+        find.descendant(
+          of: find.byType(HotkeyEditorDialog),
+          matching: find.byWidgetPredicate(
+            (w) => w is Focus && w.onKeyEvent != null && w.autofocus,
+          ),
+        ),
+      );
+      final recordingNode = focusWidget.focusNode!;
+      expect(recordingNode.hasFocus, isTrue);
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+      expect(find.byType(HotkeyEditorDialog), findsOneWidget);
+      expect(recordingNode.hasFocus, isTrue);
+
+      // 2) 再次点击进入录制态并按 Esc：消费事件、不关闭弹窗且正常捕获保存 Esc
+      await tester.tap(find.byIcon(Icons.touch_app));
+      await tester.pump();
+      expect(find.text('请按下新的快捷键组合...'), findsOneWidget);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+
+      expect(find.byType(HotkeyEditorDialog), findsOneWidget);
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+      expect(savedConfig, isNotNull);
+      expect(savedConfig!.key, LogicalKeyboardKey.escape);
+      expect(tester.takeException(), isNull);
+    });
+  });
+}
+
+class _ThrowingOnceHotkeysSettingsService extends SettingsService {
+  bool throwOnNextGetHotkeys = false;
+
+  @override
+  Map<HotkeyAction, HotkeyConfig> getHotkeys() {
+    if (throwOnNextGetHotkeys) {
+      throwOnNextGetHotkeys = false;
+      throw StateError('simulated getHotkeys failure');
+    }
+    return super.getHotkeys();
+  }
 }

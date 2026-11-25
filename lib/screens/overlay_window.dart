@@ -146,7 +146,7 @@ class OverlayWindowState extends State<OverlayWindow> {
                 videoPlayerKey: _videoPlayerKey,
                 scrollController: _scrollController,
                 onToggleFullscreen: () =>
-                    unawaited(toggleMediaFullscreenPreview()),
+                    unawaited(exitFullscreenPreviewIfNeeded()),
               )
             : Opacity(
                 opacity: state.overlayOpacity,

@@ -499,7 +499,7 @@ class SettingsDataActions {
 
   static Future<void> _releaseMediaHandlesBeforeMigration(
     String dirPath, {
-    WidgetRef? ref,
+    Isar? activeIsar,
   }) async {
     final paths = <String>{};
     final dir = Directory(dirPath);
@@ -523,24 +523,21 @@ class SettingsDataActions {
       } catch (_) {}
     }
 
-    if (ref != null) {
-      final isar = ref.read(isarProvider);
-      if (isar.isOpen) {
-        for (final media in await isar.stepMedias.where().findAll()) {
-          final raw = media.localPath.trim();
-          if (raw.isNotEmpty) paths.add(raw);
-        }
-        for (final map in await isar.gameMaps.where().findAll()) {
-          final bg = map.backgroundPath.trim();
-          final icon = map.iconPath.trim();
-          if (bg.isNotEmpty && !bg.startsWith('assets/')) paths.add(bg);
-          if (icon.isNotEmpty && !icon.startsWith('assets/')) paths.add(icon);
-        }
-        for (final layer in await isar.mapLayers.where().findAll()) {
-          final asset = layer.assetPath.trim();
-          if (asset.isNotEmpty && !asset.startsWith('assets/')) {
-            paths.add(asset);
-          }
+    if (activeIsar != null && activeIsar.isOpen) {
+      for (final media in await activeIsar.stepMedias.where().findAll()) {
+        final raw = media.localPath.trim();
+        if (raw.isNotEmpty) paths.add(raw);
+      }
+      for (final map in await activeIsar.gameMaps.where().findAll()) {
+        final bg = map.backgroundPath.trim();
+        final icon = map.iconPath.trim();
+        if (bg.isNotEmpty && !bg.startsWith('assets/')) paths.add(bg);
+        if (icon.isNotEmpty && !icon.startsWith('assets/')) paths.add(icon);
+      }
+      for (final layer in await activeIsar.mapLayers.where().findAll()) {
+        final asset = layer.assetPath.trim();
+        if (asset.isNotEmpty && !asset.startsWith('assets/')) {
+          paths.add(asset);
         }
       }
     }
@@ -562,13 +559,13 @@ class SettingsDataActions {
     required ValueChanged<String> onPathUpdated,
     WidgetRef? ref,
   }) async {
+    final activeIsar = ref?.read(isarProvider);
+    final activeDir = activeIsar?.directory?.trim();
     final defaultDataPath = await SettingsService.getDefaultDataPath();
     final effectiveTargetPath =
         targetPath.trim().isEmpty && customPathToSave == null
             ? defaultDataPath
             : targetPath;
-    final activeIsar = ref?.read(isarProvider);
-    final activeDir = activeIsar?.directory?.trim();
     final pendingConfigRaw =
         (await settingsService.getEffectiveDataPath()).trim();
     final pendingConfigPath =
@@ -646,7 +643,10 @@ class SettingsDataActions {
     if (choice == _DataMigrationChoice.migrate) {
       _showBlockingProgressDialog(context, '正在迁移数据...');
       try {
-        await _releaseMediaHandlesBeforeMigration(activeSourcePath, ref: ref);
+        await _releaseMediaHandlesBeforeMigration(
+          activeSourcePath,
+          activeIsar: activeIsar,
+        );
         await DesktopSettingsStorage.moveData(
           activeSourcePath,
           effectiveTargetPath,

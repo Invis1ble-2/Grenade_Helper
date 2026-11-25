@@ -492,7 +492,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                       final selected = await _pickCustomMapAsset(
                         dialogTitle: '选择雷达图',
                       );
-                      if (selected != null) {
+                      if (selected != null && context.mounted) {
                         setDialogState(() => radarPath = selected);
                       }
                     },
@@ -507,7 +507,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                       final selected = await _pickCustomMapAsset(
                         dialogTitle: '选择地图背景图（可选）',
                       );
-                      if (selected != null) {
+                      if (selected != null && context.mounted) {
                         setDialogState(() => backgroundPath = selected);
                       }
                     },
@@ -531,7 +531,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                           'svg',
                         ],
                       );
-                      if (selected != null) {
+                      if (selected != null && context.mounted) {
                         setDialogState(() => iconPath = selected);
                       }
                     },

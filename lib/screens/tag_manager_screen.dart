@@ -137,6 +137,7 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
     if (gameMap == null) return;
 
     await gameMap.layers.load();
+    if (!mounted) return;
     final layers = gameMap.layers.toList()
       ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
     if (layers.isEmpty) {
@@ -187,6 +188,7 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
     final continueEditAfterReuse =
         dialogResult['continueEditAfterReuse'] as bool? ?? false;
 
+    if (!mounted) return;
     final isar = ref.read(isarProvider);
     final areaService = AreaService(isar);
 
@@ -242,6 +244,7 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
 
     if (setupMode == 'edit') {
       final latestArea = await _findLatestAreaForTag(tag.id);
+      if (!mounted) return;
       await _openAreaDrawForTag(tag, area: latestArea);
     }
   }

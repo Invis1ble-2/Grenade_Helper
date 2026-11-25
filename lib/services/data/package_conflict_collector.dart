@@ -53,6 +53,13 @@ class PackageConflictCollector {
         .where((e) => e.isNotEmpty)
         .toSet();
     final context = await buildLocalTagContext(isar, tagMapNames);
+    final allTags = await isar.tags.where().findAll();
+    final tagMapIdsByUuid = <String, Set<int>>{};
+    for (final tag in allTags) {
+      final uuid = tag.tagUuid.trim();
+      if (uuid.isEmpty) continue;
+      tagMapIdsByUuid.putIfAbsent(uuid, () => <int>{}).add(tag.mapId);
+    }
     final conflicts = <TagConflictItem>[];
     final localTagByUuid = <String, Tag>{};
 
@@ -82,8 +89,11 @@ class PackageConflictCollector {
       final semanticKey = semanticTagKey(map.id, shared.dimension, shared.name);
       final semanticTag = context.localBySemantic[semanticKey];
       if (semanticTag != null) {
-        final contentDifferent =
-            isTagDifferent(semanticTag, shared) || semanticTag.tagUuid != uuid;
+        final owners = tagMapIdsByUuid[uuid];
+        final canAdoptSharedUuid =
+            !(owners != null && owners.any((id) => id != map.id));
+        final contentDifferent = isTagDifferent(semanticTag, shared) ||
+            (canAdoptSharedUuid && semanticTag.tagUuid != uuid);
         if (requiresManualConflictResolution(
           sharedUpdatedAtMs: shared.updatedAt,
           localUpdatedAtMs: semanticTag.updatedAt.millisecondsSinceEpoch,
@@ -194,8 +204,7 @@ class PackageConflictCollector {
         if (sharedTag != null) {
           semanticTag = context.localBySemantic[
               semanticTagKey(map.id, sharedTag.dimension, sharedTag.name)];
-        }
-        if (semanticTag == null && area.name.trim().isNotEmpty) {
+        } else if (area.name.trim().isNotEmpty) {
           semanticTag = context.localBySemantic[
               semanticTagKey(map.id, TagDimension.area, area.name)];
         }

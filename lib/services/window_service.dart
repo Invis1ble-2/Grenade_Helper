@@ -171,7 +171,8 @@ class WindowService with TrayListener, WindowListener {
   }
 
   Future<void> _enqueueOverlayTransition(Future<void> Function() task) {
-    final next = _overlaySyncQueue.then((_) => task(), onError: (_) {});
+    final next =
+        _overlaySyncQueue.catchError((Object _) {}).then((_) => task());
     _overlaySyncQueue = next;
     return next;
   }

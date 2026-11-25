@@ -82,7 +82,8 @@ class _DefaultAreaTagDevEditorScreenState
   }
 
   Future<void> _loadData() async {
-    if (mounted) setState(() => _loading = true);
+    if (!mounted) return;
+    setState(() => _loading = true);
     final isar = ref.read(isarProvider);
     final tagService = TagService(isar);
     final areaService = AreaService(isar);
@@ -101,6 +102,7 @@ class _DefaultAreaTagDevEditorScreenState
         .findAll();
 
     final allAreas = await areaService.getAreas(widget.gameMap.id);
+    if (!mounted) return;
     final areas = await _dedupeAndCleanupDefaultAreas(
       areas: allAreas,
       defaultTagIds: tags.map((t) => t.id).toSet(),
@@ -222,7 +224,7 @@ class _DefaultAreaTagDevEditorScreenState
         ),
       ),
     );
-    if (result == true) _loadData();
+    if (result == true && mounted) _loadData();
   }
 
   Future<void> _deleteAreaForTag(Tag tag) async {
@@ -249,11 +251,11 @@ class _DefaultAreaTagDevEditorScreenState
         ],
       ),
     );
-    if (confirm != true) return;
+    if (confirm != true || !mounted) return;
 
     await AreaService(ref.read(isarProvider))
         .deleteArea(target, deleteTag: false);
-    _loadData();
+    if (mounted) _loadData();
   }
 
   Future<void> _openAreaAutoTag(MapArea area) async {

@@ -19,6 +19,7 @@ import 'package:grenade_helper/screens/area_draw_screen.dart';
 import 'package:grenade_helper/screens/area_manager_screen.dart';
 import 'package:grenade_helper/screens/default_area_tag_dev_editor_screen.dart';
 import 'package:grenade_helper/screens/tag_manager/tag_manager_dialogs.dart';
+import 'package:grenade_helper/screens/tag_manager_screen.dart';
 import 'package:grenade_helper/services/area/area_geometry.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_local_store.dart';
 import 'package:grenade_helper/services/tag/system_tag_ensurer.dart';
@@ -1297,6 +1298,252 @@ void main() {
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(milliseconds: 200));
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('第十轮区域与标签管理页面卸载生命周期回归', () {
+    testWidgets('AreaManagerScreen 删除区域确认后与新建返回前卸载页面均不抛 ref.read StateError',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory dir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layer1;
+      late MapArea area;
+
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_area_mgr_dispose_');
+        isar = await _openTestIsar(
+          dir,
+          'area_mgr_dispose_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        layer1 = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        final tag = Tag(
+          tagUuid: 'area-del-dispose-tag',
+          name: '待删卸载区',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          isSystem: false,
+          mapId: 1,
+        );
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.put(layer1);
+          layer1.map.value = map;
+          await layer1.map.save();
+          map.layers.add(layer1);
+          await map.layers.save();
+
+          tag.mapId = map.id;
+          await isar.tags.put(tag);
+          area = MapArea(
+            name: '待删卸载区',
+            colorValue: 0xFF4CAF50,
+            strokes:
+                '[{"isShape":true,"points":[{"x":0.2,"y":0.2},{"x":0.4,"y":0.2},{"x":0.3,"y":0.4}]}]',
+            mapId: map.id,
+            layerId: layer1.id,
+            tagId: tag.id,
+            createdAt: DateTime(2026, 1, 1),
+          );
+          await isar.mapAreas.put(area);
+        });
+      });
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+      });
+
+      // ① 确认删除区域后不等异步删库完成立即卸载页面
+      var showAreaMgr = true;
+      late StateSetter rebuildHost;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            home: StatefulBuilder(
+              builder: (_, setState) {
+                rebuildHost = setState;
+                return showAreaMgr
+                    ? AreaManagerScreen(gameMap: map)
+                    : const SizedBox.shrink();
+              },
+            ),
+          ),
+        ),
+      );
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.text('待删卸载区').evaluate().isNotEmpty,
+      );
+
+      await tester.tap(find.byIcon(Icons.delete_outline).first);
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.text('删除').evaluate().isNotEmpty,
+      );
+      await tester.tap(find.text('删除'));
+      rebuildHost(() => showAreaMgr = false);
+      await tester.pump();
+      await _pumpUntilSettledSafely(
+        tester,
+        frames: 40,
+        extraFramesAfterMatch: 6,
+        until: () => isar.mapAreas.getSync(area.id) == null,
+      );
+      expect(tester.takeException(), isNull);
+      expect(isar.mapAreas.getSync(area.id), isNull);
+
+      // ② 进入新建区域页后在返回结果前移除底层 AreaManagerScreen 路由，再 pop(true) 不抛 ref.read StateError
+      final navKey = GlobalKey<NavigatorState>();
+      Route<dynamic>? areaMgrRoute;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            navigatorKey: navKey,
+            home: Builder(
+              builder: (ctx) => Scaffold(
+                body: ElevatedButton(
+                  onPressed: () {
+                    areaMgrRoute = MaterialPageRoute<void>(
+                      builder: (_) => AreaManagerScreen(gameMap: map),
+                    );
+                    Navigator.push(ctx, areaMgrRoute!);
+                  },
+                  child: const Text('打开区域管理'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('打开区域管理'));
+      await tester.pump();
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.text('新建区域').evaluate().isNotEmpty,
+      );
+
+      await tester.tap(find.text('新建区域'));
+      await tester.pump();
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.byType(AreaDrawScreen).evaluate().isNotEmpty,
+      );
+
+      navKey.currentState!.removeRoute(areaMgrRoute!);
+      await tester.pump();
+      final drawContext = tester.element(find.byType(AreaDrawScreen));
+      Navigator.pop(drawContext, true);
+      await _pumpUntilSettledSafely(tester,
+          frames: 6, extraFramesAfterMatch: 6);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('TagManagerScreen 多楼层打开绘制区域选层弹窗前卸载页面不抛失活 showDialog 异常',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory dir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layer1;
+      late MapLayer layer2;
+
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_tag_mgr_dispose_');
+        isar = await _openTestIsar(
+          dir,
+          'tag_mgr_dispose_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        map = GameMap(name: 'Nuke', backgroundPath: '');
+        layer1 = MapLayer(name: 'Upper', assetPath: '', sortOrder: 0);
+        layer2 = MapLayer(name: 'Lower', assetPath: '', sortOrder: 1);
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.putAll([layer1, layer2]);
+          layer1.map.value = map;
+          layer2.map.value = map;
+          await layer1.map.save();
+          await layer2.map.save();
+          map.layers.addAll([layer1, layer2]);
+          await map.layers.save();
+        });
+        await SystemTagEnsurer(isar)
+            .ensureForMap(map, mapNameFallback: map.name);
+      });
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+      });
+
+      var showTagMgr = true;
+      late StateSetter rebuildHost;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            home: StatefulBuilder(
+              builder: (_, setState) {
+                rebuildHost = setState;
+                return showTagMgr
+                    ? TagManagerScreen(mapId: map.id, mapName: map.name)
+                    : const SizedBox.shrink();
+              },
+            ),
+          ),
+        ),
+      );
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.byTooltip('新建标签').evaluate().isNotEmpty,
+      );
+
+      await tester.tap(find.byTooltip('新建标签'));
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.text('标签名称').evaluate().isNotEmpty,
+      );
+
+      await tester.enterText(find.byType(TextField).first, '多楼层测试区域标');
+      await tester.tap(find.text(TagDimension.getName(TagDimension.custom)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(TagDimension.getName(TagDimension.area)).last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('仅创建标签（稍后配置）'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('立即绘制区域').last);
+      await tester.pumpAndSettle();
+
+      // 点击创建后在标签落库与打开选层弹窗之间的异步窗口期卸载 TagManagerScreen
+      await tester.tap(find.text('创建'));
+      await tester.pump();
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 2)),
+        );
+        if (isar.tags
+            .filter()
+            .nameEqualTo('多楼层测试区域标')
+            .findAllSync()
+            .isNotEmpty) {
+          break;
+        }
+      }
+      rebuildHost(() => showTagMgr = false);
+      await tester.pump();
+      await _pumpUntilSettledSafely(tester,
+          frames: 8, extraFramesAfterMatch: 6);
+
+      expect(find.text('选择楼层'), findsNothing);
       expect(tester.takeException(), isNull);
     });
   });

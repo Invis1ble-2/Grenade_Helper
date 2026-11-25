@@ -108,13 +108,16 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
             style: TextStyle(color: Colors.grey[500]),
           ),
           const SizedBox(height: 24),
-          KeyboardListener(
+          Focus(
             focusNode: _focusNode,
             autofocus: true,
-            onKeyEvent: (event) {
-              if (event is KeyDownEvent && _isListening) {
-                // 过滤掉单独按下的修饰键
-                if (_isModifierKey(event.logicalKey)) return;
+            onKeyEvent: (node, event) {
+              if (!_isListening) return KeyEventResult.ignored;
+              if (event is KeyDownEvent) {
+                // 监听态消费包括修饰键与 Tab/Esc 在内的所有事件，避免误关弹窗或移走焦点
+                if (_isModifierKey(event.logicalKey)) {
+                  return KeyEventResult.handled;
+                }
                 if (Platform.isWindows &&
                     !WindowsHotkeyPollingService.isSupportedLogicalKey(
                       event.logicalKey,
@@ -122,7 +125,7 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
                   setState(() {
                     _errorText = '当前平台暂不支持该按键，请更换按键';
                   });
-                  return;
+                  return KeyEventResult.handled;
                 }
 
                 final modifiers = <LogicalKeyboardKey>{};
@@ -149,7 +152,9 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
                   _setListening(false);
                   _errorText = null;
                 });
+                return KeyEventResult.handled;
               }
+              return KeyEventResult.handled;
             },
             child: GestureDetector(
               onTap: () {

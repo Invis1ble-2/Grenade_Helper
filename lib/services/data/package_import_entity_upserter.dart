@@ -421,6 +421,31 @@ class PackageImportEntityUpserter {
       allowedMapNames: allowedMapNames,
       selectedUniqueIds: selectedUniqueIds,
     );
+    final areaLatestByScopedKey = <String, ({String name, int updatedAt})>{};
+    for (final area in preview.areas) {
+      final mapName = area.mapName.trim();
+      final tagUuid = area.tagUuid.trim();
+      final areaName = area.name.trim();
+      if (mapName.isEmpty || tagUuid.isEmpty || areaName.isEmpty) continue;
+      if (!isMapNameAllowed(allowedMapNames, mapName)) continue;
+      final scopedKey = scopedTagUuidKey(mapName, tagUuid);
+      final previous = areaLatestByScopedKey[scopedKey];
+      if (previous == null || area.updatedAt >= previous.updatedAt) {
+        areaLatestByScopedKey[scopedKey] = (
+          name: areaName,
+          updatedAt: area.updatedAt,
+        );
+      }
+    }
+    final areaNameByScopedKey = <String, String>{
+      for (final entry in areaLatestByScopedKey.entries)
+        entry.key: entry.value.name,
+    };
+    final sharedTagScopedKeys = <String>{
+      for (final tag in effectiveTags)
+        if (tag.mapName.trim().isNotEmpty && tag.tagUuid.trim().isNotEmpty)
+          scopedTagUuidKey(tag.mapName, tag.tagUuid),
+    };
 
     if (effectiveTags.isEmpty) {
       final mapNames = allowedRefs.map((e) => e.mapName).toSet();
@@ -434,7 +459,10 @@ class PackageImportEntityUpserter {
             .add(ref.mapName);
       }
       final localTagIdByUuid = <String, int>{};
+      final localBySemantic = <String, Tag>{};
       for (final tag in allTags) {
+        localBySemantic[semanticTagKey(tag.mapId, tag.dimension, tag.name)] =
+            tag;
         final uuid = tag.tagUuid.trim();
         if (uuid.isEmpty || !selectedTagUuids.contains(uuid)) continue;
         final matchedMaps = mapNamesByMapIdAndUuid['${tag.mapId}|$uuid'];
@@ -443,6 +471,21 @@ class PackageImportEntityUpserter {
           localTagIdByUuid[scopedTagUuidKey(mapName, uuid)] = tag.id;
         }
         localTagIdByUuid.putIfAbsent(uuid, () => tag.id);
+      }
+      for (final ref in allowedRefs) {
+        final scopedKey = scopedTagUuidKey(ref.mapName, ref.tagUuid);
+        if (localTagIdByUuid.containsKey(scopedKey)) continue;
+        if (sharedTagScopedKeys.contains(scopedKey)) continue;
+        final map = mapByNormName[normalizeMapNameKey(ref.mapName)];
+        if (map == null) continue;
+        final areaName = areaNameByScopedKey[scopedKey];
+        if (areaName == null || areaName.isEmpty) continue;
+        final semanticTag = localBySemantic[
+            semanticTagKey(map.id, TagDimension.area, areaName)];
+        if (semanticTag != null) {
+          localTagIdByUuid[scopedKey] = semanticTag.id;
+          localTagIdByUuid.putIfAbsent(ref.tagUuid, () => semanticTag.id);
+        }
       }
       onChangedCount?.call(0);
       return localTagIdByUuid;
@@ -473,6 +516,12 @@ class PackageImportEntityUpserter {
       return owners != null && owners.any((id) => id != targetMapId);
     }
 
+    bool isSameTagInstance(Tag? existing, Tag target) =>
+        identical(existing, target) ||
+        (existing != null &&
+            target.id != Isar.autoIncrement &&
+            existing.id == target.id);
+
     void syncMapAndUuidCache(
       int mapId,
       String newUuid,
@@ -483,7 +532,7 @@ class PackageImportEntityUpserter {
       final normalizedOld = (oldUuid ?? '').trim();
       if (normalizedOld.isNotEmpty && normalizedOld != normalizedNew) {
         final oldKey = '$mapId|$normalizedOld';
-        if (tagsByMapAndUuid[oldKey]?.id == tag.id) {
+        if (isSameTagInstance(tagsByMapAndUuid[oldKey], tag)) {
           tagsByMapAndUuid.remove(oldKey);
         }
       }
@@ -493,7 +542,7 @@ class PackageImportEntityUpserter {
       try {
         if (normalizedOld.isNotEmpty && normalizedOld != normalizedNew) {
           final oldKey = '$mapId|$normalizedOld';
-          if (context.localByMapAndUuid[oldKey]?.id == tag.id) {
+          if (isSameTagInstance(context.localByMapAndUuid[oldKey], tag)) {
             context.localByMapAndUuid.remove(oldKey);
           }
         }
@@ -521,7 +570,8 @@ class PackageImportEntityUpserter {
       final newSemanticKey =
           semanticTagKey(mapId, target.dimension, target.name);
       if (oldSemanticKey != newSemanticKey) {
-        if (context.localBySemantic[oldSemanticKey]?.id == target.id) {
+        if (isSameTagInstance(
+            context.localBySemantic[oldSemanticKey], target)) {
           context.localBySemantic.remove(oldSemanticKey);
         }
         context.localBySemantic[newSemanticKey] = target;
@@ -616,6 +666,21 @@ class PackageImportEntityUpserter {
             context.localByUuid[tagUuid] = semanticTag;
             syncMapAndUuidCache(map.id, tagUuid, semanticTag,
                 oldUuid: oldTagUuid);
+            if (uuidChanged && oldTagUuid.isNotEmpty) {
+              if (!tagsByMapAndUuid.containsKey('${map.id}|$oldTagUuid')) {
+                final oldOwners = tagMapIdsByUuid[oldTagUuid];
+                if (oldOwners != null) {
+                  oldOwners.remove(map.id);
+                  if (oldOwners.isEmpty) {
+                    tagMapIdsByUuid.remove(oldTagUuid);
+                  }
+                }
+              }
+              if (isSameTagInstance(
+                  context.localByUuid[oldTagUuid], semanticTag)) {
+                context.localByUuid.remove(oldTagUuid);
+              }
+            }
           }
           applySharedFieldsAndSyncSemantic(semanticTag, shared, map.id);
           if (!isPendingCreate &&
@@ -710,14 +775,21 @@ class PackageImportEntityUpserter {
       recordTagIdMapping(entry.mapName, entry.sharedUuid, entry.tag.id);
     }
 
-    // 对未按作用域命中的 UUID 按所属地图兜底查询，杜绝跨图误挂
+    // 对未按作用域命中的引用兜底按地图查 UUID 或无对应标签的区域语义，杜绝跨图误挂与区域孤立
     for (final ref in allowedRefs) {
       final scopedKey = scopedTagUuidKey(ref.mapName, ref.tagUuid);
       if (tagIdByUuid.containsKey(scopedKey)) continue;
       final map = context.mapByName[ref.mapName];
       if (map == null) continue;
-      final local = context.findByMapAndUuid(map.id, ref.tagUuid) ??
+      var local = context.findByMapAndUuid(map.id, ref.tagUuid) ??
           tagsByMapAndUuid['${map.id}|${ref.tagUuid}'];
+      if (local == null && !sharedTagScopedKeys.contains(scopedKey)) {
+        final areaName = areaNameByScopedKey[scopedKey];
+        if (areaName != null && areaName.isNotEmpty) {
+          local = context.localBySemantic[
+              semanticTagKey(map.id, TagDimension.area, areaName)];
+        }
+      }
       if (local != null) {
         recordTagIdMapping(ref.mapName, ref.tagUuid, local.id);
       }

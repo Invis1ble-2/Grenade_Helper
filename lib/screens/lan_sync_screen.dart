@@ -1028,6 +1028,11 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         mapName: normMap,
         nameKey: nameKey,
       );
+      final remoteCandidate = manifestResp.favoriteFolders[manifestKey];
+      if (remoteCandidate != null &&
+          candidate.deletedAt <= remoteCandidate.updatedAtMs) {
+        return false;
+      }
       final localFolder = localManifest.favoriteFolders[manifestKey];
       if (localFolder == null ||
           localFolder.updatedAtMs < candidate.deletedAt) {
@@ -1051,6 +1056,10 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       final next = entityTombstonesByScopedComposite[
           '${LanSyncEntityTombstoneType.favoriteFolder}|$normMap|$targetManifestKey'];
       if (next == null) return false;
+      final remoteNext = manifestResp.favoriteFolders[targetManifestKey];
+      if (remoteNext != null && next.deletedAt <= remoteNext.updatedAtMs) {
+        return false;
+      }
       return isDownstreamFavoriteTombstoneConsistent(
         next,
         candidate.deletedAt,
@@ -1105,9 +1114,11 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
           mapName: currentNormMap,
           nameKey: renamedTo,
         );
+        final remoteNext = manifestResp.favoriteFolders[nextEntityKey];
         final next = entityTombstonesByScopedComposite[
             '${LanSyncEntityTombstoneType.favoriteFolder}|$currentNormMap|$nextEntityKey'];
         if (next == null ||
+            (remoteNext != null && next.deletedAt <= remoteNext.updatedAtMs) ||
             !isDownstreamFavoriteTombstoneConsistent(
               next,
               current.deletedAt,
@@ -1893,6 +1904,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   }
 
   Future<void> _importTaskSilently(LanReceivedPackageTask task) async {
+    final isar = ref.read(isarProvider);
     final transferRequestId = (task.transferRequestId ?? '').trim();
     if (!await _ensureImportFileExists(
       task,
@@ -1902,6 +1914,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     )) {
       return;
     }
+    if (!mounted || _disposed) return;
 
     await _beginImportTask(task, transferRequestId);
     if (transferRequestId.isNotEmpty) {
@@ -1909,13 +1922,20 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     }
 
     try {
-      final isar = ref.read(isarProvider);
       final dataService = DataService(isar);
       final preview = await dataService.previewPackage(
         task.filePath,
         mode: ImportPackageMode.lanSync,
         requireTrustedPackage: true,
       );
+      if (!mounted || _disposed) {
+        await _cancelImportTask(
+          task,
+          transferRequestId,
+          '${task.fileName} · 已退出同步页面，导入取消',
+        );
+        return;
+      }
       if (preview == null) {
         throw StateError('文件格式错误或未通过安全校验');
       }

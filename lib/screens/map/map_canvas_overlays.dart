@@ -134,6 +134,9 @@ List<Widget> buildMapMarkerOverlayWidgets({
     }
   }
 
+  final activeImpactCluster = draggingImpactCluster ?? joystickImpactCluster;
+  final activeThrowCluster = draggingCluster ?? joystickCluster;
+
   if (isImpactMode) {
     final impactClusters = getImpactClusters(
       list,
@@ -144,7 +147,10 @@ List<Widget> buildMapMarkerOverlayWidgets({
       clusterCount: impactClusters.length,
     );
     final visibleImpactClusters = impactClusters
-        .where((c) => isRatioPointVisible(
+        .where((c) =>
+            (activeImpactCluster != null &&
+                isSameCluster(c, activeImpactCluster)) ||
+            isRatioPointVisible(
               c.xRatio,
               c.yRatio,
               visibleRect: visibleRatioRect,
@@ -152,7 +158,6 @@ List<Widget> buildMapMarkerOverlayWidgets({
               marginY: pointCullMarginY,
             ))
         .toList(growable: false);
-    final activeImpactCluster = draggingImpactCluster ?? joystickImpactCluster;
     final useBatchImpactClusterPainter =
         selectedClusterForImpact == null && isImpactMode;
 
@@ -218,7 +223,10 @@ List<Widget> buildMapMarkerOverlayWidgets({
             .where((c) => isSameCluster(c, selectedClusterForImpact))
             .toList();
     final visibleClustersInViewport = visibleClusters
-        .where((c) => isRatioPointVisible(
+        .where((c) =>
+            (activeThrowCluster != null &&
+                isSameCluster(c, activeThrowCluster)) ||
+            isRatioPointVisible(
               c.xRatio,
               c.yRatio,
               visibleRect: visibleRatioRect,
@@ -226,7 +234,6 @@ List<Widget> buildMapMarkerOverlayWidgets({
               marginY: pointCullMarginY,
             ))
         .toList(growable: false);
-    final activeThrowCluster = draggingCluster ?? joystickCluster;
     final visibleSpawnClusters = spawnPartition.spawnEntries
         .map((e) => e.cluster)
         .where((c) =>
@@ -333,34 +340,38 @@ List<Widget> buildMapMarkerOverlayWidgets({
   }
 
   if (!isImpactMode && selectedClusterForImpact != null) {
-    final subClusters = clusterGrenades(
-      filteredSelectedGrenades,
-      threshold: adaptiveClusterThreshold,
-    );
-    if (subClusters.length == 1 && filteredSelectedGrenades.length > 1) {
-      if (isRatioPointVisible(
-        subClusters.first.xRatio,
-        subClusters.first.yRatio,
-        visibleRect: visibleRatioRect,
-        marginX: pointCullMarginX,
-        marginY: pointCullMarginY,
-      )) {
-        widgets.add(MapSelectedClusterMarker(
-          cluster: subClusters.first,
-          markerScale: markerScale,
-          imageBounds: imageBounds,
-          useLegacyMarkers: useLegacyMarkers,
-        ));
-      }
-    } else {
-      widgets.addAll(filteredSelectedGrenades.where(isThrowPointVisible).map(
-            (g) => MapSelectedThrowPointMarker(
-              grenade: g,
-              markerScale: markerScale,
-              imageBounds: imageBounds,
-              useLegacyMarkers: useLegacyMarkers,
-            ),
+    final isMovingSelectedThrowCluster = activeThrowCluster != null &&
+        isSameCluster(activeThrowCluster, selectedClusterForImpact);
+    if (!isMovingSelectedThrowCluster) {
+      final subClusters = clusterGrenades(
+        filteredSelectedGrenades,
+        threshold: adaptiveClusterThreshold,
+      );
+      if (subClusters.length == 1 && filteredSelectedGrenades.length > 1) {
+        if (isRatioPointVisible(
+          subClusters.first.xRatio,
+          subClusters.first.yRatio,
+          visibleRect: visibleRatioRect,
+          marginX: pointCullMarginX,
+          marginY: pointCullMarginY,
+        )) {
+          widgets.add(MapSelectedClusterMarker(
+            cluster: subClusters.first,
+            markerScale: markerScale,
+            imageBounds: imageBounds,
+            useLegacyMarkers: useLegacyMarkers,
           ));
+        }
+      } else {
+        widgets.addAll(filteredSelectedGrenades.where(isThrowPointVisible).map(
+              (g) => MapSelectedThrowPointMarker(
+                grenade: g,
+                markerScale: markerScale,
+                imageBounds: imageBounds,
+                useLegacyMarkers: useLegacyMarkers,
+              ),
+            ));
+      }
     }
     widgets.addAll(filteredSelectedGrenades
         .where((g) => hasValidImpactPoint(g) && isImpactPointVisible(g))

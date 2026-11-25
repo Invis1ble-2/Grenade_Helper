@@ -84,42 +84,58 @@ Future<void> runOverlayProcess(List<String> args) async {
   var isClosingProcess = false;
 
   Future<void> enqueueVisibilityOp(Future<void> Function() task) {
-    final next = visibilityQueue.then((_) => task(), onError: (_) {});
+    final next = visibilityQueue.catchError((Object _) {}).then((_) => task());
     visibilityQueue = next;
     return next;
   }
 
   Future<void> showNativeOverlay() async {
-    if (Platform.isWindows) {
-      await overlayWindowChannel.invokeMethod<void>('showNoActivate');
-    } else {
-      await windowManager.show(inactive: true);
+    try {
+      if (Platform.isWindows) {
+        await overlayWindowChannel.invokeMethod<void>('showNoActivate');
+      } else {
+        await windowManager.show(inactive: true);
+      }
+    } catch (e) {
+      debugPrint('[OverlayProcess] Failed to show native overlay: $e');
     }
   }
 
   Future<void> hideNativeOverlay() async {
-    if (Platform.isWindows) {
-      await overlayWindowChannel.invokeMethod<void>('hide');
-    } else {
-      await windowManager.hide();
+    try {
+      if (Platform.isWindows) {
+        await overlayWindowChannel.invokeMethod<void>('hide');
+      } else {
+        await windowManager.hide();
+      }
+    } catch (e) {
+      debugPrint('[OverlayProcess] Failed to hide native overlay: $e');
     }
   }
 
   Future<void> persistOverlayBounds() async {
-    final preferredPosition = overlayAppKey
-        .currentState?.overlayWindowKey.currentState?.persistedWindowPosition;
-    final position =
-        preferredPosition ?? (await windowManager.getBounds()).topLeft;
-    if (!position.dx.isFinite || !position.dy.isFinite) return;
-    client.sendEvent('bounds_changed', {
-      'x': position.dx,
-      'y': position.dy,
-    });
+    try {
+      final preferredPosition = overlayAppKey
+          .currentState?.overlayWindowKey.currentState?.persistedWindowPosition;
+      final position =
+          preferredPosition ?? (await windowManager.getBounds()).topLeft;
+      if (!position.dx.isFinite || !position.dy.isFinite) return;
+      client.sendEvent('bounds_changed', {
+        'x': position.dx,
+        'y': position.dy,
+      });
+    } catch (e) {
+      debugPrint('[OverlayProcess] Failed to persist overlay bounds: $e');
+    }
   }
 
   Future<void> pauseOverlayVideoPlayback() async {
-    await overlayAppKey.currentState?.overlayWindowKey.currentState
-        ?.pauseActiveVideoPlayback();
+    try {
+      await overlayAppKey.currentState?.overlayWindowKey.currentState
+          ?.pauseActiveVideoPlayback();
+    } catch (e) {
+      debugPrint('[OverlayProcess] Failed to pause overlay video: $e');
+    }
   }
 
   bool blocksDirectionalNavigation() {

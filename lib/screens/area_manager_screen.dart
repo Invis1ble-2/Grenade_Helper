@@ -54,7 +54,8 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
   }
 
   Future<void> _loadAreas() async {
-    if (mounted) setState(() => _isLoading = true);
+    if (!mounted) return;
+    setState(() => _isLoading = true);
     final isar = ref.read(isarProvider);
     final areas = await AreaService(isar).getAreas(widget.gameMap.id);
     final areaTags = await isar.tags
@@ -134,7 +135,7 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
         builder: (_) => AreaDrawScreen(gameMap: widget.gameMap, layer: layer),
       ),
     );
-    if (result == true) _loadAreas();
+    if (result == true && mounted) _loadAreas();
   }
 
   Future<void> _deleteArea(MapArea area) async {
@@ -172,12 +173,12 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
         ],
       ),
     );
-    if (confirm != true) return;
+    if (confirm != true || !mounted) return;
 
     await AreaService(ref.read(isarProvider))
         .deleteArea(area, deleteTag: !isDefault);
     sendOverlayCommand('reload_data');
-    _loadAreas();
+    if (mounted) _loadAreas();
   }
 
   Future<void> _editArea(MapArea area) async {
