@@ -317,6 +317,11 @@ class SystemTagEnsurer {
         continue;
       }
 
+      // 保护同名用户自定义区域标签不被篡改为系统预设标签。
+      if (def.dimension == TagDimension.area && !existing.isSystem) {
+        continue;
+      }
+
       var changed = false;
       if (!existing.isSystem) {
         existing.isSystem = true;

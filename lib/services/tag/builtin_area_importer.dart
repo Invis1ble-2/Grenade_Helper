@@ -73,22 +73,28 @@ class BuiltinAreaImporter {
             tagName: name,
           ),
       };
+      final allMapTags =
+          await isar.tags.filter().mapIdEqualTo(map.id).findAll();
+      final existingAreaTags = allMapTags
+          .where((tag) => tag.dimension == TagDimension.area)
+          .toList();
+      final customAreaNames = existingAreaTags
+          .where((tag) => !tag.isSystem)
+          .map((tag) => tag.name.trim().toLowerCase())
+          .toSet();
       if (forceOverwrite) {
+        final uuidsToClear = expectedUuidByName.entries
+            .where((e) => !customAreaNames.contains(e.key.trim().toLowerCase()))
+            .map((e) => e.value);
         await systemEnsurer.clearDeletedSystemTagUuids(
           map.id,
-          expectedUuidByName.values,
+          uuidsToClear,
         );
         await systemEnsurer.clearDeletedBuiltinAreaKeysForMap(map.id);
       }
       final deletedSystemTagUuids = forceOverwrite
           ? const <String>{}
           : await systemEnsurer.loadDeletedSystemTagUuids(map.id);
-
-      final allMapTags =
-          await isar.tags.filter().mapIdEqualTo(map.id).findAll();
-      final existingAreaTags = allMapTags
-          .where((tag) => tag.dimension == TagDimension.area)
-          .toList();
 
       final maxOrderTag = await isar.tags
           .filter()

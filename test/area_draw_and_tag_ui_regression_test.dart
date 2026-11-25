@@ -846,4 +846,358 @@ void main() {
       hasLength(2),
     );
   });
+
+  group('第八轮多边形擦除采样、快捷键焦点与多楼层全局迁移回归', () {
+    test('hasEffectiveAreaStrokes 对局部擦除留下的 0.08x0.08 有效块、凹多边形与狭长多边形均判定为 true',
+        () {
+      // 1) 0.8x0.8 大矩形局部擦除后仅在避开 8x8 网格点(0.2,0.3,...)处保留 0.08x0.08 区块 [0.10,0.18)
+      final targetedErased = <AreaStrokeData>[
+        const AreaStrokeData(
+          points: [
+            Offset(0.10, 0.10),
+            Offset(0.90, 0.10),
+            Offset(0.90, 0.90),
+            Offset(0.10, 0.90),
+          ],
+          widthRatio: 0.02,
+          isEraser: false,
+          isShape: true,
+        ),
+        const AreaStrokeData(
+          points: [Offset(0.55, 0.50)],
+          widthRatio: 0.74,
+          isEraser: true,
+          isSquare: true,
+        ),
+        const AreaStrokeData(
+          points: [Offset(0.20, 0.55)],
+          widthRatio: 0.74,
+          isEraser: true,
+          isSquare: true,
+        ),
+      ];
+      expect(hasEffectiveAreaStrokes(targetedErased), isTrue);
+      expect(isPointInParsedStrokes(0.14, 0.14, targetedErased), isTrue);
+
+      // 2) 凹多边形局部擦除一臂后剩余凹臂依然命中
+      final concaveL = <AreaStrokeData>[
+        const AreaStrokeData(
+          points: [
+            Offset(0.10, 0.10),
+            Offset(0.85, 0.10),
+            Offset(0.85, 0.18),
+            Offset(0.18, 0.18),
+            Offset(0.18, 0.85),
+            Offset(0.10, 0.85),
+          ],
+          widthRatio: 0.02,
+          isEraser: false,
+          isShape: true,
+        ),
+        const AreaStrokeData(
+          points: [Offset(0.14, 0.52)],
+          widthRatio: 0.70,
+          isEraser: true,
+          isSquare: true,
+        ),
+      ];
+      expect(hasEffectiveAreaStrokes(concaveL), isTrue);
+
+      // 3) 极细斜长多边形（避开正交 8x8 网格节点）判定为有效
+      final thinSlantedPoly = <AreaStrokeData>[
+        const AreaStrokeData(
+          points: [
+            Offset(0.103, 0.100),
+            Offset(0.803, 0.800),
+            Offset(0.797, 0.806),
+            Offset(0.097, 0.106),
+          ],
+          widthRatio: 0.02,
+          isEraser: false,
+          isShape: true,
+        ),
+      ];
+      expect(hasEffectiveAreaStrokes(thinSlantedPoly), isTrue);
+    });
+
+    testWidgets(
+        'AreaDrawScreen 操作 AppBar 按钮或 Slider 后 Ctrl+Z/Ctrl+Y 仍生效，聚焦名称框 Ctrl+Z 仅撤文本',
+        (tester) async {
+      tester.view.physicalSize = const Size(1600, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory dir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layer;
+
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_area_focus_hk_');
+        isar = await _openTestIsar(
+          dir,
+          'area_focus_hk_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.put(layer);
+          layer.map.value = map;
+          await layer.map.save();
+          map.layers.add(layer);
+          await map.layers.save();
+        });
+      });
+      addTearDown(() async {
+        await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+      });
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            home: AreaDrawScreen(
+              gameMap: map,
+              layer: layer,
+              initialName: '初始区域',
+            ),
+          ),
+        ),
+      );
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.text('画笔').evaluate().isNotEmpty,
+      );
+
+      int currentStrokeCount() {
+        final paintWidget = tester.widget<CustomPaint>(
+          find.byWidgetPredicate(
+            (w) => w is CustomPaint && w.painter is AreaStrokePainter,
+          ),
+        );
+        return (paintWidget.painter! as AreaStrokePainter).strokes.length;
+      }
+
+      Future<void> sendCtrlKey(LogicalKeyboardKey key) async {
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyDownEvent(key);
+        await tester.sendKeyUpEvent(key);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        await tester.pump();
+      }
+
+      await tester.tap(find.text('画笔'));
+      await tester.pump();
+      final canvasFinder = find.byWidgetPredicate(
+        (w) => w is CustomPaint && w.painter is AreaStrokePainter,
+      );
+      final center = tester.getCenter(canvasFinder);
+      await tester.dragFrom(center - const Offset(30, 20), const Offset(50, 0));
+      await tester.pump();
+      await tester.dragFrom(center + const Offset(0, 20), const Offset(50, 0));
+      await tester.pump();
+      expect(currentStrokeCount(), 2);
+
+      // 1) 拖动工具栏 Slider 使焦点离开画布后，Ctrl+Z / Ctrl+Y 仍撤销/重做画布笔画
+      final sliderFinder = find.byType(Slider);
+      expect(sliderFinder, findsWidgets);
+      await tester.drag(sliderFinder.first, const Offset(20, 0));
+      await tester.pump();
+      await sendCtrlKey(LogicalKeyboardKey.keyZ);
+      expect(currentStrokeCount(), 1);
+      await sendCtrlKey(LogicalKeyboardKey.keyY);
+      expect(currentStrokeCount(), 2);
+
+      // 2) 聚焦名称输入框输入文本后按 Ctrl+Z 仅撤输入框文本，画布笔画不变
+      final nameFieldFinder = find.byType(TextField).first;
+      await tester.tap(nameFieldFinder);
+      await tester.pump(const Duration(seconds: 1));
+      await tester.enterText(nameFieldFinder, '修改后的区域名称');
+      await tester.pump(const Duration(seconds: 1));
+      await sendCtrlKey(LogicalKeyboardKey.keyZ);
+      expect(currentStrokeCount(), 2);
+
+      // 3) 切换移动工具并点击画布把焦点移出输入框后按 Ctrl+Z，画布笔画正常撤销
+      await tester.tap(find.text('移动'));
+      await tester.pump();
+      await tester.tapAt(center);
+      await tester.pump(const Duration(milliseconds: 500));
+      await sendCtrlKey(LogicalKeyboardKey.keyZ);
+      expect(currentStrokeCount(), 1);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('AreaDrawScreen 多楼层保存将旧全局区域迁移至双层地图时保留第 2 层已有道具的区域标签绑定',
+        (tester) async {
+      tester.view.physicalSize = const Size(1800, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory dir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layer1;
+      late MapLayer layer2;
+      late Tag areaTag;
+      late MapArea globalArea;
+      late Grenade gOnLayer2;
+
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_area_layer2_keep_');
+        isar = await _openTestIsar(
+          dir,
+          'area_layer2_keep_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        final now = DateTime.utc(2026, 2, 1);
+        map = GameMap(name: 'Nuke', backgroundPath: '');
+        layer1 = MapLayer(name: 'Upper', assetPath: '', sortOrder: 0);
+        layer2 = MapLayer(name: 'Lower', assetPath: '', sortOrder: 1);
+        gOnLayer2 = Grenade(
+          title: 'B点下层道具',
+          type: GrenadeType.smoke,
+          xRatio: 0.4,
+          yRatio: 0.4,
+        );
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.putAll([layer1, layer2]);
+          layer1.map.value = map;
+          layer2.map.value = map;
+          await layer1.map.save();
+          await layer2.map.save();
+          map.layers.addAll([layer1, layer2]);
+          await map.layers.save();
+
+          await isar.grenades.put(gOnLayer2);
+          gOnLayer2.layer.value = layer2;
+          await gOnLayer2.layer.save();
+
+          areaTag = Tag(
+            tagUuid: 'global-migrate-nuke-tag',
+            name: '跨层全局区',
+            colorValue: 0xFF4CAF50,
+            dimension: TagDimension.area,
+            isSystem: false,
+            mapId: map.id,
+            updated: now,
+          );
+          await isar.tags.put(areaTag);
+
+          await isar.grenadeTags.put(
+            GrenadeTag(grenadeId: gOnLayer2.id, tagId: areaTag.id),
+          );
+
+          globalArea = MapArea(
+            name: '跨层全局区',
+            colorValue: 0xFF4CAF50,
+            strokes:
+                '[{"isShape":true,"points":[{"x":0.2,"y":0.2},{"x":0.4,"y":0.2},{"x":0.3,"y":0.4}]}]',
+            mapId: map.id,
+            layerId: null,
+            tagId: areaTag.id,
+            createdAt: now,
+            updated: now,
+          );
+          await isar.mapAreas.put(globalArea);
+        });
+      });
+      addTearDown(() async {
+        await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+      });
+
+      var saveFinished = false;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: ElevatedButton(
+                  onPressed: () async {
+                    final ok = await Navigator.push<bool>(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => AreaDrawScreen(
+                          gameMap: map,
+                          layer: layer1,
+                          existingTagId: areaTag.id,
+                          initialName: '跨层全局区',
+                          lockName: false,
+                        ),
+                      ),
+                    );
+                    saveFinished = ok == true;
+                  },
+                  child: const Text('进入多楼层编辑'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('进入多楼层编辑'));
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () =>
+            find.byTooltip('切换所属楼层').evaluate().isNotEmpty &&
+            find.text('画笔').evaluate().isNotEmpty,
+      );
+
+      // 切换至第 2 层并在第 2 层绘制一笔有效区域，使两层同时在保存时落地并迁移旧全局记录
+      await tester.tap(find.byTooltip('切换所属楼层'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Lower'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('画笔'));
+      await tester.pump();
+      final canvasFinder = find.byWidgetPredicate(
+        (w) => w is CustomPaint && w.painter is AreaStrokePainter,
+      );
+      final center = tester.getCenter(canvasFinder);
+      await tester.dragFrom(center - const Offset(30, 30), const Offset(60, 0));
+      await tester.pump();
+
+      await tester.ensureVisible(find.text('保存'));
+      await tester.pump();
+      await tester.tap(find.text('保存'));
+      for (var i = 0; i < 60 && !saveFinished; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump(const Duration(milliseconds: 25));
+      }
+      expect(saveFinished, isTrue);
+      await _pumpUntilSettledSafely(tester,
+          frames: 4, extraFramesAfterMatch: 10);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+
+      expect(
+        isar.mapAreas
+            .filter()
+            .tagIdEqualTo(areaTag.id)
+            .layerIdIsNull()
+            .findAllSync(),
+        isEmpty,
+      );
+      final savedLayerAreas =
+          isar.mapAreas.filter().tagIdEqualTo(areaTag.id).findAllSync();
+      expect(savedLayerAreas.map((a) => a.layerId).toSet(),
+          equals({layer1.id, layer2.id}));
+      // 验证第 2 层已有道具与该区域标签的绑定关系未在迁移首层时被误清
+      final remainingBindings = isar.grenadeTags
+          .filter()
+          .grenadeIdEqualTo(gOnLayer2.id)
+          .and()
+          .tagIdEqualTo(areaTag.id)
+          .findAllSync();
+      expect(remainingBindings, hasLength(1));
+    });
+  });
 }

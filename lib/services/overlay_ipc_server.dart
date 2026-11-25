@@ -146,6 +146,12 @@ class OverlayIpcServer {
     _cancelGrenadeWatcher();
     _snapshotDebounce?.cancel();
 
+    final ready = _readyCompleter;
+    _readyCompleter = null;
+    if (ready != null && !ready.isCompleted) {
+      ready.completeError(StateError('OverlayIpcServer disposed'));
+    }
+
     final starting = _startingFuture;
     if (starting != null) {
       try {
@@ -218,24 +224,46 @@ class OverlayIpcServer {
   }
 
   Future<void> _spawnOverlayProcess() async {
+    if (_disposed || _server == null || _token == null) return;
     final ready = Completer<void>();
+    // 防止在 Process.start 挂起或销毁早退时触发未捕获异步错误
+    ready.future.ignore();
     _readyCompleter = ready;
 
-    final process = await Process.start(
-      Platform.resolvedExecutable,
-      [
-        '--overlay',
-        '--port',
-        '${_server!.port}',
-        '--token',
-        _token!,
-      ],
-    );
+    final Process process;
+    try {
+      process = await Process.start(
+        Platform.resolvedExecutable,
+        [
+          '--overlay',
+          '--port',
+          '${_server!.port}',
+          '--token',
+          _token!,
+        ],
+      );
+    } catch (_) {
+      if (identical(_readyCompleter, ready)) {
+        _readyCompleter = null;
+      }
+      rethrow;
+    }
+    if (_disposed) {
+      if (identical(_readyCompleter, ready)) {
+        _readyCompleter = null;
+      }
+      try {
+        process.kill();
+      } catch (_) {}
+      return;
+    }
+
     _process = process;
     _attachDebugLogPipes(process);
 
     unawaited(process.exitCode.then((code) {
-      if (_process == process) {
+      final isCurrent = identical(_process, process);
+      if (isCurrent) {
         _process = null;
       }
       if (!ready.isCompleted) {
@@ -243,7 +271,7 @@ class OverlayIpcServer {
           StateError('Overlay process exited early with code $code'),
         );
       }
-      if (!_disposed) {
+      if (isCurrent && !_disposed) {
         _cancelGrenadeWatcher();
         onOverlayHidden?.call();
       }
@@ -264,6 +292,9 @@ class OverlayIpcServer {
       await _closeSocketQuietly();
       _token = _generateToken();
       rethrow;
+    }
+    if (identical(_readyCompleter, ready)) {
+      _readyCompleter = null;
     }
     _rebindGrenadeWatcher();
   }

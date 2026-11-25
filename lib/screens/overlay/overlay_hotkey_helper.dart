@@ -1,6 +1,8 @@
 import 'package:flutter/services.dart';
 
 import '../../services/overlay_state_service.dart';
+import '../../services/settings/hotkey_models.dart'
+    show normalizeHotkeyPrimaryKey;
 import '../../services/settings_service.dart';
 
 const List<(HotkeyAction, NavigationDirection)> _navigationActionDirections = [
@@ -75,7 +77,8 @@ List<NavigationDirection> resolveOverlayStopNavigationDirections(
     final config = hotkeys[action];
     if (config == null) continue;
     if (!isModifier) {
-      if (key.keyId == config.key.keyId) {
+      if (normalizeHotkeyPrimaryKey(key).keyId ==
+          normalizeHotkeyPrimaryKey(config.key).keyId) {
         result.add(direction);
       }
       continue;
@@ -129,7 +132,10 @@ bool matchesOverlayHotkey(
   HotkeyConfig config, {
   bool hasMeta = false,
 }) {
-  if (key.keyId != config.key.keyId) return false;
+  if (normalizeHotkeyPrimaryKey(key).keyId !=
+      normalizeHotkeyPrimaryKey(config.key).keyId) {
+    return false;
+  }
   final req = _requiredModifiers(config);
   return hasAlt == req.alt &&
       hasCtrl == req.ctrl &&
@@ -172,7 +178,7 @@ HotkeyAction? resolveOverlayKeyDownAction(
       !mods.ctrl &&
       !mods.shift &&
       !mods.meta &&
-      key == LogicalKeyboardKey.enter) {
+      normalizeHotkeyPrimaryKey(key) == LogicalKeyboardKey.enter) {
     return HotkeyAction.toggleMediaFullscreenPreview;
   }
   return null;

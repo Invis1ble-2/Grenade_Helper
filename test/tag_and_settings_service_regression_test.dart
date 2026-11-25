@@ -3251,6 +3251,255 @@ void main() {
       expect(mixedTemplate, isNot(contains("name: '中路'")));
     });
   });
+
+  group('第八轮设置目录加载解耦与系统区标防劫持回归', () {
+    testWidgets(
+        'SettingsScreen 在 reload 与 getEffectiveDataPath 期间并发修改普通设置仍完成数据目录渲染而不卡加载中',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory rootDir;
+      late Directory dbDir;
+      late Isar isar;
+      await tester.runAsync(() async {
+        rootDir = await Directory.systemTemp.createTemp('gh_settings_epoch_');
+        dbDir = Directory(p.join(rootDir.path, 'db'))..createSync();
+        isar = await _openTestIsar(
+          dbDir,
+          'settings_epoch_${DateTime.now().microsecondsSinceEpoch}',
+        );
+      });
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => rootDir.path);
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+      });
+
+      final reloadGate = Completer<void>();
+      final dataPathGate = Completer<void>();
+      final settings = _DelayedDataPathSettingsService(
+        reloadGate: reloadGate,
+        dataPathGate: dataPathGate,
+        effectivePath: p.join(rootDir.path, 'custom_repo_dir'),
+      );
+      await tester.runAsync(() => settings.init());
+
+      try {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home:
+                  SettingsScreen(settingsService: settings, isActiveTab: true),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // 1) reload 未完成时先修改普通设置（递增 _mutationEpoch），再释放 reloadGate，应继续调用 _loadDataPath
+        await tester.tap(find.text('浅色'));
+        await tester.pump();
+        reloadGate.complete();
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+          if (settings.reloadCompleted) break;
+        }
+        expect(settings.reloadCompleted, isTrue);
+
+        // 切到数据管理页观察此时仍在等待 dataPathGate，显示加载中...
+        await tester.tap(find.text('数据管理'));
+        await tester.pumpAndSettle();
+        expect(find.text('加载中...'), findsOneWidget);
+
+        // 2) getEffectiveDataPath 挂起期间再切回修改普通设置（再次递增 _mutationEpoch），随后完成路径加载
+        await tester.tap(find.text('外观与地图'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('深色'));
+        await tester.pump();
+        dataPathGate.complete();
+        for (var i = 0; i < 20; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+        }
+
+        await tester.tap(find.text('数据管理'));
+        await tester.pumpAndSettle();
+        expect(find.text('加载中...'), findsNothing);
+        expect(
+          find.text(p.join(rootDir.path, 'custom_repo_dir')),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      } finally {
+        if (!reloadGate.isCompleted) reloadGate.complete();
+        if (!dataPathGate.isCompleted) dataPathGate.complete();
+        await tester.pumpWidget(const SizedBox.shrink());
+        for (var i = 0; i < 16; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 30)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+        }
+        await tester.runAsync(() async {
+          await isar.close(deleteFromDisk: true);
+          if (await rootDir.exists()) {
+            await rootDir.delete(recursive: true);
+          }
+        });
+      }
+    });
+
+    test('BuiltinAreaImporter forceOverwrite 与 SystemTagEnsurer 闭环不劫持同名自定义区域标签',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_hijack_closure_');
+      final isar = await _openTestIsar(
+        tempDir,
+        'hijack_closure_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final inferno = GameMap(name: 'Inferno', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(inferno);
+        await isar.mapLayers.put(layer);
+        inferno.layers.add(layer);
+        await inferno.layers.save();
+      });
+
+      // 1) 初始化内置系统标签与区域后，删除内置区标 A1 与 香蕉道
+      await BuiltinAreaImporter(isar).initializeForAllMaps();
+      await SystemTagEnsurer(isar).ensureForMap(inferno);
+
+      final builtinA1 = await isar.tags
+          .filter()
+          .mapIdEqualTo(inferno.id)
+          .dimensionEqualTo(TagDimension.area)
+          .nameEqualTo('A1')
+          .findFirst();
+      final builtinBanana = await isar.tags
+          .filter()
+          .mapIdEqualTo(inferno.id)
+          .dimensionEqualTo(TagDimension.area)
+          .nameEqualTo('香蕉道')
+          .findFirst();
+      expect(builtinA1, isNotNull);
+      expect(builtinBanana, isNotNull);
+
+      final tagService = TagService(isar);
+      await tagService.deleteTag(builtinA1!.id);
+      await tagService.deleteTag(builtinBanana!.id);
+
+      // 2) 自建同名自定义区域标签 A1（保留独特 UUID、颜色、分组名与自定义区域多边形）
+      const customUuid = 'user-custom-a1-uuid-keep';
+      const customColor = 0xFF00BCD4;
+      const customGroup = '我的自定义分组';
+      const customStrokes =
+          '[{"isShape":true,"points":[{"x":0.15,"y":0.15},{"x":0.35,"y":0.15},{"x":0.25,"y":0.35}]}]';
+      late Tag customA1;
+      late MapArea customA1Area;
+      await isar.writeTxn(() async {
+        customA1 = Tag(
+          tagUuid: customUuid,
+          name: 'A1',
+          colorValue: customColor,
+          dimension: TagDimension.area,
+          groupName: customGroup,
+          isSystem: false,
+          mapId: inferno.id,
+        );
+        await isar.tags.put(customA1);
+        customA1Area = MapArea(
+          name: 'A1',
+          colorValue: customColor,
+          strokes: customStrokes,
+          mapId: inferno.id,
+          layerId: layer.id,
+          tagId: customA1.id,
+          createdAt: DateTime.utc(2026, 2, 1),
+        );
+        await isar.mapAreas.put(customA1Area);
+      });
+
+      // 3) 依次执行 BuiltinAreaImporter(forceOverwrite: true) 与 SystemTagEnsurer.ensureForMap
+      await BuiltinAreaImporter(isar)
+          .initializeForAllMaps(forceOverwrite: true);
+      await SystemTagEnsurer(isar).ensureForMap(inferno);
+
+      final a1Tags = await isar.tags
+          .filter()
+          .mapIdEqualTo(inferno.id)
+          .dimensionEqualTo(TagDimension.area)
+          .nameEqualTo('A1')
+          .findAll();
+      expect(a1Tags, hasLength(1));
+      final preservedTag = a1Tags.single;
+      expect(preservedTag.id, customA1.id);
+      expect(preservedTag.isSystem, isFalse);
+      expect(preservedTag.tagUuid, customUuid);
+      expect(preservedTag.colorValue, customColor);
+      expect(preservedTag.groupName, customGroup);
+
+      final a1Areas =
+          await isar.mapAreas.filter().tagIdEqualTo(customA1.id).findAll();
+      expect(a1Areas, hasLength(1));
+      expect(a1Areas.single.id, customA1Area.id);
+      expect(a1Areas.single.strokes, customStrokes);
+
+      // 未被自定义占位的已删内置区标 香蕉道 正常按 forceOverwrite 恢复为系统标签
+      final restoredBanana = await isar.tags
+          .filter()
+          .mapIdEqualTo(inferno.id)
+          .dimensionEqualTo(TagDimension.area)
+          .nameEqualTo('香蕉道')
+          .findFirst();
+      expect(restoredBanana, isNotNull);
+      expect(restoredBanana!.isSystem, isTrue);
+    });
+  });
+}
+
+class _DelayedDataPathSettingsService extends SettingsService {
+  final Completer<void> reloadGate;
+  final Completer<void> dataPathGate;
+  final String effectivePath;
+  bool reloadCompleted = false;
+
+  _DelayedDataPathSettingsService({
+    required this.reloadGate,
+    required this.dataPathGate,
+    required this.effectivePath,
+  });
+
+  @override
+  Future<void> reload() async {
+    await reloadGate.future;
+    await super.reload();
+    reloadCompleted = true;
+  }
+
+  @override
+  Future<String> getEffectiveDataPath() async {
+    await dataPathGate.future;
+    return effectivePath;
+  }
 }
 
 class _FakeSettingsDirPicker extends FilePicker {

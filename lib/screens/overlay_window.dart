@@ -56,8 +56,15 @@ class OverlayWindowState extends State<OverlayWindow> {
   void initState() {
     super.initState();
     _hotkeys = Map<HotkeyAction, HotkeyConfig>.from(widget.initialHotkeys);
+    _focusNode.addListener(_onFocusChanged);
     widget.overlayState.addListener(_onStateChanged);
     widget.overlayState.setVideoTogglePlayPauseCallback(_handleVideoToggle);
+  }
+
+  void _onFocusChanged() {
+    if (!_focusNode.hasFocus) {
+      widget.overlayState.stopAllNavigation();
+    }
   }
 
   void _handleVideoToggle() {
@@ -82,6 +89,7 @@ class OverlayWindowState extends State<OverlayWindow> {
 
   @override
   void dispose() {
+    _focusNode.removeListener(_onFocusChanged);
     widget.overlayState.setVideoTogglePlayPauseCallback(null);
     widget.overlayState.removeListener(_onStateChanged);
     widget.overlayState.setFullscreenPreviewActive(false);

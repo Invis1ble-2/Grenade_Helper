@@ -31,6 +31,7 @@ import 'package:grenade_helper/services/lan_sync/lan_sync_discovery_service.dart
 import 'package:grenade_helper/services/lan_sync/lan_sync_local_store.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_receive_controller.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_transfer_client.dart';
+import 'package:grenade_helper/services/lan_sync/receive/lan_receive_request_router.dart';
 import 'package:grenade_helper/services/lan_sync/receive/lan_receive_signature_verifier.dart';
 import 'package:grenade_helper/services/map_management_service.dart';
 import 'package:grenade_helper/services/update_service.dart';
@@ -2107,5 +2108,239 @@ void main() {
       await tester.pump(const Duration(milliseconds: 50));
       expect(tester.takeException(), isNull);
     });
+
+    test(
+        'LanReceiveRequestRouter 在上传建文件前与写盘后检测到 _delegate.isDisposed 清理临时包并返回 503，真实 controller.dispose 清理在途收件',
+        () async {
+      await HttpOverrides.runWithHttpOverrides(() async {
+        SharedPreferences.setMockInitialValues({});
+        final tempDir =
+            await Directory.systemTemp.createTemp('gh_lan_dispose_race_');
+        _mockTempPathProvider(tempDir);
+        final dbDir = Directory(p.join(tempDir.path, 'db'))..createSync();
+        final isar = await _openTestIsar(
+          dbDir,
+          'lan_race_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        late final HttpServer server;
+        final delegate = _RaceDisposingRouterDelegate(isar);
+        final router = LanReceiveRequestRouter(delegate);
+        server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        delegate.boundPort = server.port;
+        server.listen(router.handleRequest);
+        addTearDown(() async {
+          await server.close(force: true);
+          await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+
+        final pkgBytes = utf8.encode('fake-cs2pkg-payload-for-race-test');
+        final inboxDir = Directory(p.join(tempDir.path, 'lan_sync_inbox'));
+
+        // 1) 在 _getInboxDir 之后（updateIncomingRequest 时）即已 disposed，应直接返回 503 且不创建临时文件
+        delegate.disposeOnUpdateIncoming = true;
+        delegate.disposeOnUpdateTask = false;
+        delegate.isDisposed = false;
+        delegate.requests['req_race_1'] = LanIncomingTransferRequest(
+          id: 'req_race_1',
+          fileName: 'race_before_create.cs2pkg',
+          sizeBytes: pkgBytes.length,
+          requestedAt: DateTime.now(),
+          status: LanIncomingTransferRequestStatus.approved,
+        );
+
+        final client = HttpClient();
+        try {
+          final up1 = await client.post(
+            InternetAddress.loopbackIPv4.address,
+            server.port,
+            LanReceiveRequestRouter.uploadPath,
+          );
+          up1.headers.set('x-transfer-request-id', 'req_race_1');
+          up1.add(pkgBytes);
+          final resp1 = await up1.close();
+          final body1 = jsonDecode(await utf8.decodeStream(resp1)) as Map;
+          expect(resp1.statusCode, HttpStatus.serviceUnavailable);
+          expect(body1['error'], 'receiver_disposed');
+          if (inboxDir.existsSync()) {
+            expect(inboxDir.listSync(), isEmpty);
+          }
+
+          // 2) 写盘期间（updateTask 回调触发）才变成 disposed，关闭 sink 后应清理临时包文件并返回 503
+          delegate.disposeOnUpdateIncoming = false;
+          delegate.disposeOnUpdateTask = true;
+          delegate.isDisposed = false;
+          delegate.requests['req_race_2'] = LanIncomingTransferRequest(
+            id: 'req_race_2',
+            fileName: 'race_mid_stream.cs2pkg',
+            sizeBytes: pkgBytes.length,
+            requestedAt: DateTime.now(),
+            status: LanIncomingTransferRequestStatus.approved,
+          );
+
+          final up2 = await client.post(
+            InternetAddress.loopbackIPv4.address,
+            server.port,
+            LanReceiveRequestRouter.uploadPath,
+          );
+          up2.headers.set('x-transfer-request-id', 'req_race_2');
+          up2.add(pkgBytes);
+          final resp2 = await up2.close();
+          final body2 = jsonDecode(await utf8.decodeStream(resp2)) as Map;
+          expect(resp2.statusCode, HttpStatus.serviceUnavailable);
+          expect(body2['error'], 'receiver_disposed');
+          expect(delegate.createdTaskFilePaths, isNotEmpty);
+          expect(
+            File(delegate.createdTaskFilePaths.last).existsSync(),
+            isFalse,
+          );
+        } finally {
+          client.close(force: true);
+        }
+
+        // 3) 真实 LanSyncReceiveController 在上传流未完时直接 dispose 应清理临时包不残留
+        final controller = LanSyncReceiveController(
+          isar: isar,
+          stableNodeId: 'receiver-race-real',
+        );
+        var ctrlDisposed = false;
+        addTearDown(() {
+          if (!ctrlDisposed) {
+            ctrlDisposed = true;
+            controller.dispose();
+          }
+        });
+        await controller.start(preferredPort: 0);
+        controller.setRequireAuthForUpload(false);
+        final ctrlPort = controller.port!;
+
+        final c2 = HttpClient();
+        try {
+          final rHttp = await c2.post(
+            InternetAddress.loopbackIPv4.address,
+            ctrlPort,
+            controller.transferRequestPath,
+          );
+          rHttp.headers.contentType = ContentType.json;
+          rHttp.write(jsonEncode({
+            'fileName': 'mid_dispose.cs2pkg',
+            'sizeBytes': 64,
+            'senderName': 'Sender',
+            'scopeSummary': '全部',
+          }));
+          final rResp = await rHttp.close();
+          final rJson = jsonDecode(await utf8.decodeStream(rResp)) as Map;
+          final rid = rJson['requestId'] as String;
+          await controller.approveIncomingRequest(rid);
+
+          final uReq = await c2.post(
+            InternetAddress.loopbackIPv4.address,
+            ctrlPort,
+            controller.uploadPath,
+          );
+          uReq.headers.set('x-transfer-request-id', rid);
+          uReq.add(utf8.encode('partial-chunk'));
+          await uReq.flush();
+          for (var i = 0; i < 40 && controller.tasks.isEmpty; i++) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+          expect(controller.tasks, isNotEmpty);
+          final partialPath = controller.tasks.first.filePath;
+          ctrlDisposed = true;
+          controller.dispose();
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          expect(File(partialPath).existsSync(), isFalse);
+        } finally {
+          c2.close(force: true);
+        }
+      }, _DirectHttpOverrides());
+    });
   });
+}
+
+class _RaceDisposingRouterDelegate implements LanReceiveRouterDelegate {
+  @override
+  final Isar isar;
+  @override
+  bool isDisposed = false;
+  int? boundPort;
+  bool disposeOnUpdateIncoming = false;
+  bool disposeOnUpdateTask = false;
+  final Map<String, LanIncomingTransferRequest> requests = {};
+  final List<String> createdTaskFilePaths = [];
+
+  _RaceDisposingRouterDelegate(this.isar);
+
+  @override
+  int? get port => boundPort;
+
+  @override
+  String get localNodeId => 'race-node';
+
+  @override
+  String get localDeviceName => 'RaceDevice';
+
+  @override
+  bool get requireAuthForUpload => false;
+
+  @override
+  Map<String, String> get trustedPeerSecrets => const {};
+
+  @override
+  bool verifyPairCode(String code) => false;
+
+  @override
+  void clearPairCode() {}
+
+  @override
+  void saveTrustedPeerSecret(String peerId, String secret) {}
+
+  @override
+  LanIncomingTransferRequest? findIncomingRequest(String id) => requests[id];
+
+  @override
+  void prependIncomingRequest(LanIncomingTransferRequest incoming) {
+    requests[incoming.id] = incoming;
+  }
+
+  @override
+  void updateIncomingRequest(
+    String requestId,
+    LanIncomingTransferRequestStatus status, {
+    String? message,
+    bool clearMessage = false,
+    bool clearImportSummary = false,
+  }) {
+    final existing = requests[requestId];
+    if (existing != null) {
+      requests[requestId] = existing.copyWith(status: status, message: message);
+    }
+    if (disposeOnUpdateIncoming) {
+      isDisposed = true;
+    }
+  }
+
+  @override
+  void prependTask(LanReceivedPackageTask task) {
+    createdTaskFilePaths.add(task.filePath);
+  }
+
+  @override
+  void updateTask(
+    String taskId, {
+    LanReceiveTaskStatus? status,
+    String? message,
+    bool clearMessage = false,
+    int? sizeBytes,
+    int? bytesReceived,
+  }) {
+    if (disposeOnUpdateTask) {
+      isDisposed = true;
+    }
+  }
+
+  @override
+  void reportRequestError(String message) {}
 }

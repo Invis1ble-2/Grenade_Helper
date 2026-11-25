@@ -141,18 +141,20 @@ bool _hasSurvivingStrokeSample(
         }
       }
     }
-    const gridSteps = 8;
-    for (var gx = 1; gx < gridSteps; gx++) {
-      final x = minX + (maxX - minX) * (gx / gridSteps);
-      for (var gy = 1; gy < gridSteps; gy++) {
-        final y = minY + (maxY - minY) * (gy / gridSteps);
+    const step = 0.008;
+    final gxSteps = ((maxX - minX) / step).ceil().clamp(8, 96);
+    final gySteps = ((maxY - minY) / step).ceil().clamp(8, 96);
+    for (var gx = 1; gx < gxSteps; gx++) {
+      final x = minX + (maxX - minX) * (gx / gxSteps);
+      for (var gy = 1; gy < gySteps; gy++) {
+        final y = minY + (maxY - minY) * (gy / gySteps);
         final gridPt = Offset(x, y);
         if (_isPointInPolygon(gridPt, points) && hitsRemaining(gridPt)) {
           return true;
         }
       }
     }
-    return false;
+    return _hasSurvivingPointAlongLongestEdge(points, hitsRemaining, step);
   }
 
   final radius =
@@ -219,6 +221,42 @@ bool _hasSurvivingStrokeSample(
     }
   }
   return testCenterAndHalos(points.last);
+}
+
+bool _hasSurvivingPointAlongLongestEdge(
+  List<Offset> points,
+  bool Function(Offset pt) hitsRemaining,
+  double step,
+) {
+  Offset? bestA;
+  Offset? bestB;
+  var longestLen = 0.0;
+  for (var i = 0; i < points.length; i++) {
+    final a = points[i];
+    final b = points[(i + 1) % points.length];
+    final len = (b - a).distance;
+    if (len > longestLen) {
+      longestLen = len;
+      bestA = a;
+      bestB = b;
+    }
+  }
+  if (bestA == null || bestB == null || longestLen <= 1e-6) return false;
+  final delta = bestB - bestA;
+  final normal = Offset(-delta.dy / longestLen, delta.dx / longestLen);
+  final tSteps = (longestLen / (step * 0.5)).ceil().clamp(16, 128);
+  // 沿最长边切向与法向加密微偏采样，消除极细斜长多边形在轴对齐网格下的假阴性
+  const fineOffsets = <double>[5e-5, 2e-4, 5e-4, 1e-3, 2.5e-3, 5e-3, 1e-2];
+  for (var k = 1; k < tSteps; k++) {
+    final edgePt = Offset.lerp(bestA, bestB, k / tSteps)!;
+    for (final eps in fineOffsets) {
+      final ptA = edgePt + normal * eps;
+      if (_isPointInPolygon(ptA, points) && hitsRemaining(ptA)) return true;
+      final ptB = edgePt - normal * eps;
+      if (_isPointInPolygon(ptB, points) && hitsRemaining(ptB)) return true;
+    }
+  }
+  return false;
 }
 
 List<AreaStrokeData> parseAreaStrokes(String json) {

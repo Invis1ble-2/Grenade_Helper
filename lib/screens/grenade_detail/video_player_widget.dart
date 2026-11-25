@@ -29,6 +29,8 @@ class VideoPlayerWidget extends StatefulWidget {
 class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
   VideoPlayerController? _videoController;
   ChewieController? _chewieController;
+  NavigatorState? _rootNavigator;
+  Future<void>? _activeDisposeFuture;
   String? _errorMessage;
   int _initGeneration = 0;
   Future<void>? _initFuture;
@@ -40,6 +42,12 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
     super.initState();
     MediaHandleService.register(this, widget.file.path, _releaseForDeletion);
     _initFuture = _initVideo(generation: ++_initGeneration);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _rootNavigator = Navigator.maybeOf(context, rootNavigator: true);
   }
 
   @override
@@ -69,15 +77,63 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
   }
 
   Future<void> _disposeControllersAsync() async {
+    final active = _activeDisposeFuture;
+    if (active != null) {
+      await active;
+      return;
+    }
+    final future = _performDisposeControllersAsync();
+    _activeDisposeFuture = future;
+    try {
+      await future;
+    } finally {
+      if (identical(_activeDisposeFuture, future)) {
+        _activeDisposeFuture = null;
+      }
+    }
+  }
+
+  Future<void> _performDisposeControllersAsync() async {
     final chewie = _chewieController;
     final video = _videoController;
-    if (chewie != null && chewie.isFullScreen && mounted && !_disposed) {
-      chewie.exitFullScreen();
+    if (chewie == null && video == null) return;
+    if (chewie != null && chewie.isFullScreen) {
+      if (mounted && !_disposed) {
+        chewie.exitFullScreen();
+        // 等待全屏路由 300ms 退场动画完成后再置空并重建，防止渲染访问已销毁控制器
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+        _chewieController = null;
+        _videoController = null;
+        if (mounted && !_disposed) setState(() {});
+        await _waitForEndOfFrame();
+      } else {
+        unawaited(video?.pause());
+        _chewieController = null;
+        _videoController = null;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (_rootNavigator?.mounted == true && _rootNavigator!.canPop()) {
+            _rootNavigator!.pop();
+          }
+        });
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+      }
+      chewie.dispose();
+      if (video != null) {
+        await video.dispose();
+      }
+      return;
     }
     _chewieController = null;
     _videoController = null;
     if (mounted && !_disposed) setState(() {});
-    if (chewie == null && video == null) return;
+    await _waitForEndOfFrame();
+    chewie?.dispose();
+    if (video != null) {
+      await video.dispose();
+    }
+  }
+
+  Future<void> _waitForEndOfFrame() async {
     // 等待当前帧绘制完成后再释放底层播放器，避免渲染期访问已销毁控制器
     SchedulerBinding.instance.ensureVisualUpdate();
     final frameGate = Completer<void>();
@@ -91,10 +147,6 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
     );
     await frameGate.future;
     fallbackTimer.cancel();
-    chewie?.dispose();
-    if (video != null) {
-      await video.dispose();
-    }
   }
 
   Future<void> _releaseForDeletion() async {
@@ -107,7 +159,7 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
       } catch (_) {}
     }
     await _disposeControllersAsync();
-    if (mounted) setState(() {});
+    if (mounted && !_disposed) setState(() {});
   }
 
   Future<void> _initVideo({required int generation}) async {

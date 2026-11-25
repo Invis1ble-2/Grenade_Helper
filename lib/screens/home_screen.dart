@@ -83,6 +83,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     _activeUndoTimer?.cancel();
     _activeUndoTimer = null;
     _undoGeneration++;
+    _closeActiveUndoSnackBar();
     _mapsWatchSub?.cancel();
     _grenadesWatchSub?.cancel();
     final pendingUndo = _activeUndoMap;
@@ -115,7 +116,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (SchedulerBinding.instance.schedulerPhase ==
         SchedulerPhase.persistentCallbacks) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) closeNow();
+        closeNow();
       });
       return;
     }

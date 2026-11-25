@@ -340,6 +340,9 @@ class _ControllerRouterDelegate implements LanReceiveRouterDelegate {
   const _ControllerRouterDelegate(this._controller);
 
   @override
+  bool get isDisposed => _controller._disposed;
+
+  @override
   Isar get isar => _controller.isar;
 
   @override

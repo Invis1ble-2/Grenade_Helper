@@ -43,6 +43,8 @@ import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
+// ignore: depend_on_referenced_packages
+import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
 const List<int> _kValid1x1PngBytes = [
   0x89,
@@ -1714,6 +1716,345 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+
+  group('第八轮视频全屏安全退场与卸载弹路由回归', () {
+    testWidgets(
+        'VideoPlayerWidget 全屏播放期间切视频与句柄释放延迟安全退场且不触发 used after being disposed',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final prevPlatform = VideoPlayerPlatform.instance;
+      final fakePlatform = _FakeVideoPlayerPlatform();
+      VideoPlayerPlatform.instance = fakePlatform;
+      addTearDown(() async {
+        VideoPlayerPlatform.instance = prevPlatform;
+        await fakePlatform.closeAll();
+      });
+
+      late Directory tempDir;
+      late File fileA;
+      late File fileB;
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_vid_fs_exit_');
+        fileA = File(p.join(tempDir.path, 'fs_a.mp4'))
+          ..writeAsBytesSync(const [1, 2, 3, 4]);
+        fileB = File(p.join(tempDir.path, 'fs_b.mp4'))
+          ..writeAsBytesSync(const [5, 6, 7, 8]);
+      });
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 450));
+        await tester.runAsync(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      var activeFile = fileA;
+      late StateSetter rebuildHost;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 640,
+                height: 360,
+                child: StatefulBuilder(
+                  builder: (_, setState) {
+                    rebuildHost = setState;
+                    return VideoPlayerWidget(file: activeFile);
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      for (var i = 0; i < 30; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        if (find.byType(Chewie).evaluate().isNotEmpty) break;
+      }
+      expect(find.byType(Chewie), findsOneWidget);
+      final chewieA = tester.widget<Chewie>(find.byType(Chewie)).controller;
+
+      // 悬停唤出控制条并点击全屏按钮真实推入 Chewie 全屏路由
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: Offset.zero);
+      addTearDown(mouse.removePointer);
+      await mouse.moveTo(tester.getCenter(find.byType(DesktopVideoBottomBar)));
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.tap(find.byIcon(Icons.fullscreen));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(chewieA.isFullScreen, isTrue);
+      expect(find.byIcon(Icons.fullscreen_exit), findsOneWidget);
+      final playerAId = fakePlatform.createdPlayerIds.single;
+
+      // 1) 全屏期间切换视频：先退全屏并等待退场动画完成，期间不提前销毁旧播放器
+      rebuildHost(() => activeFile = fileB);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(fakePlatform.disposedPlayerIds, isNot(contains(playerAId)));
+
+      await tester.pump(const Duration(milliseconds: 320));
+      for (var i = 0; i < 20; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+        if (fakePlatform.disposedPlayerIds.contains(playerAId) &&
+            fakePlatform.createdPlayerIds.length >= 2 &&
+            find.byType(Chewie).evaluate().isNotEmpty) {
+          break;
+        }
+      }
+      expect(tester.takeException(), isNull);
+      expect(fakePlatform.disposedPlayerIds, contains(playerAId));
+      expect(find.byIcon(Icons.fullscreen_exit), findsNothing);
+
+      // 2) 新视频再次进入全屏后触发外部句柄释放，应安全退场且不留销毁后访问异常
+      final chewieB = tester.widget<Chewie>(find.byType(Chewie)).controller;
+      await mouse.moveTo(tester.getCenter(find.byType(DesktopVideoBottomBar)));
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.tap(find.byIcon(Icons.fullscreen));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(chewieB.isFullScreen, isTrue);
+      expect(find.byIcon(Icons.fullscreen_exit), findsOneWidget);
+      final playerBId = fakePlatform.createdPlayerIds.last;
+
+      var releasedDone = false;
+      unawaited(
+        MediaHandleService.releaseLocalPaths([fileB.path])
+            .whenComplete(() => releasedDone = true),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(fakePlatform.disposedPlayerIds, isNot(contains(playerBId)));
+      for (var i = 0; i < 30; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump(const Duration(milliseconds: 30));
+        if (releasedDone &&
+            find.byIcon(Icons.fullscreen_exit).evaluate().isEmpty) {
+          break;
+        }
+      }
+      expect(releasedDone, isTrue);
+      expect(fakePlatform.disposedPlayerIds, contains(playerBId));
+      expect(find.byIcon(Icons.fullscreen_exit), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('VideoPlayerWidget 全屏播放期间父组件卸载自动弹出全屏路由并延后销毁控制器',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final prevPlatform = VideoPlayerPlatform.instance;
+      final fakePlatform = _FakeVideoPlayerPlatform();
+      VideoPlayerPlatform.instance = fakePlatform;
+      addTearDown(() async {
+        VideoPlayerPlatform.instance = prevPlatform;
+        await fakePlatform.closeAll();
+      });
+
+      late Directory tempDir;
+      late File fileA;
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_vid_fs_disp_');
+        fileA = File(p.join(tempDir.path, 'fs_dispose.mp4'))
+          ..writeAsBytesSync(const [1, 2, 3, 4]);
+      });
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 450));
+        await tester.runAsync(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      var showVideo = true;
+      late StateSetter rebuildHost;
+      final navKey = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 640,
+                height: 360,
+                child: StatefulBuilder(
+                  builder: (_, setState) {
+                    rebuildHost = setState;
+                    return showVideo
+                        ? VideoPlayerWidget(file: fileA)
+                        : const SizedBox.shrink();
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      for (var i = 0; i < 30; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        if (find.byType(Chewie).evaluate().isNotEmpty) break;
+      }
+      expect(find.byType(Chewie), findsOneWidget);
+
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: Offset.zero);
+      addTearDown(mouse.removePointer);
+      await mouse.moveTo(tester.getCenter(find.byType(DesktopVideoBottomBar)));
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.tap(find.byIcon(Icons.fullscreen));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(navKey.currentState!.canPop(), isTrue);
+      expect(find.byIcon(Icons.fullscreen_exit), findsOneWidget);
+      final playerId = fakePlatform.createdPlayerIds.single;
+
+      // 保持 MaterialApp 根导航存活，仅移除父容器内 VideoPlayerWidget 触发 dispose
+      rebuildHost(() => showVideo = false);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(
+          fakePlatform.pauseCountByPlayer[playerId], greaterThanOrEqualTo(1));
+      expect(fakePlatform.disposedPlayerIds, isNot(contains(playerId)));
+
+      await tester.pump(const Duration(milliseconds: 320));
+      for (var i = 0; i < 20; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+        if (fakePlatform.disposedPlayerIds.contains(playerId) &&
+            !navKey.currentState!.canPop()) {
+          break;
+        }
+      }
+      expect(tester.takeException(), isNull);
+      expect(navKey.currentState!.canPop(), isFalse);
+      expect(find.byIcon(Icons.fullscreen_exit), findsNothing);
+      expect(find.byType(Chewie), findsNothing);
+      expect(fakePlatform.disposedPlayerIds, contains(playerId));
+    });
+  });
+}
+
+class _FakeVideoPlayerPlatform extends VideoPlayerPlatform {
+  int _nextId = 1;
+  final Map<int, StreamController<VideoEvent>> _streams = {};
+  final List<int> createdPlayerIds = [];
+  final List<int> disposedPlayerIds = [];
+  final Map<int, int> pauseCountByPlayer = {};
+
+  Future<void> closeAll() async {
+    for (final ctrl in _streams.values) {
+      if (!ctrl.isClosed) {
+        await ctrl.close();
+      }
+    }
+    _streams.clear();
+  }
+
+  @override
+  Future<void> init() async {}
+
+  @override
+  Future<void> dispose(int playerId) async {
+    disposedPlayerIds.add(playerId);
+    final ctrl = _streams.remove(playerId);
+    if (ctrl != null && !ctrl.isClosed) {
+      await ctrl.close();
+    }
+  }
+
+  @override
+  Future<int?> create(DataSource dataSource) async {
+    final id = _nextId++;
+    final ctrl = StreamController<VideoEvent>();
+    _streams[id] = ctrl;
+    createdPlayerIds.add(id);
+    ctrl.add(
+      VideoEvent(
+        eventType: VideoEventType.initialized,
+        duration: const Duration(seconds: 12),
+        size: const Size(640, 360),
+      ),
+    );
+    return id;
+  }
+
+  @override
+  Future<int?> createWithOptions(VideoCreationOptions options) =>
+      create(options.dataSource);
+
+  @override
+  Stream<VideoEvent> videoEventsFor(int playerId) {
+    return _streams[playerId]?.stream ?? const Stream<VideoEvent>.empty();
+  }
+
+  @override
+  Future<void> setLooping(int playerId, bool looping) async {}
+
+  @override
+  Future<void> play(int playerId) async {
+    final ctrl = _streams[playerId];
+    if (ctrl != null && !ctrl.isClosed) {
+      ctrl.add(
+        VideoEvent(
+          eventType: VideoEventType.isPlayingStateUpdate,
+          isPlaying: true,
+        ),
+      );
+    }
+  }
+
+  @override
+  Future<void> pause(int playerId) async {
+    pauseCountByPlayer[playerId] = (pauseCountByPlayer[playerId] ?? 0) + 1;
+    final ctrl = _streams[playerId];
+    if (ctrl != null && !ctrl.isClosed) {
+      ctrl.add(
+        VideoEvent(
+          eventType: VideoEventType.isPlayingStateUpdate,
+          isPlaying: false,
+        ),
+      );
+    }
+  }
+
+  @override
+  Future<void> setVolume(int playerId, double volume) async {}
+
+  @override
+  Future<void> seekTo(int playerId, Duration position) async {}
+
+  @override
+  Future<void> setPlaybackSpeed(int playerId, double speed) async {}
+
+  @override
+  Future<Duration> getPosition(int playerId) async => Duration.zero;
+
+  @override
+  Widget buildView(int playerId) => const SizedBox.shrink();
+
+  @override
+  Widget buildViewWithOptions(VideoViewOptions options) =>
+      const SizedBox.shrink();
 }
 
 class _NullErrorDescController extends _FakeVideoPlayerController {

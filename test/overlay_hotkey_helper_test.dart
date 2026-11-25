@@ -698,4 +698,186 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+
+  group('第八轮非 Win 快捷键归一化与 HotkeyService 启动竞态回归', () {
+    testWidgets(
+        'matchesOverlayHotkey、resolveOverlayStopNavigationDirections 与 resolveOverlayKeyDownAction 正确匹配归一化键位',
+        (tester) async {
+      final hotkeys = <HotkeyAction, HotkeyConfig>{
+        HotkeyAction.navigateUp: HotkeyConfig(
+          key: LogicalKeyboardKey.digit1,
+          modifiers: {LogicalKeyboardKey.shiftLeft},
+        ),
+        HotkeyAction.navigateDown: HotkeyConfig(
+          key: LogicalKeyboardKey.enter,
+          modifiers: {LogicalKeyboardKey.altLeft},
+        ),
+        HotkeyAction.nextGrenade: HotkeyConfig(
+          key: LogicalKeyboardKey.exclamation,
+          modifiers: {LogicalKeyboardKey.shift},
+        ),
+      };
+
+      expect(
+        matchesOverlayHotkey(
+          LogicalKeyboardKey.exclamation,
+          false,
+          false,
+          true,
+          hotkeys[HotkeyAction.navigateUp]!,
+        ),
+        isTrue,
+      );
+      expect(
+        matchesOverlayHotkey(
+          LogicalKeyboardKey.digit1,
+          false,
+          false,
+          true,
+          hotkeys[HotkeyAction.nextGrenade]!,
+        ),
+        isTrue,
+      );
+      expect(
+        matchesOverlayHotkey(
+          LogicalKeyboardKey.numpadEnter,
+          true,
+          false,
+          false,
+          hotkeys[HotkeyAction.navigateDown]!,
+        ),
+        isTrue,
+      );
+
+      // 抬起 exclamation / numpadEnter 时正确停止对应导航方向
+      expect(
+        resolveOverlayStopNavigationDirections(
+          hotkeys,
+          LogicalKeyboardKey.exclamation,
+          activeDirections: {
+            NavigationDirection.up,
+            NavigationDirection.down,
+          },
+        ),
+        equals([NavigationDirection.up]),
+      );
+      expect(
+        resolveOverlayStopNavigationDirections(
+          hotkeys,
+          LogicalKeyboardKey.numpadEnter,
+          activeDirections: {
+            NavigationDirection.up,
+            NavigationDirection.down,
+          },
+        ),
+        equals([NavigationDirection.down]),
+      );
+
+      // 验证 resolveOverlayKeyDownAction 匹配 Shift+digit1(exclamation) 与备用 Alt+numpadEnter
+      final capturedEvents = <KeyDownEvent>[];
+      final focusNode = FocusNode();
+      addTearDown(focusNode.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: KeyboardListener(
+            focusNode: focusNode,
+            autofocus: true,
+            onKeyEvent: (event) {
+              if (event is KeyDownEvent) {
+                capturedEvents.add(event);
+              }
+            },
+            child: const SizedBox.shrink(),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.digit1);
+      expect(
+        resolveOverlayKeyDownAction(capturedEvents.last, hotkeys),
+        HotkeyAction.nextGrenade,
+      );
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.digit1);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+
+      final directExclamation = const KeyDownEvent(
+        physicalKey: PhysicalKeyboardKey.digit1,
+        logicalKey: LogicalKeyboardKey.exclamation,
+        timeStamp: Duration.zero,
+      );
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      expect(
+        resolveOverlayKeyDownAction(directExclamation, hotkeys),
+        HotkeyAction.nextGrenade,
+      );
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.numpadEnter);
+      expect(
+        resolveOverlayKeyDownAction(capturedEvents.last, hotkeys),
+        HotkeyAction.toggleMediaFullscreenPreview,
+      );
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.numpadEnter);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      expect(tester.takeException(), isNull);
+    });
+
+    test('HotkeyService 在 init 前调用 registerOverlayHotkeys 不污染注册态并在 init 后正确同步',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      final tmpDir = await Directory.systemTemp.createTemp('gh_hk_preinit_');
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      const navChannel = MethodChannel('grenade_helper/windows_navigation');
+      final overlayEnabledCalls = <bool>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(navChannel, (call) async {
+        if (call.method == 'setOverlayHotkeysEnabled') {
+          overlayEnabledCalls.add(call.arguments as bool);
+        }
+        return null;
+      });
+      final settings = SettingsService();
+      await settings.init();
+      final hotkeyService = HotkeyService(settings);
+      addTearDown(() async {
+        await hotkeyService.dispose();
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(navChannel, null);
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+
+      // 1) init() 之前提前注册热键，不得提前置脏 _overlayHotkeysRegistered 而跳过后续下发
+      await hotkeyService.registerOverlayHotkeys();
+      expect(overlayEnabledCalls, isEmpty);
+
+      await hotkeyService.init();
+      expect(overlayEnabledCalls, equals([false, true]));
+
+      await hotkeyService.unregisterOverlayHotkeys();
+      expect(overlayEnabledCalls, equals([false, true, false]));
+
+      // 2) 若在 init() 前已处于录制暂停期，init() 后保持禁用，直到释放令牌才启用
+      final hotkeyService2 = HotkeyService(settings);
+      addTearDown(hotkeyService2.dispose);
+      overlayEnabledCalls.clear();
+      await hotkeyService2.registerOverlayHotkeys();
+      final token = hotkeyService2.acquireRecordingPause();
+      await hotkeyService2.init();
+      expect(overlayEnabledCalls, equals([false]));
+
+      hotkeyService2.releaseRecordingPause(token);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(overlayEnabledCalls, equals([false, true]));
+    });
+  });
 }

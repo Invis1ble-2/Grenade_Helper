@@ -95,75 +95,86 @@ class _GrenadeSelectDeleteScreenState
 
   Future<void> _deleteSelected() async {
     if (_isDeleting || _selectedIds.isEmpty) return;
-
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('确认删除'),
-        content: Text('确定要删除选中的 ${_selectedIds.length} 个道具吗？\n\n此操作不可撤销！'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.red,
-              foregroundColor: Colors.white,
-            ),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
-    );
-
-    if (confirmed != true || !mounted) return;
     _isDeleting = true;
 
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => const PopScope(
-        canPop: false,
-        child: AlertDialog(
-          content: Row(
-            children: [
-              CircularProgressIndicator(),
-              SizedBox(width: 16),
-              Text('正在删除...'),
-            ],
+    try {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('确认删除'),
+          content: Text('确定要删除选中的 ${_selectedIds.length} 个道具吗？\n\n此操作不可撤销！'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.red,
+                foregroundColor: Colors.white,
+              ),
+              child: const Text('删除'),
+            ),
+          ],
+        ),
+      );
+
+      if (confirmed != true || !mounted) return;
+
+      showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => const PopScope(
+          canPop: false,
+          child: AlertDialog(
+            content: Row(
+              children: [
+                CircularProgressIndicator(),
+                SizedBox(width: 16),
+                Text('正在删除...'),
+              ],
+            ),
           ),
         ),
-      ),
-    );
+      );
 
-    try {
-      final isar = ref.read(isarProvider);
-      final dataService = DataService(isar);
-      final grenades = _grenades
-          .where((grenade) => _selectedIds.contains(grenade.id))
-          .toList(growable: false);
-      final deletedCount = await dataService.deleteGrenades(grenades);
-      sendOverlayCommand('reload_data');
+      var deletedCount = 0;
+      Object? deleteError;
+      try {
+        final isar = ref.read(isarProvider);
+        final dataService = DataService(isar);
+        final grenades = _grenades
+            .where((grenade) => _selectedIds.contains(grenade.id))
+            .toList(growable: false);
+        deletedCount = await dataService.deleteGrenades(grenades);
+        sendOverlayCommand('reload_data');
+      } catch (e) {
+        deleteError = e;
+      } finally {
+        if (mounted) {
+          Navigator.of(context, rootNavigator: true).pop();
+        }
+      }
 
-      if (mounted) {
-        Navigator.of(context, rootNavigator: true).pop();
+      if (!mounted) return;
+      if (deleteError != null) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('已删除 $deletedCount 个道具'),
-            backgroundColor: Colors.green,
+            content: Text('删除失败: $deleteError'),
+            backgroundColor: Colors.red,
           ),
         );
-        await _loadGrenades();
+        return;
       }
-    } catch (e) {
-      if (mounted) {
-        Navigator.of(context, rootNavigator: true).pop();
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('删除失败: $e'), backgroundColor: Colors.red),
-        );
-      }
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('已删除 $deletedCount 个道具'),
+          backgroundColor: Colors.green,
+        ),
+      );
+      await _loadGrenades();
     } finally {
       _isDeleting = false;
     }

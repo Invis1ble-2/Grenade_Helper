@@ -28,8 +28,9 @@ class PackageTombstoneAndMapImporter {
   PackageTombstoneAndMapImporter(this.isar, this.mediaCleanupDelegate);
 
   Future<({int deletedCount, int skippedCount})> applyGrenadeTombstones(
-    PackagePreviewResult preview,
-  ) async {
+    PackagePreviewResult preview, {
+    Set<String>? allowedMapNames,
+  }) async {
     if (preview.grenadeTombstones.isEmpty) {
       return (deletedCount: 0, skippedCount: 0);
     }
@@ -50,6 +51,7 @@ class PackageTombstoneAndMapImporter {
     for (final tombstone in preview.grenadeTombstones) {
       final uniqueId = tombstone.uniqueId.trim();
       final mapName = tombstone.mapName.trim();
+      if (!isMapNameAllowed(allowedMapNames, mapName)) continue;
       final grenade = uniqueId.isEmpty ? null : grenadeByUniqueId[uniqueId];
       if (grenade != null) {
         final deletedAt =
@@ -95,8 +97,9 @@ class PackageTombstoneAndMapImporter {
   }
 
   Future<EntityTombstoneApplyResult> applyEntityTombstones(
-    PackagePreviewResult preview,
-  ) async {
+    PackagePreviewResult preview, {
+    Set<String>? allowedMapNames,
+  }) async {
     if (preview.entityTombstones.isEmpty) {
       return const EntityTombstoneApplyResult(
         deletedCount: 0,
@@ -138,6 +141,7 @@ class PackageTombstoneAndMapImporter {
           mapName.isEmpty) {
         continue;
       }
+      if (!isMapNameAllowed(allowedMapNames, mapName)) continue;
 
       var skipped = false;
       switch (entityType) {

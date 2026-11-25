@@ -1344,4 +1344,86 @@ void main() {
     await tester.pump();
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+      'OverlayWindow 导航运行期间 _focusNode 失焦时自动调用 stopAllNavigation 停止移动计时器',
+      (tester) async {
+    tester.view.physicalSize = const Size(1000, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final state = OverlayStateService();
+    addTearDown(state.dispose);
+    state.applyMapSnapshot(
+      const OverlayMapSnapshot(
+        mapId: 1,
+        mapName: 'Mirage',
+        layerId: 10,
+        layerAssetPath: '',
+        grenades: [
+          OverlayGrenadeItem(
+            id: 1,
+            title: '烟1',
+            type: GrenadeType.smoke,
+            xRatio: 0.5,
+            yRatio: 0.5,
+            steps: [],
+          ),
+        ],
+      ),
+    );
+    final externalFocus = FocusNode();
+    addTearDown(externalFocus.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Column(
+          children: [
+            Focus(
+              focusNode: externalFocus,
+              child: const SizedBox(width: 40, height: 20),
+            ),
+            SizedBox(
+              width: 900,
+              height: 750,
+              child: OverlayWindow(
+                initialHotkeys: _createTestHotkeys(),
+                overlayState: state,
+                isVisible: true,
+                onClose: () async {},
+                onMinimize: () async {},
+                onStartDrag: () {},
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    await tester.pump();
+
+    final overlayListener = tester.widget<KeyboardListener>(
+      find.descendant(
+        of: find.byType(OverlayWindow),
+        matching: find.byType(KeyboardListener),
+      ),
+    );
+    overlayListener.focusNode.requestFocus();
+    await tester.pump();
+    expect(overlayListener.focusNode.hasFocus, isTrue);
+
+    state.startNavigation(NavigationDirection.up, useHeartbeat: false);
+    expect(state.activeNavigationDirections, contains(NavigationDirection.up));
+    final yBeforeBlur = state.crosshairY;
+
+    // 切走焦点至外部控件触发 _onFocusChanged 停止所有导航计时器
+    externalFocus.requestFocus();
+    await tester.pump();
+    expect(overlayListener.focusNode.hasFocus, isFalse);
+    expect(state.activeNavigationDirections, isEmpty);
+
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(state.activeNavigationDirections, isEmpty);
+    expect(state.crosshairY, yBeforeBlur);
+    expect(tester.takeException(), isNull);
+  });
 }

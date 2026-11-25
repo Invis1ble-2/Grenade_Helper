@@ -18,23 +18,8 @@ class PackageConflictCollector {
   Set<String>? _resolvePartialAllowedMaps(
     PackagePreviewResult preview,
     Set<String> selectedUniqueIds,
-    ImportPackageMode? mode,
   ) {
-    final isNormal = mode == ImportPackageMode.normal ||
-        (mode == null && preview.packageType != packageTypeLanSync);
-    if (!isNormal) {
-      return null;
-    }
-    if (preview.totalCount > 0 && selectedUniqueIds.isEmpty) {
-      return const <String>{};
-    }
-    final importableIds = collectImportableGrenadeIds(preview);
-    final hasExcludedImportable =
-        importableIds.any((id) => !selectedUniqueIds.contains(id));
-    if (!hasExcludedImportable) {
-      return null;
-    }
-    return collectSelectedMapNames(preview, selectedUniqueIds);
+    return resolveImportAllowedMapNames(preview, selectedUniqueIds);
   }
 
   Future<ImportConflictBundle> collectTagConflicts(
@@ -48,7 +33,7 @@ class PackageConflictCollector {
     }
 
     final allowedMapNames =
-        _resolvePartialAllowedMaps(preview, selectedUniqueIds, mode);
+        _resolvePartialAllowedMaps(preview, selectedUniqueIds);
     final usedUuids = collectImportTagUuids(
       preview,
       selectedUniqueIds,
@@ -133,7 +118,7 @@ class PackageConflictCollector {
     }
 
     final allowedMapNames =
-        _resolvePartialAllowedMaps(preview, selectedUniqueIds, mode);
+        _resolvePartialAllowedMaps(preview, selectedUniqueIds);
     final usedUuids = collectImportTagUuids(
       preview,
       selectedUniqueIds,

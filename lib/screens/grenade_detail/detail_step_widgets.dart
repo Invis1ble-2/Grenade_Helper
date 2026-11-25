@@ -84,7 +84,8 @@ class ImpactPointSectionCard extends StatelessWidget {
         (isWallbang &&
             grenade.impactXRatio != null &&
             grenade.impactYRatio != null);
-    final canClear = hasTargetPoint || hasResidualImpactData;
+    final canClear = (!throwMode || hasThrowPoint) &&
+        (hasTargetPoint || hasResidualImpactData);
 
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
@@ -186,7 +187,7 @@ class ImpactPointSectionCard extends StatelessWidget {
                   OutlinedButton.icon(
                     onPressed: onClearImpactPoint,
                     icon: const Icon(Icons.clear, size: 18),
-                    label: const Text('清除'),
+                    label: Text(throwMode ? '清除爆点' : '清除'),
                     style: OutlinedButton.styleFrom(
                       foregroundColor: Colors.red,
                       side: const BorderSide(color: Colors.red),

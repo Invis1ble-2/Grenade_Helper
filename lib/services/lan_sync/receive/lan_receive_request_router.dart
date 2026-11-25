@@ -18,6 +18,7 @@ import 'lan_receive_signature_verifier.dart';
 
 /// 接收请求路由所需控制器状态访问接口
 abstract interface class LanReceiveRouterDelegate {
+  bool get isDisposed;
   Isar get isar;
   int? get port;
   String get localNodeId;
@@ -369,6 +370,10 @@ class LanReceiveRequestRouter {
         : _decodeHeaderFileName(request.headers.value('x-file-name'));
     final fileName = _normalizePackageFileName(rawFileName);
     final inboxDir = await _getInboxDir();
+    if (_delegate.isDisposed) {
+      await _writeServiceUnavailable(request.response);
+      return;
+    }
     final taskId = '${DateTime.now().microsecondsSinceEpoch}_${++_idSeq}';
     final file = File(p.join(inboxDir.path, '${taskId}_$fileName'));
     final expectedBytes = incoming.sizeBytes > 0
@@ -495,6 +500,12 @@ class LanReceiveRequestRouter {
           hashInput.close();
         } catch (_) {}
       }
+    }
+
+    if (_delegate.isDisposed) {
+      await _deleteFileQuietly(file);
+      await _writeServiceUnavailable(request.response);
+      return;
     }
 
     if (uploadErrorCode.isNotEmpty) {
@@ -731,6 +742,18 @@ class LanReceiveRequestRouter {
       base,
       fallbackFileName: 'sync_package.cs2pkg',
     );
+  }
+
+  Future<void> _writeServiceUnavailable(HttpResponse response) async {
+    try {
+      response.statusCode = HttpStatus.serviceUnavailable;
+      response.headers.contentType = ContentType.json;
+      response.write(jsonEncode(const {
+        'ok': false,
+        'error': 'receiver_disposed',
+      }));
+      await response.close();
+    } catch (_) {}
   }
 
   void writeJson(

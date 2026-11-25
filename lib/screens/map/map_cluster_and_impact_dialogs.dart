@@ -318,8 +318,9 @@ class _MapClusterListPanelContentState
             }
             final hideBackArrow = isSingleGroupAutoSelected &&
                 widget.selectedImpactGroupId == customGroups.first.id;
-            final showTypeSelector =
-                widget.isImpactMode && widget.grenades.length > 1 && !isSubView;
+            final showTypeSelector = widget.isImpactMode &&
+                !isSubView &&
+                (widget.grenades.length > 1 || customGroups.isNotEmpty);
             return Column(
               children: [
                 Container(

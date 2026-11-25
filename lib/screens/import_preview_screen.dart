@@ -176,13 +176,9 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
   Future<void> _doImport() async {
     final preview = _preview;
     if (preview == null) return;
-    final tombstoneCount = _tombstoneCount(preview);
     final hasImportableGrenades =
         collectImportableGrenadeIds(preview).isNotEmpty;
-    if (hasImportableGrenades &&
-        _selectedIds.isEmpty &&
-        _metadataChangeCount() == 0 &&
-        tombstoneCount == 0) {
+    if (hasImportableGrenades && _selectedIds.isEmpty) {
       return;
     }
     if (widget.importMode != ImportPackageMode.lanSync &&
@@ -537,14 +533,18 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
     final metadataCount = _metadataChangeCount();
     final hasImportableGrenades =
         collectImportableGrenadeIds(preview).isNotEmpty;
-    final allowEmptyConfirm = widget.importMode == ImportPackageMode.lanSync &&
+    final blockDeselectedAll = hasImportableGrenades && _selectedIds.isEmpty;
+    final effectiveMetadataCount = blockDeselectedAll ? 0 : metadataCount;
+    final effectiveTombstoneCount = blockDeselectedAll ? 0 : tombstoneCount;
+    final allowEmptyConfirm = !blockDeselectedAll &&
+        widget.importMode == ImportPackageMode.lanSync &&
         !hasImportableGrenades &&
-        metadataCount == 0 &&
-        tombstoneCount == 0;
+        effectiveMetadataCount == 0 &&
+        effectiveTombstoneCount == 0;
     return ImportPreviewBottomActionBar(
       grenadeCount: _selectedIds.length,
-      metadataCount: metadataCount,
-      tombstoneCount: tombstoneCount,
+      metadataCount: effectiveMetadataCount,
+      tombstoneCount: effectiveTombstoneCount,
       allowEmptyConfirm: allowEmptyConfirm,
       isImporting: _isImporting,
       onImport: _doImport,

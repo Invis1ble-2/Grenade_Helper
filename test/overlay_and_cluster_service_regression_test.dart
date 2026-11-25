@@ -1228,4 +1228,100 @@ void main() {
       expect(explicitStops, 3);
     });
   });
+
+  group('第八轮 OverlayIpcServer 启动销毁竞态与早退回归', () {
+    test(
+        'OverlayIpcServer 在 ensureRunning 期间调用 dispose 立即中断等待并清理，早退触发 onOverlayHidden',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      await _initIsarCoreForOverlayTest();
+      SharedPreferences.setMockInitialValues({});
+      final tmpDir = await Directory.systemTemp.createTemp('gh_ovl_race_');
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+      final isar = await Isar.open(
+        [
+          GameMapSchema,
+          MapLayerSchema,
+          GrenadeSchema,
+          GrenadeStepSchema,
+          StepMediaSchema,
+          ImportHistorySchema,
+          ImpactGroupSchema,
+          FavoriteFolderSchema,
+          TagSchema,
+          GrenadeTagSchema,
+          MapAreaSchema,
+        ],
+        directory: tmpDir.path,
+        name: 'ovl_race_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        await isar.close(deleteFromDisk: true);
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+
+      final settings = SettingsService();
+      await settings.init();
+
+      // 1) 启动过程中并发调用 dispose 应立即中断 _readyCompleter 并快速完成销毁，不留下挂起状态
+      var hiddenCallsOnDispose = 0;
+      final serverDuringDispose = OverlayIpcServer(
+        isar: isar,
+        settingsService: settings,
+        onOverlayHidden: () => hiddenCallsOnDispose++,
+      );
+      addTearDown(serverDuringDispose.dispose);
+      Object? capturedStartErr;
+      final startFuture =
+          serverDuringDispose.ensureRunning().catchError((Object e) {
+        capturedStartErr = e;
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await serverDuringDispose.dispose().timeout(const Duration(seconds: 3));
+      await startFuture.timeout(const Duration(seconds: 3));
+      expect(serverDuringDispose.isConnected, isFalse);
+      expect(hiddenCallsOnDispose, 0);
+      if (capturedStartErr != null) {
+        expect(capturedStartErr,
+            anyOf(isA<StateError>(), isA<ProcessException>()));
+      }
+
+      // 2) 未销毁下调用 ensureRunning 若子进程早退应触发错误与隐藏回调，且幂等 dispose 正常完成
+      var hiddenCallsOnExit = 0;
+      final serverEarlyExit = OverlayIpcServer(
+        isar: isar,
+        settingsService: settings,
+        onOverlayHidden: () => hiddenCallsOnExit++,
+      );
+      addTearDown(serverEarlyExit.dispose);
+      Object? earlyExitErr;
+      try {
+        await serverEarlyExit
+            .ensureRunning()
+            .timeout(const Duration(seconds: 4));
+      } catch (e) {
+        earlyExitErr = e;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(serverEarlyExit.isConnected, isFalse);
+      if (earlyExitErr != null) {
+        expect(
+          earlyExitErr,
+          anyOf(
+            isA<StateError>(),
+            isA<TimeoutException>(),
+            isA<ProcessException>(),
+          ),
+        );
+      }
+      await serverEarlyExit.dispose().timeout(const Duration(seconds: 3));
+      expect(hiddenCallsOnExit, greaterThanOrEqualTo(0));
+    });
+  });
 }

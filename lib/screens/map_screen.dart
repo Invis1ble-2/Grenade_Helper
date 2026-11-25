@@ -749,12 +749,20 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     if (isImpact) {
       final oldX = target.impactXRatio;
       final oldY = target.impactYRatio;
+      final wasUnsetThrow = target.type != GrenadeType.wallbang &&
+          oldX != null &&
+          oldY != null &&
+          isZeroLengthPointPair(target.xRatio, target.yRatio, oldX, oldY);
       if (target.type != GrenadeType.wallbang && oldX != null && oldY != null) {
         target.impactAreaStrokes = translateImpactAreaStrokes(
           target.impactAreaStrokes,
           x - oldX,
           y - oldY,
         );
+      }
+      if (wasUnsetThrow) {
+        target.xRatio = x;
+        target.yRatio = y;
       }
       target.impactXRatio = x;
       target.impactYRatio = y;
@@ -771,6 +779,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     required bool isImpact,
   }) {
     if (isImpact) {
+      memory.xRatio = persisted.xRatio;
+      memory.yRatio = persisted.yRatio;
       memory.impactXRatio = persisted.impactXRatio;
       memory.impactYRatio = persisted.impactYRatio;
       memory.impactAreaStrokes = persisted.impactAreaStrokes;
@@ -1953,6 +1963,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     var clearedImpactGroup = false;
     DeletedImpactGroupSnapshot? deletedGroupSnapshot;
     var updatedAreaStrokes = grenade.impactAreaStrokes;
+    var updatedXRatio = grenade.xRatio;
+    var updatedYRatio = grenade.yRatio;
     await isar.writeTxn(() async {
       final g = await isar.grenades.get(grenade.id);
       if (g != null) {
@@ -1969,6 +1981,17 @@ class _MapScreenState extends ConsumerState<MapScreen> {
           );
         }
         updatedAreaStrokes = g.impactAreaStrokes;
+        if (x != null && y != null && g.type != GrenadeType.wallbang) {
+          final wasUnsetThrow = oldX != null &&
+              oldY != null &&
+              isZeroLengthPointPair(g.xRatio, g.yRatio, oldX, oldY);
+          if (wasUnsetThrow) {
+            g.xRatio = x;
+            g.yRatio = y;
+          }
+        }
+        updatedXRatio = g.xRatio;
+        updatedYRatio = g.yRatio;
         g.impactXRatio = x;
         g.impactYRatio = y;
         if (x == null || y == null || g.type == GrenadeType.wallbang) {
@@ -2001,6 +2024,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         deletedAt: now,
       );
     }
+    grenade.xRatio = updatedXRatio;
+    grenade.yRatio = updatedYRatio;
     grenade.impactXRatio = x;
     grenade.impactYRatio = y;
     grenade.impactAreaStrokes = shouldClearStrokes ? null : updatedAreaStrokes;

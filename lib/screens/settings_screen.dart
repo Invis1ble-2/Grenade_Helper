@@ -80,6 +80,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   String _currentDataPath = '';
   String _defaultDataPath = '';
   int _mutationEpoch = 0;
+  int _dataPathEpoch = 0;
   bool _isSwitchingDataDirectory = false;
 
   bool get _isDesktop =>
@@ -103,6 +104,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   void _updateStateSetting(VoidCallback apply) {
     _mutationEpoch++;
     setState(apply);
+  }
+
+  void _updateDataPath(String path) {
+    _dataPathEpoch++;
+    setState(() => _currentDataPath = path);
   }
 
   void _applyServiceValues(SettingsService service) {
@@ -150,14 +156,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Future<void> _reloadSettingsFromService(SettingsService service) async {
     final epoch = _mutationEpoch;
     await service.reload();
-    if (!mounted ||
-        widget.settingsService != service ||
-        epoch != _mutationEpoch) {
+    if (!mounted || widget.settingsService != service) {
       return;
     }
-    setState(() {
-      _applyServiceValues(service);
-    });
+    if (epoch == _mutationEpoch) {
+      setState(() {
+        _applyServiceValues(service);
+      });
+    }
     if (_isDesktop) {
       await _loadDataPath();
     }
@@ -166,12 +172,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Future<void> _loadDataPath() async {
     final service = widget.settingsService;
     if (service == null) return;
-    final epoch = _mutationEpoch;
+    final epoch = ++_dataPathEpoch;
     final effectivePath = await service.getEffectiveDataPath();
     final defaultPath = await SettingsService.getDefaultDataPath();
     if (!mounted ||
         widget.settingsService != service ||
-        epoch != _mutationEpoch) {
+        epoch != _dataPathEpoch) {
       return;
     }
     setState(() {
@@ -445,8 +451,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   settingsService: widget.settingsService!,
                   currentDataPath: _currentDataPath,
                   defaultDataPath: _defaultDataPath,
-                  onPathUpdated: (path) =>
-                      _updateStateSetting(() => _currentDataPath = path),
+                  onPathUpdated: _updateDataPath,
                   ref: ref,
                 ),
               ),
@@ -455,8 +460,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   context: context,
                   settingsService: widget.settingsService!,
                   currentDataPath: _currentDataPath,
-                  onPathUpdated: (path) =>
-                      _updateStateSetting(() => _currentDataPath = path),
+                  onPathUpdated: _updateDataPath,
                   ref: ref,
                 ),
               ),

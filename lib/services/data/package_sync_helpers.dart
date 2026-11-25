@@ -540,6 +540,23 @@ Set<String> collectSelectedMapNames(
   return mapNames;
 }
 
+Set<String>? resolveImportAllowedMapNames(
+  PackagePreviewResult preview,
+  Set<String> selectedUniqueIds,
+) {
+  final importableIds = collectImportableGrenadeIds(preview);
+  if (importableIds.isEmpty) {
+    return null;
+  }
+  if (selectedUniqueIds.isEmpty) {
+    return const <String>{};
+  }
+  if (importableIds.any((id) => !selectedUniqueIds.contains(id))) {
+    return collectSelectedMapNames(preview, selectedUniqueIds);
+  }
+  return null;
+}
+
 Set<String> collectSelectedTagUuids(
   PackagePreviewResult preview,
   Set<String> selectedUniqueIds,

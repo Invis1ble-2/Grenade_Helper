@@ -85,9 +85,7 @@ class PackageImportApplier {
   }) async {
     final importableIds = collectImportableGrenadeIds(preview);
     final hasImportableGrenades = importableIds.isNotEmpty;
-    if (mode == ImportPackageMode.normal &&
-        preview.totalCount > 0 &&
-        selectedUniqueIds.isEmpty) {
+    if (hasImportableGrenades && selectedUniqueIds.isEmpty) {
       return '未选择任何道具';
     }
     final allowAppliedTombstones =
@@ -97,13 +95,6 @@ class PackageImportApplier {
     final hasTombstones = allowAppliedTombstones &&
         (preview.grenadeTombstones.isNotEmpty ||
             preview.entityTombstones.isNotEmpty);
-    if (mode == ImportPackageMode.lanSync &&
-        hasImportableGrenades &&
-        selectedUniqueIds.isEmpty &&
-        !hasMetadataChanges &&
-        !hasTombstones) {
-      return '未选择任何道具';
-    }
     if (!hasGrenadeSelection && !hasMetadataChanges && !hasTombstones) {
       if (mode == ImportPackageMode.lanSync) {
         return '同步成功：数据已是最新';
@@ -114,22 +105,22 @@ class PackageImportApplier {
     final importFileName = p.basename(preview.filePath);
     final dataPath = isar.directory ?? '';
 
-    final hasExcludedImportable =
-        importableIds.any((id) => !selectedUniqueIds.contains(id));
-    final isPartialSelection = hasExcludedImportable ||
-        (mode == ImportPackageMode.normal &&
-            preview.totalCount > 0 &&
-            selectedUniqueIds.isEmpty);
-    final allowedMapNames = isPartialSelection
-        ? collectSelectedMapNames(preview, selectedUniqueIds)
-        : null;
-    final scopedSelectionIds = isPartialSelection ? selectedUniqueIds : null;
+    final allowedMapNames =
+        resolveImportAllowedMapNames(preview, selectedUniqueIds);
+    final scopedSelectionIds =
+        allowedMapNames != null ? selectedUniqueIds : null;
 
     final tombstoneResult = allowAppliedTombstones
-        ? await tombstoneAndMapImporter.applyGrenadeTombstones(preview)
+        ? await tombstoneAndMapImporter.applyGrenadeTombstones(
+            preview,
+            allowedMapNames: allowedMapNames,
+          )
         : (deletedCount: 0, skippedCount: 0);
     final entityTombstoneResult = allowAppliedTombstones
-        ? await tombstoneAndMapImporter.applyEntityTombstones(preview)
+        ? await tombstoneAndMapImporter.applyEntityTombstones(
+            preview,
+            allowedMapNames: allowedMapNames,
+          )
         : const EntityTombstoneApplyResult(
             deletedCount: 0,
             skippedCount: 0,
@@ -147,6 +138,10 @@ class PackageImportApplier {
     int updatedCount = 0;
     int skippedCount = 0;
     int syncedMapCount = 0;
+    int syncedTagCount = 0;
+    int syncedAreaCount = 0;
+    int syncedFavoriteFolderCount = 0;
+    int syncedImpactGroupCount = 0;
     final importedGrenades = <Grenade>[];
     final importedMediaPathCache = <String, String>{};
 
@@ -171,6 +166,7 @@ class PackageImportApplier {
         tagResolutions: tagResolutions,
         allowedMapNames: allowedMapNames,
         selectedUniqueIds: scopedSelectionIds,
+        onChangedCount: (count) => syncedTagCount = count,
       );
       await entityUpserter.upsertAreasForImport(
         preview,
@@ -178,17 +174,20 @@ class PackageImportApplier {
         tagIdByUuid: tagIdByUuid,
         areaResolutions: areaResolutions,
         allowedMapNames: allowedMapNames,
+        onChangedCount: (count) => syncedAreaCount = count,
       );
       favoriteFolderIdByRef =
           await entityUpserter.upsertFavoriteFoldersForImport(
         preview,
         allowedMapNames: allowedMapNames,
         selectedUniqueIds: scopedSelectionIds,
+        onChangedCount: (count) => syncedFavoriteFolderCount = count,
       );
       impactGroupIdByRef = await entityUpserter.upsertImpactGroupsForImport(
         preview,
         allowedMapNames: allowedMapNames,
         selectedUniqueIds: scopedSelectionIds,
+        onChangedCount: (count) => syncedImpactGroupCount = count,
       );
 
       if (hasGrenadeSelection) {
@@ -366,19 +365,17 @@ class PackageImportApplier {
     if (syncedMapCount > 0) {
       messages.add('地图同步 $syncedMapCount 张');
     }
-    if (!hasGrenadeSelection && !isPartialSelection) {
-      if (preview.changedTagCount > 0) {
-        messages.add('标签同步 ${preview.changedTagCount} 条');
-      }
-      if (preview.changedAreaCount > 0) {
-        messages.add('区域同步 ${preview.changedAreaCount} 条');
-      }
-      if (preview.changedFavoriteFolderCount > 0) {
-        messages.add('收藏夹同步 ${preview.changedFavoriteFolderCount} 条');
-      }
-      if (preview.changedImpactGroupCount > 0) {
-        messages.add('爆点分组同步 ${preview.changedImpactGroupCount} 条');
-      }
+    if (syncedTagCount > 0) {
+      messages.add('标签同步 $syncedTagCount 条');
+    }
+    if (syncedAreaCount > 0) {
+      messages.add('区域同步 $syncedAreaCount 条');
+    }
+    if (syncedFavoriteFolderCount > 0) {
+      messages.add('收藏夹同步 $syncedFavoriteFolderCount 条');
+    }
+    if (syncedImpactGroupCount > 0) {
+      messages.add('爆点分组同步 $syncedImpactGroupCount 条');
     }
 
     if (messages.isEmpty && skippedCount > 0) {

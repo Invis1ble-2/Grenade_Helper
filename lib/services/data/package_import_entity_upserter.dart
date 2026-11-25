@@ -18,8 +18,10 @@ class PackageImportEntityUpserter {
     PackagePreviewResult preview, {
     Set<String>? allowedMapNames,
     Set<String>? selectedUniqueIds,
+    void Function(int changedCount)? onChangedCount,
   }) async {
     if (preview.schemaVersion < 3) {
+      onChangedCount?.call(0);
       return const {};
     }
 
@@ -66,7 +68,10 @@ class PackageImportEntityUpserter {
         referencedRefsByKey[key] = ref;
       }
     }
-    if (referencedKeys.isEmpty) return const {};
+    if (referencedKeys.isEmpty) {
+      onChangedCount?.call(0);
+      return const {};
+    }
 
     final sharedByKey = <String, PackageFavoriteFolderData>{};
     for (final folder in preview.favoriteFolders) {
@@ -192,6 +197,7 @@ class PackageImportEntityUpserter {
       }
     }
 
+    onChangedCount?.call(toCreate.length + toUpdate.length);
     return result;
   }
 
@@ -199,12 +205,15 @@ class PackageImportEntityUpserter {
     PackagePreviewResult preview, {
     Set<String>? allowedMapNames,
     Set<String>? selectedUniqueIds,
+    void Function(int changedCount)? onChangedCount,
   }) async {
     if (preview.schemaVersion < 3) {
+      onChangedCount?.call(0);
       return const {};
     }
 
     final referencedKeys = <String>{};
+    final referencedRefs = <PackageImpactGroupRef>[];
     for (final group in preview.impactGroups) {
       if (!isMapNameAllowed(allowedMapNames, group.mapName)) {
         continue;
@@ -229,6 +238,7 @@ class PackageImportEntityUpserter {
         if (!isMapNameAllowed(allowedMapNames, ref.mapName)) {
           continue;
         }
+        referencedRefs.add(ref);
         referencedKeys.add(impactGroupSemanticKey(
           mapName: ref.mapName,
           layerName: ref.layerName,
@@ -239,7 +249,10 @@ class PackageImportEntityUpserter {
         ));
       }
     }
-    if (referencedKeys.isEmpty) return const {};
+    if (referencedKeys.isEmpty) {
+      onChangedCount?.call(0);
+      return const {};
+    }
 
     final sharedByKey = <String, PackageImpactGroupData>{};
     for (final group in preview.impactGroups) {
@@ -262,6 +275,7 @@ class PackageImportEntityUpserter {
     }
     final mapNames = <String>{
       ...sharedByKey.values.map((e) => e.mapName),
+      ...referencedRefs.map((r) => r.mapName),
       ...(allowedMapNames ?? preview.grenadesByMap.keys),
     };
     final mapByNormName = await buildGameMapByNormalizedName(isar, mapNames);
@@ -288,6 +302,10 @@ class PackageImportEntityUpserter {
     final neededLayerIds = <int>{};
     for (final shared in sharedByKey.values) {
       final layer = resolveLayer(shared.mapName, shared.layerName);
+      if (layer != null) neededLayerIds.add(layer.id);
+    }
+    for (final ref in referencedRefs) {
+      final layer = resolveLayer(ref.mapName, ref.layerName);
       if (layer != null) neededLayerIds.add(layer.id);
     }
     for (final layerId in neededLayerIds) {
@@ -343,6 +361,7 @@ class PackageImportEntityUpserter {
         result[key] = local.id;
       }
     }
+    onChangedCount?.call(toCreate.length);
     return result;
   }
 
@@ -395,8 +414,12 @@ class PackageImportEntityUpserter {
     required Map<String, ImportTagConflictResolution> tagResolutions,
     Set<String>? allowedMapNames,
     Set<String>? selectedUniqueIds,
+    void Function(int changedCount)? onChangedCount,
   }) async {
-    if (selectedTagUuids.isEmpty) return const {};
+    if (selectedTagUuids.isEmpty) {
+      onChangedCount?.call(0);
+      return const {};
+    }
     final allTags = await isar.tags.where().findAll();
     final effectiveTags = collectEffectivePreviewTags(preview);
     final allowedRefs = await _collectAllowedTagRefs(
@@ -428,6 +451,7 @@ class PackageImportEntityUpserter {
         }
         localTagIdByUuid.putIfAbsent(uuid, () => tag.id);
       }
+      onChangedCount?.call(0);
       return localTagIdByUuid;
     }
 
@@ -696,6 +720,8 @@ class PackageImportEntityUpserter {
       }
     }
 
+    onChangedCount
+        ?.call(toPut.map((e) => e.id).toSet().length + toCreate.length);
     return tagIdByUuid;
   }
 
@@ -705,8 +731,12 @@ class PackageImportEntityUpserter {
     required Map<String, int> tagIdByUuid,
     required Map<String, ImportAreaConflictResolution> areaResolutions,
     Set<String>? allowedMapNames,
+    void Function(int changedCount)? onChangedCount,
   }) async {
-    if (preview.areas.isEmpty || selectedTagUuids.isEmpty) return;
+    if (preview.areas.isEmpty || selectedTagUuids.isEmpty) {
+      onChangedCount?.call(0);
+      return;
+    }
 
     final mapNames = <String>{};
     for (final area in preview.areas) {
@@ -719,7 +749,10 @@ class PackageImportEntityUpserter {
         mapNames.add(mapName);
       }
     }
-    if (mapNames.isEmpty) return;
+    if (mapNames.isEmpty) {
+      onChangedCount?.call(0);
+      return;
+    }
 
     final mapByNormName = await buildGameMapByNormalizedName(isar, mapNames);
 
@@ -815,7 +848,10 @@ class PackageImportEntityUpserter {
       }
     }
 
-    if (putAreas.isEmpty && deleteAreaIds.isEmpty) return;
+    if (putAreas.isEmpty && deleteAreaIds.isEmpty) {
+      onChangedCount?.call(0);
+      return;
+    }
     await isar.writeTxn(() async {
       if (putAreas.isNotEmpty) {
         await isar.mapAreas.putAll(putAreas);
@@ -824,5 +860,6 @@ class PackageImportEntityUpserter {
         await isar.mapAreas.delete(id);
       }
     });
+    onChangedCount?.call(putAreas.length);
   }
 }

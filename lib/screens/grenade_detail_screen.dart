@@ -850,38 +850,46 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     if (fromIndex < 0 ||
         fromIndex >= mediaList.length ||
         toIndex < 0 ||
-        toIndex >= mediaList.length) {
+        toIndex >= mediaList.length ||
+        fromIndex == toIndex) {
       return;
     }
 
-    final isar = ref.read(isarProvider);
-    // 默认 sortOrder 全相同时先按当前顺序补齐索引
-    final allSameSortOrder =
-        mediaList.every((m) => m.sortOrder == mediaList.first.sortOrder);
-    if (allSameSortOrder && mediaList.length > 1) {
-      for (int i = 0; i < mediaList.length; i++) {
-        mediaList[i].sortOrder = i;
+    // 存在重复或等值 sortOrder 时按当前排序重赋连续索引，保证交换必生效
+    final seenOrders = <int>{};
+    var hasDuplicateOrder = false;
+    for (final media in mediaList) {
+      if (!seenOrders.add(media.sortOrder)) {
+        hasDuplicateOrder = true;
+        break;
       }
-      await isar.writeTxn(() async {
-        for (final m in mediaList) {
-          await isar.stepMedias.put(m);
-        }
-      });
     }
 
     final fromMedia = mediaList[fromIndex];
     final toMedia = mediaList[toIndex];
+    final needNormalize =
+        hasDuplicateOrder || fromMedia.sortOrder == toMedia.sortOrder;
+    if (needNormalize) {
+      for (int i = 0; i < mediaList.length; i++) {
+        mediaList[i].sortOrder = i;
+      }
+    }
+
     final tempOrder = fromMedia.sortOrder;
     fromMedia.sortOrder = toMedia.sortOrder;
     toMedia.sortOrder = tempOrder;
 
+    final isar = ref.read(isarProvider);
+    final updatedMedias = needNormalize ? mediaList : [fromMedia, toMedia];
     await isar.writeTxn(() async {
-      await isar.stepMedias.put(fromMedia);
-      await isar.stepMedias.put(toMedia);
-      final latest = await isar.grenades.get(grenade!.id);
-      if (latest != null) {
-        latest.updatedAt = DateTime.now();
-        await isar.grenades.put(latest);
+      await isar.stepMedias.putAll(updatedMedias);
+      final currentGrenade = grenade;
+      if (currentGrenade != null) {
+        final latest = await isar.grenades.get(currentGrenade.id);
+        if (latest != null) {
+          latest.updatedAt = DateTime.now();
+          await isar.grenades.put(latest);
+        }
       }
     });
 

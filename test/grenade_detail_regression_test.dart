@@ -12,6 +12,7 @@ import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/providers.dart';
 import 'package:grenade_helper/screens/area_draw_screen.dart';
 import 'package:grenade_helper/screens/grenade_detail/detail_dialogs.dart';
+import 'package:grenade_helper/screens/grenade_detail/detail_step_widgets.dart';
 import 'package:grenade_helper/screens/grenade_detail_screen.dart';
 import 'package:grenade_helper/screens/impact_picker/impact_picker_widgets.dart';
 import 'package:grenade_helper/screens/impact_point_picker_screen.dart';
@@ -512,6 +513,334 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
       expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('第八轮详情清除爆点守卫与部分重复媒体重排回归', () {
+    testWidgets(
+        'ImpactPointSectionCard 按 throwMode 与 hasThrowPoint 精确切换隐藏/清除爆点/清除三态',
+        (tester) async {
+      var clearTapCount = 0;
+
+      // 1) throwMode && !hasThrowPoint：不显示任何清除按钮
+      final unsetThrowGrenade = Grenade(
+        title: '未设投掷点烟',
+        type: GrenadeType.smoke,
+        xRatio: 0.5,
+        yRatio: 0.5,
+      )
+        ..impactXRatio = 0.5
+        ..impactYRatio = 0.5;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: ImpactPointSectionCard(
+              grenade: unsetThrowGrenade,
+              isEditing: true,
+              pickThrowPoint: true,
+              onViewImpactPoint: () {},
+              onPickThrowPoint: () {},
+              onPickImpactPoint: () {},
+              onClearImpactPoint: () => clearTapCount++,
+              onDrawImpactArea: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('设置投掷点'), findsOneWidget);
+      expect(find.text('清除'), findsNothing);
+      expect(find.text('清除爆点'), findsNothing);
+
+      // 2) throwMode && hasThrowPoint：显示「清除爆点」按钮并可回调
+      final hasThrowGrenade = Grenade(
+        title: '已设投掷点烟',
+        type: GrenadeType.smoke,
+        xRatio: 0.2,
+        yRatio: 0.2,
+      )
+        ..impactXRatio = 0.6
+        ..impactYRatio = 0.6;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: ImpactPointSectionCard(
+              grenade: hasThrowGrenade,
+              isEditing: true,
+              pickThrowPoint: true,
+              onViewImpactPoint: () {},
+              onPickThrowPoint: () {},
+              onPickImpactPoint: () {},
+              onClearImpactPoint: () => clearTapCount++,
+              onDrawImpactArea: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('修改投掷点'), findsOneWidget);
+      expect(find.text('清除爆点'), findsOneWidget);
+      expect(find.text('清除'), findsNothing);
+      await tester.tap(find.text('清除爆点'));
+      await tester.pump();
+      expect(clearTapCount, 1);
+
+      // 3) !throwMode：保持显示「清除」按钮
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: ImpactPointSectionCard(
+              grenade: hasThrowGrenade,
+              isEditing: true,
+              pickThrowPoint: false,
+              onViewImpactPoint: () {},
+              onPickThrowPoint: () {},
+              onPickImpactPoint: () {},
+              onClearImpactPoint: () => clearTapCount++,
+              onDrawImpactArea: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('修改爆点'), findsOneWidget);
+      expect(find.text('清除'), findsOneWidget);
+      expect(find.text('清除爆点'), findsNothing);
+      await tester.tap(find.text('清除'));
+      await tester.pump();
+      expect(clearTapCount, 2);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'GrenadeDetailScreen._swapMediaOrder 在部分重复 sortOrder([0, 0, 1]) 时真实重排并写库',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      const pngBytes = <int>[
+        0x89,
+        0x50,
+        0x4E,
+        0x47,
+        0x0D,
+        0x0A,
+        0x1A,
+        0x0A,
+        0x00,
+        0x00,
+        0x00,
+        0x0D,
+        0x49,
+        0x48,
+        0x44,
+        0x52,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x08,
+        0x06,
+        0x00,
+        0x00,
+        0x00,
+        0x1F,
+        0x15,
+        0xC4,
+        0x89,
+        0x00,
+        0x00,
+        0x00,
+        0x0A,
+        0x49,
+        0x44,
+        0x41,
+        0x54,
+        0x78,
+        0x9C,
+        0x63,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x05,
+        0x00,
+        0x01,
+        0x0D,
+        0x0A,
+        0x2D,
+        0xB4,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x49,
+        0x45,
+        0x4E,
+        0x44,
+        0xAE,
+        0x42,
+        0x60,
+        0x82,
+      ];
+
+      late Directory tempDir;
+      late Isar isar;
+      late Grenade gSwap;
+      late StepMedia mA;
+      late StepMedia mB;
+      late StepMedia mC;
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_media_dup_swap_');
+        isar = await _openTestIsar(tempDir, 'media_dup_swap');
+        final fA = File(p.join(tempDir.path, 'img_a.png'))
+          ..writeAsBytesSync(pngBytes);
+        final fB = File(p.join(tempDir.path, 'img_b.png'))
+          ..writeAsBytesSync(pngBytes);
+        final fC = File(p.join(tempDir.path, 'img_c.png'))
+          ..writeAsBytesSync(pngBytes);
+
+        final map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        gSwap = Grenade(
+          title: '重复排序媒体烟',
+          type: GrenadeType.smoke,
+          xRatio: 0.3,
+          yRatio: 0.3,
+        );
+        final step = GrenadeStep(title: '站位', description: '看点', stepIndex: 0);
+        mA = StepMedia(localPath: fA.path, type: MediaType.image, sortOrder: 0);
+        mB = StepMedia(localPath: fB.path, type: MediaType.image, sortOrder: 0);
+        mC = StepMedia(localPath: fC.path, type: MediaType.image, sortOrder: 1);
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.put(layer);
+          map.layers.add(layer);
+          await map.layers.save();
+          await isar.grenades.put(gSwap);
+          gSwap.layer.value = layer;
+          await gSwap.layer.save();
+          await isar.grenadeSteps.put(step);
+          gSwap.steps.add(step);
+          await gSwap.steps.save();
+          await isar.stepMedias.putAll([mA, mB, mC]);
+          step.medias.addAll([mA, mB, mC]);
+          await step.medias.save();
+        });
+      });
+      try {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: GrenadeDetailScreen(
+                grenadeId: gSwap.id,
+                isEditing: true,
+              ),
+            ),
+          ),
+        );
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+          if (find.byTooltip('下移').evaluate().length == 3) break;
+        }
+        expect(find.byTooltip('下移'), findsNWidgets(3));
+
+        List<int> uiMediaOrder() => tester
+            .widgetList<StepMediaItemRow>(find.byType(StepMediaItemRow))
+            .map((w) => w.media.id)
+            .toList();
+
+        // 对首项 (sortOrder == 0) 点击下移与第二项 (sortOrder == 0) 交换，应先归一化 [0,1,2] 再交换为 [1,0,2]
+        final downBtn = find.byTooltip('下移').first;
+        await tester.ensureVisible(downBtn);
+        await tester.pump();
+        await tester.tap(downBtn);
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+          final order = uiMediaOrder();
+          if (order.length == 3 &&
+              order[0] == mB.id &&
+              order[1] == mA.id &&
+              order[2] == mC.id) {
+            break;
+          }
+        }
+        expect(uiMediaOrder(), equals([mB.id, mA.id, mC.id]));
+
+        final afterFirstDown = [
+          isar.stepMedias.getSync(mA.id)!,
+          isar.stepMedias.getSync(mB.id)!,
+          isar.stepMedias.getSync(mC.id)!,
+        ]..sort((x, y) => x.sortOrder.compareTo(y.sortOrder));
+        expect(
+          afterFirstDown.map((e) => e.id).toList(),
+          equals([mB.id, mA.id, mC.id]),
+        );
+        expect(
+            afterFirstDown.map((e) => e.sortOrder).toList(), equals([0, 1, 2]));
+
+        // 再对最后一项 (mC) 点击上移，应与 mA 交换变成 [mB, mC, mA]
+        final upBtn = find.byTooltip('上移').last;
+        await tester.ensureVisible(upBtn);
+        await tester.pump();
+        await tester.tap(upBtn);
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+          final order = uiMediaOrder();
+          if (order.length == 3 &&
+              order[0] == mB.id &&
+              order[1] == mC.id &&
+              order[2] == mA.id) {
+            break;
+          }
+        }
+        expect(uiMediaOrder(), equals([mB.id, mC.id, mA.id]));
+
+        final afterUp = [
+          isar.stepMedias.getSync(mA.id)!,
+          isar.stepMedias.getSync(mB.id)!,
+          isar.stepMedias.getSync(mC.id)!,
+        ]..sort((x, y) => x.sortOrder.compareTo(y.sortOrder));
+        expect(
+            afterUp.map((e) => e.id).toList(), equals([mB.id, mC.id, mA.id]));
+        expect(afterUp.map((e) => e.sortOrder).toList(), equals([0, 1, 2]));
+
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        for (var i = 0; i < 16; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 30)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+        }
+        PaintingBinding.instance.imageCache.clear();
+        await tester.runAsync(() async {
+          await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      }
     });
   });
 }

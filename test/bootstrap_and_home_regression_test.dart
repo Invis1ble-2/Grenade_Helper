@@ -841,5 +841,96 @@ void main() {
         });
       }
     });
+
+    testWidgets('HomeScreen 左滑删除在 4s 撤销条可见期卸载时关闭全局 SnackBar 不残留僵尸撤销条',
+        (tester) async {
+      late Directory tempDir;
+      late Isar isar;
+      late GameMap targetMap;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('home_snack_dispose_');
+        isar = await _openTestIsar(tempDir, 'home_snack_dispose');
+        targetMap = GameMap(name: 'ZombieSnackMap', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        isar.writeTxnSync(() {
+          isar.gameMaps.putSync(targetMap);
+          isar.mapLayers.putSync(layer);
+          layer.map.value = targetMap;
+          layer.map.saveSync();
+          targetMap.layers.add(layer);
+          targetMap.layers.saveSync();
+        });
+      });
+
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      try {
+        var showHome = true;
+        late StateSetter rebuildRoot;
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.light(),
+              home: StatefulBuilder(
+                builder: (_, setState) {
+                  rebuildRoot = setState;
+                  return showHome
+                      ? const HomeScreen(isActiveTab: true)
+                      : const Scaffold(body: Center(child: Text('已切换页面')));
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 500));
+
+        await tester.drag(find.text('ZombieSnackMap'), const Offset(-500, 0));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text('已移除「ZombieSnackMap」'), findsOneWidget);
+        expect(find.byType(SnackBar), findsOneWidget);
+        expect(isar.gameMaps.getSync(targetMap.id), isNotNull);
+
+        // 保留顶层 MaterialApp(ScaffoldMessenger) 存活，仅卸载 HomeScreen 触发 dispose
+        rebuildRoot(() => showHome = false);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(find.text('已切换页面'), findsOneWidget);
+        expect(find.text('已移除「ZombieSnackMap」'), findsNothing);
+        expect(find.byType(SnackBar), findsNothing);
+
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump();
+          if (isar.gameMaps.getSync(targetMap.id) == null) break;
+        }
+        expect(isar.gameMaps.getSync(targetMap.id), isNull);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 5));
+        for (var i = 0; i < 20; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump();
+        }
+        await tester.runAsync(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+          await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      }
+    });
   });
 }

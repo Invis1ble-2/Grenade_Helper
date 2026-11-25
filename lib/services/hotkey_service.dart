@@ -121,10 +121,11 @@ class HotkeyService {
   }
 
   Future<void> _applyOverlayHotkeyState() async {
-    if (_isDisposed) return;
+    final polling = _windowsHotkeyPollingService;
+    if (_isDisposed || polling == null) return;
     final desired = _targetOverlayHotkeysEnabled && !_isRecordingPaused;
     if (_overlayHotkeysRegistered == desired) return;
-    await _windowsHotkeyPollingService?.setOverlayHotkeysEnabled(desired);
+    await polling.setOverlayHotkeysEnabled(desired);
     if (_isDisposed) return;
     _overlayHotkeysRegistered = desired;
   }
