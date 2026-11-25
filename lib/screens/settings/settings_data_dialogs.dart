@@ -562,6 +562,11 @@ class SettingsDataActions {
     required ValueChanged<String> onPathUpdated,
     WidgetRef? ref,
   }) async {
+    final defaultDataPath = await SettingsService.getDefaultDataPath();
+    final effectiveTargetPath =
+        targetPath.trim().isEmpty && customPathToSave == null
+            ? defaultDataPath
+            : targetPath;
     final activeIsar = ref?.read(isarProvider);
     final activeDir = activeIsar?.directory?.trim();
     final pendingConfigRaw =
@@ -576,11 +581,30 @@ class SettingsDataActions {
         ? activeDir
         : pendingConfigPath;
 
+    final defaultNorm = _normalizePathForCompare(defaultDataPath);
     final pendingNorm = _normalizePathForCompare(pendingConfigPath);
     final sourceNorm = _normalizePathForCompare(activeSourcePath);
-    final targetNorm = _normalizePathForCompare(targetPath);
+    final targetNorm = _normalizePathForCompare(effectiveTargetPath);
+    // 目标目录即默认目录时将保存配置归一化为 null，避免冗余写入 custom_data_path.txt
+    final normalizedCustomPathToSave =
+        (targetNorm.isNotEmpty && targetNorm == defaultNorm)
+            ? null
+            : customPathToSave;
 
     if (pendingNorm.isNotEmpty && pendingNorm == targetNorm) {
+      if (normalizedCustomPathToSave == null &&
+          settingsService.getCustomDataPath() != null) {
+        await settingsService.setCustomDataPath(null);
+        onPathUpdated(
+          defaultDataPath.isNotEmpty ? defaultDataPath : effectiveTargetPath,
+        );
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('已恢复默认数据目录配置')),
+          );
+        }
+        return;
+      }
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('目标目录与当前配置目录相同，无需更改')),
@@ -605,8 +629,8 @@ class SettingsDataActions {
     }
 
     if (sourceNorm.isNotEmpty && sourceNorm == targetNorm) {
-      await settingsService.setCustomDataPath(customPathToSave);
-      onPathUpdated(targetPath);
+      await settingsService.setCustomDataPath(normalizedCustomPathToSave);
+      onPathUpdated(effectiveTargetPath);
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('已切回当前正在使用的数据目录，无需重启')),
@@ -625,7 +649,7 @@ class SettingsDataActions {
         await _releaseMediaHandlesBeforeMigration(activeSourcePath, ref: ref);
         await DesktopSettingsStorage.moveData(
           activeSourcePath,
-          targetPath,
+          effectiveTargetPath,
           activeIsar: activeIsar,
         );
       } catch (e) {
@@ -645,8 +669,8 @@ class SettingsDataActions {
       }
     }
 
-    await settingsService.setCustomDataPath(customPathToSave);
-    onPathUpdated(targetPath);
+    await settingsService.setCustomDataPath(normalizedCustomPathToSave);
+    onPathUpdated(effectiveTargetPath);
 
     if (context.mounted) {
       _showRestartDialog(context);

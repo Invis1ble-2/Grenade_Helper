@@ -45,7 +45,8 @@ class AreaStrokePainter extends CustomPainter {
     if (points.isEmpty) return;
     final screenPoints = points.map(_toScreen).toList(growable: false);
 
-    if (isShape && screenPoints.length >= 3) {
+    if (isShape) {
+      if (screenPoints.length < 3) return;
       final polyPaint = isEraser
           ? (Paint()
             ..blendMode = BlendMode.clear

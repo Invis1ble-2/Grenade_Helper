@@ -60,10 +60,14 @@ class _RadarMiniMapState extends State<RadarMiniMap>
   @override
   void didUpdateWidget(covariant RadarMiniMap oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final snapshotChanged =
+        !identical(oldWidget.allGrenades, widget.allGrenades) ||
+            !identical(oldWidget.currentGrenade, widget.currentGrenade);
     if (!identical(oldWidget.allGrenades, widget.allGrenades)) {
       _cachedClusters = GrenadeClusterService.buildClusters(widget.allGrenades);
     }
     if (oldWidget.mapAssetPath != widget.mapAssetPath ||
+        snapshotChanged ||
         (_cachedMapImageProvider == null &&
             widget.mapAssetPath.trim().isNotEmpty)) {
       _cachedMapImageProvider = imageProviderFromPath(widget.mapAssetPath);

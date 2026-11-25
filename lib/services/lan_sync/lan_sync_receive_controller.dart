@@ -319,6 +319,17 @@ class LanSyncReceiveController extends ChangeNotifier {
     if (server != null) {
       unawaited(server.close(force: true));
     }
+    for (final task in _tasks) {
+      if (task.status == LanReceiveTaskStatus.imported) continue;
+      final path = task.filePath.trim();
+      if (path.isEmpty) continue;
+      try {
+        final file = File(path);
+        if (file.existsSync()) {
+          file.deleteSync();
+        }
+      } catch (_) {}
+    }
     super.dispose();
   }
 }

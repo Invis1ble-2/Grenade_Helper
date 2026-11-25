@@ -252,6 +252,7 @@ class _MapClusterListPanelContentState
         child: FutureBuilder<List<ImpactGroup>>(
           future: _groupsFuture,
           builder: (context, snapshot) {
+            final isDone = snapshot.connectionState == ConnectionState.done;
             final customGroups = snapshot.data ?? [];
             final validGroupIds = customGroups.map((g) => g.id).toSet();
             List<Grenade> displayGrenades;
@@ -276,13 +277,38 @@ class _MapClusterListPanelContentState
             final unassignedGrenades = widget.grenades
                 .where((g) => isGrenadeUnassignedToGroup(g, validGroupIds))
                 .toList();
+            final isSubView = widget.selectedImpactGroupId != null ||
+                widget.selectedImpactTypeFilter != null;
+            final hasMissingSelectedGroup = isDone &&
+                widget.selectedImpactGroupId != null &&
+                widget.selectedImpactGroupId != -1 &&
+                !validGroupIds.contains(widget.selectedImpactGroupId);
+            final hasEmptyBrowseSubView = isDone &&
+                !widget.isEditMode &&
+                isSubView &&
+                displayGrenades.isEmpty &&
+                widget.grenades.isNotEmpty;
+            if (hasMissingSelectedGroup || hasEmptyBrowseSubView) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (!mounted) return;
+                if (widget.selectedImpactGroupId != null ||
+                    widget.selectedImpactTypeFilter != null) {
+                  _isMultiSelectMode = false;
+                  _selectedIds.clear();
+                  widget.onSelectImpactFilter(null, null);
+                }
+              });
+            }
             // 浏览模式下只有一个分组且无未分类道具时自动选中该分组
-            if (!widget.isEditMode &&
+            final isSingleGroupAutoSelected = isDone &&
+                !widget.isEditMode &&
+                widget.isImpactMode &&
                 customGroups.length == 1 &&
                 unassignedGrenades.isEmpty &&
+                widget.grenades.isNotEmpty;
+            if (isSingleGroupAutoSelected &&
                 widget.selectedImpactGroupId == null &&
-                widget.selectedImpactTypeFilter == null &&
-                widget.isImpactMode) {
+                widget.selectedImpactTypeFilter == null) {
               WidgetsBinding.instance.addPostFrameCallback((_) {
                 if (mounted && widget.selectedImpactGroupId == null) {
                   widget.onSelectImpactFilter(
@@ -290,8 +316,8 @@ class _MapClusterListPanelContentState
                 }
               });
             }
-            final isSubView = widget.selectedImpactGroupId != null ||
-                widget.selectedImpactTypeFilter != null;
+            final hideBackArrow = isSingleGroupAutoSelected &&
+                widget.selectedImpactGroupId == customGroups.first.id;
             final showTypeSelector =
                 widget.isImpactMode && widget.grenades.length > 1 && !isSubView;
             return Column(
@@ -303,7 +329,8 @@ class _MapClusterListPanelContentState
                     children: [
                       if ((widget.selectedImpactTypeFilter != null ||
                               widget.selectedImpactGroupId != null) &&
-                          widget.isImpactMode)
+                          widget.isImpactMode &&
+                          !hideBackArrow)
                         IconButton(
                           onPressed: () {
                             widget.onSelectImpactFilter(null, null);
@@ -601,271 +628,327 @@ class _MapClusterListPanelContentState
                             widget.onParentRefresh();
                           },
                         )
-                      : ListView.builder(
-                          padding: EdgeInsets.zero,
-                          itemCount: displayGrenades.length,
-                          itemBuilder: (_, index) {
-                            final g = displayGrenades[index];
-                            final typeColor = mapGroupTypeColor(g.type);
-                            final isSelected = _selectedIds.contains(g.id);
-                            final hasWallbangLine = hasValidWallbangLine(g);
-                            final canClearWallbang = hasWallbangLine ||
-                                (g.type == GrenadeType.wallbang &&
-                                    ((g.impactAreaStrokes != null &&
-                                            g.impactAreaStrokes!.isNotEmpty) ||
-                                        (g.impactXRatio != null &&
-                                            g.impactYRatio != null)));
+                      : displayGrenades.isEmpty
+                          ? Center(
+                              child: Padding(
+                                padding: const EdgeInsets.all(24),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.inbox_outlined,
+                                      size: 36,
+                                      color: Colors.grey.withValues(alpha: 0.6),
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Text(
+                                      widget.selectedImpactGroupId != null &&
+                                              widget.selectedImpactGroupId != -1
+                                          ? '该分组暂无道具，点击右上角 + 可直接添加'
+                                          : '暂无符合条件的道具',
+                                      style: TextStyle(
+                                        color: Theme.of(context)
+                                            .textTheme
+                                            .bodySmall
+                                            ?.color,
+                                        fontSize: 12,
+                                      ),
+                                      textAlign: TextAlign.center,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            )
+                          : ListView.builder(
+                              padding: EdgeInsets.zero,
+                              itemCount: displayGrenades.length,
+                              itemBuilder: (_, index) {
+                                final g = displayGrenades[index];
+                                final typeColor = mapGroupTypeColor(g.type);
+                                final isSelected = _selectedIds.contains(g.id);
+                                final hasWallbangLine = hasValidWallbangLine(g);
+                                final canClearWallbang = hasWallbangLine ||
+                                    (g.type == GrenadeType.wallbang &&
+                                        ((g.impactAreaStrokes != null &&
+                                                g.impactAreaStrokes!
+                                                    .isNotEmpty) ||
+                                            (g.impactXRatio != null &&
+                                                g.impactYRatio != null)));
 
-                            Widget listItem = ListTile(
-                              dense: true,
-                              visualDensity: VisualDensity.compact,
-                              leading: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  if (_isMultiSelectMode)
-                                    Checkbox(
-                                      value: isSelected,
-                                      onChanged: (val) {
-                                        _updatePanelState(() {
-                                          if (val == true) {
-                                            _selectedIds.add(g.id);
-                                          } else {
-                                            _selectedIds.remove(g.id);
-                                          }
-                                        });
-                                      },
-                                      activeColor: Colors.red,
-                                      visualDensity: VisualDensity.compact,
+                                Widget listItem = ListTile(
+                                  dense: true,
+                                  visualDensity: VisualDensity.compact,
+                                  leading: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (_isMultiSelectMode)
+                                        Checkbox(
+                                          value: isSelected,
+                                          onChanged: (val) {
+                                            _updatePanelState(() {
+                                              if (val == true) {
+                                                _selectedIds.add(g.id);
+                                              } else {
+                                                _selectedIds.remove(g.id);
+                                              }
+                                            });
+                                          },
+                                          activeColor: Colors.red,
+                                          visualDensity: VisualDensity.compact,
+                                        ),
+                                      Container(
+                                        width: 26,
+                                        height: 26,
+                                        alignment: Alignment.center,
+                                        decoration: BoxDecoration(
+                                          color: Colors.black54,
+                                          shape: BoxShape.circle,
+                                          border: Border.all(
+                                              color: typeColor, width: 2),
+                                        ),
+                                        child: GrenadeTypeIcon(
+                                          type: g.type,
+                                          size: widget.useLegacyMarkers
+                                              ? 15
+                                              : 16.5,
+                                          color: typeColor,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  title: Text(
+                                    g.title,
+                                    style: TextStyle(
+                                      color: Theme.of(context)
+                                          .textTheme
+                                          .bodyLarge
+                                          ?.color,
+                                      fontWeight: FontWeight.w500,
+                                      fontSize: 12,
                                     ),
-                                  Container(
-                                    width: 26,
-                                    height: 26,
-                                    alignment: Alignment.center,
-                                    decoration: BoxDecoration(
-                                      color: Colors.black54,
-                                      shape: BoxShape.circle,
-                                      border: Border.all(
-                                          color: typeColor, width: 2),
-                                    ),
-                                    child: GrenadeTypeIcon(
-                                      type: g.type,
-                                      size: widget.useLegacyMarkers ? 15 : 16.5,
-                                      color: typeColor,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  subtitle: Text(
+                                    "${mapTypeName(g.type)} • ${mapTeamName(g.team)}",
+                                    style: TextStyle(
+                                      color: Theme.of(context)
+                                          .textTheme
+                                          .bodySmall
+                                          ?.color,
+                                      fontSize: 10,
                                     ),
                                   ),
-                                ],
-                              ),
-                              title: Text(
-                                g.title,
-                                style: TextStyle(
-                                  color: Theme.of(context)
-                                      .textTheme
-                                      .bodyLarge
-                                      ?.color,
-                                  fontWeight: FontWeight.w500,
-                                  fontSize: 12,
-                                ),
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              subtitle: Text(
-                                "${mapTypeName(g.type)} • ${mapTeamName(g.team)}",
-                                style: TextStyle(
-                                  color: Theme.of(context)
-                                      .textTheme
-                                      .bodySmall
-                                      ?.color,
-                                  fontSize: 10,
-                                ),
-                              ),
-                              trailing: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  if (g.isFavorite)
-                                    const Icon(Icons.star,
-                                        color: Colors.amber, size: 12),
-                                  if (g.isNewImport)
-                                    Container(
-                                      margin: const EdgeInsets.only(left: 2),
-                                      padding: const EdgeInsets.symmetric(
-                                          horizontal: 2, vertical: 1),
-                                      decoration: BoxDecoration(
-                                        color: Colors.red,
-                                        borderRadius: BorderRadius.circular(3),
-                                      ),
-                                      child: const Text(
-                                        "NEW",
-                                        style: TextStyle(
-                                            fontSize: 6, color: Colors.white),
-                                      ),
-                                    ),
-                                  if (widget.isEditMode && !_isMultiSelectMode)
-                                    Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        if (g.type == GrenadeType.wallbang) ...[
-                                          IconButton(
-                                            onPressed: () {
-                                              widget.onClosePanel();
-                                              widget
-                                                  .onStartMoveSingleGrenadeImpact(
-                                                      g);
-                                            },
-                                            icon: const Icon(
-                                                Icons.north_east_rounded),
-                                            color: Colors.cyanAccent,
-                                            tooltip: hasWallbangLine
-                                                ? '修改穿线'
-                                                : '设置穿线',
-                                            iconSize: 18,
-                                            padding: EdgeInsets.zero,
-                                            constraints: const BoxConstraints(
-                                                minWidth: 32, minHeight: 32),
+                                  trailing: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (g.isFavorite)
+                                        const Icon(Icons.star,
+                                            color: Colors.amber, size: 12),
+                                      if (g.isNewImport)
+                                        Container(
+                                          margin:
+                                              const EdgeInsets.only(left: 2),
+                                          padding: const EdgeInsets.symmetric(
+                                              horizontal: 2, vertical: 1),
+                                          decoration: BoxDecoration(
+                                            color: Colors.red,
+                                            borderRadius:
+                                                BorderRadius.circular(3),
                                           ),
-                                          if (canClearWallbang)
-                                            IconButton(
-                                              onPressed: () =>
-                                                  widget.onClearWallbangLine(
-                                                g,
-                                                _updatePanelState,
+                                          child: const Text(
+                                            "NEW",
+                                            style: TextStyle(
+                                                fontSize: 6,
+                                                color: Colors.white),
+                                          ),
+                                        ),
+                                      if (widget.isEditMode &&
+                                          !_isMultiSelectMode)
+                                        Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            if (g.type ==
+                                                GrenadeType.wallbang) ...[
+                                              IconButton(
+                                                onPressed: () {
+                                                  widget.onClosePanel();
+                                                  widget
+                                                      .onStartMoveSingleGrenadeImpact(
+                                                          g);
+                                                },
+                                                icon: const Icon(
+                                                    Icons.north_east_rounded),
+                                                color: Colors.cyanAccent,
+                                                tooltip: hasWallbangLine
+                                                    ? '修改穿线'
+                                                    : '设置穿线',
+                                                iconSize: 18,
+                                                padding: EdgeInsets.zero,
+                                                constraints:
+                                                    const BoxConstraints(
+                                                        minWidth: 32,
+                                                        minHeight: 32),
                                               ),
-                                              icon: const Icon(
-                                                  Icons.link_off_rounded),
-                                              color: Colors.redAccent,
-                                              tooltip: '清除穿线',
-                                              iconSize: 18,
-                                              padding: EdgeInsets.zero,
-                                              constraints: const BoxConstraints(
-                                                  minWidth: 32, minHeight: 32),
-                                            ),
-                                        ] else
-                                          IconButton(
-                                            onPressed: () {
-                                              widget.onClosePanel();
-                                              widget
-                                                  .onStartMoveSingleGrenadeImpact(
-                                                      g);
-                                            },
-                                            icon: const Icon(Icons.gps_fixed),
-                                            color: Colors.purpleAccent,
-                                            tooltip: "设置/移动爆点",
-                                            iconSize: 18,
-                                            padding: EdgeInsets.zero,
-                                            constraints: const BoxConstraints(
-                                                minWidth: 32, minHeight: 32),
-                                          ),
-                                        if (widget.isImpactMode &&
-                                            (g.type == GrenadeType.smoke ||
-                                                g.type == GrenadeType.molotov))
-                                          IconButton(
-                                            onPressed: () {
-                                              widget.onClosePanel();
-                                              widget.onOpenImpactAreaDrawing(g);
-                                            },
-                                            icon: const Icon(Icons.brush),
-                                            color: Colors.amber,
-                                            tooltip: "绘制爆点区域",
-                                            iconSize: 18,
-                                            padding: EdgeInsets.zero,
-                                            constraints: const BoxConstraints(
-                                                minWidth: 32, minHeight: 32),
-                                          ),
-                                        if (!widget.isImpactMode)
-                                          IconButton(
-                                            onPressed: () {
-                                              widget.onClosePanel();
-                                              widget
-                                                  .onStartMoveSingleGrenade(g);
-                                            },
-                                            icon: const Icon(Icons.open_with),
-                                            color: Colors.cyan,
-                                            tooltip: "移动投掷点",
-                                            iconSize: 18,
-                                            padding: EdgeInsets.zero,
-                                            constraints: const BoxConstraints(
-                                                minWidth: 32, minHeight: 32),
-                                          ),
-                                      ],
-                                    ),
-                                  if (!_isMultiSelectMode)
-                                    const Icon(Icons.chevron_right,
-                                        color: Colors.grey, size: 16),
-                                ],
-                              ),
-                              onTap: _isMultiSelectMode
-                                  ? () {
-                                      _updatePanelState(() {
-                                        if (isSelected) {
-                                          _selectedIds.remove(g.id);
-                                        } else {
-                                          _selectedIds.add(g.id);
+                                              if (canClearWallbang)
+                                                IconButton(
+                                                  onPressed: () => widget
+                                                      .onClearWallbangLine(
+                                                    g,
+                                                    _updatePanelState,
+                                                  ),
+                                                  icon: const Icon(
+                                                      Icons.link_off_rounded),
+                                                  color: Colors.redAccent,
+                                                  tooltip: '清除穿线',
+                                                  iconSize: 18,
+                                                  padding: EdgeInsets.zero,
+                                                  constraints:
+                                                      const BoxConstraints(
+                                                          minWidth: 32,
+                                                          minHeight: 32),
+                                                ),
+                                            ] else
+                                              IconButton(
+                                                onPressed: () {
+                                                  widget.onClosePanel();
+                                                  widget
+                                                      .onStartMoveSingleGrenadeImpact(
+                                                          g);
+                                                },
+                                                icon:
+                                                    const Icon(Icons.gps_fixed),
+                                                color: Colors.purpleAccent,
+                                                tooltip: "设置/移动爆点",
+                                                iconSize: 18,
+                                                padding: EdgeInsets.zero,
+                                                constraints:
+                                                    const BoxConstraints(
+                                                        minWidth: 32,
+                                                        minHeight: 32),
+                                              ),
+                                            if (widget.isImpactMode &&
+                                                (g.type == GrenadeType.smoke ||
+                                                    g.type ==
+                                                        GrenadeType.molotov))
+                                              IconButton(
+                                                onPressed: () {
+                                                  widget.onClosePanel();
+                                                  widget
+                                                      .onOpenImpactAreaDrawing(
+                                                          g);
+                                                },
+                                                icon: const Icon(Icons.brush),
+                                                color: Colors.amber,
+                                                tooltip: "绘制爆点区域",
+                                                iconSize: 18,
+                                                padding: EdgeInsets.zero,
+                                                constraints:
+                                                    const BoxConstraints(
+                                                        minWidth: 32,
+                                                        minHeight: 32),
+                                              ),
+                                            if (!widget.isImpactMode)
+                                              IconButton(
+                                                onPressed: () {
+                                                  widget.onClosePanel();
+                                                  widget
+                                                      .onStartMoveSingleGrenade(
+                                                          g);
+                                                },
+                                                icon:
+                                                    const Icon(Icons.open_with),
+                                                color: Colors.cyan,
+                                                tooltip: "移动投掷点",
+                                                iconSize: 18,
+                                                padding: EdgeInsets.zero,
+                                                constraints:
+                                                    const BoxConstraints(
+                                                        minWidth: 32,
+                                                        minHeight: 32),
+                                              ),
+                                          ],
+                                        ),
+                                      if (!_isMultiSelectMode)
+                                        const Icon(Icons.chevron_right,
+                                            color: Colors.grey, size: 16),
+                                    ],
+                                  ),
+                                  onTap: _isMultiSelectMode
+                                      ? () {
+                                          _updatePanelState(() {
+                                            if (isSelected) {
+                                              _selectedIds.remove(g.id);
+                                            } else {
+                                              _selectedIds.add(g.id);
+                                            }
+                                          });
                                         }
-                                      });
-                                    }
-                                  : () {
-                                      widget.onClosePanel();
-                                      widget.onTapGrenade(g);
-                                    },
-                            );
+                                      : () {
+                                          widget.onClosePanel();
+                                          widget.onTapGrenade(g);
+                                        },
+                                );
 
-                            if (widget.isEditMode && !_isMultiSelectMode) {
-                              return Dismissible(
-                                key: Key('grenade_${g.id}'),
-                                direction: DismissDirection.endToStart,
-                                background: Container(
-                                  alignment: Alignment.centerRight,
-                                  padding: const EdgeInsets.only(right: 16),
-                                  color: Colors.red,
-                                  child: const Icon(Icons.delete,
-                                      color: Colors.white),
-                                ),
-                                confirmDismiss: (_) async {
-                                  return await showDialog<bool>(
-                                    context: context,
-                                    builder: (ctx) => AlertDialog(
-                                      backgroundColor:
-                                          Theme.of(ctx).colorScheme.surface,
-                                      title: Text("删除道具",
-                                          style: TextStyle(
-                                              color: Theme.of(ctx)
-                                                  .textTheme
-                                                  .bodyLarge
-                                                  ?.color)),
-                                      content: Text("确定要删除 \"${g.title}\" 吗？",
-                                          style: TextStyle(
-                                              color: Theme.of(ctx)
-                                                  .textTheme
-                                                  .bodySmall
-                                                  ?.color)),
-                                      actions: [
-                                        TextButton(
-                                            onPressed: () =>
-                                                Navigator.pop(ctx, false),
-                                            child: const Text("取消")),
-                                        TextButton(
-                                            onPressed: () =>
-                                                Navigator.pop(ctx, true),
-                                            child: const Text("删除",
-                                                style: TextStyle(
-                                                    color: Colors.red))),
-                                      ],
+                                if (widget.isEditMode && !_isMultiSelectMode) {
+                                  return Dismissible(
+                                    key: Key('grenade_${g.id}'),
+                                    direction: DismissDirection.endToStart,
+                                    background: Container(
+                                      alignment: Alignment.centerRight,
+                                      padding: const EdgeInsets.only(right: 16),
+                                      color: Colors.red,
+                                      child: const Icon(Icons.delete,
+                                          color: Colors.white),
                                     ),
+                                    confirmDismiss: (_) async {
+                                      return await showDialog<bool>(
+                                        context: context,
+                                        builder: (ctx) => AlertDialog(
+                                          backgroundColor:
+                                              Theme.of(ctx).colorScheme.surface,
+                                          title: Text("删除道具",
+                                              style: TextStyle(
+                                                  color: Theme.of(ctx)
+                                                      .textTheme
+                                                      .bodyLarge
+                                                      ?.color)),
+                                          content: Text(
+                                              "确定要删除 \"${g.title}\" 吗？",
+                                              style: TextStyle(
+                                                  color: Theme.of(ctx)
+                                                      .textTheme
+                                                      .bodySmall
+                                                      ?.color)),
+                                          actions: [
+                                            TextButton(
+                                                onPressed: () =>
+                                                    Navigator.pop(ctx, false),
+                                                child: const Text("取消")),
+                                            TextButton(
+                                                onPressed: () =>
+                                                    Navigator.pop(ctx, true),
+                                                child: const Text("删除",
+                                                    style: TextStyle(
+                                                        color: Colors.red))),
+                                          ],
+                                        ),
+                                      );
+                                    },
+                                    onDismissed: (_) async {
+                                      final wasLastOne =
+                                          widget.grenades.length <= 1;
+                                      await widget.onDeleteGrenadesInBatch([g]);
+                                      if (mounted && wasLastOne) {
+                                        widget.onClosePanel();
+                                      }
+                                    },
+                                    child: listItem,
                                   );
-                                },
-                                onDismissed: (_) async {
-                                  final wasLastOne =
-                                      widget.grenades.length <= 1;
-                                  await widget.onDeleteGrenadesInBatch([g]);
-                                  if (mounted && wasLastOne) {
-                                    widget.onClosePanel();
-                                  }
-                                },
-                                child: listItem,
-                              );
-                            }
+                                }
 
-                            return listItem;
-                          },
-                        ),
+                                return listItem;
+                              },
+                            ),
                 ),
               ],
             );

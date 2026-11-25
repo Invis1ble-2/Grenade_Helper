@@ -1,13 +1,15 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models.dart';
+import '../../providers.dart';
 import '../../widgets/grenade_type_icon.dart';
 import '../../widgets/map_icon.dart';
 import '../../widgets/selectable_grenade_list_item.dart';
 import '../grenade_detail_screen.dart';
 
 /// 局域网发送按道具多选页面
-class LanSyncGrenadePickerScreen extends StatefulWidget {
+class LanSyncGrenadePickerScreen extends ConsumerStatefulWidget {
   final List<Grenade> grenades;
   final Set<int> initialSelectedIds;
 
@@ -18,12 +20,13 @@ class LanSyncGrenadePickerScreen extends StatefulWidget {
   });
 
   @override
-  State<LanSyncGrenadePickerScreen> createState() =>
+  ConsumerState<LanSyncGrenadePickerScreen> createState() =>
       _LanSyncGrenadePickerScreenState();
 }
 
 class _LanSyncGrenadePickerScreenState
-    extends State<LanSyncGrenadePickerScreen> {
+    extends ConsumerState<LanSyncGrenadePickerScreen> {
+  late final List<Grenade> _grenades;
   late final Set<int> _selectedIds;
   int? _filterType;
   String? _filterMapName;
@@ -31,11 +34,13 @@ class _LanSyncGrenadePickerScreenState
   @override
   void initState() {
     super.initState();
-    _selectedIds = {...widget.initialSelectedIds};
+    _grenades = List<Grenade>.from(widget.grenades);
+    final validIds = _grenades.map((e) => e.id).toSet();
+    _selectedIds = widget.initialSelectedIds.where(validIds.contains).toSet();
   }
 
   List<Grenade> get _visibleGrenades {
-    return widget.grenades.where((grenade) {
+    return _grenades.where((grenade) {
       if (_filterType != null && grenade.type != _filterType) {
         return false;
       }
@@ -50,7 +55,7 @@ class _LanSyncGrenadePickerScreenState
 
   List<_LanSyncMapFilterOption> get _availableMaps {
     final optionsByName = <String, _LanSyncMapFilterOption>{};
-    for (final grenade in widget.grenades) {
+    for (final grenade in _grenades) {
       grenade.layer.loadSync();
       final layer = grenade.layer.value;
       layer?.map.loadSync();
@@ -66,6 +71,42 @@ class _LanSyncGrenadePickerScreenState
     final options = optionsByName.values.toList(growable: false);
     options.sort((a, b) => a.name.compareTo(b.name));
     return options;
+  }
+
+  Future<void> _previewGrenade(Grenade grenade) async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => GrenadeDetailScreen(
+          grenadeId: grenade.id,
+          isEditing: false,
+        ),
+      ),
+    );
+    if (!mounted) return;
+    final isar = ref.read(isarProvider);
+    final refreshed = await isar.grenades.get(grenade.id);
+    if (refreshed != null) {
+      await refreshed.layer.load();
+      await refreshed.layer.value?.map.load();
+    }
+    if (!mounted) return;
+    setState(() {
+      final idx = _grenades.indexWhere((g) => g.id == grenade.id);
+      if (idx != -1) {
+        if (refreshed != null) {
+          _grenades[idx] = refreshed;
+        } else {
+          _grenades.removeAt(idx);
+        }
+      }
+      final liveIds = _grenades.map((g) => g.id).toSet();
+      _selectedIds.removeWhere((id) => !liveIds.contains(id));
+      if (_filterMapName != null &&
+          !_availableMaps.any((m) => m.name == _filterMapName)) {
+        _filterMapName = null;
+      }
+    });
   }
 
   void _toggleSelection(int id) {
@@ -101,7 +142,7 @@ class _LanSyncGrenadePickerScreenState
       appBar: AppBar(
         title: const Text('选择道具'),
         actions: [
-          if (widget.grenades.isNotEmpty)
+          if (_grenades.isNotEmpty)
             TextButton.icon(
               onPressed: _toggleSelectAllVisible,
               icon: Icon(
@@ -144,17 +185,7 @@ class _LanSyncGrenadePickerScreenState
                         selected: isSelected,
                         onChanged: (_) => _toggleSelection(grenade.id),
                         onTap: () => _toggleSelection(grenade.id),
-                        onPreview: () {
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (_) => GrenadeDetailScreen(
-                                grenadeId: grenade.id,
-                                isEditing: false,
-                              ),
-                            ),
-                          );
-                        },
+                        onPreview: () => _previewGrenade(grenade),
                       );
                     },
                   ),
@@ -191,6 +222,7 @@ class _LanSyncGrenadePickerScreenState
       width: double.infinity,
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
       child: DropdownButtonFormField<String?>(
+        key: ValueKey(_filterMapName),
         initialValue: _filterMapName,
         decoration: const InputDecoration(
           labelText: '选择地图',

@@ -96,12 +96,12 @@ class MapIcon extends StatelessWidget {
         errorBuilder: (_, __, ___) => _buildFallbackIcon(),
       );
     }
-    final provider = imageProviderFromPath(normalized);
-    if (provider == null) {
-      return _buildFallbackIcon();
-    }
     return Image(
-      image: provider,
+      image: VersionedFileImage(
+        file,
+        fileSize: fingerprint.size,
+        modifiedMicroseconds: fingerprint.modifiedMicroseconds,
+      ),
       width: size,
       height: size,
       fit: BoxFit.contain,

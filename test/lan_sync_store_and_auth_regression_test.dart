@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:ffi';
+import 'dart:ffi' show Abi;
 import 'dart:io';
 
 import 'package:archive/archive_io.dart';
@@ -16,6 +16,7 @@ import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/providers.dart';
 import 'package:grenade_helper/screens/import_preview/import_preview_items.dart';
 import 'package:grenade_helper/screens/import_preview_screen.dart';
+import 'package:grenade_helper/screens/lan_sync/lan_sync_grenade_picker_screen.dart';
 import 'package:grenade_helper/screens/lan_sync/lan_sync_send_sections.dart';
 import 'package:grenade_helper/screens/lan_sync/lan_sync_shared.dart';
 import 'package:grenade_helper/screens/lan_sync_screen.dart';
@@ -1779,6 +1780,332 @@ void main() {
       }
 
       expect(poppedResult, '同步成功：数据已是最新');
+    });
+  });
+
+  group('第七轮并发历史存储、接收文件名清洗、未导入清理与按道具发送回归', () {
+    test('LanSyncLocalStore 并发 appendHistory 互斥写入不丢记录', () async {
+      SharedPreferences.setMockInitialValues({});
+      final store = LanSyncLocalStore();
+
+      await Future.wait(
+        List.generate(
+          12,
+          (index) => store.appendHistory(
+            LanSyncHistoryEntry(
+              id: 'hist_concurrent_$index',
+              category: 'send',
+              title: '并发记录 $index',
+              detail: 'detail_$index',
+              success: true,
+              createdAt: DateTime(2026, 11, 25, 12, 0, index),
+            ),
+          ),
+        ),
+      );
+
+      final loaded = await store.loadHistory();
+      expect(loaded, hasLength(12));
+      expect(
+        loaded.map((e) => e.id).toSet(),
+        equals({for (var i = 0; i < 12; i++) 'hist_concurrent_$i'}),
+      );
+    });
+
+    test(
+        'LanReceiveRequestRouter 清洗非法包名，LanSyncReceiveController.dispose 仅清理未导入包',
+        () async {
+      await HttpOverrides.runWithHttpOverrides(() async {
+        SharedPreferences.setMockInitialValues({});
+        final tempDir =
+            await Directory.systemTemp.createTemp('gh_lan_dispose_');
+        _mockTempPathProvider(tempDir);
+        final dbDir = Directory(p.join(tempDir.path, 'db'))..createSync();
+        final isar = await Isar.open(
+          [
+            GameMapSchema,
+            MapLayerSchema,
+            GrenadeSchema,
+            GrenadeStepSchema,
+            StepMediaSchema,
+            ImportHistorySchema,
+            ImpactGroupSchema,
+            FavoriteFolderSchema,
+            TagSchema,
+            GrenadeTagSchema,
+            MapAreaSchema,
+          ],
+          directory: dbDir.path,
+          name: 'lan_dispose_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        final controller = LanSyncReceiveController(
+          isar: isar,
+          stableNodeId: 'receiver-node-dispose-test',
+        );
+        var controllerDisposed = false;
+        addTearDown(() async {
+          if (!controllerDisposed) {
+            controllerDisposed = true;
+            controller.dispose();
+          }
+          await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+
+        await controller.start(preferredPort: 0);
+        final port = controller.port;
+        expect(port, isNotNull);
+        controller.setRequireAuthForUpload(false);
+
+        // 请求并上传一个模拟包，返回对应接收文件任务
+        Future<LanReceivedPackageTask> uploadSample(
+          String requestedFileName,
+        ) async {
+          final pkgPath = p.join(
+            tempDir.path,
+            'src_${DateTime.now().microsecondsSinceEpoch}.cs2pkg',
+          );
+          final encoder = ZipFileEncoder();
+          encoder.create(pkgPath);
+          encoder.addArchiveFile(
+            ArchiveFile.string(
+              'data.json',
+              jsonEncode({'schemaVersion': 6, 'grenades': const []}),
+            ),
+          );
+          await encoder.close();
+          final bytes = await File(pkgPath).readAsBytes();
+
+          final client = HttpClient();
+          try {
+            final reqHttp = await client.post(
+              InternetAddress.loopbackIPv4.address,
+              port!,
+              controller.transferRequestPath,
+            );
+            reqHttp.headers.contentType = ContentType.json;
+            reqHttp.write(jsonEncode({
+              'fileName': requestedFileName,
+              'sizeBytes': bytes.length,
+              'senderName': 'Sender',
+              'scopeSummary': '全部数据',
+            }));
+            final reqResp = await reqHttp.close();
+            final reqBody = jsonDecode(await utf8.decodeStream(reqResp)) as Map;
+            final requestId = reqBody['requestId'] as String;
+            await controller.approveIncomingRequest(requestId);
+
+            final upHttp = await client.post(
+              InternetAddress.loopbackIPv4.address,
+              port,
+              '${controller.uploadPath}?filename=${Uri.encodeQueryComponent(requestedFileName)}',
+            );
+            upHttp.headers.set('x-transfer-request-id', requestId);
+            upHttp.add(bytes);
+            final upResp = await upHttp.close();
+            expect(upResp.statusCode, HttpStatus.ok);
+          } finally {
+            client.close(force: true);
+          }
+          return controller.tasks.first;
+        }
+
+        final reservedTask = await uploadSample('NUL.cs2pkg');
+        expect(reservedTask.fileName, 'sync_package.cs2pkg');
+        expect(File(reservedTask.filePath).existsSync(), isTrue);
+
+        final traversalTask = await uploadSample('../../bad\x01_pkg.cs2pkg');
+        expect(traversalTask.fileName, 'bad_pkg.cs2pkg');
+        expect(File(traversalTask.filePath).existsSync(), isTrue);
+
+        // 标记第一条已导入，第二条维持待确认/未导入态，dispose 后仅清理未导入包文件
+        await controller.markTaskStatus(
+          reservedTask.id,
+          LanReceiveTaskStatus.imported,
+        );
+        controllerDisposed = true;
+        controller.dispose();
+        expect(File(reservedTask.filePath).existsSync(), isTrue);
+        expect(File(traversalTask.filePath).existsSync(), isFalse);
+      }, _DirectHttpOverrides());
+    });
+
+    testWidgets('LanSyncScreen 按道具发送重查存活道具与选人页删后刷新，传输期禁用模式与范围控件',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      SharedPreferences.setMockInitialValues({});
+      late Directory tempDir;
+      late Isar isar;
+      late Grenade gAlive;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_lan_pick_');
+        _mockTempPathProvider(tempDir);
+        isar = await Isar.open(
+          [
+            GameMapSchema,
+            MapLayerSchema,
+            GrenadeSchema,
+            GrenadeStepSchema,
+            StepMediaSchema,
+            ImportHistorySchema,
+            ImpactGroupSchema,
+            FavoriteFolderSchema,
+            TagSchema,
+            GrenadeTagSchema,
+            MapAreaSchema,
+          ],
+          directory: tempDir.path,
+          name: 'lan_pick_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        final map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        gAlive = Grenade(
+          uniqueId: 'lan-send-alive-1',
+          title: '待发送A1烟',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          xRatio: 0.4,
+          yRatio: 0.4,
+        );
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.put(layer);
+          map.layers.add(layer);
+          await map.layers.save();
+          await isar.grenades.put(gAlive);
+          gAlive.layer.value = layer;
+          await gAlive.layer.save();
+        });
+      });
+      addTearDown(() async {
+        await tester.runAsync(() async {
+          await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      // 1) 验证传输期 LanSyncSendSection 模式、范围与选点控件禁用
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: LanSyncSendSection(
+                isLoadingLocal: false,
+                isScanningDevices: false,
+                isSendingAll: true,
+                isWaitingForApproval: false,
+                sendProgress: 0.4,
+                sendProgressLabel: '传输中',
+                sendMode: LanSyncMode.full,
+                sendScope: LanSendScope.grenades,
+                selectedGrenadesCount: 1,
+                scopeSummary: '按道具（1 个）',
+                discoveredDevices: const [],
+                onScanDevices: () {},
+                onShowManualSendDialog: () {},
+                onSendModeChanged: (_) {},
+                onShowSendModeHelp: () {},
+                onSendScopeChanged: (_) {},
+                onPickMapForSend: () {},
+                onPickGrenadesForSend: () {},
+                onSendToHostPort: (_, __) {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      for (final chip
+          in tester.widgetList<ChoiceChip>(find.byType(ChoiceChip))) {
+        expect(chip.onSelected, isNull);
+      }
+      expect(
+        tester
+            .widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '选择地图'))
+            .onPressed,
+        isNull,
+      );
+      expect(
+        tester
+            .widget<OutlinedButton>(
+              find.widgetWithText(OutlinedButton, '已选 1 个道具'),
+            )
+            .onPressed,
+        isNull,
+      );
+      expect(
+        tester
+            .widget<TextButton>(find.widgetWithText(TextButton, '手动输入'))
+            .onPressed,
+        isNull,
+      );
+
+      // 2) LanSyncScreen 选中道具后在库中删除它，发送时重查存活列表并提示请先选择道具
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: const MaterialApp(home: LanSyncScreen()),
+        ),
+      );
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+        if (find.text('选择道具').evaluate().isNotEmpty) break;
+      }
+
+      // 等待 initState 触发的探测提示 SnackBar 消散，避免遮挡或排队断言失败
+      await tester.pump(const Duration(seconds: 2));
+
+      await tester.ensureVisible(find.text('选择道具'));
+      await tester.tap(find.text('选择道具'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.byType(LanSyncGrenadePickerScreen), findsOneWidget);
+      await tester.tap(find.text('待发送A1烟'));
+      await tester.pump();
+      await tester.tap(find.textContaining('确认选择'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text('已选 1 个道具'), findsOneWidget);
+
+      await tester.runAsync(() async {
+        await isar.writeTxn(() async {
+          await isar.grenades.delete(gAlive.id);
+        });
+      });
+
+      await tester.ensureVisible(find.text('手动输入'));
+      await tester.tap(find.text('手动输入'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      final fields = find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(fields.at(0), '127.0.0.1');
+      await tester.enterText(fields.at(1), '39527');
+      await tester.tap(find.text('连接并发送'));
+      await tester.pump();
+      for (var i = 0; i < 30; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+        if (find.text('请先选择道具').evaluate().isNotEmpty) break;
+      }
+
+      expect(find.text('请先选择道具'), findsOneWidget);
+      expect(find.text('选择道具'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(tester.takeException(), isNull);
     });
   });
 }

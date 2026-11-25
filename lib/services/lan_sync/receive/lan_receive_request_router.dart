@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../../data/data_package_models.dart';
+import '../../data/package_sync_helpers.dart';
 import '../../data_service.dart';
 import '../lan_sync_auth.dart';
 import '../lan_sync_local_store.dart';
@@ -58,6 +59,7 @@ class LanReceiveRequestRouter {
   static const String transferRequestStatusPath = '/v1/transfer/request_status';
   static const String transferManifestPath = '/v1/transfer/manifest';
   static const String uploadPath = '/v1/transfer/package';
+  static int _idSeq = 0;
 
   final LanReceiveRouterDelegate _delegate;
   final LanReceiveSignatureVerifier _signatureVerifier =
@@ -177,7 +179,7 @@ class LanReceiveRequestRouter {
     if (body == null) return;
 
     final fileName = _normalizePackageFileName(body['fileName'] as String?);
-    final sizeBytes = body['sizeBytes'] as int? ?? 0;
+    final sizeBytes = (body['sizeBytes'] as num?)?.toInt() ?? 0;
     if (sizeBytes <= 0) {
       writeJson(request.response, HttpStatus.badRequest, {
         'ok': false,
@@ -190,7 +192,7 @@ class LanReceiveRequestRouter {
     final scopeMapKeys = _parseNormalizedStringList(body['scopeMapKeys']);
     final syncEnvelopeId = (body['syncEnvelopeId'] as String? ?? '').trim();
     final baseMapBaselineIds = _parseStringMap(body['baseMapBaselineIds']);
-    final id = 'req_${DateTime.now().microsecondsSinceEpoch}';
+    final id = 'req_${DateTime.now().microsecondsSinceEpoch}_${++_idSeq}';
 
     final incoming = LanIncomingTransferRequest(
       id: id,
@@ -204,12 +206,12 @@ class LanReceiveRequestRouter {
       scopeType: (body['scopeType'] as String? ?? 'all').trim(),
       scopeMapKeys: scopeMapKeys,
       syncEnvelopeId: syncEnvelopeId.isEmpty
-          ? 'env_${DateTime.now().microsecondsSinceEpoch}'
+          ? 'env_${DateTime.now().microsecondsSinceEpoch}_${++_idSeq}'
           : syncEnvelopeId,
       senderNodeId: (body['senderNodeId'] as String? ?? '').trim(),
       receiverNodeId: (body['receiverNodeId'] as String? ?? '').trim(),
-      packageSchemaVersion:
-          body['packageSchemaVersion'] as int? ?? (syncMode == 'delta' ? 6 : 3),
+      packageSchemaVersion: (body['packageSchemaVersion'] as num?)?.toInt() ??
+          (syncMode == 'delta' ? 6 : 3),
       baseMapBaselineIds: baseMapBaselineIds,
       status: LanIncomingTransferRequestStatus.pending,
     );
@@ -230,7 +232,8 @@ class LanReceiveRequestRouter {
     final body = await _decodeJsonBody(request);
     if (body == null) return;
 
-    final manifestSchemaVersion = body['manifestSchemaVersion'] as int? ?? 0;
+    final manifestSchemaVersion =
+        (body['manifestSchemaVersion'] as num?)?.toInt() ?? 0;
     if (manifestSchemaVersion != 1) {
       writeJson(request.response, HttpStatus.preconditionFailed, {
         'ok': false,
@@ -366,7 +369,7 @@ class LanReceiveRequestRouter {
         : _decodeHeaderFileName(request.headers.value('x-file-name'));
     final fileName = _normalizePackageFileName(rawFileName);
     final inboxDir = await _getInboxDir();
-    final taskId = DateTime.now().microsecondsSinceEpoch.toString();
+    final taskId = '${DateTime.now().microsecondsSinceEpoch}_${++_idSeq}';
     final file = File(p.join(inboxDir.path, '${taskId}_$fileName'));
     final expectedBytes = incoming.sizeBytes > 0
         ? incoming.sizeBytes
@@ -414,11 +417,14 @@ class LanReceiveRequestRouter {
         : null;
     final hashInput =
         hashOutput == null ? null : sha256.startChunkedConversion(hashOutput);
-    final sink = file.openWrite();
+    var hashClosed = false;
+    IOSink? sink;
     var uploadErrorCode = '';
     var uploadErrorStatus = HttpStatus.badRequest;
     var uploadTaskMessage = '';
+    var size = 0;
     try {
+      sink = file.openWrite();
       await for (final chunk in request.timeout(
         _uploadChunkTimeout,
         onTimeout: (streamSink) {
@@ -444,6 +450,30 @@ class LanReceiveRequestRouter {
       }
       if (uploadErrorCode.isEmpty) {
         await sink.flush();
+        await sink.close();
+        sink = null;
+        if (hashInput != null && !hashClosed) {
+          hashClosed = true;
+          hashInput.close();
+        }
+        if (signedBodyMode) {
+          final verifyError =
+              _signatureVerifier.verifyUploadSignatureWithBodyHash(
+            method: request.method,
+            path: request.uri.path,
+            actualBodySha256Hex: bodyDigest?.toString() ?? '',
+            headers: request.headers,
+            trustedPeerSecrets: _delegate.trustedPeerSecrets,
+          );
+          if (verifyError != null) {
+            uploadErrorCode = verifyError;
+            uploadErrorStatus = HttpStatus.unauthorized;
+            uploadTaskMessage = verifyError;
+          }
+        }
+      }
+      if (uploadErrorCode.isEmpty) {
+        size = await file.length();
       }
     } on TimeoutException {
       uploadErrorCode = 'upload_timeout';
@@ -454,18 +484,24 @@ class LanReceiveRequestRouter {
       uploadErrorStatus = HttpStatus.badRequest;
       uploadTaskMessage = '接收流异常: $e';
     } finally {
-      try {
-        await sink.close();
-      } catch (_) {}
-      try {
-        hashInput?.close();
-      } catch (_) {}
+      if (sink != null) {
+        try {
+          await sink.close();
+        } catch (_) {}
+      }
+      if (hashInput != null && !hashClosed) {
+        try {
+          hashClosed = true;
+          hashInput.close();
+        } catch (_) {}
+      }
     }
 
     if (uploadErrorCode.isNotEmpty) {
       await _deleteFileQuietly(file);
       final shouldRestoreApproved = uploadErrorCode == 'upload_stream_error' ||
-          uploadErrorCode == 'upload_timeout';
+          uploadErrorCode == 'upload_timeout' ||
+          uploadErrorStatus == HttpStatus.unauthorized;
       _failUpload(
         response: request.response,
         taskId: taskId,
@@ -481,31 +517,6 @@ class LanReceiveRequestRouter {
       return;
     }
 
-    if (signedBodyMode) {
-      final verifyError = _signatureVerifier.verifyUploadSignatureWithBodyHash(
-        method: request.method,
-        path: request.uri.path,
-        actualBodySha256Hex: bodyDigest?.toString() ?? '',
-        headers: request.headers,
-        trustedPeerSecrets: _delegate.trustedPeerSecrets,
-      );
-      if (verifyError != null) {
-        await _deleteFileQuietly(file);
-        _failUpload(
-          response: request.response,
-          taskId: taskId,
-          incomingId: incoming.id,
-          statusCode: HttpStatus.unauthorized,
-          errorCode: verifyError,
-          taskMessage: verifyError,
-          receivedBytes: receivedBytes,
-          incomingStatus: previousStatus,
-        );
-        return;
-      }
-    }
-
-    final size = await file.length();
     if (size <= 0) {
       await _deleteFileQuietly(file);
       _failUpload(
@@ -714,14 +725,12 @@ class LanReceiveRequestRouter {
 
   String _normalizePackageFileName(String? fileName) {
     final raw = (fileName ?? '').trim();
-    final base = raw.isEmpty
-        ? 'sync_package.cs2pkg'
-        : p.posix.basename(raw.replaceAll('\\', '/')).trim();
-    final sanitized = (base.isEmpty ? 'sync_package.cs2pkg' : base)
-        .replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
-    return sanitized.toLowerCase().endsWith('.cs2pkg')
-        ? sanitized
-        : '$sanitized.cs2pkg';
+    final base =
+        raw.isEmpty ? '' : p.posix.basename(raw.replaceAll('\\', '/')).trim();
+    return sanitizePackageFileName(
+      base,
+      fallbackFileName: 'sync_package.cs2pkg',
+    );
   }
 
   void writeJson(

@@ -346,21 +346,57 @@ class _InstantHideDesktopVideoControlsState
     });
   }
 
-  Future<void> _initialize() async {
+  void _syncBufferingIndicator(bool buffering) {
+    if (chewieController.progressIndicatorDelay != null) {
+      if (buffering) {
+        _bufferingDisplayTimer ??= Timer(
+          chewieController.progressIndicatorDelay!,
+          _bufferingTimerTimeout,
+        );
+      } else {
+        _bufferingDisplayTimer?.cancel();
+        _bufferingDisplayTimer = null;
+        _displayBufferingIndicator = false;
+      }
+    } else {
+      _displayBufferingIndicator = buffering;
+    }
+  }
+
+  void _initialize() {
     _subtitleOn = chewieController.showSubtitles &&
         (chewieController.subtitle?.isNotEmpty ?? false);
     _wasPlaying = controller.value.isPlaying;
+    _latestValue = controller.value;
+    _subtitlesPosition = controller.value.position;
+    _syncBufferingIndicator(getIsBuffering(controller));
     controller.addListener(_updateState);
 
-    _updateState();
-
-    if (chewieController.isFullScreen) {
-      _focusNode.requestFocus();
-    }
-
-    if (controller.value.isPlaying || chewieController.autoPlay) {
-      notifier.hideStuff = true;
+    final shouldHide = controller.value.isPlaying || chewieController.autoPlay;
+    final shouldRequestFocus = chewieController.isFullScreen;
+    if (shouldHide) {
       _hideTimer?.cancel();
+    }
+    if (shouldRequestFocus || shouldHide) {
+      final targetChewie = chewieController;
+      final targetController = controller;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted ||
+            _chewieController != targetChewie ||
+            _controller != targetController) {
+          return;
+        }
+        if (shouldRequestFocus && targetChewie.isFullScreen) {
+          _focusNode.requestFocus();
+        }
+        if (shouldHide &&
+            (targetController.value.isPlaying || targetChewie.autoPlay)) {
+          const target = true;
+          if (notifier.hideStuff != target) {
+            setState(() => notifier.hideStuff = target);
+          }
+        }
+      });
     }
 
     if (chewieController.showControlsOnInitialize) {
@@ -447,20 +483,7 @@ class _InstantHideDesktopVideoControlsState
       _pausedBeforePossibleDrag = false;
     }
 
-    if (chewieController.progressIndicatorDelay != null) {
-      if (buffering) {
-        _bufferingDisplayTimer ??= Timer(
-          chewieController.progressIndicatorDelay!,
-          _bufferingTimerTimeout,
-        );
-      } else {
-        _bufferingDisplayTimer?.cancel();
-        _bufferingDisplayTimer = null;
-        _displayBufferingIndicator = false;
-      }
-    } else {
-      _displayBufferingIndicator = buffering;
-    }
+    _syncBufferingIndicator(buffering);
 
     _wasPlaying = isPlaying;
 

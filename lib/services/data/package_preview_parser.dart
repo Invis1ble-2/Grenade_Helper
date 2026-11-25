@@ -25,389 +25,422 @@ class PackagePreviewParser {
     ImportPackageMode mode = ImportPackageMode.normal,
     bool requireTrustedPackage = false,
   }) async {
-    if (!filePath.toLowerCase().endsWith('.cs2pkg')) {
-      return null;
-    }
-
-    final file = File(filePath);
-    if (!file.existsSync()) return null;
-    if (file.lengthSync() > maxImportPackageSizeBytes) {
-      return null;
-    }
-
-    return withOpenedCs2PackageArchive(filePath, (archive) async {
-      if (archive == null) return null;
-      final archiveFiles =
-          archive.where((entry) => entry.isFile).toList(growable: false);
-
-      final archiveFilesByName = <String, ArchiveFile>{};
-      var expandedSize = 0;
-      for (final archiveFile in archiveFiles) {
-        final fileName = p.basename(archiveFile.name).trim();
-        if (fileName.isEmpty) return null;
-        if (archiveFilesByName.containsKey(fileName)) {
-          return null;
-        }
-        if (archiveFile.size < 0 ||
-            archiveFile.size > maxImportPackageEntrySizeBytes) {
-          return null;
-        }
-        expandedSize += archiveFile.size;
-        if (expandedSize > maxImportPackageExpandedSizeBytes) {
-          return null;
-        }
-        archiveFilesByName[fileName] = archiveFile;
-      }
-      final importableFileCount = archiveFilesByName.keys
-          .where((name) =>
-              name != packageDataFileName && name != packageManifestFileName)
-          .length;
-      if (importableFileCount > maxImportPackageFileCount) {
+    try {
+      if (!filePath.toLowerCase().endsWith('.cs2pkg')) {
         return null;
       }
 
-      List<int>? dataBytes;
-      var packageType = packageTypeExport;
-      var schemaVersion = 1;
-      var isTrustedPackage = false;
-      var isLegacyPackage = true;
-      final availablePackageFiles = <String>{};
-      final packageFileHashes = <String, String>{};
-      final packageFileSizes = <String, int>{};
+      final file = File(filePath);
+      if (!file.existsSync()) return null;
+      if (file.lengthSync() > maxImportPackageSizeBytes) {
+        return null;
+      }
 
-      final manifestArchiveFile = archiveFilesByName[packageManifestFileName];
-      if (manifestArchiveFile != null) {
-        final manifestDecoded =
-            jsonDecode(utf8.decode(manifestArchiveFile.content));
-        if (manifestDecoded is! Map<String, dynamic>) {
-          return null;
-        }
-        final manifest = PackageManifestData.fromJson(manifestDecoded);
-        if (!manifest.isValid) return null;
+      return await withOpenedCs2PackageArchive(filePath, (archive) async {
+        if (archive == null) return null;
+        final archiveFiles =
+            archive.where((entry) => entry.isFile).toList(growable: false);
 
-        final manifestNames = manifest.files.map((entry) => entry.path).toSet();
-        final actualNames = archiveFilesByName.keys
-            .where((name) => name != packageManifestFileName)
-            .toSet();
-        if (manifest.files.length != manifestNames.length) {
-          return null;
-        }
-        if (actualNames.length != manifestNames.length ||
-            !actualNames.containsAll(manifestNames) ||
-            !manifestNames.containsAll(actualNames)) {
-          return null;
-        }
-
-        final manifestFilesJson = <Map<String, dynamic>>[];
-        for (final entry in manifest.files) {
-          final archiveFile = archiveFilesByName[entry.path];
-          if (archiveFile == null) return null;
-          if (archiveFile.size != entry.sizeBytes) {
+        final archiveFilesByName = <String, ArchiveFile>{};
+        var expandedSize = 0;
+        for (final archiveFile in archiveFiles) {
+          final fileName = p.basename(archiveFile.name).trim();
+          if (fileName.isEmpty) return null;
+          if (archiveFilesByName.containsKey(fileName)) {
             return null;
           }
-          final contentBytes = archiveFile.content;
-          final digest = sha256BytesHex(contentBytes);
-          if (digest != entry.sha256) {
+          if (archiveFile.size < 0 ||
+              archiveFile.size > maxImportPackageEntrySizeBytes) {
             return null;
           }
-          manifestFilesJson.add(entry.toJson());
-          if (entry.path == packageDataFileName) {
-            dataBytes = contentBytes;
-          } else {
-            availablePackageFiles.add(entry.path);
-            packageFileHashes[entry.path] = digest;
-            packageFileSizes[entry.path] = entry.sizeBytes;
+          expandedSize += archiveFile.size;
+          if (expandedSize > maxImportPackageExpandedSizeBytes) {
+            return null;
           }
-          archiveFile.clear();
+          archiveFilesByName[fileName] = archiveFile;
         }
-
-        if (dataBytes == null) {
+        final importableFileCount = archiveFilesByName.keys
+            .where((name) =>
+                name != packageDataFileName && name != packageManifestFileName)
+            .length;
+        if (importableFileCount > maxImportPackageFileCount) {
           return null;
         }
 
-        final expectedHmac = computePackageContentHmac(
-          schemaVersion: manifest.schemaVersion,
-          packageType: manifest.packageType,
-          createdAtMs: manifest.createdAt,
-          files: manifestFilesJson,
-        );
-        if (expectedHmac != manifest.contentHmac) {
+        List<int>? dataBytes;
+        var packageType = packageTypeExport;
+        var schemaVersion = 1;
+        var isTrustedPackage = false;
+        var isLegacyPackage = true;
+        final availablePackageFiles = <String>{};
+        final packageFileHashes = <String, String>{};
+        final packageFileSizes = <String, int>{};
+
+        final manifestArchiveFile = archiveFilesByName[packageManifestFileName];
+        if (manifestArchiveFile != null) {
+          final manifestDecoded =
+              jsonDecode(utf8.decode(manifestArchiveFile.content));
+          if (manifestDecoded is! Map) {
+            return null;
+          }
+          final manifest = PackageManifestData.fromJson(
+            Map<String, dynamic>.from(manifestDecoded),
+          );
+          if (!manifest.isValid) return null;
+
+          final manifestNames =
+              manifest.files.map((entry) => entry.path).toSet();
+          final actualNames = archiveFilesByName.keys
+              .where((name) => name != packageManifestFileName)
+              .toSet();
+          if (manifest.files.length != manifestNames.length) {
+            return null;
+          }
+          if (actualNames.length != manifestNames.length ||
+              !actualNames.containsAll(manifestNames) ||
+              !manifestNames.containsAll(actualNames)) {
+            return null;
+          }
+
+          final manifestFilesJson = <Map<String, dynamic>>[];
+          for (final entry in manifest.files) {
+            final archiveFile = archiveFilesByName[entry.path];
+            if (archiveFile == null) return null;
+            if (archiveFile.size != entry.sizeBytes) {
+              return null;
+            }
+            final contentBytes = archiveFile.content;
+            final digest = sha256BytesHex(contentBytes);
+            if (digest != entry.sha256) {
+              return null;
+            }
+            manifestFilesJson.add(entry.toJson());
+            if (entry.path == packageDataFileName) {
+              dataBytes = contentBytes;
+            } else {
+              availablePackageFiles.add(entry.path);
+              packageFileHashes[entry.path] = digest;
+              packageFileSizes[entry.path] = entry.sizeBytes;
+            }
+            archiveFile.clear();
+          }
+
+          if (dataBytes == null) {
+            return null;
+          }
+
+          final expectedHmac = computePackageContentHmac(
+            schemaVersion: manifest.schemaVersion,
+            packageType: manifest.packageType,
+            createdAtMs: manifest.createdAt,
+            files: manifestFilesJson,
+          );
+          if (expectedHmac != manifest.contentHmac) {
+            return null;
+          }
+
+          schemaVersion = manifest.schemaVersion;
+          packageType = manifest.packageType;
+          isTrustedPackage = true;
+          isLegacyPackage = false;
+        } else {
+          if (requireTrustedPackage) {
+            return null;
+          }
+          final dataArchiveFile = archiveFilesByName[packageDataFileName];
+          if (dataArchiveFile == null) {
+            return null;
+          }
+          dataBytes = dataArchiveFile.content;
+          for (final entry in archiveFilesByName.entries) {
+            if (entry.key == packageDataFileName) continue;
+            if (entry.key == packageManifestFileName) continue;
+            availablePackageFiles.add(entry.key);
+            packageFileSizes[entry.key] = entry.value.size;
+            final entryBytes = entry.value.content;
+            packageFileHashes[entry.key] = sha256BytesHex(entryBytes);
+            entry.value.clear();
+          }
+        }
+
+        if (requireTrustedPackage && !isTrustedPackage) {
           return null;
         }
 
-        schemaVersion = manifest.schemaVersion;
-        packageType = manifest.packageType;
-        isTrustedPackage = true;
-        isLegacyPackage = false;
-      } else {
-        if (requireTrustedPackage) {
-          return null;
-        }
-        final dataArchiveFile = archiveFilesByName[packageDataFileName];
-        if (dataArchiveFile == null) {
-          return null;
-        }
-        dataBytes = dataArchiveFile.content;
-        for (final entry in archiveFilesByName.entries) {
-          if (entry.key == packageDataFileName) continue;
-          if (entry.key == packageManifestFileName) continue;
-          availablePackageFiles.add(entry.key);
-          packageFileSizes[entry.key] = entry.value.size;
-          final entryBytes = entry.value.content;
-          packageFileHashes[entry.key] = sha256BytesHex(entryBytes);
-          entry.value.clear();
-        }
-      }
-
-      if (requireTrustedPackage && !isTrustedPackage) {
-        return null;
-      }
-
-      List<dynamic> grenadesData = [];
-      final tagsByUuid = <String, PackageTagData>{};
-      final tagsByScopedKey = <String, PackageTagData>{};
-      final areas = <PackageAreaData>[];
-      final favoriteFolders = <PackageFavoriteFolderData>[];
-      final impactGroups = <PackageImpactGroupData>[];
-      final maps = <PackageMapData>[];
-      final grenadeTombstones = <PackageGrenadeTombstoneData>[];
-      final entityTombstones = <PackageEntityTombstoneData>[];
-      final decoded = jsonDecode(utf8.decode(dataBytes));
-      if (decoded is Map<String, dynamic>) {
-        schemaVersion =
-            (decoded['schemaVersion'] as num?)?.toInt() ?? schemaVersion;
-        final grenadesRaw = decoded['grenades'];
-        if (grenadesRaw is List) {
-          grenadesData = grenadesRaw;
-        }
-        final tagsRaw = decoded['tags'];
-        if (tagsRaw is List) {
-          for (final raw in tagsRaw) {
-            if (raw is! Map) continue;
-            final tag = PackageTagData.fromJson(Map<String, dynamic>.from(raw));
-            if (tag.tagUuid.isEmpty) continue;
-            tagsByUuid[tag.tagUuid] = tag;
-            final scopedKey = scopedTagUuidKey(tag.mapName, tag.tagUuid);
-            final previous = tagsByScopedKey[scopedKey];
-            if (previous == null || tag.updatedAt >= previous.updatedAt) {
-              tagsByScopedKey[scopedKey] = tag;
-            }
+        List<dynamic> grenadesData = [];
+        final tagsByUuid = <String, PackageTagData>{};
+        final tagsByScopedKey = <String, PackageTagData>{};
+        final areas = <PackageAreaData>[];
+        final favoriteFolders = <PackageFavoriteFolderData>[];
+        final impactGroups = <PackageImpactGroupData>[];
+        final maps = <PackageMapData>[];
+        final grenadeTombstones = <PackageGrenadeTombstoneData>[];
+        final entityTombstones = <PackageEntityTombstoneData>[];
+        final decoded = jsonDecode(utf8.decode(dataBytes));
+        if (decoded is Map) {
+          final decodedMap = Map<String, dynamic>.from(decoded);
+          schemaVersion =
+              (decodedMap['schemaVersion'] as num?)?.toInt() ?? schemaVersion;
+          final grenadesRaw = decodedMap['grenades'];
+          if (grenadesRaw is List) {
+            grenadesData = grenadesRaw;
           }
-        }
-        final areasRaw = decoded['areas'];
-        if (areasRaw is List) {
-          for (final raw in areasRaw) {
-            if (raw is! Map) continue;
-            final area =
-                PackageAreaData.fromJson(Map<String, dynamic>.from(raw));
-            if (area.tagUuid.isEmpty) continue;
-            areas.add(area);
-          }
-        }
-        final favoriteFoldersRaw = decoded['favoriteFolders'];
-        if (favoriteFoldersRaw is List) {
-          for (final raw in favoriteFoldersRaw) {
-            if (raw is! Map) continue;
-            final folder = PackageFavoriteFolderData.fromJson(
-              Map<String, dynamic>.from(raw),
-            );
-            if (folder.mapName.isEmpty || folder.nameKey.isEmpty) continue;
-            favoriteFolders.add(folder);
-          }
-        }
-        final impactGroupsRaw = decoded['impactGroups'];
-        if (impactGroupsRaw is List) {
-          for (final raw in impactGroupsRaw) {
-            if (raw is! Map) continue;
-            final group = PackageImpactGroupData.fromJson(
-              Map<String, dynamic>.from(raw),
-            );
-            if (group.mapName.isEmpty ||
-                group.layerName.isEmpty ||
-                group.name.isEmpty) {
-              continue;
-            }
-            impactGroups.add(group);
-          }
-        }
-        final mapsRaw = decoded['maps'];
-        if (mapsRaw is List) {
-          final byName = <String, PackageMapData>{};
-          for (final raw in mapsRaw) {
-            if (raw is! Map) continue;
-            final mapData = PackageMapData.fromJson(
-              Map<String, dynamic>.from(raw),
-            );
-            if (mapData.mapName.isEmpty) continue;
-            byName[normalizeMapNameKey(mapData.mapName)] = mapData;
-          }
-          maps.addAll(byName.values);
-        }
-        final allowTombstonesInPreview =
-            mode == ImportPackageMode.lanSync && isTrustedPackage;
-        final grenadeTombstonesRaw = decoded['grenadeTombstones'];
-        if (allowTombstonesInPreview && grenadeTombstonesRaw is List) {
-          for (final raw in grenadeTombstonesRaw) {
-            if (raw is! Map) continue;
-            final tombstone = PackageGrenadeTombstoneData.fromJson(
-              Map<String, dynamic>.from(raw),
-            );
-            if (tombstone.uniqueId.isEmpty || tombstone.mapName.isEmpty) {
-              continue;
-            }
-            grenadeTombstones.add(tombstone);
-          }
-        }
-        final entityTombstonesRaw = decoded['entityTombstones'];
-        if (allowTombstonesInPreview && entityTombstonesRaw is List) {
-          for (final raw in entityTombstonesRaw) {
-            if (raw is! Map) continue;
-            final tombstone = PackageEntityTombstoneData.fromJson(
-              Map<String, dynamic>.from(raw),
-            );
-            if (!LanSyncEntityTombstoneType.values
-                    .contains(tombstone.entityType) ||
-                tombstone.entityKey.isEmpty ||
-                tombstone.mapName.isEmpty) {
-              continue;
-            }
-            entityTombstones.add(tombstone);
-          }
-        }
-      } else if (decoded is List) {
-        grenadesData = decoded;
-        schemaVersion = 1;
-      }
-
-      final tags = tagsByScopedKey.values.toList(growable: false);
-      if (grenadesData.isEmpty &&
-          tags.isEmpty &&
-          tagsByUuid.isEmpty &&
-          areas.isEmpty &&
-          favoriteFolders.isEmpty &&
-          impactGroups.isEmpty &&
-          maps.isEmpty &&
-          grenadeTombstones.isEmpty &&
-          entityTombstones.isEmpty) {
-        return null;
-      }
-
-      // 过滤本地已有的内置地图，避免预览和同步触碰客户端内置资源
-      if (maps.isNotEmpty) {
-        final filteredMaps = <PackageMapData>[];
-        for (final mapData in maps) {
-          final local =
-              await findGameMapByNameIgnoreCase(isar, mapData.mapName);
-          if (local != null && isBuiltinAssetMap(local)) continue;
-          filteredMaps.add(mapData);
-        }
-        maps
-          ..clear()
-          ..addAll(filteredMaps);
-      }
-
-      final grenadesByMap = <String, List<GrenadePreviewItem>>{};
-
-      for (final rawItem in grenadesData) {
-        if (rawItem is! Map) continue;
-        final item = Map<String, dynamic>.from(rawItem);
-        final rawMapName = (item['mapName'] as String? ?? '').trim();
-        final mapName = rawMapName.isEmpty ? 'Unknown' : rawMapName;
-        final rawLayerName = (item['layerName'] as String? ?? '').trim();
-        final layerName = rawLayerName.isEmpty ? 'Default' : rawLayerName;
-        final title = item['title'] as String? ?? '';
-        final type = (item['type'] as num?)?.toInt() ?? GrenadeType.smoke;
-        final author = item['author'] as String?;
-        final importedUniqueId =
-            item['uniqueId'] is String ? item['uniqueId'] as String : null;
-        final xRatio = (item['x'] as num?)?.toDouble() ?? 0.0;
-        final yRatio = (item['y'] as num?)?.toDouble() ?? 0.0;
-        final updatedAtMs = (item['updatedAt'] as num?)?.toInt();
-        final importedUpdatedAt = updatedAtMs != null
-            ? DateTime.fromMillisecondsSinceEpoch(updatedAtMs)
-            : DateTime.now();
-
-        final uniqueId =
-            importedUniqueId ?? '${mapName}_${title}_${xRatio}_$yRatio';
-        var status = ImportStatus.newItem;
-
-        final map = await findGameMapByNameIgnoreCase(isar, mapName);
-        if (map != null) {
-          final layer = await resolveTargetLayerForImport(map, layerName);
-          if (layer != null) {
-            final existing = await findExistingGrenadeForImport(
-              isar,
-              layer,
-              importedUniqueId: importedUniqueId,
-              title: title,
-              xRatio: xRatio,
-              yRatio: yRatio,
-            );
-            if (existing != null) {
-              if (await lanSyncBuilder.shouldImportGrenadeOverLocal(
-                existing,
-                item,
-                packageFileHashes,
-              )) {
-                status = ImportStatus.update;
-              } else {
-                status = ImportStatus.skip;
+          final tagsRaw = decodedMap['tags'];
+          if (tagsRaw is List) {
+            for (final raw in tagsRaw) {
+              if (raw is! Map) continue;
+              final tag =
+                  PackageTagData.fromJson(Map<String, dynamic>.from(raw));
+              if (tag.tagUuid.isEmpty) continue;
+              tagsByUuid[tag.tagUuid] = tag;
+              final scopedKey = scopedTagUuidKey(tag.mapName, tag.tagUuid);
+              final previous = tagsByScopedKey[scopedKey];
+              if (previous == null || tag.updatedAt >= previous.updatedAt) {
+                tagsByScopedKey[scopedKey] = tag;
               }
             }
           }
+          final areasRaw = decodedMap['areas'];
+          if (areasRaw is List) {
+            for (final raw in areasRaw) {
+              if (raw is! Map) continue;
+              final area =
+                  PackageAreaData.fromJson(Map<String, dynamic>.from(raw));
+              if (area.tagUuid.isEmpty) continue;
+              areas.add(area);
+            }
+          }
+          final favoriteFoldersRaw = decodedMap['favoriteFolders'];
+          if (favoriteFoldersRaw is List) {
+            for (final raw in favoriteFoldersRaw) {
+              if (raw is! Map) continue;
+              final folder = PackageFavoriteFolderData.fromJson(
+                Map<String, dynamic>.from(raw),
+              );
+              if (folder.mapName.isEmpty || folder.nameKey.isEmpty) continue;
+              favoriteFolders.add(folder);
+            }
+          }
+          final impactGroupsRaw = decodedMap['impactGroups'];
+          if (impactGroupsRaw is List) {
+            for (final raw in impactGroupsRaw) {
+              if (raw is! Map) continue;
+              final group = PackageImpactGroupData.fromJson(
+                Map<String, dynamic>.from(raw),
+              );
+              if (group.mapName.isEmpty ||
+                  group.layerName.isEmpty ||
+                  group.name.isEmpty) {
+                continue;
+              }
+              impactGroups.add(group);
+            }
+          }
+          final mapsRaw = decodedMap['maps'];
+          if (mapsRaw is List) {
+            final byName = <String, PackageMapData>{};
+            for (final raw in mapsRaw) {
+              if (raw is! Map) continue;
+              final mapData = PackageMapData.fromJson(
+                Map<String, dynamic>.from(raw),
+              );
+              if (mapData.mapName.isEmpty) continue;
+              byName[normalizeMapNameKey(mapData.mapName)] = mapData;
+            }
+            maps.addAll(byName.values);
+          }
+          final allowTombstonesInPreview =
+              mode == ImportPackageMode.lanSync && isTrustedPackage;
+          final grenadeTombstonesRaw = decodedMap['grenadeTombstones'];
+          if (allowTombstonesInPreview && grenadeTombstonesRaw is List) {
+            for (final raw in grenadeTombstonesRaw) {
+              if (raw is! Map) continue;
+              final tombstone = PackageGrenadeTombstoneData.fromJson(
+                Map<String, dynamic>.from(raw),
+              );
+              if (tombstone.uniqueId.isEmpty || tombstone.mapName.isEmpty) {
+                continue;
+              }
+              grenadeTombstones.add(tombstone);
+            }
+          }
+          final entityTombstonesRaw = decodedMap['entityTombstones'];
+          if (allowTombstonesInPreview && entityTombstonesRaw is List) {
+            for (final raw in entityTombstonesRaw) {
+              if (raw is! Map) continue;
+              final tombstone = PackageEntityTombstoneData.fromJson(
+                Map<String, dynamic>.from(raw),
+              );
+              if (!LanSyncEntityTombstoneType.values
+                      .contains(tombstone.entityType) ||
+                  tombstone.entityKey.isEmpty ||
+                  tombstone.mapName.isEmpty) {
+                continue;
+              }
+              entityTombstones.add(tombstone);
+            }
+          }
+        } else if (decoded is List) {
+          grenadesData = decoded;
+          schemaVersion = 1;
         }
 
-        final previewItem = GrenadePreviewItem(
-          rawData: item,
-          uniqueId: uniqueId,
-          title: title,
-          type: type,
-          mapName: mapName,
-          layerName: layerName,
-          author: author,
-          status: status,
-          updatedAt: importedUpdatedAt,
+        final tags = tagsByScopedKey.values.toList(growable: false);
+        if (grenadesData.isEmpty &&
+            tags.isEmpty &&
+            tagsByUuid.isEmpty &&
+            areas.isEmpty &&
+            favoriteFolders.isEmpty &&
+            impactGroups.isEmpty &&
+            maps.isEmpty &&
+            grenadeTombstones.isEmpty &&
+            entityTombstones.isEmpty) {
+          return null;
+        }
+
+        // 过滤本地已有的内置地图，避免预览和同步触碰客户端内置资源
+        if (maps.isNotEmpty) {
+          final filteredMaps = <PackageMapData>[];
+          for (final mapData in maps) {
+            final local =
+                await findGameMapByNameIgnoreCase(isar, mapData.mapName);
+            if (local != null && isBuiltinAssetMap(local)) continue;
+            filteredMaps.add(mapData);
+          }
+          maps
+            ..clear()
+            ..addAll(filteredMaps);
+        }
+
+        final grenadesByMap = <String, List<GrenadePreviewItem>>{};
+        final displayMapNameByNorm = <String, String>{};
+        final seenPreviewUniqueIds = <String>{};
+
+        for (final rawItem in grenadesData) {
+          if (rawItem is! Map) continue;
+          final item = Map<String, dynamic>.from(rawItem);
+          final rawMapName = (item['mapName'] as String? ?? '').trim();
+          final requestedMapName = rawMapName.isEmpty ? 'Unknown' : rawMapName;
+          final rawLayerName = (item['layerName'] as String? ?? '').trim();
+          final layerName = rawLayerName.isEmpty ? 'Default' : rawLayerName;
+          final title = item['title'] as String? ?? '';
+          final type = (item['type'] as num?)?.toInt() ?? GrenadeType.smoke;
+          final author = item['author'] as String?;
+          final rawUniqueId = item['uniqueId'] is String
+              ? (item['uniqueId'] as String).trim()
+              : '';
+          final importedUniqueId = rawUniqueId.isEmpty ? null : rawUniqueId;
+          final xRatio = (item['x'] as num?)?.toDouble() ?? 0.0;
+          final yRatio = (item['y'] as num?)?.toDouble() ?? 0.0;
+          final updatedAtMs = (item['updatedAt'] as num?)?.toInt();
+          final importedUpdatedAt = updatedAtMs != null
+              ? DateTime.fromMillisecondsSinceEpoch(updatedAtMs)
+              : DateTime.now();
+
+          final map = await findGameMapByNameIgnoreCase(isar, requestedMapName);
+          final normMapKey = normalizeMapNameKey(requestedMapName);
+          final mapName = map != null && map.name.trim().isNotEmpty
+              ? map.name.trim()
+              : displayMapNameByNorm.putIfAbsent(
+                  normMapKey, () => requestedMapName);
+          displayMapNameByNorm.putIfAbsent(normMapKey, () => mapName);
+
+          late final String uniqueId;
+          if (importedUniqueId != null) {
+            uniqueId = importedUniqueId;
+            seenPreviewUniqueIds.add(uniqueId);
+          } else {
+            var candidateId = '${mapName}_${title}_${xRatio}_$yRatio';
+            if (!seenPreviewUniqueIds.add(candidateId)) {
+              var suffix = 2;
+              while (!seenPreviewUniqueIds.add('${candidateId}_$suffix')) {
+                suffix++;
+              }
+              candidateId = '${candidateId}_$suffix';
+            }
+            uniqueId = candidateId;
+          }
+          var status = ImportStatus.newItem;
+
+          if (map != null) {
+            final layer = await resolveTargetLayerForImport(map, layerName);
+            if (layer != null) {
+              final existing = await findExistingGrenadeForImport(
+                isar,
+                layer,
+                importedUniqueId: importedUniqueId,
+                title: title,
+                xRatio: xRatio,
+                yRatio: yRatio,
+              );
+              if (existing != null) {
+                if (await lanSyncBuilder.shouldImportGrenadeOverLocal(
+                  existing,
+                  item,
+                  packageFileHashes,
+                )) {
+                  status = ImportStatus.update;
+                } else {
+                  status = ImportStatus.skip;
+                }
+              }
+            }
+          }
+
+          final previewItem = GrenadePreviewItem(
+            rawData: item,
+            uniqueId: uniqueId,
+            title: title,
+            type: type,
+            mapName: mapName,
+            layerName: layerName,
+            author: author,
+            status: status,
+            updatedAt: importedUpdatedAt,
+          );
+
+          grenadesByMap.putIfAbsent(mapName, () => []);
+          grenadesByMap[mapName]!.add(previewItem);
+        }
+
+        final metadataPreviewCounts = await _buildMetadataPreviewCounts(
+          tags: tags,
+          areas: areas,
+          favoriteFolders: favoriteFolders,
+          impactGroups: impactGroups,
+          maps: maps,
+          packageFileHashes: packageFileHashes,
         );
 
-        grenadesByMap.putIfAbsent(mapName, () => []);
-        grenadesByMap[mapName]!.add(previewItem);
-      }
-
-      final metadataPreviewCounts = await _buildMetadataPreviewCounts(
-        tags: tags,
-        areas: areas,
-        favoriteFolders: favoriteFolders,
-        impactGroups: impactGroups,
-        maps: maps,
-        packageFileHashes: packageFileHashes,
-      );
-
-      return PackagePreviewResult(
-        grenadesByMap: grenadesByMap,
-        filePath: filePath,
-        memoryImages: const {},
-        schemaVersion: schemaVersion,
-        packageType: packageType,
-        isTrustedPackage: isTrustedPackage,
-        isLegacyPackage: isLegacyPackage,
-        packageFileHashes: packageFileHashes,
-        packageFileSizes: packageFileSizes,
-        availablePackageFiles: availablePackageFiles,
-        tagsByUuid: tagsByUuid,
-        tags: tags,
-        areas: areas,
-        favoriteFolders: favoriteFolders,
-        impactGroups: impactGroups,
-        maps: maps,
-        grenadeTombstones: grenadeTombstones,
-        entityTombstones: entityTombstones,
-        changedTagCount: metadataPreviewCounts.tags,
-        changedAreaCount: metadataPreviewCounts.areas,
-        changedFavoriteFolderCount: metadataPreviewCounts.favoriteFolders,
-        changedImpactGroupCount: metadataPreviewCounts.impactGroups,
-        changedMapCount: metadataPreviewCounts.maps,
-      );
-    });
+        return PackagePreviewResult(
+          grenadesByMap: grenadesByMap,
+          filePath: filePath,
+          memoryImages: const {},
+          schemaVersion: schemaVersion,
+          packageType: packageType,
+          isTrustedPackage: isTrustedPackage,
+          isLegacyPackage: isLegacyPackage,
+          packageFileHashes: packageFileHashes,
+          packageFileSizes: packageFileSizes,
+          availablePackageFiles: availablePackageFiles,
+          tagsByUuid: tagsByUuid,
+          tags: tags,
+          areas: areas,
+          favoriteFolders: favoriteFolders,
+          impactGroups: impactGroups,
+          maps: maps,
+          grenadeTombstones: grenadeTombstones,
+          entityTombstones: entityTombstones,
+          changedTagCount: metadataPreviewCounts.tags,
+          changedAreaCount: metadataPreviewCounts.areas,
+          changedFavoriteFolderCount: metadataPreviewCounts.favoriteFolders,
+          changedImpactGroupCount: metadataPreviewCounts.impactGroups,
+          changedMapCount: metadataPreviewCounts.maps,
+        );
+      });
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<MetadataPreviewCounts> _buildMetadataPreviewCounts({

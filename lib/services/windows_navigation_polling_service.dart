@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import 'settings/hotkey_models.dart' show normalizeHotkeyPrimaryKey;
 import 'settings_service.dart';
 
 typedef HotkeyActionCallback = void Function(HotkeyAction action);
@@ -96,7 +97,6 @@ class WindowsHotkeyPollingService {
     LogicalKeyboardKey.digit9.keyId: 0x39,
     LogicalKeyboardKey.escape.keyId: 0x1B,
     LogicalKeyboardKey.enter.keyId: 0x0D,
-    LogicalKeyboardKey.numpadEnter.keyId: 0x0D,
     LogicalKeyboardKey.f1.keyId: 0x70,
     LogicalKeyboardKey.f2.keyId: 0x71,
     LogicalKeyboardKey.f3.keyId: 0x72,
@@ -130,31 +130,9 @@ class WindowsHotkeyPollingService {
     LogicalKeyboardKey.backslash.keyId: 0xDC,
     LogicalKeyboardKey.semicolon.keyId: 0xBA,
     LogicalKeyboardKey.quoteSingle.keyId: 0xDE,
-    LogicalKeyboardKey.quote.keyId: 0xDE,
     LogicalKeyboardKey.comma.keyId: 0xBC,
     LogicalKeyboardKey.period.keyId: 0xBE,
     LogicalKeyboardKey.slash.keyId: 0xBF,
-    // 补全 Shift + 数字与符号键在 Windows 下产生的逻辑字符映射
-    LogicalKeyboardKey.exclamation.keyId: 0x31,
-    LogicalKeyboardKey.at.keyId: 0x32,
-    LogicalKeyboardKey.numberSign.keyId: 0x33,
-    LogicalKeyboardKey.dollar.keyId: 0x34,
-    LogicalKeyboardKey.percent.keyId: 0x35,
-    LogicalKeyboardKey.caret.keyId: 0x36,
-    LogicalKeyboardKey.ampersand.keyId: 0x37,
-    LogicalKeyboardKey.asterisk.keyId: 0x38,
-    LogicalKeyboardKey.parenthesisLeft.keyId: 0x39,
-    LogicalKeyboardKey.parenthesisRight.keyId: 0x30,
-    LogicalKeyboardKey.tilde.keyId: 0xC0,
-    LogicalKeyboardKey.underscore.keyId: 0xBD,
-    LogicalKeyboardKey.add.keyId: 0xBB,
-    LogicalKeyboardKey.braceLeft.keyId: 0xDB,
-    LogicalKeyboardKey.braceRight.keyId: 0xDD,
-    LogicalKeyboardKey.bar.keyId: 0xDC,
-    LogicalKeyboardKey.colon.keyId: 0xBA,
-    LogicalKeyboardKey.less.keyId: 0xBC,
-    LogicalKeyboardKey.greater.keyId: 0xBE,
-    LogicalKeyboardKey.question.keyId: 0xBF,
     LogicalKeyboardKey.numpad0.keyId: 0x60,
     LogicalKeyboardKey.numpad1.keyId: 0x61,
     LogicalKeyboardKey.numpad2.keyId: 0x62,
@@ -181,8 +159,11 @@ class WindowsHotkeyPollingService {
 
   static bool get isSupportedPlatform => Platform.isWindows;
 
+  static int? _resolveVirtualKey(LogicalKeyboardKey key) =>
+      _virtualKeyByLogicalId[normalizeHotkeyPrimaryKey(key).keyId];
+
   static bool isSupportedLogicalKey(LogicalKeyboardKey key) =>
-      _virtualKeyByLogicalId.containsKey(key.keyId);
+      _resolveVirtualKey(key) != null;
 
   Future<void> init() async {
     if (!isSupportedPlatform || _isDisposed) return;
@@ -280,7 +261,7 @@ class WindowsHotkeyPollingService {
     required bool isCore,
     required bool repeat,
   }) {
-    final virtualKey = _virtualKeyByLogicalId[config.key.keyId];
+    final virtualKey = _resolveVirtualKey(config.key);
     if (virtualKey == null) return null;
 
     final modifiers = config.modifiers;

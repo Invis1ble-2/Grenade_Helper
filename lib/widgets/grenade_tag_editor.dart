@@ -68,6 +68,8 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
   }
 
   Future<void> _enqueueWrite(Future<void> Function() action) {
+    // 使此前发起但尚未完成的异步读取失效，避免旧快照覆盖最新写入
+    _loadGeneration++;
     final prev = _activeWrite;
     late final Future<void> current;
     current = (prev == null
@@ -244,6 +246,7 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
     if (result == null) return;
     try {
       await _enqueueWrite(() async {
+        if (!mounted || widget.grenadeId != targetGrenadeId) return;
         final tag = await widget.tagService
             .createTag(targetMapId, result.name, result.color);
         await widget.tagService.addTagToGrenade(targetGrenadeId, tag.id);

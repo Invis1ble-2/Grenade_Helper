@@ -37,6 +37,7 @@ class _TagEditDialogState extends State<TagEditDialog> {
   late TextEditingController _nameController;
   late int _selectedColor;
   late int _selectedDimension;
+  late final List<int> _availableDimensions;
   String _areaSetupMode = 'none';
   int? _sourceAreaId;
   bool _continueEditAfterReuse = false;
@@ -47,6 +48,16 @@ class _TagEditDialogState extends State<TagEditDialog> {
     _nameController = TextEditingController(text: widget.initialName ?? '');
     _selectedColor = widget.initialColor ?? presetColors.first;
     _selectedDimension = widget.initialDimension ?? TagDimension.custom;
+    const baseDimensions = <int>[
+      TagDimension.phase,
+      TagDimension.spawn,
+      TagDimension.purpose,
+      TagDimension.area,
+      TagDimension.custom,
+    ];
+    _availableDimensions = baseDimensions.contains(_selectedDimension)
+        ? baseDimensions
+        : <int>[...baseDimensions, _selectedDimension];
   }
 
   @override
@@ -184,13 +195,7 @@ class _TagEditDialogState extends State<TagEditDialog> {
                   labelText: '标签分组',
                   border: OutlineInputBorder(),
                 ),
-                items: const [
-                  TagDimension.phase,
-                  TagDimension.spawn,
-                  TagDimension.purpose,
-                  TagDimension.area,
-                  TagDimension.custom,
-                ]
+                items: _availableDimensions
                     .map(
                       (dim) => DropdownMenuItem(
                         value: dim,

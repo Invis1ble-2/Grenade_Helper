@@ -1,5 +1,7 @@
 // ignore_for_file: unnecessary_getters_setters
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:tray_manager/tray_manager.dart';
 import 'package:window_manager/window_manager.dart';
@@ -15,12 +17,13 @@ class WindowService with TrayListener, WindowListener {
   bool _isOverlayVisible = false;
   bool _targetOverlayVisible = false;
   bool _isMainWindowVisible = true;
+  int _overlayOpEpoch = 0;
   Future<void> _overlaySyncQueue = Future<void>.value();
   Future<void>? _exitFuture;
 
   void Function()? onShowMainWindow;
-  void Function()? onShowOverlay;
-  void Function()? onHideOverlay;
+  FutureOr<void> Function()? onShowOverlay;
+  FutureOr<void> Function()? onHideOverlay;
   Future<void> Function()? onExitApp;
   Future<void> Function()? onCloseDatabase;
 
@@ -32,6 +35,7 @@ class WindowService with TrayListener, WindowListener {
 
   bool get isOverlayVisible => _isOverlayVisible;
   set isOverlayVisible(bool value) {
+    ++_overlayOpEpoch;
     _isOverlayVisible = value;
     _targetOverlayVisible = value;
   }
@@ -142,18 +146,20 @@ class WindowService with TrayListener, WindowListener {
 
   Future<void> showOverlay() {
     if (_exitFuture != null) return Future<void>.value();
+    final epoch = ++_overlayOpEpoch;
     _targetOverlayVisible = true;
     _isOverlayVisible = true;
     return _enqueueOverlayTransition(
-      () => _applyOverlayVisibility(expectedVisible: true),
+      () => _applyOverlayVisibility(expectedVisible: true, epoch: epoch),
     );
   }
 
   Future<void> hideOverlay() {
+    final epoch = ++_overlayOpEpoch;
     _targetOverlayVisible = false;
     _isOverlayVisible = false;
     return _enqueueOverlayTransition(
-      () => _applyOverlayVisibility(expectedVisible: false),
+      () => _applyOverlayVisibility(expectedVisible: false, epoch: epoch),
     );
   }
 
@@ -170,24 +176,51 @@ class WindowService with TrayListener, WindowListener {
     return next;
   }
 
-  Future<void> _applyOverlayVisibility({required bool expectedVisible}) async {
-    // 每次异步节点后重检目标态，防止过期显示/隐藏操作覆盖最新意图
-    if (_targetOverlayVisible != expectedVisible) return;
+  Future<void> _applyOverlayVisibility({
+    required bool expectedVisible,
+    required int epoch,
+  }) async {
+    // 每次异步节点后重检目标态与代次，防止过期显示/隐藏操作覆盖最新意图
+    if (_targetOverlayVisible != expectedVisible || _overlayOpEpoch != epoch) {
+      return;
+    }
     if (expectedVisible && _exitFuture != null) return;
     _isOverlayVisible = expectedVisible;
     await _updateTrayMenu();
-    if (_targetOverlayVisible != expectedVisible) return;
+    if (_targetOverlayVisible != expectedVisible || _overlayOpEpoch != epoch) {
+      return;
+    }
     if (expectedVisible) {
       if (_exitFuture != null) return;
       await _hotkeyService?.registerOverlayHotkeys();
-      if (_targetOverlayVisible != expectedVisible || _exitFuture != null) {
+      if (_targetOverlayVisible != expectedVisible ||
+          _overlayOpEpoch != epoch ||
+          _exitFuture != null) {
         return;
       }
-      onShowOverlay?.call();
+      try {
+        await onShowOverlay?.call();
+      } catch (e) {
+        debugPrint('[WindowService] Failed to show overlay: $e');
+        // 队列内统一回滚状态并注销悬浮窗热键，严禁重入 hideOverlay 引发队列死锁
+        if (_overlayOpEpoch == epoch) {
+          _targetOverlayVisible = false;
+          _isOverlayVisible = false;
+          await _hotkeyService?.unregisterOverlayHotkeys();
+          await _updateTrayMenu();
+        }
+      }
     } else {
       await _hotkeyService?.unregisterOverlayHotkeys();
-      if (_targetOverlayVisible != expectedVisible) return;
-      onHideOverlay?.call();
+      if (_targetOverlayVisible != expectedVisible ||
+          _overlayOpEpoch != epoch) {
+        return;
+      }
+      try {
+        await onHideOverlay?.call();
+      } catch (e) {
+        debugPrint('[WindowService] Failed to hide overlay: $e');
+      }
     }
   }
 

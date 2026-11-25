@@ -96,8 +96,18 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
   }
 
   List<GrenadePreviewItem> _getCurrentMapGrenades() {
-    if (_preview == null || _selectedMap == null) return const [];
-    return _preview!.grenadesByMap[_selectedMap] ?? const [];
+    final preview = _preview;
+    final selectedMap = _selectedMap;
+    if (preview == null || selectedMap == null) return const [];
+    final targetKey = normalizeMapNameKey(selectedMap);
+    if (targetKey.isEmpty) return const [];
+    final matched = <GrenadePreviewItem>[];
+    for (final entry in preview.grenadesByMap.entries) {
+      if (normalizeMapNameKey(entry.key) == targetKey) {
+        matched.addAll(entry.value);
+      }
+    }
+    return matched;
   }
 
   List<GrenadePreviewItem> _getCurrentGrenades() {
@@ -142,6 +152,14 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
 
   int _metadataChangeCount() => _preview?.metadataChangeCount ?? 0;
 
+  int _tombstoneCount(PackagePreviewResult preview) {
+    if (widget.importMode != ImportPackageMode.lanSync ||
+        !preview.canApplyTombstones) {
+      return 0;
+    }
+    return preview.grenadeTombstones.length + preview.entityTombstones.length;
+  }
+
   void _toggleSelectAll() {
     final currentIds = _getCurrentGrenades().map((g) => g.uniqueId).toSet();
     final allSelected = currentIds.every((id) => _selectedIds.contains(id));
@@ -158,6 +176,15 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
   Future<void> _doImport() async {
     final preview = _preview;
     if (preview == null) return;
+    final tombstoneCount = _tombstoneCount(preview);
+    final hasImportableGrenades =
+        collectImportableGrenadeIds(preview).isNotEmpty;
+    if (hasImportableGrenades &&
+        _selectedIds.isEmpty &&
+        _metadataChangeCount() == 0 &&
+        tombstoneCount == 0) {
+      return;
+    }
     if (widget.importMode != ImportPackageMode.lanSync &&
         _selectedIds.isEmpty &&
         _metadataChangeCount() == 0) {
@@ -327,6 +354,19 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
     return _buildGrenadeListScreen(preview);
   }
 
+  Widget _buildMetadataChangeCard(PackagePreviewResult preview) {
+    return Card(
+      margin: const EdgeInsets.only(bottom: 8),
+      child: ListTile(
+        leading: const Icon(Icons.sync_alt),
+        title: const Text('元数据变更'),
+        subtitle: Text(
+          '标签 ${preview.changedTagCount} · 区域 ${preview.changedAreaCount} · 地图 ${preview.changedMapCount} · 收藏夹 ${preview.changedFavoriteFolderCount} · 爆点分组 ${preview.changedImpactGroupCount}',
+        ),
+      ),
+    );
+  }
+
   Widget _buildTombstoneOnlyScreen(PackagePreviewResult preview) {
     final tombstones = _getCurrentTombstones();
     final entityTombstones = _getCurrentEntityTombstones();
@@ -339,6 +379,8 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
             child: ListView(
               padding: const EdgeInsets.symmetric(horizontal: 16),
               children: [
+                if (_metadataChangeCount() > 0)
+                  _buildMetadataChangeCard(preview),
                 ...tombstones.map(_buildTombstoneTile),
                 ...entityTombstones.map(
                   (item) => ImportPreviewEntityTombstoneTile(item: item),
@@ -402,16 +444,7 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
                     padding: const EdgeInsets.symmetric(horizontal: 16),
                     children: [
                       if (grenades.isEmpty && _metadataChangeCount() > 0)
-                        Card(
-                          margin: const EdgeInsets.only(bottom: 8),
-                          child: ListTile(
-                            leading: const Icon(Icons.sync_alt),
-                            title: const Text('元数据变更'),
-                            subtitle: Text(
-                              '标签 ${preview.changedTagCount} · 区域 ${preview.changedAreaCount} · 地图 ${preview.changedMapCount} · 收藏夹 ${preview.changedFavoriteFolderCount} · 爆点分组 ${preview.changedImpactGroupCount}',
-                            ),
-                          ),
-                        ),
+                        _buildMetadataChangeCard(preview),
                       ...grenades.map(
                         (grenade) => ImportPreviewGrenadeTile(
                           grenade: grenade,
@@ -500,15 +533,19 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
   }
 
   Widget _buildBottomActionBar(PackagePreviewResult preview) {
-    final tombstoneCount = widget.importMode == ImportPackageMode.lanSync &&
-            preview.canApplyTombstones
-        ? preview.grenadeTombstones.length + preview.entityTombstones.length
-        : 0;
+    final tombstoneCount = _tombstoneCount(preview);
+    final metadataCount = _metadataChangeCount();
+    final hasImportableGrenades =
+        collectImportableGrenadeIds(preview).isNotEmpty;
+    final allowEmptyConfirm = widget.importMode == ImportPackageMode.lanSync &&
+        !hasImportableGrenades &&
+        metadataCount == 0 &&
+        tombstoneCount == 0;
     return ImportPreviewBottomActionBar(
       grenadeCount: _selectedIds.length,
-      metadataCount: _metadataChangeCount(),
+      metadataCount: metadataCount,
       tombstoneCount: tombstoneCount,
-      allowEmptyConfirm: widget.importMode == ImportPackageMode.lanSync,
+      allowEmptyConfirm: allowEmptyConfirm,
       isImporting: _isImporting,
       onImport: _doImport,
     );

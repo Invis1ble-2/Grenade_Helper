@@ -7,6 +7,7 @@ import '../models.dart';
 import '../models/map_area.dart';
 import '../models/tag.dart';
 import '../widgets/square_brush.dart';
+import 'area/area_geometry.dart';
 
 class DefaultAreaExportService {
   const DefaultAreaExportService();
@@ -175,21 +176,22 @@ class DefaultAreaExportService {
   }
 
   bool _hasValidStrokes(String strokesJson) {
-    try {
-      final strokes = _parseStrokes(strokesJson);
-      return strokes.any((s) => !s.isEraser && s.points.isNotEmpty);
-    } catch (_) {
+    if (!hasEffectiveAreaStrokes(parseAreaStrokes(strokesJson))) {
       return false;
     }
+    final compacted = _compactStrokesJson(strokesJson);
+    if (compacted == '[]') return false;
+    return hasEffectiveAreaStrokes(parseAreaStrokes(compacted));
   }
 
   String _compactStrokesJson(String rawJson) {
     try {
       final strokes = _parseStrokes(rawJson);
-      if (strokes.isEmpty) return rawJson;
+      if (strokes.isEmpty) return '[]';
 
       final compact = <Map<String, dynamic>>[];
       for (final stroke in strokes) {
+        if (stroke.isShape && stroke.points.length < 3) continue;
         final simplified = stroke.isShape
             ? stroke.points
             : _simplifyStrokePoints(stroke.points, stroke.widthRatio);
@@ -208,6 +210,7 @@ class DefaultAreaExportService {
           lastPoint = current;
         }
         if (points.isEmpty) continue;
+        if (stroke.isShape && points.length < 3) continue;
 
         final packed = _packQuantizedDelta(points);
         if (packed.isEmpty) continue;
@@ -222,10 +225,10 @@ class DefaultAreaExportService {
         compact.add(entry);
       }
 
-      if (compact.isEmpty) return rawJson;
+      if (compact.isEmpty) return '[]';
       return jsonEncode(compact);
     } catch (_) {
-      return rawJson;
+      return '[]';
     }
   }
 

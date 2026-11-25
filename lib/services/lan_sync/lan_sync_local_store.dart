@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
@@ -27,17 +29,55 @@ class LanSyncLocalStore {
   static const _receiveSilentImportEnabledKey =
       'lan_sync_receive_silent_import_enabled_v1';
   static const _historyLimit = 120;
+  static bool _ioBusy = false;
+  static final Queue<({Completer<void> completer, Zone zone})> _ioWaiters =
+      Queue<({Completer<void> completer, Zone zone})>();
 
   final LanSyncTombstoneBaselineStore _tombstoneBaselineStore =
       const LanSyncTombstoneBaselineStore();
 
-  Future<String> loadOrCreateStableNodeId() async {
-    final prefs = await SharedPreferences.getInstance();
-    final existing = (prefs.getString(_stableNodeIdKey) ?? '').trim();
-    if (existing.isNotEmpty) return existing;
-    final created = 'node_${const Uuid().v4()}';
-    await prefs.setString(_stableNodeIdKey, created);
-    return created;
+  // 按调用方 Zone 串行化本地读写，防止并发读改写覆盖
+  static Future<T> _enqueueIo<T>(Future<T> Function() action) async {
+    if (_ioBusy) {
+      final waiter = (completer: Completer<void>(), zone: Zone.current);
+      _ioWaiters.addLast(waiter);
+      await waiter.completer.future;
+    } else {
+      _ioBusy = true;
+    }
+    try {
+      return await action();
+    } finally {
+      _releaseIoLock();
+    }
+  }
+
+  static void _releaseIoLock() {
+    while (_ioWaiters.isNotEmpty) {
+      final next = _ioWaiters.removeFirst();
+      if (next.completer.isCompleted) continue;
+      try {
+        next.zone.run(next.completer.complete);
+        return;
+      } catch (_) {
+        if (!next.completer.isCompleted) {
+          next.completer.complete();
+          return;
+        }
+      }
+    }
+    _ioBusy = false;
+  }
+
+  Future<String> loadOrCreateStableNodeId() {
+    return _enqueueIo(() async {
+      final prefs = await SharedPreferences.getInstance();
+      final existing = (prefs.getString(_stableNodeIdKey) ?? '').trim();
+      if (existing.isNotEmpty) return existing;
+      final created = 'node_${const Uuid().v4()}';
+      await prefs.setString(_stableNodeIdKey, created);
+      return created;
+    });
   }
 
   Future<void> cleanupLegacySyncState() =>
@@ -165,32 +205,35 @@ class LanSyncLocalStore {
   Future<List<LanSyncBaselineDebugPeerInfo>> loadBaselineDebugPeers() =>
       _tombstoneBaselineStore.loadBaselineDebugPeers();
 
-  Future<List<LanSyncPeerEntry>> loadPeers() async {
-    final prefs = await SharedPreferences.getInstance();
-    final peers = LanSyncStoreCodec.decodeStoredObjectList(
-      prefs.getString(_peersKey),
-    )
-        .map(LanSyncPeerEntry.fromJson)
-        .where((e) => e.id.isNotEmpty && e.host.isNotEmpty)
-        .toList();
-    peers.sort((a, b) {
-      final aUsed = a.lastUsedAt ?? a.updatedAt;
-      final bUsed = b.lastUsedAt ?? b.updatedAt;
-      return bUsed.compareTo(aUsed);
+  Future<List<LanSyncPeerEntry>> loadPeers() {
+    return _enqueueIo(() async {
+      final prefs = await SharedPreferences.getInstance();
+      final peers = LanSyncStoreCodec.decodeStoredObjectList(
+        prefs.getString(_peersKey),
+      )
+          .map(LanSyncPeerEntry.fromJson)
+          .where((e) => e.id.isNotEmpty && e.host.isNotEmpty)
+          .toList();
+      peers.sort((a, b) {
+        final aUsed = a.lastUsedAt ?? a.updatedAt;
+        final bUsed = b.lastUsedAt ?? b.updatedAt;
+        return bUsed.compareTo(aUsed);
+      });
+      return peers;
     });
-    return peers;
   }
 
-  Future<void> savePeers(List<LanSyncPeerEntry> peers) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(
-      _peersKey,
-      jsonEncode(peers.map((e) => e.toJson()).toList(growable: false)),
-    );
+  Future<void> savePeers(List<LanSyncPeerEntry> peers) {
+    return _enqueueIo(() async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _peersKey,
+        jsonEncode(peers.map((e) => e.toJson()).toList(growable: false)),
+      );
+    });
   }
 
-  Future<List<LanSyncHistoryEntry>> loadHistory() async {
-    final prefs = await SharedPreferences.getInstance();
+  List<LanSyncHistoryEntry> _loadHistoryUnlocked(SharedPreferences prefs) {
     final logs = LanSyncStoreCodec.decodeStoredObjectList(
       prefs.getString(_historyKey),
     ).map(LanSyncHistoryEntry.fromJson).where((e) => e.id.isNotEmpty).toList();
@@ -198,34 +241,49 @@ class LanSyncLocalStore {
     return logs;
   }
 
+  Future<List<LanSyncHistoryEntry>> loadHistory() {
+    return _enqueueIo(() async {
+      final prefs = await SharedPreferences.getInstance();
+      return _loadHistoryUnlocked(prefs);
+    });
+  }
+
   Future<List<LanSyncHistoryEntry>> appendHistory(
     LanSyncHistoryEntry entry,
-  ) async {
-    final current = await loadHistory();
-    final next = [entry, ...current];
-    if (next.length > _historyLimit) {
-      next.removeRange(_historyLimit, next.length);
-    }
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(
-      _historyKey,
-      jsonEncode(next.map((e) => e.toJson()).toList(growable: false)),
-    );
-    return next;
+  ) {
+    return _enqueueIo(() async {
+      final prefs = await SharedPreferences.getInstance();
+      final current = _loadHistoryUnlocked(prefs);
+      final next = [entry, ...current];
+      if (next.length > _historyLimit) {
+        next.removeRange(_historyLimit, next.length);
+      }
+      await prefs.setString(
+        _historyKey,
+        jsonEncode(next.map((e) => e.toJson()).toList(growable: false)),
+      );
+      return next;
+    });
   }
 
-  Future<void> clearHistory() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_historyKey);
+  Future<void> clearHistory() {
+    return _enqueueIo(() async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_historyKey);
+    });
   }
 
-  Future<bool> loadReceiveSilentImportEnabled() async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.getBool(_receiveSilentImportEnabledKey) ?? false;
+  Future<bool> loadReceiveSilentImportEnabled() {
+    return _enqueueIo(() async {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getBool(_receiveSilentImportEnabledKey) ?? false;
+    });
   }
 
-  Future<void> saveReceiveSilentImportEnabled(bool enabled) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_receiveSilentImportEnabledKey, enabled);
+  Future<void> saveReceiveSilentImportEnabled(bool enabled) {
+    return _enqueueIo(() async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_receiveSilentImportEnabledKey, enabled);
+    });
   }
 }

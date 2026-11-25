@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
@@ -46,27 +47,58 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   Future<void> _deleteFlushQueue = Future<void>.value();
   bool _inReservePool = false;
   bool _isSubmittingCustomMap = false;
+  late final Isar _isar = ref.read(isarProvider);
   StreamSubscription<void>? _mapsWatchSub;
   StreamSubscription<void>? _grenadesWatchSub;
 
   @override
   void initState() {
     super.initState();
-    final isar = ref.read(isarProvider);
-    _mapsWatchSub = isar.gameMaps.watchLazy().listen((_) {
+    _mapsWatchSub = _isar.gameMaps.watchLazy().listen((_) {
       if (mounted) setState(() {});
     });
-    _grenadesWatchSub = isar.grenades.watchLazy().listen((_) {
+    _grenadesWatchSub = _isar.grenades.watchLazy().listen((_) {
       if (mounted) setState(() {});
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant HomeScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isActiveTab &&
+        !widget.isActiveTab &&
+        _pendingDeleteMapIds.isNotEmpty) {
+      _activeUndoTimer?.cancel();
+      _activeUndoTimer = null;
+      _undoGeneration++;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        unawaited(_flushPendingDeletes(_isar));
+      });
+    }
   }
 
   @override
   void dispose() {
     _activeUndoTimer?.cancel();
     _activeUndoTimer = null;
+    _undoGeneration++;
     _mapsWatchSub?.cancel();
     _grenadesWatchSub?.cancel();
+    final pendingUndo = _activeUndoMap;
+    _activeUndoMap = null;
+    if (pendingUndo != null) {
+      _pendingDeleteMapIds.remove(pendingUndo.id);
+      _deleteFlushQueue = _deleteFlushQueue.then((_) async {
+        try {
+          if (!_isar.isOpen) return;
+          final fresh = await _isar.gameMaps.get(pendingUndo.id);
+          if (fresh != null) {
+            await MapManagementService(_isar).deleteCustomMaps([fresh]);
+          }
+        } catch (_) {}
+      });
+    }
     super.dispose();
   }
 
@@ -74,9 +106,20 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final snackBar = _activeUndoSnackBar;
     _activeUndoSnackBar = null;
     if (snackBar == null) return;
-    try {
-      snackBar.close();
-    } catch (_) {}
+    void closeNow() {
+      try {
+        snackBar.close();
+      } catch (_) {}
+    }
+
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) closeNow();
+      });
+      return;
+    }
+    closeNow();
   }
 
   Future<void> _commitPendingMapDelete(
@@ -732,11 +775,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                       child: TextField(
                         readOnly: true,
                         onTap: () async {
+                          await _flushPendingDeletes(isar);
+                          if (!mounted || !context.mounted) return;
                           final excludedIds = Set<int>.of(_pendingDeleteMapIds);
-                          if (excludedIds.isNotEmpty) {
-                            await _flushPendingDeletes(isar);
-                            if (!mounted || !context.mounted) return;
-                          }
                           await showSearch(
                             context: context,
                             delegate: GlobalSearchDelegate(

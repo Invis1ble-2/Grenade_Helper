@@ -169,17 +169,19 @@ class _MainAppState extends ConsumerState<MainApp> {
   }
 
   Future<void> _showOverlay() async {
-    try {
-      await globalOverlayServer?.ensureRunning();
-      if (globalWindowService?.isOverlayVisible != true) {
-        globalOverlayServer?.hideOverlay();
-        return;
-      }
-      await globalOverlayServer?.showOverlay();
-    } catch (e) {
-      debugPrint('[Main] Failed to show overlay: $e');
-      await globalWindowService?.hideOverlay();
+    final server = globalOverlayServer;
+    if (server == null) {
+      throw StateError('Overlay IPC server is unavailable');
     }
+    await server.ensureRunning();
+    if (globalWindowService?.isOverlayVisible != true) {
+      server.hideOverlay();
+      return;
+    }
+    if (!server.isConnected) {
+      throw StateError('Overlay process is not connected');
+    }
+    server.sendCommand('show_overlay');
   }
 
   void _hideOverlay() {

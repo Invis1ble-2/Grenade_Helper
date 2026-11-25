@@ -2,6 +2,8 @@ import '../../models/tag.dart';
 import '../lan_sync/lan_sync_local_store.dart';
 import 'data_package_models.dart';
 
+export 'data_package_models.dart' show PackageParams;
+
 class LanSyncManifestItem {
   final String key;
   final String mapName;
@@ -9,6 +11,7 @@ class LanSyncManifestItem {
   final int updatedAtMs;
   final Map<String, dynamic> rawData;
   final Set<String> filesToZip;
+  final Map<String, String> archiveNameBySourcePath;
 
   const LanSyncManifestItem({
     required this.key,
@@ -17,6 +20,7 @@ class LanSyncManifestItem {
     required this.updatedAtMs,
     this.rawData = const {},
     this.filesToZip = const <String>{},
+    this.archiveNameBySourcePath = const {},
   });
 
   Map<String, dynamic> toManifestJson() => {

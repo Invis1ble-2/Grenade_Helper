@@ -57,13 +57,24 @@ List<Widget> buildMapMarkerOverlayWidgets({
     required bool clustersAreImpact,
   }) setBatchState,
 }) {
-  bool isThrowPointVisible(Grenade g) => isRatioPointVisible(
-        g.xRatio,
-        g.yRatio,
-        visibleRect: visibleRatioRect,
-        marginX: pointCullMarginX,
-        marginY: pointCullMarginY,
-      );
+  bool isThrowPointVisible(Grenade g) {
+    if (hasValidImpactPoint(g) &&
+        isZeroLengthPointPair(
+          g.xRatio,
+          g.yRatio,
+          g.impactXRatio!,
+          g.impactYRatio!,
+        )) {
+      return false;
+    }
+    return isRatioPointVisible(
+      g.xRatio,
+      g.yRatio,
+      visibleRect: visibleRatioRect,
+      marginX: pointCullMarginX,
+      marginY: pointCullMarginY,
+    );
+  }
 
   bool isImpactPointVisible(Grenade g) {
     final x = g.impactXRatio;

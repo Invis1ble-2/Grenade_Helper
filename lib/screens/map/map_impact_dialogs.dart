@@ -101,32 +101,53 @@ Future<DeletedImpactGroupSnapshot?> detachAndDeleteEmptyImpactGroupInTxn(
   return snapshot;
 }
 
+// 构建单条爆点分组删除同步墓碑条目
+LanSyncEntityTombstoneEntry buildImpactGroupTombstoneEntry({
+  required String mapName,
+  required String layerName,
+  required int type,
+  required String name,
+  required double impactXRatio,
+  required double impactYRatio,
+  required int deletedAtMs,
+}) {
+  final entityKey = buildImpactGroupTombstoneKey(
+    mapName: mapName,
+    layerName: layerName,
+    type: type,
+    name: name,
+    impactXRatio: impactXRatio,
+    impactYRatio: impactYRatio,
+  );
+  return LanSyncEntityTombstoneEntry(
+    entityType: LanSyncEntityTombstoneType.impactGroup,
+    entityKey: entityKey,
+    mapName: mapName,
+    deletedAt: deletedAtMs,
+    payload: {
+      'name': name,
+      'layerName': layerName,
+      'type': type,
+      'impactXRatio': impactXRatio,
+      'impactYRatio': impactYRatio,
+    },
+  );
+}
+
 // 为事务内删除的空爆点分组写入同步墓碑
 Future<void> recordDeletedImpactGroupTombstone(
   DeletedImpactGroupSnapshot snapshot, {
   DateTime? deletedAt,
 }) async {
-  final entityKey = buildImpactGroupTombstoneKey(
-    mapName: snapshot.mapName,
-    layerName: snapshot.layerName,
-    type: snapshot.type,
-    name: snapshot.name,
-    impactXRatio: snapshot.impactXRatio,
-    impactYRatio: snapshot.impactYRatio,
-  );
   await LanSyncLocalStore().upsertEntityTombstones([
-    LanSyncEntityTombstoneEntry(
-      entityType: LanSyncEntityTombstoneType.impactGroup,
-      entityKey: entityKey,
+    buildImpactGroupTombstoneEntry(
       mapName: snapshot.mapName,
-      deletedAt: (deletedAt ?? DateTime.now()).millisecondsSinceEpoch,
-      payload: {
-        'name': snapshot.name,
-        'layerName': snapshot.layerName,
-        'type': snapshot.type,
-        'impactXRatio': snapshot.impactXRatio,
-        'impactYRatio': snapshot.impactYRatio,
-      },
+      layerName: snapshot.layerName,
+      type: snapshot.type,
+      name: snapshot.name,
+      impactXRatio: snapshot.impactXRatio,
+      impactYRatio: snapshot.impactYRatio,
+      deletedAtMs: (deletedAt ?? DateTime.now()).millisecondsSinceEpoch,
     ),
   ]);
 }
@@ -506,7 +527,7 @@ class _AddImpactGroupDialogState extends State<_AddImpactGroupDialog> {
     }
     setState(() => _isSubmitting = true);
     try {
-      final normalizedName = name.toLowerCase();
+      final normalizedName = normalizeImpactGroupName(name);
       final currentGroups = await loadImpactGroups(
         widget.isar,
         widget.cluster,
@@ -514,7 +535,7 @@ class _AddImpactGroupDialogState extends State<_AddImpactGroupDialog> {
       );
       if (currentGroups.any((g) =>
           g.type == _selectedType &&
-          g.name.trim().toLowerCase() == normalizedName)) {
+          normalizeImpactGroupName(g.name) == normalizedName)) {
         if (mounted) {
           setState(() {
             _errorText = "该爆点下分组名称已存在";
@@ -924,13 +945,13 @@ class _RenameImpactPointDialogState extends State<_RenameImpactPointDialog> {
             .layerIdEqualTo(group.layerId)
             .typeEqualTo(group.type)
             .findAll();
-        final normalizedTarget = trimmed.toLowerCase();
+        final normalizedTarget = normalizeImpactGroupName(trimmed);
         final hasDuplicate = sameLayerTypeGroups.any((other) {
           if (other.id == group.id) return false;
           final dx = other.impactXRatio - group.impactXRatio;
           final dy = other.impactYRatio - group.impactYRatio;
           if (dx * dx + dy * dy >= 0.02 * 0.02) return false;
-          return other.name.trim().toLowerCase() == normalizedTarget;
+          return normalizeImpactGroupName(other.name) == normalizedTarget;
         });
         if (hasDuplicate) {
           if (!mounted) return;
@@ -968,7 +989,7 @@ class _RenameImpactPointDialogState extends State<_RenameImpactPointDialog> {
         });
 
         // 仅当旧语义键已不再被同层同类型其他分组占用时写入旧名称墓碑
-        if (oldName.trim().toLowerCase() != normalizedTarget) {
+        if (normalizeImpactGroupName(oldName) != normalizedTarget) {
           final layer = await isar.mapLayers.get(group.layerId);
           if (layer != null) {
             await layer.map.load();

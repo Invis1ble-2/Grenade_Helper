@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:isar_community/isar.dart';
 
 import '../../models.dart';
+import '../../services/data/package_sync_helpers.dart';
 import '../../services/data_service.dart';
 import '../../widgets/map_icon.dart';
 import 'import_preview_items.dart';
@@ -34,22 +35,39 @@ class ImportPreviewMapSelectionView extends StatelessWidget {
               itemCount: preview.mapNames.length,
               itemBuilder: (context, index) {
                 final mapName = preview.mapNames[index];
-                final count = preview.grenadesByMap[mapName]?.length ?? 0;
+                final targetMapKey = normalizeMapNameKey(mapName);
+                var count = 0;
+                for (final entry in preview.grenadesByMap.entries) {
+                  if (normalizeMapNameKey(entry.key) == targetMapKey) {
+                    count += entry.value.length;
+                  }
+                }
                 final tombstoneCount = preview.grenadeTombstones
-                    .where((item) => item.mapName.trim() == mapName.trim())
+                    .where(
+                      (item) =>
+                          normalizeMapNameKey(item.mapName) == targetMapKey,
+                    )
                     .length;
                 final entityTombstoneCount = preview.entityTombstones
-                    .where((item) => item.mapName.trim() == mapName.trim())
+                    .where(
+                      (item) =>
+                          normalizeMapNameKey(item.mapName) == targetMapKey,
+                    )
                     .length;
-                final gameMap =
-                    isar.gameMaps.filter().nameEqualTo(mapName).findFirstSync();
+                final gameMap = isar.gameMaps
+                    .filter()
+                    .nameEqualTo(mapName.trim(), caseSensitive: false)
+                    .findFirstSync();
                 var packageIconPath = '';
                 for (final mapData in preview.maps) {
-                  if (mapData.mapName.trim() == mapName.trim()) {
-                    packageIconPath = mapData.iconPath;
+                  if (normalizeMapNameKey(mapData.mapName) == targetMapKey) {
+                    packageIconPath = mapData.iconPath.trim();
                     break;
                   }
                 }
+                final iconPath = gameMap != null
+                    ? gameMap.iconPath
+                    : (isAssetPath(packageIconPath) ? packageIconPath : '');
 
                 final subtitleParts = <String>['$count 个道具'];
                 if (tombstoneCount > 0) {
@@ -63,7 +81,7 @@ class ImportPreviewMapSelectionView extends StatelessWidget {
                   margin: const EdgeInsets.only(bottom: 12),
                   child: ListTile(
                     leading: MapIcon(
-                      path: gameMap?.iconPath ?? packageIconPath,
+                      path: iconPath,
                       size: 40,
                     ),
                     title: Text(

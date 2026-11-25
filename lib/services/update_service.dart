@@ -23,11 +23,17 @@ class UpdateInfo {
 
   factory UpdateInfo.fromJson(Map<String, dynamic> json) {
     return UpdateInfo(
-      versionCode: json['versionCode'] ?? 0,
-      versionName: json['versionName'] ?? '',
-      content: json['content'] ?? '',
-      downloadUrl: json['downloadUrl'] ?? '',
-      forceUpdate: json['forceUpdate'] ?? false,
+      versionCode: (json['versionCode'] as num?)?.toInt() ?? 0,
+      versionName: json['versionName'] is String
+          ? json['versionName'] as String
+          : (json['versionName']?.toString() ?? ''),
+      content: json['content'] is String
+          ? json['content'] as String
+          : (json['content']?.toString() ?? ''),
+      downloadUrl: json['downloadUrl'] is String
+          ? json['downloadUrl'] as String
+          : (json['downloadUrl']?.toString() ?? ''),
+      forceUpdate: json['forceUpdate'] == true,
     );
   }
 }
@@ -66,8 +72,10 @@ class UpdateService {
           .timeout(const Duration(seconds: 10));
       if (response.statusCode != 200) return null;
 
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      if (decoded is! Map) return null;
       final latestInfo = UpdateInfo.fromJson(
-        jsonDecode(response.body) as Map<String, dynamic>,
+        Map<String, dynamic>.from(decoded),
       );
       return _isNewerVersion(latestInfo.versionName, packageInfo.version)
           ? latestInfo

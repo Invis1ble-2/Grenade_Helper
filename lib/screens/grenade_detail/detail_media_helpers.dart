@@ -14,6 +14,7 @@ import 'package:pro_image_editor/pro_image_editor.dart';
 import '../../models.dart';
 import '../../services/data_service.dart';
 import '../../services/settings_service.dart';
+import '../../widgets/path_image_provider.dart';
 
 /// 媒体导入来源选项。
 enum DetailMediaSource { gallery, clipboard }
@@ -518,8 +519,23 @@ Future<bool> editDetailStepImage(
   return updated;
 }
 
+Widget _buildFullscreenImagePlaceholder() {
+  return const Column(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Icon(Icons.broken_image_outlined, size: 48, color: Colors.white54),
+      SizedBox(height: 12),
+      Text(
+        '图片不存在或无法加载',
+        style: TextStyle(color: Colors.white70, fontSize: 14),
+      ),
+    ],
+  );
+}
+
 /// 打开全屏可缩放图片查看页。
 void showFullscreenDetailImage(BuildContext context, String imagePath) {
+  final imageProvider = imageProviderFromPath(imagePath);
   Navigator.push(
     context,
     MaterialPageRoute(
@@ -535,12 +551,17 @@ void showFullscreenDetailImage(BuildContext context, String imagePath) {
         ),
         extendBodyBehindAppBar: true,
         body: Center(
-          child: PhotoView(
-            imageProvider: FileImage(File(imagePath)),
-            minScale: PhotoViewComputedScale.contained,
-            maxScale: PhotoViewComputedScale.covered * 3,
-            backgroundDecoration: const BoxDecoration(color: Colors.black),
-          ),
+          child: imageProvider == null
+              ? _buildFullscreenImagePlaceholder()
+              : PhotoView(
+                  imageProvider: imageProvider,
+                  minScale: PhotoViewComputedScale.contained,
+                  maxScale: PhotoViewComputedScale.covered * 3,
+                  backgroundDecoration:
+                      const BoxDecoration(color: Colors.black),
+                  errorBuilder: (_, __, ___) =>
+                      _buildFullscreenImagePlaceholder(),
+                ),
         ),
       ),
     ),

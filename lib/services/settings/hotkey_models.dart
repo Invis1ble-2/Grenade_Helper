@@ -1,5 +1,35 @@
 import 'package:flutter/services.dart';
 
+final Map<int, LogicalKeyboardKey> _canonicalHotkeyPrimaryKeys = {
+  LogicalKeyboardKey.numpadEnter.keyId: LogicalKeyboardKey.enter,
+  LogicalKeyboardKey.exclamation.keyId: LogicalKeyboardKey.digit1,
+  LogicalKeyboardKey.at.keyId: LogicalKeyboardKey.digit2,
+  LogicalKeyboardKey.numberSign.keyId: LogicalKeyboardKey.digit3,
+  LogicalKeyboardKey.dollar.keyId: LogicalKeyboardKey.digit4,
+  LogicalKeyboardKey.percent.keyId: LogicalKeyboardKey.digit5,
+  LogicalKeyboardKey.caret.keyId: LogicalKeyboardKey.digit6,
+  LogicalKeyboardKey.ampersand.keyId: LogicalKeyboardKey.digit7,
+  LogicalKeyboardKey.asterisk.keyId: LogicalKeyboardKey.digit8,
+  LogicalKeyboardKey.parenthesisLeft.keyId: LogicalKeyboardKey.digit9,
+  LogicalKeyboardKey.parenthesisRight.keyId: LogicalKeyboardKey.digit0,
+  LogicalKeyboardKey.tilde.keyId: LogicalKeyboardKey.backquote,
+  LogicalKeyboardKey.underscore.keyId: LogicalKeyboardKey.minus,
+  LogicalKeyboardKey.add.keyId: LogicalKeyboardKey.equal,
+  LogicalKeyboardKey.braceLeft.keyId: LogicalKeyboardKey.bracketLeft,
+  LogicalKeyboardKey.braceRight.keyId: LogicalKeyboardKey.bracketRight,
+  LogicalKeyboardKey.bar.keyId: LogicalKeyboardKey.backslash,
+  LogicalKeyboardKey.colon.keyId: LogicalKeyboardKey.semicolon,
+  LogicalKeyboardKey.quote.keyId: LogicalKeyboardKey.quoteSingle,
+  LogicalKeyboardKey.less.keyId: LogicalKeyboardKey.comma,
+  LogicalKeyboardKey.greater.keyId: LogicalKeyboardKey.period,
+  LogicalKeyboardKey.question.keyId: LogicalKeyboardKey.slash,
+};
+
+/// 将小键盘回车与移位符号键归一化为等效 Win32 基准主键。
+LogicalKeyboardKey normalizeHotkeyPrimaryKey(LogicalKeyboardKey key) {
+  return _canonicalHotkeyPrimaryKeys[key.keyId] ?? key;
+}
+
 class HotkeyConfig {
   final LogicalKeyboardKey key;
   final Set<LogicalKeyboardKey> modifiers;
@@ -118,9 +148,12 @@ class HotkeyConfig {
     return HotkeyConfig(key: key, modifiers: modifiers);
   }
 
-  /// 忽略左右侧差异，判断两个热键配置是否冲突。
+  /// 忽略左右侧及等效虚拟主键差异，判断两个热键配置是否冲突。
   bool conflictsWith(HotkeyConfig other) {
-    if (key.keyId != other.key.keyId) return false;
+    if (normalizeHotkeyPrimaryKey(key).keyId !=
+        normalizeHotkeyPrimaryKey(other.key).keyId) {
+      return false;
+    }
     final currentModifiers = _normalizedModifierIds();
     final otherModifiers = other._normalizedModifierIds();
     return currentModifiers.length == otherModifiers.length &&

@@ -3,7 +3,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
 import '../models/cloud_package.dart';
+import '../providers.dart';
 import '../services/cloud_package_service.dart';
+import '../services/data/package_sync_helpers.dart';
+import '../services/data_service.dart';
 import 'import_preview_screen.dart';
 
 /// 在线云端道具库页面
@@ -126,6 +129,7 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
       }
 
       String? result;
+      PackagePreviewResult? postPreview;
       try {
         result = await Navigator.push<String>(
           context,
@@ -133,24 +137,41 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
             builder: (_) => ImportPreviewScreen(filePath: filePath),
           ),
         );
+        try {
+          if (mounted) {
+            postPreview = await DataService(ref.read(isarProvider))
+                .previewPackage(filePath);
+          }
+        } catch (_) {}
       } finally {
         await CloudPackageService.cleanupDownloadedFile(filePath);
       }
 
-      if (result != null) {
-        final isImportSucceeded =
-            (result.contains('成功') || result.contains('导入完成')) &&
-                !result.contains('未选择') &&
-                !result.contains('没有可导入') &&
-                !result.contains('失败');
-        if (isImportSucceeded) {
-          await CloudPackageService.markPackageImported(pkg.id, pkg.version);
-          if (mounted) {
+      if (!mounted) return;
+      final hasActualImportChanges = result != null &&
+          (result.contains('成功') || result.contains('导入完成')) &&
+          !result.contains('未选择') &&
+          !result.contains('没有可导入') &&
+          !result.contains('未导入') &&
+          !result.contains('失败');
+      final hasRemainingImportable = postPreview != null &&
+          collectImportableGrenadeIds(postPreview).isNotEmpty;
+      final isPackageAllUpToDate = postPreview != null &&
+          !hasRemainingImportable &&
+          postPreview.metadataChangeCount == 0;
+      final shouldMarkImported = (hasActualImportChanges &&
+              postPreview != null &&
+              !hasRemainingImportable) ||
+          isPackageAllUpToDate;
+      if (shouldMarkImported) {
+        await CloudPackageService.markPackageImported(pkg.id, pkg.version);
+        if (mounted) {
+          setState(() {
             _lastImportedDates[pkg.id] = pkg.version;
-          }
+          });
         }
-        if (mounted) _showMessage(result);
       }
+      if (result != null && mounted) _showMessage(result);
     } catch (e) {
       if (mounted && _latestDownloadTokenById[pkg.id] == token) {
         _showMessage('导入失败: $e');

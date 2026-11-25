@@ -78,10 +78,14 @@ class LanSyncPackageBuilder {
   }
 
   Future<Map<String, LanSyncManifestItem>> _buildGrenadeManifestItems(
-    List<Grenade> grenades,
-  ) async {
+    List<Grenade> grenades, {
+    PackageArchiveNameAllocator? archiveNameAllocator,
+  }) async {
     if (grenades.isEmpty) return const {};
-    final syncBundle = await buildLanSyncBundle(grenades);
+    final syncBundle = await buildLanSyncBundle(
+      grenades,
+      archiveNameAllocator: archiveNameAllocator,
+    );
     final result = <String, LanSyncManifestItem>{};
     for (var i = 0; i < grenades.length; i++) {
       final grenade = grenades[i];
@@ -90,6 +94,11 @@ class LanSyncPackageBuilder {
       final mapName = (rawData['mapName'] as String? ?? '').trim();
       if (uniqueId.isEmpty || mapName.isEmpty) continue;
       final filesToZip = await _collectGrenadeFilesToZip(grenade);
+      final archiveNameBySourcePath = <String, String>{
+        for (final filePath in filesToZip)
+          if (syncBundle.archiveNameBySourcePath.containsKey(filePath))
+            filePath: syncBundle.archiveNameBySourcePath[filePath]!,
+      };
       result[uniqueId] = LanSyncManifestItem(
         key: uniqueId,
         mapName: mapName,
@@ -97,6 +106,7 @@ class LanSyncPackageBuilder {
         updatedAtMs: grenade.updatedAt.millisecondsSinceEpoch,
         rawData: rawData,
         filesToZip: filesToZip,
+        archiveNameBySourcePath: archiveNameBySourcePath,
       );
     }
     return result;
@@ -254,9 +264,11 @@ class LanSyncPackageBuilder {
   }
 
   Future<Map<String, LanSyncManifestItem>> _buildMapManifestItems(
-    Map<String, GameMap> scopedMaps,
-  ) async {
+    Map<String, GameMap> scopedMaps, {
+    PackageArchiveNameAllocator? archiveNameAllocator,
+  }) async {
     if (scopedMaps.isEmpty) return const {};
+    final allocator = archiveNameAllocator ?? PackageArchiveNameAllocator();
     final result = <String, LanSyncManifestItem>{};
     for (final map in scopedMaps.values) {
       if (isBuiltinAssetMap(map)) continue;
@@ -264,6 +276,7 @@ class LanSyncPackageBuilder {
       final packageMap = await exportEngine.buildPackageMapData(
         map,
         filesToZip: filesToZip,
+        archiveNameAllocator: allocator,
       );
       if (packageMap == null) continue;
       final mapName = packageMap.mapName.trim();
@@ -271,6 +284,11 @@ class LanSyncPackageBuilder {
       final payload = packageMap.toJson();
       final digestPayload =
           await _buildMapDigestPayload(map, packageMap.mapName);
+      final archiveNameBySourcePath = <String, String>{
+        for (final filePath in filesToZip)
+          if (allocator.archiveNameBySourcePath.containsKey(filePath))
+            filePath: allocator.archiveNameBySourcePath[filePath]!,
+      };
       result[mapName] = LanSyncManifestItem(
         key: mapName,
         mapName: mapName,
@@ -278,6 +296,7 @@ class LanSyncPackageBuilder {
         updatedAtMs: 0,
         rawData: payload,
         filesToZip: filesToZip,
+        archiveNameBySourcePath: archiveNameBySourcePath,
       );
     }
     return result;
@@ -413,11 +432,18 @@ class LanSyncPackageBuilder {
     if (scopedMaps.isEmpty) {
       return const LanSyncManifestBundle();
     }
+    final archiveNameAllocator = PackageArchiveNameAllocator();
     final grenades = await _loadScopedGrenades(scopedMaps);
-    final grenadeItems = await _buildGrenadeManifestItems(grenades);
+    final grenadeItems = await _buildGrenadeManifestItems(
+      grenades,
+      archiveNameAllocator: archiveNameAllocator,
+    );
     final tagItems = await _buildTagManifestItems(scopedMaps);
     final areaItems = await _buildAreaManifestItems(scopedMaps);
-    final mapItems = await _buildMapManifestItems(scopedMaps);
+    final mapItems = await _buildMapManifestItems(
+      scopedMaps,
+      archiveNameAllocator: archiveNameAllocator,
+    );
     final favoriteFolderItems =
         await _buildFavoriteFolderManifestItems(scopedMaps);
     final impactGroupItems = await _buildImpactGroupManifestItems(scopedMaps);
@@ -458,8 +484,12 @@ class LanSyncPackageBuilder {
     List<Grenade> grenades, {
     List<PackageGrenadeTombstoneData> grenadeTombstones = const [],
     List<PackageEntityTombstoneData> entityTombstones = const [],
+    PackageArchiveNameAllocator? archiveNameAllocator,
   }) async {
-    final base = await exportEngine.buildExportBundle(grenades);
+    final base = await exportEngine.buildExportBundle(
+      grenades,
+      archiveNameAllocator: archiveNameAllocator,
+    );
     final grenadeItems = base.grenades
         .map((item) => Map<String, dynamic>.from(item))
         .toList(growable: false);
@@ -507,6 +537,7 @@ class LanSyncPackageBuilder {
       entityTombstones:
           entityTombstones.map((e) => e.toJson()).toList(growable: false),
       filesToZip: base.filesToZip,
+      archiveNameBySourcePath: base.archiveNameBySourcePath,
     );
   }
 
@@ -523,6 +554,7 @@ class LanSyncPackageBuilder {
     List<Map<String, dynamic>> explicitFavoriteFolderPayloads = const [],
     List<Map<String, dynamic>> explicitImpactGroupPayloads = const [],
     Set<String> explicitFilesToZip = const <String>{},
+    Map<String, String> explicitArchiveNameBySourcePath = const {},
     List<PackageGrenadeTombstoneData> grenadeTombstones = const [],
     List<PackageEntityTombstoneData> entityTombstones = const [],
   }) async {
@@ -563,6 +595,7 @@ class LanSyncPackageBuilder {
             entityTombstones:
                 entityTombstones.map((e) => e.toJson()).toList(growable: false),
             filesToZip: explicitFilesToZip,
+            archiveNameBySourcePath: explicitArchiveNameBySourcePath,
           )
         : await buildLanSyncBundle(
             grenades,
@@ -595,6 +628,7 @@ class LanSyncPackageBuilder {
         filesToCopy: syncBundle.filesToZip.toList(),
         schemaVersion: lanSyncSchemaVersion,
         packageType: packageTypeLanSync,
+        archiveNameBySourcePath: syncBundle.archiveNameBySourcePath,
       ),
     );
 
@@ -808,7 +842,7 @@ class LanSyncPackageBuilder {
     Map<String, dynamic> shared,
     Map<String, String> packageFileHashes,
   ) async {
-    final sharedUpdatedAtMs = shared['updatedAt'] as int? ?? 0;
+    final sharedUpdatedAtMs = (shared['updatedAt'] as num?)?.toInt() ?? 0;
     final localUpdatedAtMs = local.updatedAt.millisecondsSinceEpoch;
     if (sharedUpdatedAtMs > localUpdatedAtMs) return true;
     if (sharedUpdatedAtMs < localUpdatedAtMs) return false;

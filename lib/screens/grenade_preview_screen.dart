@@ -25,12 +25,14 @@ class GrenadePreviewScreen extends StatelessWidget {
     this.packageFileSizes,
   });
 
-  List<dynamic> _sortSteps(List<dynamic> rawSteps) {
-    final indexed = <({int originalIndex, int sortKey, dynamic step})>[];
-    for (var i = 0; i < rawSteps.length; i++) {
-      final item = rawSteps[i];
-      final sortKey = item is Map ? ((item['index'] as num?)?.toInt() ?? i) : i;
-      indexed.add((originalIndex: i, sortKey: sortKey, step: item));
+  List<Map<String, dynamic>> _sortSteps(List<dynamic> rawSteps) {
+    final indexed =
+        <({int originalIndex, int sortKey, Map<String, dynamic> step})>[];
+    final maps = rawSteps.whereType<Map>().toList(growable: false);
+    for (var i = 0; i < maps.length; i++) {
+      final step = Map<String, dynamic>.from(maps[i]);
+      final sortKey = (step['index'] as num?)?.toInt() ?? i;
+      indexed.add((originalIndex: i, sortKey: sortKey, step: step));
     }
     indexed.sort((a, b) {
       final c = a.sortKey.compareTo(b.sortKey);
@@ -39,13 +41,14 @@ class GrenadePreviewScreen extends StatelessWidget {
     return indexed.map((e) => e.step).toList(growable: false);
   }
 
-  List<dynamic> _sortMedias(List<dynamic> rawMedias) {
-    final indexed = <({int originalIndex, int sortKey, dynamic media})>[];
-    for (var i = 0; i < rawMedias.length; i++) {
-      final item = rawMedias[i];
-      final sortKey =
-          item is Map ? ((item['sortOrder'] as num?)?.toInt() ?? i) : i;
-      indexed.add((originalIndex: i, sortKey: sortKey, media: item));
+  List<Map<String, dynamic>> _sortMedias(List<dynamic> rawMedias) {
+    final indexed =
+        <({int originalIndex, int sortKey, Map<String, dynamic> media})>[];
+    final maps = rawMedias.whereType<Map>().toList(growable: false);
+    for (var i = 0; i < maps.length; i++) {
+      final media = Map<String, dynamic>.from(maps[i]);
+      final sortKey = (media['sortOrder'] as num?)?.toInt() ?? i;
+      indexed.add((originalIndex: i, sortKey: sortKey, media: media));
     }
     indexed.sort((a, b) {
       final c = a.sortKey.compareTo(b.sortKey);
@@ -56,7 +59,8 @@ class GrenadePreviewScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final steps = _sortSteps((grenade.rawData['steps'] as List?) ?? const []);
+    final rawSteps = grenade.rawData['steps'];
+    final steps = _sortSteps(rawSteps is List ? rawSteps : const []);
 
     return Scaffold(
       appBar: AppBar(
@@ -111,10 +115,12 @@ class GrenadePreviewScreen extends StatelessWidget {
     );
   }
 
-  Widget _buildStepCard(BuildContext context, dynamic stepData, int index) {
+  Widget _buildStepCard(
+      BuildContext context, Map<String, dynamic> stepData, int index) {
     final title = stepData['title'] as String? ?? '';
     final description = stepData['description'] as String? ?? '';
-    final medias = _sortMedias((stepData['medias'] as List?) ?? const []);
+    final rawMedias = stepData['medias'];
+    final medias = _sortMedias(rawMedias is List ? rawMedias : const []);
 
     return Card(
       margin: const EdgeInsets.only(bottom: 16),
@@ -177,10 +183,10 @@ class GrenadePreviewScreen extends StatelessWidget {
     );
   }
 
-  Widget _buildMediaItem(dynamic mediaData) {
+  Widget _buildMediaItem(Map<String, dynamic> mediaData) {
     final path = mediaData['path'] as String? ?? '';
     final lookupKey = extractArchiveFileNameFromPackagePath(path);
-    final type = mediaData['type'] as int? ?? 0;
+    final type = (mediaData['type'] as num?)?.toInt() ?? 0;
     final imageBytes = memoryImages[path] ??
         (lookupKey.isEmpty ? null : memoryImages[lookupKey]);
 

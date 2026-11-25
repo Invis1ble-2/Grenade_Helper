@@ -1,5 +1,6 @@
 import '../../models.dart';
 import '../../models/tag.dart';
+import 'package_sync_helpers.dart';
 
 const int maxImportPackageSizeBytes = 1024 * 1024 * 1024;
 const int maxImportPackageFileCount = 1000;
@@ -35,10 +36,12 @@ class PackageManifestFileEntry {
 
   factory PackageManifestFileEntry.fromJson(Map<String, dynamic> json) {
     return PackageManifestFileEntry(
-      path: (json['path'] as String? ?? '').trim(),
-      kind: (json['kind'] as String? ?? '').trim(),
-      sizeBytes: json['sizeBytes'] as int? ?? 0,
-      sha256: (json['sha256'] as String? ?? '').trim().toLowerCase(),
+      path: (json['path'] is String ? json['path'] as String : '').trim(),
+      kind: (json['kind'] is String ? json['kind'] as String : '').trim(),
+      sizeBytes: (json['sizeBytes'] as num?)?.toInt() ?? 0,
+      sha256: (json['sha256'] is String ? json['sha256'] as String : '')
+          .trim()
+          .toLowerCase(),
     );
   }
 
@@ -72,18 +75,25 @@ class PackageManifestData {
     final files = <PackageManifestFileEntry>[];
     if (filesRaw is List) {
       for (final raw in filesRaw) {
-        if (raw is! Map<String, dynamic>) continue;
-        files.add(PackageManifestFileEntry.fromJson(raw));
+        if (raw is! Map) continue;
+        files.add(
+          PackageManifestFileEntry.fromJson(Map<String, dynamic>.from(raw)),
+        );
       }
     }
     return PackageManifestData(
-      manifestVersion: json['manifestVersion'] as int? ?? 0,
-      schemaVersion: json['schemaVersion'] as int? ?? 1,
-      packageType: (json['packageType'] as String? ?? '').trim(),
-      createdAt:
-          json['createdAt'] as int? ?? DateTime.now().millisecondsSinceEpoch,
+      manifestVersion: (json['manifestVersion'] as num?)?.toInt() ?? 0,
+      schemaVersion: (json['schemaVersion'] as num?)?.toInt() ?? 1,
+      packageType:
+          (json['packageType'] is String ? json['packageType'] as String : '')
+              .trim(),
+      createdAt: (json['createdAt'] as num?)?.toInt() ??
+          DateTime.now().millisecondsSinceEpoch,
       files: files,
-      contentHmac: (json['contentHmac'] as String? ?? '').trim().toLowerCase(),
+      contentHmac:
+          (json['contentHmac'] is String ? json['contentHmac'] as String : '')
+              .trim()
+              .toLowerCase(),
     );
   }
 
@@ -225,7 +235,9 @@ class PackagePreviewResult {
     void collectNames(Iterable<String> names) {
       for (final raw in names) {
         final trimmed = raw.trim();
-        if (trimmed.isEmpty || !seen.add(trimmed)) continue;
+        if (trimmed.isEmpty) continue;
+        final normKey = normalizeMapNameKey(trimmed);
+        if (!seen.add(normKey)) continue;
         ordered.add(trimmed);
       }
     }
@@ -256,10 +268,12 @@ class PackageGrenadeTombstoneData {
 
   factory PackageGrenadeTombstoneData.fromJson(Map<String, dynamic> json) {
     return PackageGrenadeTombstoneData(
-      uniqueId: (json['uniqueId'] as String? ?? '').trim(),
-      mapName: (json['mapName'] as String? ?? '').trim(),
-      deletedAt:
-          json['deletedAt'] as int? ?? DateTime.now().millisecondsSinceEpoch,
+      uniqueId:
+          (json['uniqueId'] is String ? json['uniqueId'] as String : '').trim(),
+      mapName:
+          (json['mapName'] is String ? json['mapName'] as String : '').trim(),
+      deletedAt: (json['deletedAt'] as num?)?.toInt() ??
+          DateTime.now().millisecondsSinceEpoch,
     );
   }
 
@@ -288,11 +302,16 @@ class PackageEntityTombstoneData {
   factory PackageEntityTombstoneData.fromJson(Map<String, dynamic> json) {
     final rawPayload = json['payload'];
     return PackageEntityTombstoneData(
-      entityType: (json['entityType'] as String? ?? '').trim(),
-      entityKey: (json['entityKey'] as String? ?? '').trim(),
-      mapName: (json['mapName'] as String? ?? '').trim(),
-      deletedAt:
-          json['deletedAt'] as int? ?? DateTime.now().millisecondsSinceEpoch,
+      entityType:
+          (json['entityType'] is String ? json['entityType'] as String : '')
+              .trim(),
+      entityKey:
+          (json['entityKey'] is String ? json['entityKey'] as String : '')
+              .trim(),
+      mapName:
+          (json['mapName'] is String ? json['mapName'] as String : '').trim(),
+      deletedAt: (json['deletedAt'] as num?)?.toInt() ??
+          DateTime.now().millisecondsSinceEpoch,
       payload: rawPayload is Map
           ? Map<String, dynamic>.from(rawPayload)
           : const <String, dynamic>{},
@@ -331,15 +350,18 @@ class PackageTagData {
 
   factory PackageTagData.fromJson(Map<String, dynamic> json) {
     return PackageTagData(
-      tagUuid: (json['tagUuid'] as String? ?? '').trim(),
-      mapName: (json['mapName'] as String? ?? '').trim(),
-      name: (json['name'] as String? ?? '').trim(),
-      dimension: json['dimension'] as int? ?? TagDimension.custom,
-      colorValue: json['colorValue'] as int? ?? 0xFF607D8B,
-      groupName: json['groupName'] as String?,
-      isSystem: json['isSystem'] as bool? ?? false,
-      updatedAt:
-          json['updatedAt'] as int? ?? DateTime.now().millisecondsSinceEpoch,
+      tagUuid:
+          (json['tagUuid'] is String ? json['tagUuid'] as String : '').trim(),
+      mapName:
+          (json['mapName'] is String ? json['mapName'] as String : '').trim(),
+      name: (json['name'] is String ? json['name'] as String : '').trim(),
+      dimension: (json['dimension'] as num?)?.toInt() ?? TagDimension.custom,
+      colorValue: (json['colorValue'] as num?)?.toInt() ?? 0xFF607D8B,
+      groupName:
+          json['groupName'] is String ? json['groupName'] as String : null,
+      isSystem: json['isSystem'] == true,
+      updatedAt: (json['updatedAt'] as num?)?.toInt() ??
+          DateTime.now().millisecondsSinceEpoch,
     );
   }
 
@@ -377,17 +399,21 @@ class PackageAreaData {
   });
 
   factory PackageAreaData.fromJson(Map<String, dynamic> json) {
+    final createdAt = (json['createdAt'] as num?)?.toInt() ??
+        DateTime.now().millisecondsSinceEpoch;
     return PackageAreaData(
-      tagUuid: (json['tagUuid'] as String? ?? '').trim(),
-      mapName: (json['mapName'] as String? ?? '').trim(),
-      layerName: (json['layerName'] as String? ?? '').trim(),
-      name: (json['name'] as String? ?? '').trim(),
-      colorValue: json['colorValue'] as int? ?? 0xFF4CAF50,
-      strokes: json['strokes'] as String? ?? '[]',
-      createdAt:
-          json['createdAt'] as int? ?? DateTime.now().millisecondsSinceEpoch,
-      updatedAt: json['updatedAt'] as int? ??
-          (json['createdAt'] as int? ?? DateTime.now().millisecondsSinceEpoch),
+      tagUuid:
+          (json['tagUuid'] is String ? json['tagUuid'] as String : '').trim(),
+      mapName:
+          (json['mapName'] is String ? json['mapName'] as String : '').trim(),
+      layerName:
+          (json['layerName'] is String ? json['layerName'] as String : '')
+              .trim(),
+      name: (json['name'] is String ? json['name'] as String : '').trim(),
+      colorValue: (json['colorValue'] as num?)?.toInt() ?? 0xFF4CAF50,
+      strokes: json['strokes'] is String ? json['strokes'] as String : '[]',
+      createdAt: createdAt,
+      updatedAt: (json['updatedAt'] as num?)?.toInt() ?? createdAt,
     );
   }
 
@@ -422,14 +448,16 @@ class PackageFavoriteFolderData {
 
   factory PackageFavoriteFolderData.fromJson(Map<String, dynamic> json) {
     return PackageFavoriteFolderData(
-      mapName: (json['mapName'] as String? ?? '').trim(),
-      name: (json['name'] as String? ?? '').trim(),
-      nameKey: (json['nameKey'] as String? ?? '').trim(),
-      sortOrder: json['sortOrder'] as int? ?? 0,
-      createdAt:
-          json['createdAt'] as int? ?? DateTime.now().millisecondsSinceEpoch,
-      updatedAt:
-          json['updatedAt'] as int? ?? DateTime.now().millisecondsSinceEpoch,
+      mapName:
+          (json['mapName'] is String ? json['mapName'] as String : '').trim(),
+      name: (json['name'] is String ? json['name'] as String : '').trim(),
+      nameKey:
+          (json['nameKey'] is String ? json['nameKey'] as String : '').trim(),
+      sortOrder: (json['sortOrder'] as num?)?.toInt() ?? 0,
+      createdAt: (json['createdAt'] as num?)?.toInt() ??
+          DateTime.now().millisecondsSinceEpoch,
+      updatedAt: (json['updatedAt'] as num?)?.toInt() ??
+          DateTime.now().millisecondsSinceEpoch,
     );
   }
 
@@ -465,17 +493,20 @@ class PackageImpactGroupData {
   });
 
   factory PackageImpactGroupData.fromJson(Map<String, dynamic> json) {
+    final createdAt = (json['createdAt'] as num?)?.toInt() ??
+        DateTime.now().millisecondsSinceEpoch;
     return PackageImpactGroupData(
-      mapName: (json['mapName'] as String? ?? '').trim(),
-      layerName: (json['layerName'] as String? ?? '').trim(),
-      name: (json['name'] as String? ?? '').trim(),
-      type: json['type'] as int? ?? GrenadeType.smoke,
+      mapName:
+          (json['mapName'] is String ? json['mapName'] as String : '').trim(),
+      layerName:
+          (json['layerName'] is String ? json['layerName'] as String : '')
+              .trim(),
+      name: (json['name'] is String ? json['name'] as String : '').trim(),
+      type: (json['type'] as num?)?.toInt() ?? GrenadeType.smoke,
       impactXRatio: (json['impactXRatio'] as num?)?.toDouble() ?? 0.0,
       impactYRatio: (json['impactYRatio'] as num?)?.toDouble() ?? 0.0,
-      createdAt:
-          json['createdAt'] as int? ?? DateTime.now().millisecondsSinceEpoch,
-      updatedAt: json['updatedAt'] as int? ??
-          (json['createdAt'] as int? ?? DateTime.now().millisecondsSinceEpoch),
+      createdAt: createdAt,
+      updatedAt: (json['updatedAt'] as num?)?.toInt() ?? createdAt,
     );
   }
 
@@ -504,9 +535,11 @@ class PackageMapLayerData {
 
   factory PackageMapLayerData.fromJson(Map<String, dynamic> json) {
     return PackageMapLayerData(
-      name: (json['name'] as String? ?? '').trim(),
-      assetPath: (json['assetPath'] as String? ?? '').trim(),
-      sortOrder: json['sortOrder'] as int? ?? 0,
+      name: (json['name'] is String ? json['name'] as String : '').trim(),
+      assetPath:
+          (json['assetPath'] is String ? json['assetPath'] as String : '')
+              .trim(),
+      sortOrder: (json['sortOrder'] as num?)?.toInt() ?? 0,
     );
   }
 
@@ -544,9 +577,14 @@ class PackageMapData {
       }
     }
     return PackageMapData(
-      mapName: (json['mapName'] as String? ?? '').trim(),
-      backgroundPath: (json['backgroundPath'] as String? ?? '').trim(),
-      iconPath: (json['iconPath'] as String? ?? '').trim(),
+      mapName:
+          (json['mapName'] is String ? json['mapName'] as String : '').trim(),
+      backgroundPath: (json['backgroundPath'] is String
+              ? json['backgroundPath'] as String
+              : '')
+          .trim(),
+      iconPath:
+          (json['iconPath'] is String ? json['iconPath'] as String : '').trim(),
       layers: layers,
     );
   }
@@ -567,6 +605,7 @@ class PackageParams {
   final List<String> filesToCopy;
   final int schemaVersion;
   final String packageType;
+  final Map<String, String> archiveNameBySourcePath;
 
   PackageParams({
     required this.exportDirPath,
@@ -575,6 +614,7 @@ class PackageParams {
     required this.filesToCopy,
     required this.schemaVersion,
     required this.packageType,
+    this.archiveNameBySourcePath = const {},
   });
 }
 
@@ -586,6 +626,7 @@ class ExportBundle {
   final List<Map<String, dynamic>> favoriteFolders;
   final List<Map<String, dynamic>> impactGroups;
   final Set<String> filesToZip;
+  final Map<String, String> archiveNameBySourcePath;
 
   const ExportBundle({
     required this.grenades,
@@ -595,6 +636,7 @@ class ExportBundle {
     required this.favoriteFolders,
     required this.impactGroups,
     required this.filesToZip,
+    this.archiveNameBySourcePath = const {},
   });
 
   Map<String, dynamic> toJson() => {
@@ -646,6 +688,7 @@ class LanSyncExportBundle {
   final List<Map<String, dynamic>> grenadeTombstones;
   final List<Map<String, dynamic>> entityTombstones;
   final Set<String> filesToZip;
+  final Map<String, String> archiveNameBySourcePath;
 
   const LanSyncExportBundle({
     required this.grenades,
@@ -657,6 +700,7 @@ class LanSyncExportBundle {
     required this.grenadeTombstones,
     required this.entityTombstones,
     required this.filesToZip,
+    this.archiveNameBySourcePath = const {},
   });
 
   Map<String, dynamic> toJson() => {

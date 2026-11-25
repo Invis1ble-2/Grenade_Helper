@@ -800,7 +800,8 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
       },
     );
     if (!updated || !mounted) return;
-    setState(() {});
+    await _loadData(resetTitle: false);
+    if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
         content: Text('图片已更新'),

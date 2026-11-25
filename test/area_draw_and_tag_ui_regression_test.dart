@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'dart:ffi' show Abi;
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grenade_helper/models.dart';
@@ -10,9 +12,13 @@ import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/providers.dart';
+import 'package:grenade_helper/screens/area_auto_tag/area_scope_painter.dart';
+import 'package:grenade_helper/screens/area_draw/area_draw_models.dart';
+import 'package:grenade_helper/screens/area_draw/area_stroke_painter.dart';
 import 'package:grenade_helper/screens/area_draw_screen.dart';
 import 'package:grenade_helper/screens/default_area_tag_dev_editor_screen.dart';
 import 'package:grenade_helper/screens/tag_manager/tag_manager_dialogs.dart';
+import 'package:grenade_helper/services/area/area_geometry.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_local_store.dart';
 import 'package:grenade_helper/services/tag/system_tag_ensurer.dart';
 import 'package:isar_community/isar.dart';
@@ -418,7 +424,7 @@ void main() {
           name: '多楼层预设区',
           colorValue: 0xFF4CAF50,
           strokes:
-              '[{"isShape":true,"points":[{"x":0.3,"y":0.3}],"brushSize":0.05}]',
+              '[{"isShape":false,"points":[{"x":0.3,"y":0.3}],"brushSize":0.05}]',
           mapId: map.id,
           layerId: layerUp.id,
           tagId: sysTag.id,
@@ -429,7 +435,7 @@ void main() {
           name: '多楼层预设区',
           colorValue: 0xFF4CAF50,
           strokes:
-              '[{"isShape":true,"points":[{"x":0.6,"y":0.6}],"brushSize":0.05}]',
+              '[{"isShape":false,"points":[{"x":0.6,"y":0.6}],"brushSize":0.05}]',
           mapId: map.id,
           layerId: layerDown.id,
           tagId: sysTag.id,
@@ -523,6 +529,321 @@ void main() {
             e.entityKey == '$oldSysUuid|upper',
       ),
       isTrue,
+    );
+  });
+
+  test('AreaStrokePainter 与 AreaScopePainter 不渲染小于 3 点 isShape 退化多边形',
+      () async {
+    Future<bool> hasPaintedPixels(CustomPainter painter) async {
+      final recorder = ui.PictureRecorder();
+      final canvas = ui.Canvas(recorder);
+      painter.paint(canvas, const Size(64, 64));
+      final picture = recorder.endRecording();
+      final image = await picture.toImage(64, 64);
+      try {
+        final bytes =
+            await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+        if (bytes == null) return false;
+        final data = bytes.buffer.asUint8List();
+        for (final v in data) {
+          if (v != 0) return true;
+        }
+        return false;
+      } finally {
+        image.dispose();
+        picture.dispose();
+      }
+    }
+
+    const drawBounds = (width: 64.0, height: 64.0, offsetX: 0.0, offsetY: 0.0);
+    const scopeBounds = (width: 64.0, height: 64.0, offsetX: 0.0, offsetY: 0.0);
+
+    // 1) AreaStrokePainter 对 1 点和 2 点 isShape 多边形零像素输出，3 点正常绘制
+    final degenerateStrokePainter = AreaStrokePainter(
+      strokes: const [
+        DrawStroke(
+          points: [Offset(0.5, 0.5)],
+          widthRatio: 0.02,
+          isEraser: false,
+          isShape: true,
+        ),
+        DrawStroke(
+          points: [Offset(0.2, 0.2), Offset(0.8, 0.8)],
+          widthRatio: 0.02,
+          isEraser: false,
+          isShape: true,
+        ),
+      ],
+      currentStroke: const [],
+      currentStrokeWidthRatio: 0.02,
+      currentIsEraser: false,
+      currentIsSquare: false,
+      penPoints: const [],
+      color: Colors.green,
+      opacity: 0.5,
+      imageBounds: drawBounds,
+      markerScale: 1.0,
+    );
+    expect(await hasPaintedPixels(degenerateStrokePainter), isFalse);
+
+    final validStrokePainter = AreaStrokePainter(
+      strokes: const [
+        DrawStroke(
+          points: [Offset(0.2, 0.2), Offset(0.8, 0.2), Offset(0.5, 0.8)],
+          widthRatio: 0.02,
+          isEraser: false,
+          isShape: true,
+        ),
+      ],
+      currentStroke: const [],
+      currentStrokeWidthRatio: 0.02,
+      currentIsEraser: false,
+      currentIsSquare: false,
+      penPoints: const [],
+      color: Colors.green,
+      opacity: 0.5,
+      imageBounds: drawBounds,
+      markerScale: 1.0,
+    );
+    expect(await hasPaintedPixels(validStrokePainter), isTrue);
+
+    // 2) AreaScopePainter 对小于 3 点 isShape 多边形零像素输出，3 点正常绘制
+    const degenerateScopePainter = AreaScopePainter(
+      strokes: [
+        AreaStrokeData(
+          points: [Offset(0.5, 0.5)],
+          widthRatio: 0.02,
+          isEraser: false,
+          isShape: true,
+        ),
+        AreaStrokeData(
+          points: [Offset(0.2, 0.2), Offset(0.8, 0.8)],
+          widthRatio: 0.02,
+          isEraser: false,
+          isShape: true,
+        ),
+      ],
+      color: Colors.blue,
+      imageBounds: scopeBounds,
+    );
+    expect(await hasPaintedPixels(degenerateScopePainter), isFalse);
+
+    const validScopePainter = AreaScopePainter(
+      strokes: [
+        AreaStrokeData(
+          points: [Offset(0.2, 0.2), Offset(0.8, 0.2), Offset(0.5, 0.8)],
+          widthRatio: 0.02,
+          isEraser: false,
+          isShape: true,
+        ),
+      ],
+      color: Colors.blue,
+      imageBounds: scopeBounds,
+    );
+    expect(await hasPaintedPixels(validScopePainter), isTrue);
+  });
+
+  testWidgets(
+      'AreaDrawScreen 名称输入框聚焦 Ctrl+Z 不误撤销画布，layerId == null 全局草稿加载迁移与清理',
+      (tester) async {
+    tester.view.physicalSize = const Size(1800, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    late Directory dir;
+    late Isar isar;
+    late GameMap map;
+    late MapLayer layerUp;
+    late MapLayer layerDown;
+    late Tag areaTag;
+    late MapArea globalNewest;
+    late MapArea globalOlder;
+
+    await tester.runAsync(() async {
+      dir = await Directory.systemTemp.createTemp('gh_area_global_undo_');
+      isar = await _openTestIsar(
+        dir,
+        'area_global_undo_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      final now = DateTime.utc(2026, 1, 1);
+      map = GameMap(name: 'Mirage', backgroundPath: '');
+      layerUp = MapLayer(name: 'Upper', assetPath: '', sortOrder: 0);
+      layerDown = MapLayer(name: 'Lower', assetPath: '', sortOrder: 1);
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.putAll([layerUp, layerDown]);
+        layerUp.map.value = map;
+        layerDown.map.value = map;
+        await layerUp.map.save();
+        await layerDown.map.save();
+        map.layers.addAll([layerUp, layerDown]);
+        await map.layers.save();
+
+        areaTag = Tag(
+          tagUuid: 'custom-global-area-uuid',
+          name: '旧全局区域',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          isSystem: false,
+          mapId: map.id,
+          updated: now,
+        );
+        await isar.tags.put(areaTag);
+
+        globalOlder = MapArea(
+          name: '旧全局区域',
+          colorValue: 0xFF4CAF50,
+          strokes:
+              '[{"isShape":false,"points":[{"x":0.1,"y":0.1}],"brushSize":0.04}]',
+          mapId: map.id,
+          layerId: null,
+          tagId: areaTag.id,
+          createdAt: now.subtract(const Duration(hours: 2)),
+          updated: now.subtract(const Duration(hours: 1)),
+        );
+        globalNewest = MapArea(
+          name: '旧全局区域',
+          colorValue: 0xFF4CAF50,
+          strokes:
+              '[{"isShape":true,"points":[{"x":0.2,"y":0.2},{"x":0.4,"y":0.2},{"x":0.3,"y":0.4}]}]',
+          mapId: map.id,
+          layerId: null,
+          tagId: areaTag.id,
+          createdAt: now.subtract(const Duration(hours: 2)),
+          updated: now,
+        );
+        await isar.mapAreas.putAll([globalOlder, globalNewest]);
+      });
+    });
+    addTearDown(() async {
+      await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+    });
+
+    int currentStrokeCount() {
+      final paintWidget = tester.widget<CustomPaint>(
+        find.byWidgetPredicate(
+          (w) => w is CustomPaint && w.painter is AreaStrokePainter,
+        ),
+      );
+      return (paintWidget.painter! as AreaStrokePainter).strokes.length;
+    }
+
+    Future<void> sendCtrlZ() async {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyZ);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyZ);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+    }
+
+    var saveFinished = false;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [isarProvider.overrideWithValue(isar)],
+        child: MaterialApp(
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: ElevatedButton(
+                onPressed: () async {
+                  final ok = await Navigator.push<bool>(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => AreaDrawScreen(
+                        gameMap: map,
+                        layer: layerUp,
+                        existingTagId: areaTag.id,
+                        initialName: '旧全局区域',
+                        lockName: false,
+                      ),
+                    ),
+                  );
+                  saveFinished = ok == true;
+                },
+                child: const Text('进入绘制'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('进入绘制'));
+    await _pumpUntilSettledSafely(
+      tester,
+      until: () =>
+          find.byTooltip('撤销 (Ctrl+Z)').evaluate().isNotEmpty &&
+          find.text('画笔').evaluate().isNotEmpty,
+    );
+
+    // 验证 layerId == null 最新全局草稿已加载到当前楼层画布
+    expect(currentStrokeCount(), 1);
+
+    // 切换画笔并在画布拖绘 1 笔，使笔画数变为 2
+    await tester.tap(find.text('画笔'));
+    await tester.pump();
+    final canvasFinder = find.byWidgetPredicate(
+      (w) => w is CustomPaint && w.painter is AreaStrokePainter,
+    );
+    final canvasCenter = tester.getCenter(canvasFinder);
+    await tester.dragFrom(
+      canvasCenter - const Offset(30, 30),
+      const Offset(60, 60),
+    );
+    await tester.pump();
+    expect(currentStrokeCount(), 2);
+
+    // 聚焦名称输入框后按 Ctrl+Z，不应误撤销画布笔画
+    await tester.tap(find.byType(TextField).first);
+    await tester.pump();
+    await sendCtrlZ();
+    expect(currentStrokeCount(), 2);
+
+    // 切回移动工具并点击画布重获焦点后按 Ctrl+Z，应正常撤销刚才的画布笔画
+    await tester.tap(find.text('移动'));
+    await tester.pump();
+    await tester.tapAt(canvasCenter);
+    await tester.pump();
+    await sendCtrlZ();
+    expect(currentStrokeCount(), 1);
+
+    // 重画一笔并保存，校验最新全局记录迁移到当前楼层且冗余全局记录被彻底清理
+    await tester.tap(find.text('画笔'));
+    await tester.pump();
+    await tester.dragFrom(
+      canvasCenter - const Offset(30, 30),
+      const Offset(60, 60),
+    );
+    await tester.pump();
+    expect(currentStrokeCount(), 2);
+
+    await tester.ensureVisible(find.text('保存'));
+    await tester.pump();
+    await tester.tap(find.text('保存'));
+    for (var i = 0; i < 60 && !saveFinished; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump(const Duration(milliseconds: 25));
+    }
+    expect(saveFinished, isTrue);
+    await _pumpUntilSettledSafely(tester, frames: 4, extraFramesAfterMatch: 10);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+
+    expect(
+      isar.mapAreas
+          .filter()
+          .tagIdEqualTo(areaTag.id)
+          .layerIdIsNull()
+          .findAllSync(),
+      isEmpty,
+    );
+    expect(isar.mapAreas.getSync(globalOlder.id), isNull);
+    final migrated = isar.mapAreas.getSync(globalNewest.id);
+    expect(migrated, isNotNull);
+    expect(migrated!.layerId, isNotNull);
+    expect(
+      AreaDrawCodec.decodeStrokes(migrated.strokes),
+      hasLength(2),
     );
   });
 }

@@ -19,6 +19,7 @@ import 'package:grenade_helper/screens/settings/hotkey_editor_dialog.dart';
 import 'package:grenade_helper/screens/settings/settings_data_dialogs.dart';
 import 'package:grenade_helper/screens/settings/settings_sections.dart';
 import 'package:grenade_helper/screens/settings_screen.dart';
+import 'package:grenade_helper/services/area/area_geometry.dart';
 import 'package:grenade_helper/services/area_service.dart';
 import 'package:grenade_helper/services/default_area_export_service.dart';
 import 'package:grenade_helper/services/favorite_folder_service.dart';
@@ -2827,7 +2828,7 @@ void main() {
           name: '中路',
           colorValue: 0xFF4CAF50,
           strokes:
-              '[{"isShape":true,"points":[{"x":0.88,"y":0.88}],"brushSize":0.05}]',
+              '[{"isShape":false,"points":[{"x":0.88,"y":0.88}],"brushSize":0.05}]',
           mapId: customMap.id,
           layerId: layer.id,
           tagId: sysTag.id,
@@ -2838,7 +2839,7 @@ void main() {
           name: '中路',
           colorValue: 0xFF4CAF50,
           strokes:
-              '[{"isShape":true,"points":[{"x":0.11,"y":0.11}],"brushSize":0.05}]',
+              '[{"isShape":false,"points":[{"x":0.11,"y":0.11}],"brushSize":0.05}]',
           mapId: customMap.id,
           layerId: layer.id,
           tagId: sysTag.id,
@@ -2865,6 +2866,389 @@ void main() {
         tombstones.values.any((e) => e.entityKey == 'custom-arena-tomb-uuid'),
         isTrue,
       );
+    });
+  });
+
+  group('第七轮目录恢复默认、同名自定义区标与退化多边形导出回归', () {
+    testWidgets('SettingsDataActions 手动选回默认目录与恢复默认均可清除 custom_data_path.txt',
+        (tester) async {
+      late Directory rootDir;
+      late Directory dirB;
+      late Isar isarB;
+      await tester.runAsync(() async {
+        rootDir = await Directory.systemTemp.createTemp('gh_restore_default_');
+        dirB = Directory(p.join(rootDir.path, 'dirB'))..createSync();
+        isarB = await _openTestIsar(dirB, 'default');
+      });
+
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => rootDir.path);
+      final picker = _FakeSettingsDirPicker();
+      FilePicker.platform = picker;
+      addTearDown(() async {
+        FilePicker.platform = FilePickerWindows();
+        await tester.runAsync(() async {
+          if (isarB.isOpen) {
+            await isarB.close();
+          }
+          for (var i = 0; i < 15; i++) {
+            await Future<void>.delayed(const Duration(milliseconds: 30));
+            if (!await rootDir.exists()) break;
+            final hasLock = await rootDir
+                .list(recursive: true, followLinks: false)
+                .any((e) =>
+                    e.path.endsWith('.isar-lck') || e.path.endsWith('.tmp'));
+            if (!hasLock) break;
+          }
+          if (await rootDir.exists()) {
+            await rootDir.delete(recursive: true);
+          }
+        });
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+      });
+
+      final settings = SettingsService();
+      late String defaultDataPath;
+      await tester.runAsync(() async {
+        await settings.init();
+        defaultDataPath = await SettingsService.getDefaultDataPath();
+        await settings.setCustomDataPath(dirB.path);
+      });
+      final configFile = File(p.join(rootDir.path, 'custom_data_path.txt'));
+      expect(configFile.existsSync(), isTrue);
+
+      late BuildContext hostContext;
+      late WidgetRef hostRef;
+      var updatedPath = dirB.path;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isarB)],
+          child: MaterialApp(
+            home: Scaffold(
+              body: Consumer(
+                builder: (context, ref, _) {
+                  hostContext = context;
+                  hostRef = ref;
+                  return const SizedBox.shrink();
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // 1) 手动选回默认目录时直接归一化清除 custom_data_path.txt 并更新路径
+      picker.nextDir = defaultDataPath;
+      var manualDone = false;
+      unawaited(
+        SettingsDataActions.changeDataDirectory(
+          context: hostContext,
+          settingsService: settings,
+          currentDataPath: updatedPath,
+          onPathUpdated: (val) => updatedPath = val,
+          ref: hostRef,
+        ).whenComplete(() => manualDone = true),
+      );
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+        if (find.text('不迁移直接切换').evaluate().isNotEmpty) break;
+      }
+      await tester.tap(find.text('不迁移直接切换'));
+      for (var i = 0; i < 40 && !manualDone; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+        if (find.text('我知道了').evaluate().isNotEmpty) {
+          await tester.tap(find.text('我知道了'));
+        }
+      }
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(updatedPath, defaultDataPath);
+      expect(settings.getCustomDataPath(), isNull);
+      expect(configFile.existsSync(), isFalse);
+
+      // 2) 若遗留 custom_data_path.txt 指向默认目录，点击恢复默认仍应清除配置并刷新路径
+      await tester.runAsync(() async {
+        await settings.setCustomDataPath(defaultDataPath);
+      });
+      expect(configFile.existsSync(), isTrue);
+      updatedPath = 'stale-path';
+      var resetDone = false;
+      unawaited(
+        SettingsDataActions.resetToDefaultPath(
+          context: hostContext,
+          settingsService: settings,
+          currentDataPath: updatedPath,
+          defaultDataPath: defaultDataPath,
+          onPathUpdated: (val) => updatedPath = val,
+          ref: hostRef,
+        ).whenComplete(() => resetDone = true),
+      );
+      for (var i = 0; i < 40 && !resetDone; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      await tester.pump();
+      expect(resetDone, isTrue);
+      expect(updatedPath, defaultDataPath);
+      expect(settings.getCustomDataPath(), isNull);
+      expect(configFile.existsSync(), isFalse);
+      expect(find.text('已恢复默认数据目录配置'), findsOneWidget);
+    });
+
+    test('BuiltinAreaImporter 遇同名自定义区标保留不重建，同维度再编辑不重名异常', () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_builtin_custom_');
+      final isar = await _openTestIsar(
+        tempDir,
+        'builtin_custom_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final inferno = GameMap(name: 'Inferno', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      const validCustomStrokes =
+          '[{"isShape":true,"points":[{"x":0.2,"y":0.2},{"x":0.4,"y":0.2},{"x":0.3,"y":0.4}]}]';
+      late Tag customAreaTag;
+      late MapArea customArea;
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(inferno);
+        await isar.mapLayers.put(layer);
+        inferno.layers.add(layer);
+        await inferno.layers.save();
+        customAreaTag = Tag(
+          tagUuid: 'custom-inferno-a1-uuid',
+          name: 'A1',
+          colorValue: 0xFF2196F3,
+          dimension: TagDimension.area,
+          isSystem: false,
+          mapId: inferno.id,
+        );
+        await isar.tags.put(customAreaTag);
+        customArea = MapArea(
+          name: 'A1',
+          colorValue: 0xFF2196F3,
+          strokes: validCustomStrokes,
+          mapId: inferno.id,
+          layerId: layer.id,
+          tagId: customAreaTag.id,
+          createdAt: DateTime.utc(2026, 1, 1),
+        );
+        await isar.mapAreas.put(customArea);
+      });
+
+      await BuiltinAreaImporter(isar).initializeForAllMaps();
+
+      final a1Tags = await isar.tags
+          .filter()
+          .mapIdEqualTo(inferno.id)
+          .dimensionEqualTo(TagDimension.area)
+          .nameEqualTo('A1')
+          .findAll();
+      expect(a1Tags, hasLength(1));
+      expect(a1Tags.single.id, customAreaTag.id);
+      expect(a1Tags.single.isSystem, isFalse);
+      expect(a1Tags.single.colorValue, 0xFF2196F3);
+
+      final persistedArea = await isar.mapAreas.get(customArea.id);
+      expect(persistedArea, isNotNull);
+      expect(persistedArea!.strokes, validCustomStrokes);
+
+      // 同名同维度再编辑校验（带 excludingTagId 或 TagService.updateTag）不报重名异常
+      await AreaService(isar).ensureAreaTagNameUnique(
+        mapId: inferno.id,
+        name: 'A1',
+        dimension: TagDimension.area,
+        excludingTagId: customAreaTag.id,
+      );
+      await TagService(isar).updateTag(customAreaTag);
+    });
+
+    test(
+        'hasEffectiveAreaStrokes、isPointInParsedStrokes 与 DefaultAreaExportService 过滤全擦空与退化多边形',
+        () async {
+      final tempDir = await Directory.systemTemp.createTemp('gh_area_empty_');
+      final isar = await _openTestIsar(
+        tempDir,
+        'area_empty_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      // 1) 橡皮擦全擦空判定为空且点位不命中
+      final erasedAllStrokes = <AreaStrokeData>[
+        const AreaStrokeData(
+          points: [Offset(0.5, 0.5)],
+          widthRatio: 0.02,
+          isEraser: false,
+        ),
+        const AreaStrokeData(
+          points: [Offset(0.5, 0.5)],
+          widthRatio: 0.08,
+          isEraser: true,
+        ),
+      ];
+      expect(hasEffectiveAreaStrokes(erasedAllStrokes), isFalse);
+      expect(isPointInParsedStrokes(0.5, 0.5, erasedAllStrokes), isFalse);
+
+      // 2) < 3 点 isShape: true 退化多边形既不有效也不命中
+      final degeneratePoly = <AreaStrokeData>[
+        const AreaStrokeData(
+          points: [Offset(0.3, 0.3), Offset(0.5, 0.5)],
+          widthRatio: 0.02,
+          isEraser: false,
+          isShape: true,
+        ),
+      ];
+      expect(hasEffectiveAreaStrokes(degeneratePoly), isFalse);
+      expect(isPointInParsedStrokes(0.3, 0.3, degeneratePoly), isFalse);
+      expect(isPointInParsedStrokes(0.4, 0.4, degeneratePoly), isFalse);
+
+      // 3) DefaultAreaExportService 过滤全擦空与退化多边形，仅在无有效区域时返回无区域空模板
+      final map = GameMap(name: 'Inferno', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      late Tag sysTag;
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+        sysTag = Tag(
+          tagUuid: 'sys-inferno-mid',
+          name: '中路',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          isSystem: true,
+          mapId: map.id,
+        );
+        await isar.tags.put(sysTag);
+        final erasedArea = MapArea(
+          name: '中路',
+          colorValue: 0xFF4CAF50,
+          strokes: jsonEncode([
+            {
+              'isShape': false,
+              'isEraser': false,
+              'brushSize': 0.02,
+              'points': [
+                {'x': 0.5, 'y': 0.5},
+              ],
+            },
+            {
+              'isShape': false,
+              'isEraser': true,
+              'brushSize': 0.08,
+              'points': [
+                {'x': 0.5, 'y': 0.5},
+              ],
+            },
+          ]),
+          mapId: map.id,
+          layerId: layer.id,
+          tagId: sysTag.id,
+          createdAt: DateTime.utc(2026, 1, 1),
+        );
+        final degenerateArea = MapArea(
+          name: '中路',
+          colorValue: 0xFF4CAF50,
+          strokes: jsonEncode([
+            {
+              'isShape': true,
+              'isEraser': false,
+              'points': [
+                {'x': 0.2, 'y': 0.2},
+                {'x': 0.4, 'y': 0.4},
+              ],
+            },
+          ]),
+          mapId: map.id,
+          layerId: layer.id,
+          tagId: sysTag.id,
+          createdAt: DateTime.utc(2026, 1, 1),
+        );
+        final collapsedDegenerateArea = MapArea(
+          name: '中路',
+          colorValue: 0xFF4CAF50,
+          strokes: jsonEncode([
+            {
+              'isShape': true,
+              'isEraser': false,
+              'points': [
+                {'x': 0.20001, 'y': 0.20001},
+                {'x': 0.20002, 'y': 0.20002},
+                {'x': 0.4, 'y': 0.4},
+              ],
+            },
+          ]),
+          mapId: map.id,
+          layerId: layer.id,
+          tagId: sysTag.id,
+          createdAt: DateTime.utc(2026, 1, 1),
+        );
+        await isar.mapAreas
+            .putAll([erasedArea, degenerateArea, collapsedDegenerateArea]);
+      });
+
+      final emptyTemplate = await const DefaultAreaExportService()
+          .exportCurrentMapDefaultAreaPresets(map: map, isar: isar);
+      expect(emptyTemplate, contains("'inferno': {"));
+      expect(emptyTemplate, contains('// 当前地图暂无可导出的默认区域数据'));
+      expect(emptyTemplate, isNot(contains('中路')));
+
+      // 同图另增 1 个有效区域，验证全擦空与退化区域被跳过而有效区域仍正常导出
+      await isar.writeTxn(() async {
+        final a1Tag = Tag(
+          tagUuid: 'sys-inferno-a1',
+          name: 'A1',
+          colorValue: 0xFF2196F3,
+          dimension: TagDimension.area,
+          isSystem: true,
+          mapId: map.id,
+        );
+        await isar.tags.put(a1Tag);
+        await isar.mapAreas.put(
+          MapArea(
+            name: 'A1',
+            colorValue: 0xFF2196F3,
+            strokes: jsonEncode([
+              {
+                'isShape': true,
+                'isEraser': false,
+                'points': [
+                  {'x': 0.2, 'y': 0.2},
+                  {'x': 0.4, 'y': 0.2},
+                  {'x': 0.3, 'y': 0.4},
+                ],
+              },
+            ]),
+            mapId: map.id,
+            layerId: layer.id,
+            tagId: a1Tag.id,
+            createdAt: DateTime.utc(2026, 1, 1),
+          ),
+        );
+      });
+      final mixedTemplate = await const DefaultAreaExportService()
+          .exportCurrentMapDefaultAreaPresets(map: map, isar: isar);
+      expect(mixedTemplate, contains("name: 'A1'"));
+      expect(mixedTemplate, isNot(contains("name: '中路'")));
     });
   });
 }

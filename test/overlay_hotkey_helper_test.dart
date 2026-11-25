@@ -3,9 +3,13 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:grenade_helper/main.dart' show globalHotkeyService;
 import 'package:grenade_helper/screens/overlay/overlay_hotkey_helper.dart';
+import 'package:grenade_helper/screens/settings/hotkey_editor_dialog.dart';
 import 'package:grenade_helper/services/hotkey_service.dart';
 import 'package:grenade_helper/services/overlay_state_service.dart';
+import 'package:grenade_helper/services/settings/hotkey_models.dart'
+    show normalizeHotkeyPrimaryKey;
 import 'package:grenade_helper/services/settings_service.dart';
 import 'package:grenade_helper/services/windows_navigation_polling_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -426,6 +430,272 @@ void main() {
       expect(overlayToggleHistory.last, isTrue);
       await emitNativeNextGrenade();
       expect(nextHits, 2);
+    });
+
+    testWidgets('连续快速打开两个 HotkeyEditorDialog 退场重叠期不误解除 HotkeyService 录制暂停',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final tmpDir = await tester.runAsync(
+        () => Directory.systemTemp.createTemp('gh_hk_overlap_'),
+      );
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      const navChannel = MethodChannel('grenade_helper/windows_navigation');
+      final overlayToggleHistory = <bool>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tmpDir!.path);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(navChannel, (call) async {
+        if (call.method == 'setOverlayHotkeysEnabled') {
+          overlayToggleHistory.add(call.arguments as bool);
+        }
+        return null;
+      });
+      final previousHotkeyService = globalHotkeyService;
+      final settings = SettingsService();
+      await tester.runAsync(() => settings.init());
+      final hotkeyService = HotkeyService(settings);
+      globalHotkeyService = hotkeyService;
+      addTearDown(() async {
+        globalHotkeyService = previousHotkeyService;
+        await hotkeyService.dispose();
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(navChannel, null);
+        if (tmpDir != null && await tmpDir.exists()) {
+          await tester.runAsync(() => tmpDir.delete(recursive: true));
+        }
+      });
+
+      var nextHits = 0;
+      hotkeyService.registerHandler(HotkeyAction.nextGrenade, () => nextHits++);
+      await hotkeyService.init();
+      await hotkeyService.registerOverlayHotkeys();
+      await tester.pump();
+      expect(overlayToggleHistory.last, isTrue);
+
+      Future<void> emitNativeNextGrenade() async {
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        final data = const StandardMethodCodec().encodeMethodCall(
+          MethodCall('onHotkeyEvent', {
+            'action': HotkeyAction.nextGrenade.name,
+            'pressed': true,
+          }),
+        );
+        await messenger.handlePlatformMessage(navChannel.name, data, (_) {});
+      }
+
+      var showFirst = true;
+      var showSecond = false;
+      late StateSetter rebuildHost;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (_, setState) {
+                rebuildHost = setState;
+                return Stack(
+                  children: [
+                    if (showFirst)
+                      HotkeyEditorDialog(
+                        key: const ValueKey('dlg_1'),
+                        action: HotkeyAction.nextGrenade,
+                        label: '下一个',
+                        currentConfig: const HotkeyConfig(
+                          key: LogicalKeyboardKey.pageDown,
+                        ),
+                        onSave: (_) async => null,
+                      ),
+                    if (showSecond)
+                      HotkeyEditorDialog(
+                        key: const ValueKey('dlg_2'),
+                        action: HotkeyAction.prevGrenade,
+                        label: '上一个',
+                        currentConfig: const HotkeyConfig(
+                          key: LogicalKeyboardKey.pageUp,
+                        ),
+                        onSave: (_) async => null,
+                      ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(hotkeyService.isRecordingPaused, isTrue);
+
+      // 模拟第二个编辑弹窗在第一个退场前挂载，随后第一个 dispose 释放自身令牌
+      rebuildHost(() => showSecond = true);
+      await tester.pump();
+      rebuildHost(() => showFirst = false);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 20));
+
+      expect(hotkeyService.isRecordingPaused, isTrue);
+      expect(overlayToggleHistory.last, isFalse);
+      await emitNativeNextGrenade();
+      expect(nextHits, 0);
+
+      // 与 setRecordingPaused 混用时互不破坏对方持有的暂停作用域
+      hotkeyService.setRecordingPaused(true);
+      hotkeyService.setRecordingPaused(false);
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(hotkeyService.isRecordingPaused, isTrue);
+
+      // 第二个编辑弹窗彻底退场后，暂停状态解除并恢复底层热键
+      rebuildHost(() => showSecond = false);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(hotkeyService.isRecordingPaused, isFalse);
+      expect(overlayToggleHistory.last, isTrue);
+      await emitNativeNextGrenade();
+      expect(nextHits, 1);
+
+      // 验证重复 release 与手动令牌配对保护幂等安全
+      final extraToken = hotkeyService.acquireRecordingPause();
+      expect(hotkeyService.isRecordingPaused, isTrue);
+      hotkeyService.releaseRecordingPause(extraToken);
+      hotkeyService.releaseRecordingPause(extraToken);
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(hotkeyService.isRecordingPaused, isFalse);
+    });
+
+    testWidgets(
+        'normalizeHotkeyPrimaryKey 与 HotkeyConfig.conflictsWith 拦截等效虚拟键冲突且录键保存基准键',
+        (tester) async {
+      expect(
+        normalizeHotkeyPrimaryKey(LogicalKeyboardKey.numpadEnter),
+        LogicalKeyboardKey.enter,
+      );
+      expect(
+        normalizeHotkeyPrimaryKey(LogicalKeyboardKey.exclamation),
+        LogicalKeyboardKey.digit1,
+      );
+      expect(
+        normalizeHotkeyPrimaryKey(LogicalKeyboardKey.quote),
+        LogicalKeyboardKey.quoteSingle,
+      );
+      expect(
+        normalizeHotkeyPrimaryKey(LogicalKeyboardKey.question),
+        LogicalKeyboardKey.slash,
+      );
+
+      // enter 与 numpadEnter 同修饰符判定冲突
+      expect(
+        HotkeyConfig(
+          key: LogicalKeyboardKey.enter,
+          modifiers: {LogicalKeyboardKey.altLeft},
+        ).conflictsWith(
+          HotkeyConfig(
+            key: LogicalKeyboardKey.numpadEnter,
+            modifiers: {LogicalKeyboardKey.altRight},
+          ),
+        ),
+        isTrue,
+      );
+
+      // 移位符号键与基准键在相同修饰键下判定冲突，不同修饰键不冲突
+      expect(
+        HotkeyConfig(
+          key: LogicalKeyboardKey.digit1,
+          modifiers: {LogicalKeyboardKey.shiftLeft},
+        ).conflictsWith(
+          HotkeyConfig(
+            key: LogicalKeyboardKey.exclamation,
+            modifiers: {LogicalKeyboardKey.shiftRight},
+          ),
+        ),
+        isTrue,
+      );
+      expect(
+        HotkeyConfig(
+          key: LogicalKeyboardKey.quoteSingle,
+          modifiers: {LogicalKeyboardKey.control},
+        ).conflictsWith(
+          HotkeyConfig(
+            key: LogicalKeyboardKey.quote,
+            modifiers: {LogicalKeyboardKey.controlRight},
+          ),
+        ),
+        isTrue,
+      );
+      expect(
+        HotkeyConfig(
+          key: LogicalKeyboardKey.digit1,
+          modifiers: {LogicalKeyboardKey.shift},
+        ).conflictsWith(
+          const HotkeyConfig(key: LogicalKeyboardKey.digit2),
+        ),
+        isFalse,
+      );
+
+      // 验证 HotkeyEditorDialog 录键按下移位键或 numpadEnter 时保存为归一化基准键
+      HotkeyConfig? savedConfig;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () => showDialog<void>(
+                  context: ctx,
+                  builder: (_) => HotkeyEditorDialog(
+                    action: HotkeyAction.toggleOverlay,
+                    label: '呼出',
+                    currentConfig: null,
+                    onSave: (cfg) async {
+                      savedConfig = cfg;
+                      return null;
+                    },
+                  ),
+                ),
+                child: const Text('打开弹窗'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('打开弹窗'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('点击此处开始设置'));
+      await tester.pump();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.numpadEnter);
+      await tester.pump();
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.numpadEnter);
+      await tester.pump();
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+      expect(savedConfig, isNotNull);
+      expect(savedConfig!.key, LogicalKeyboardKey.enter);
+
+      // 对移位符号键直接向 KeyboardListener 派发 KeyDownEvent 验证归一化保存
+      savedConfig = null;
+      await tester.tap(find.text('打开弹窗'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('点击此处开始设置'));
+      await tester.pump();
+      final listener = tester.widget<KeyboardListener>(
+        find.descendant(
+          of: find.byType(HotkeyEditorDialog),
+          matching: find.byType(KeyboardListener),
+        ),
+      );
+      listener.onKeyEvent?.call(
+        const KeyDownEvent(
+          physicalKey: PhysicalKeyboardKey.digit1,
+          logicalKey: LogicalKeyboardKey.exclamation,
+          timeStamp: Duration.zero,
+        ),
+      );
+      await tester.pump();
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+      expect(savedConfig, isNotNull);
+      expect(savedConfig!.key, LogicalKeyboardKey.digit1);
+      expect(tester.takeException(), isNull);
     });
   });
 }

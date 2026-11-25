@@ -3,19 +3,27 @@ import 'dart:ffi' show Abi;
 import 'dart:io';
 
 import 'package:archive/archive_io.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grenade_helper/models.dart';
 import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/tag.dart';
+import 'package:grenade_helper/providers.dart';
+import 'package:grenade_helper/screens/import_preview/import_preview_items.dart';
+import 'package:grenade_helper/screens/import_preview/import_preview_map_selection_view.dart';
+import 'package:grenade_helper/screens/import_preview_screen.dart';
 import 'package:grenade_helper/services/data/data_package_models.dart';
 import 'package:grenade_helper/services/data/lan_sync_package_builder.dart';
+import 'package:grenade_helper/services/data/package_archive_codec.dart';
 import 'package:grenade_helper/services/data/package_conflict_collector.dart';
 import 'package:grenade_helper/services/data/package_export_engine.dart';
 import 'package:grenade_helper/services/data/package_import_entity_upserter.dart';
 import 'package:grenade_helper/services/data/package_sync_helpers.dart';
 import 'package:grenade_helper/services/data_service.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_local_store.dart';
+import 'package:grenade_helper/widgets/map_icon.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -1299,5 +1307,360 @@ void main() {
           .any((e) => e.mapName == 'MapC' && e.entityKey == revivedUuid),
       isFalse,
     );
+  });
+
+  group('第七轮同步预览选择拦截与大小写归并回归', () {
+    testWidgets('ImportPreviewScreen 在 lanSync 含可导入道具但手动取消全选且无其他变更时禁用确认并拦截导入',
+        (tester) async {
+      late Directory tempDir;
+      late Isar isar;
+      late String pkgPath;
+      final tNow = DateTime(2026, 11, 25, 10, 30);
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_prev_unselect_');
+        isar = await _openTestIsar(
+          tempDir,
+          'prev_unselect_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        await _createMapWithDefaultLayer(isar, 'Mirage');
+
+        pkgPath = p.join(tempDir.path, 'deselect_check.cs2pkg');
+        await packageFilesInIsolate(
+          PackageParams(
+            exportDirPath: p.join(tempDir.path, 'stage_unselect'),
+            zipPath: pkgPath,
+            jsonData: jsonEncode({
+              'schemaVersion': lanSyncSchemaVersion,
+              'packageType': packageTypeLanSync,
+              'grenades': [
+                {
+                  'uniqueId': 'lan-new-grenade-1',
+                  'title': '待勾选A点烟',
+                  'type': GrenadeType.smoke,
+                  'team': TeamType.t,
+                  'mapName': 'Mirage',
+                  'layerName': 'Default',
+                  'x': 0.25,
+                  'y': 0.35,
+                  'createdAt': tNow.millisecondsSinceEpoch,
+                  'updatedAt': tNow.millisecondsSinceEpoch,
+                  'steps': const [],
+                },
+              ],
+            }),
+            filesToCopy: const [],
+            schemaVersion: lanSyncSchemaVersion,
+            packageType: packageTypeLanSync,
+          ),
+        );
+      });
+      addTearDown(() async {
+        await tester.runAsync(() async {
+          await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      final dataService = DataService(isar);
+      late final PackagePreviewResult preview;
+      await tester.runAsync(() async {
+        preview = (await dataService.previewPackage(
+          pkgPath,
+          mode: ImportPackageMode.lanSync,
+        ))!;
+        // 验证手调底层接口传空选择时在 lanSync 下同样返回未选择提示
+        final blockedResult = await dataService.importFromPreview(
+          preview,
+          const <String>{},
+          mode: ImportPackageMode.lanSync,
+        );
+        expect(blockedResult, '未选择任何道具');
+      });
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            home: ImportPreviewScreen(
+              filePath: pkgPath,
+              importMode: ImportPackageMode.lanSync,
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 120; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+        if (find.byType(ImportPreviewBottomActionBar).evaluate().isNotEmpty ||
+            find.text('返回').evaluate().isNotEmpty) {
+          break;
+        }
+      }
+
+      expect(find.textContaining('确认导入 (1 个道具)'), findsOneWidget);
+      var confirmBtn = tester.widget<ElevatedButton>(
+        find.descendant(
+          of: find.byType(ImportPreviewBottomActionBar),
+          matching: find.byType(ElevatedButton),
+        ),
+      );
+      expect(confirmBtn.onPressed, isNotNull);
+
+      // 手动取消全选所有道具且包内无元数据和墓碑变更时应禁用确认
+      await tester.tap(
+        find.descendant(
+          of: find.byType(ImportPreviewSelectAllBar),
+          matching: find.byType(Checkbox),
+        ),
+      );
+      await tester.pump();
+
+      confirmBtn = tester.widget<ElevatedButton>(
+        find.descendant(
+          of: find.byType(ImportPreviewBottomActionBar),
+          matching: find.byType(ElevatedButton),
+        ),
+      );
+      expect(confirmBtn.onPressed, isNull);
+      expect(find.text('确认同步（数据已是最新）'), findsNothing);
+      expect(find.text('确认导入'), findsOneWidget);
+      expect(isar.grenades.countSync(), 0);
+    });
+
+    testWidgets('预览地图与楼层大小写无关归并，_buildTombstoneOnlyScreen 展示元数据卡且非资源图传空占位',
+        (tester) async {
+      late Directory tempDir;
+      late Isar isar;
+      late GameMap mirageMap;
+      late String multiMapPkgPath;
+      late String tombstoneMetaPkgPath;
+      final tNow = DateTime(2026, 11, 25, 11);
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_case_merge_');
+        isar = await _openTestIsar(
+          tempDir,
+          'case_merge_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        final (m, _) = await _createMapWithDefaultLayer(isar, 'Mirage');
+        mirageMap = m;
+
+        // 构造地图名大小写混用、楼层大小写混用及未落库自定义非资源图标路径的包
+        multiMapPkgPath = p.join(tempDir.path, 'case_merge_multi.cs2pkg');
+        await packageFilesInIsolate(
+          PackageParams(
+            exportDirPath: p.join(tempDir.path, 'stage_case_merge'),
+            zipPath: multiMapPkgPath,
+            jsonData: jsonEncode({
+              'schemaVersion': lanSyncSchemaVersion,
+              'packageType': packageTypeLanSync,
+              'maps': [
+                {
+                  'mapName': 'mirage',
+                  'backgroundPath': '',
+                  'iconPath': '',
+                  'layers': [
+                    {'name': 'Default', 'assetPath': '', 'sortOrder': 0},
+                    {'name': 'default', 'assetPath': '', 'sortOrder': 2},
+                    {'name': 'B Site', 'assetPath': '', 'sortOrder': 1},
+                    {'name': 'b site', 'assetPath': '', 'sortOrder': 3},
+                  ],
+                },
+                {
+                  'mapName': 'De_Custom',
+                  'backgroundPath': 'custom_bg.png',
+                  'iconPath': 'external_icon.png',
+                  'layers': [
+                    {'name': 'Main', 'assetPath': '', 'sortOrder': 0},
+                  ],
+                },
+              ],
+              'grenades': [
+                {
+                  'uniqueId': 'case-g1',
+                  'title': '大A烟',
+                  'type': GrenadeType.smoke,
+                  'team': TeamType.t,
+                  'mapName': 'Mirage',
+                  'layerName': 'Default',
+                  'x': 0.2,
+                  'y': 0.2,
+                  'createdAt': tNow.millisecondsSinceEpoch,
+                  'updatedAt': tNow.millisecondsSinceEpoch,
+                  'steps': const [],
+                },
+                {
+                  'uniqueId': 'case-g2',
+                  'title': '小a烟',
+                  'type': GrenadeType.smoke,
+                  'team': TeamType.t,
+                  'mapName': 'mirage',
+                  'layerName': 'default',
+                  'x': 0.3,
+                  'y': 0.3,
+                  'createdAt': tNow.millisecondsSinceEpoch,
+                  'updatedAt': tNow.millisecondsSinceEpoch,
+                  'steps': const [],
+                },
+                {
+                  'uniqueId': 'case-g3',
+                  'title': '自定义图烟',
+                  'type': GrenadeType.flash,
+                  'team': TeamType.ct,
+                  'mapName': 'De_Custom',
+                  'layerName': 'Main',
+                  'x': 0.5,
+                  'y': 0.5,
+                  'createdAt': tNow.millisecondsSinceEpoch,
+                  'updatedAt': tNow.millisecondsSinceEpoch,
+                  'steps': const [],
+                },
+              ],
+            }),
+            filesToCopy: const [],
+            schemaVersion: lanSyncSchemaVersion,
+            packageType: packageTypeLanSync,
+          ),
+        );
+
+        // 构造纯墓碑且携带标签元数据变更的包
+        tombstoneMetaPkgPath = p.join(tempDir.path, 'tombstone_meta.cs2pkg');
+        await packageFilesInIsolate(
+          PackageParams(
+            exportDirPath: p.join(tempDir.path, 'stage_tombstone_meta'),
+            zipPath: tombstoneMetaPkgPath,
+            jsonData: jsonEncode({
+              'schemaVersion': lanSyncSchemaVersion,
+              'packageType': packageTypeLanSync,
+              'grenades': const [],
+              'tags': [
+                {
+                  'tagUuid': 'tombstone-meta-tag-1',
+                  'mapName': 'Mirage',
+                  'name': '纯删除伴随标签',
+                  'dimension': TagDimension.custom,
+                  'colorValue': 0xFF4CAF50,
+                  'isSystem': false,
+                  'updatedAt': tNow.millisecondsSinceEpoch,
+                },
+              ],
+              'grenadeTombstones': [
+                {
+                  'uniqueId': 'deleted-grenade-id',
+                  'mapName': 'Mirage',
+                  'layerName': 'Default',
+                  'title': '已删道具',
+                  'type': GrenadeType.smoke,
+                  'deletedAt': tNow.millisecondsSinceEpoch,
+                },
+              ],
+            }),
+            filesToCopy: const [],
+            schemaVersion: lanSyncSchemaVersion,
+            packageType: packageTypeLanSync,
+          ),
+        );
+      });
+      addTearDown(() async {
+        await tester.runAsync(() async {
+          await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      final dataService = DataService(isar);
+      late final PackagePreviewResult multiPreview;
+      await tester.runAsync(() async {
+        multiPreview = (await dataService.previewPackage(
+          multiMapPkgPath,
+          mode: ImportPackageMode.lanSync,
+        ))!;
+      });
+      // Mirage 与 mirage 归并为 1 项，与 De_Custom 共 2 张图
+      expect(multiPreview.mapNames, ['Mirage', 'De_Custom']);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            home: ImportPreviewScreen(
+              filePath: multiMapPkgPath,
+              importMode: ImportPackageMode.lanSync,
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 120; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+        if (find.byType(ImportPreviewMapSelectionView).evaluate().isNotEmpty ||
+            find.text('返回').evaluate().isNotEmpty) {
+          break;
+        }
+      }
+
+      expect(find.byType(ImportPreviewMapSelectionView), findsOneWidget);
+      expect(find.text('2 个道具'), findsOneWidget);
+      // 未落库自定义地图非资源 iconPath 传给 MapIcon 时应置为空串占位
+      final customTile = find.ancestor(
+        of: find.text('De_Custom'),
+        matching: find.byType(ListTile),
+      );
+      final customIcon = tester.widget<MapIcon>(
+        find.descendant(of: customTile, matching: find.byType(MapIcon)),
+      );
+      expect(customIcon.path, '');
+
+      // 导入并校验 Mirage 楼层按大小写无关归并，不重复新建 default 与 b site
+      await tester.runAsync(() async {
+        await dataService.importFromPreview(
+          multiPreview,
+          collectImportableGrenadeIds(multiPreview),
+          mode: ImportPackageMode.lanSync,
+        );
+        final reloadedMirage = await isar.gameMaps.get(mirageMap.id);
+        await reloadedMirage!.layers.load();
+        final layerNames = reloadedMirage.layers.map((l) => l.name).toList();
+        expect(layerNames, unorderedEquals(['Default', 'B Site']));
+      });
+
+      // 验证纯墓碑场景下如果伴随元数据变更，列表仍显示元数据提示卡
+      await tester.pumpWidget(
+        ProviderScope(
+          key: const ValueKey('tombstone_meta_scope'),
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            home: ImportPreviewScreen(
+              key: const ValueKey('tombstone_meta_preview'),
+              filePath: tombstoneMetaPkgPath,
+              importMode: ImportPackageMode.lanSync,
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 120; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+        if (find.text('删除同步预览').evaluate().isNotEmpty ||
+            find.text('返回').evaluate().isNotEmpty) {
+          break;
+        }
+      }
+      expect(find.text('删除同步预览'), findsOneWidget);
+      expect(find.text('元数据变更'), findsOneWidget);
+      expect(find.text('deleted-grenade-id'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
   });
 }

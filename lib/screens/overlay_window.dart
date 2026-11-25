@@ -249,7 +249,7 @@ class OverlayWindowState extends State<OverlayWindow> {
       return;
     }
 
-    if (event is! KeyDownEvent) return;
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) return;
     if (isOverlayModifierKey(key)) return;
 
     final navDirection = resolveOverlayNavigationDirection(
@@ -262,10 +262,11 @@ class OverlayWindowState extends State<OverlayWindow> {
     );
     if (navDirection != null) {
       if (_isMediaFullscreenPreview) return;
-      widget.overlayState.startNavigation(navDirection);
+      widget.overlayState.startNavigation(navDirection, useHeartbeat: false);
       return;
     }
 
+    if (event is! KeyDownEvent) return;
     final action = resolveOverlayKeyDownAction(event, _hotkeys);
     if (action != null) {
       _executeAction(action);

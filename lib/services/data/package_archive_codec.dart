@@ -253,15 +253,20 @@ Future<void> packageFilesInIsolate(PackageParams params) async {
     jsonFile.writeAsStringSync(params.jsonData);
 
     final uniqueEntries = <({String sourcePath, String archiveName})>[];
-    final seenArchiveNames = <String>{
-      packageDataFileName,
-      packageManifestFileName,
+    final seenArchiveNamesLower = <String>{
+      packageDataFileName.toLowerCase(),
+      packageManifestFileName.toLowerCase(),
     };
     for (final filePath in params.filesToCopy) {
       final file = File(filePath);
       if (!file.existsSync()) continue;
-      final archiveName = p.basename(filePath);
-      if (archiveName.isEmpty || !seenArchiveNames.add(archiveName)) continue;
+      final rawArchiveName =
+          params.archiveNameBySourcePath[filePath] ?? p.basename(filePath);
+      final archiveName = extractArchiveFileNameFromPackagePath(rawArchiveName);
+      final archiveKey = archiveName.toLowerCase();
+      if (archiveName.isEmpty || !seenArchiveNamesLower.add(archiveKey)) {
+        continue;
+      }
       uniqueEntries.add((sourcePath: filePath, archiveName: archiveName));
     }
 

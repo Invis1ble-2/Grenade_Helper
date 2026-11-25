@@ -123,7 +123,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
   switch (message) {
     case WM_FONTCHANGE:
-      flutter_controller_->engine()->ReloadSystemFonts();
+      if (flutter_controller_ && flutter_controller_->engine()) {
+        flutter_controller_->engine()->ReloadSystemFonts();
+      }
       break;
     case WM_TIMER:
       if (wparam == kHotkeyTimerId) {
@@ -178,7 +180,6 @@ void FlutterWindow::HandleHotkeyMethodCall(
       return;
     }
 
-    const ModifierState modifiers = ReadModifierState();
     for (const auto& entry : *args) {
       const auto* action = std::get_if<std::string>(&entry.first);
       const auto* payload = std::get_if<flutter::EncodableMap>(&entry.second);
@@ -196,11 +197,8 @@ void FlutterWindow::HandleHotkeyMethodCall(
       binding.repeat = GetEncodableBool(*payload, "repeat");
       hotkey_bindings_[*action] = binding;
 
-      const bool is_active = binding.core || overlay_hotkeys_enabled_;
-      const bool is_pressed =
-          is_active && IsBindingPressed(binding, modifiers);
-      last_pressed_state_[*action] = is_pressed;
-      // 预置物理已按下主键的占用态，防止绑定生效或恢复时直接误触发
+      // 统一重置按下态为 false，仅对物理已按下主键占位以消除误连发与孤儿抬起
+      last_pressed_state_[*action] = false;
       if (binding.virtual_key.has_value() &&
           IsVirtualKeyPressed(*binding.virtual_key)) {
         consumed_primary_keys_.insert(*binding.virtual_key);
@@ -227,6 +225,18 @@ void FlutterWindow::HandleHotkeyMethodCall(
           if (it != hotkey_bindings_.end() && !it->second.core && was_pressed) {
             was_pressed = false;
             EmitHotkeyEvent(action, false);
+          }
+        }
+      } else {
+        // 启用悬浮窗热键时占位物理已按下的非核心主键，防止未松开直接触发
+        for (const auto& [action, binding] : hotkey_bindings_) {
+          if (binding.core) {
+            continue;
+          }
+          last_pressed_state_[action] = false;
+          if (binding.virtual_key.has_value() &&
+              IsVirtualKeyPressed(*binding.virtual_key)) {
+            consumed_primary_keys_.insert(*binding.virtual_key);
           }
         }
       }

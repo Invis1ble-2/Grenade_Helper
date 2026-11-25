@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
@@ -6,6 +7,7 @@ import '../../models.dart';
 import '../../models/overlay_snapshot.dart';
 import '../../services/overlay_state_service.dart';
 import '../../services/settings_service.dart';
+import '../../widgets/path_image_provider.dart';
 import '../grenade_detail_screen.dart'
     show VideoPlayerWidget, VideoPlayerWidgetState;
 import 'overlay_hotkey_helper.dart';
@@ -100,38 +102,57 @@ class OverlaySingleMediaItem extends StatefulWidget {
 
 class _OverlaySingleMediaItemState extends State<OverlaySingleMediaItem> {
   Future<Size?>? _imageSizeFuture;
+  FileVersionFingerprint? _imageFingerprint;
+  ImageProvider<Object>? _imageProvider;
 
   @override
   void initState() {
     super.initState();
-    _syncImageSizeFuture();
+    _syncImageMedia(force: true);
   }
 
   @override
   void didUpdateWidget(covariant OverlaySingleMediaItem oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.media.localPath != widget.media.localPath ||
-        oldWidget.media.type != widget.media.type) {
-      _syncImageSizeFuture();
+    final keyChanged = oldWidget.media.localPath != widget.media.localPath ||
+        oldWidget.media.type != widget.media.type;
+    if (keyChanged || widget.media.type == MediaType.image) {
+      _syncImageMedia(force: keyChanged);
     }
   }
 
-  void _syncImageSizeFuture() {
-    _imageSizeFuture = widget.media.type == MediaType.image
-        ? _loadImageSize(widget.media.localPath)
-        : null;
+  void _syncImageMedia({bool force = false}) {
+    if (widget.media.type != MediaType.image) {
+      _imageFingerprint = null;
+      _imageProvider = null;
+      _imageSizeFuture = null;
+      return;
+    }
+    final nextFingerprint =
+        readFileVersionFingerprint(File(widget.media.localPath));
+    if (!force && nextFingerprint == _imageFingerprint) {
+      return;
+    }
+    _imageFingerprint = nextFingerprint;
+    _imageProvider = imageProviderFromPath(widget.media.localPath);
+    _imageSizeFuture = _loadImageSize(widget.media.localPath);
   }
 
   Future<Size?> _loadImageSize(String path) async {
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
     try {
       final file = File(path);
-      if (!file.existsSync()) return null;
-
-      final bytes = await file.readAsBytes();
-      final image = await decodeImageFromList(bytes);
-      return Size(image.width.toDouble(), image.height.toDouble());
+      if (!file.existsSync() || file.lengthSync() <= 0) return null;
+      // 仅解析图像头元数据获取宽高，避免解码整张原生位图造成内存泄漏
+      buffer = await ui.ImmutableBuffer.fromFilePath(path);
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+      return Size(descriptor.width.toDouble(), descriptor.height.toDouble());
     } catch (_) {
       return null;
+    } finally {
+      descriptor?.dispose();
+      buffer?.dispose();
     }
   }
 
@@ -207,18 +228,18 @@ class _OverlaySingleMediaItemState extends State<OverlaySingleMediaItem> {
   }
 
   Widget _buildMediaContent({int imageType = 0}) {
-    final file = File(widget.media.localPath);
-    if (!file.existsSync()) {
-      return const Center(
-        child: Icon(Icons.broken_image, size: 48, color: Colors.grey),
-      );
-    }
-
     if (widget.media.type == MediaType.image) {
+      final provider = _imageProvider;
+      if (provider == null) {
+        return const Center(
+          child: Icon(Icons.broken_image, size: 48, color: Colors.grey),
+        );
+      }
+
       final needsScale = !widget.isFullscreenPreview && imageType != 0;
 
-      Widget imageWidget = Image.file(
-        file,
+      Widget imageWidget = Image(
+        image: provider,
         fit: BoxFit.contain,
         width: double.infinity,
         height: double.infinity,
@@ -238,6 +259,13 @@ class _OverlaySingleMediaItemState extends State<OverlaySingleMediaItem> {
       return ClipRRect(
         borderRadius: BorderRadius.circular(12),
         child: imageWidget,
+      );
+    }
+
+    final file = File(widget.media.localPath);
+    if (!file.existsSync()) {
+      return const Center(
+        child: Icon(Icons.broken_image, size: 48, color: Colors.grey),
       );
     }
 
@@ -379,23 +407,38 @@ class OverlayFullscreenPreview extends StatelessWidget {
     );
 
     if (safeMedias.length == 1) {
-      return Column(
-        children: [
-          Expanded(
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                return OverlaySingleMediaItem(
-                  media: safeMedias.first,
-                  isFullscreenPreview: true,
-                  preferredHeight: constraints.maxHeight,
-                  videoPlayerKey: videoPlayerKey,
-                );
-              },
-            ),
-          ),
-          const SizedBox(height: 12),
-          description,
-        ],
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          final availableHeight = constraints.hasBoundedHeight
+              ? (constraints.maxHeight - 12).clamp(0.0, double.infinity)
+              : 520.0;
+          final maxDescriptionHeight =
+              (availableHeight * 0.35).clamp(0.0, 180.0);
+          return Column(
+            children: [
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (context, mediaConstraints) {
+                    return OverlaySingleMediaItem(
+                      media: safeMedias.first,
+                      isFullscreenPreview: true,
+                      preferredHeight: mediaConstraints.maxHeight,
+                      videoPlayerKey: videoPlayerKey,
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(height: 12),
+              ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: maxDescriptionHeight),
+                child: SingleChildScrollView(
+                  controller: scrollController,
+                  child: description,
+                ),
+              ),
+            ],
+          );
+        },
       );
     }
 

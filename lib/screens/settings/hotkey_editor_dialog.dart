@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../main.dart' show globalHotkeyService;
+import '../../services/settings/hotkey_models.dart'
+    show normalizeHotkeyPrimaryKey;
 import '../../services/settings_service.dart';
 import '../../services/windows_navigation_polling_service.dart';
 import '../../widgets/map_icon.dart';
@@ -62,6 +64,7 @@ class HotkeyEditorDialog extends StatefulWidget {
 class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
   HotkeyConfig? _newConfig;
   final FocusNode _focusNode = FocusNode();
+  Object? _pauseToken;
   bool _isListening = false;
   bool _isSaving = false;
   String? _errorText;
@@ -70,7 +73,7 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
   void initState() {
     super.initState();
     _newConfig = widget.currentConfig;
-    globalHotkeyService?.setRecordingPaused(true);
+    _pauseToken = globalHotkeyService?.acquireRecordingPause();
   }
 
   @override
@@ -78,7 +81,8 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
     if (_isListening) {
       widget.onListeningChanged?.call(false);
     }
-    globalHotkeyService?.setRecordingPaused(false);
+    globalHotkeyService?.releaseRecordingPause(_pauseToken);
+    _pauseToken = null;
     _focusNode.dispose();
     super.dispose();
   }
@@ -86,8 +90,8 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
   void _setListening(bool listening) {
     if (_isListening == listening) return;
     _isListening = listening;
-    if (listening) {
-      globalHotkeyService?.setRecordingPaused(true);
+    if (listening && _pauseToken == null) {
+      _pauseToken = globalHotkeyService?.acquireRecordingPause();
     }
     widget.onListeningChanged?.call(listening);
   }
@@ -135,9 +139,11 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
                   modifiers.add(LogicalKeyboardKey.meta);
                 }
 
+                final normalizedKey =
+                    normalizeHotkeyPrimaryKey(event.logicalKey);
                 setState(() {
                   _newConfig = HotkeyConfig(
-                    key: event.logicalKey,
+                    key: normalizedKey,
                     modifiers: modifiers,
                   );
                   _setListening(false);

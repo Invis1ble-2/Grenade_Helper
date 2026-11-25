@@ -80,7 +80,8 @@ class AreaScopePainter extends CustomPainter {
     if (stroke.points.isEmpty) return;
     final screenPoints = stroke.points.map(_toScreen).toList(growable: false);
 
-    if (stroke.isShape && screenPoints.length >= 3) {
+    if (stroke.isShape) {
+      if (screenPoints.length < 3) return;
       final polyPaint = _buildStrokePaint(
         isEraser: stroke.isEraser,
         style: PaintingStyle.fill,

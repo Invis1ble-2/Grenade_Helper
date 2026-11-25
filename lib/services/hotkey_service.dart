@@ -11,14 +11,18 @@ class HotkeyService {
   final SettingsService _settings;
   final Map<HotkeyAction, void Function()> _handlers = {};
   final Map<HotkeyAction, void Function()> _keyUpHandlers = {};
+  final Set<Object> _recordingPauseTokens = {};
+  final Object _legacyPauseToken = Object();
   WindowsHotkeyPollingService? _windowsHotkeyPollingService;
   bool _overlayHotkeysRegistered = false;
   bool _targetOverlayHotkeysEnabled = false;
-  bool _isRecordingPaused = false;
   bool _isDisposed = false;
   Future<void> _syncQueue = Future<void>.value();
 
   HotkeyService(this._settings);
+
+  bool get _isRecordingPaused => _recordingPauseTokens.isNotEmpty;
+  bool get isRecordingPaused => _isRecordingPaused;
 
   Future<void> init() async {
     if (!SettingsService.isDesktop || _isDisposed) return;
@@ -45,10 +49,45 @@ class HotkeyService {
     _keyUpHandlers.remove(action);
   }
 
-  /// 录制热键期间暂停或恢复全部热键响应。
+  /// 获取独立的录制暂停作用域令牌，确保多弹窗退场交错时不提前恢复热键。
+  Object acquireRecordingPause() {
+    final token = Object();
+    if (_isDisposed) return token;
+    final wasPaused = _isRecordingPaused;
+    _recordingPauseTokens.add(token);
+    if (!wasPaused) {
+      _onPauseStateChanged(paused: true);
+    }
+    return token;
+  }
+
+  /// 释放指定的录制暂停作用域令牌，仅当全部令牌释放后才恢复热键响应。
+  void releaseRecordingPause(Object? token) {
+    if (token == null || _isDisposed) return;
+    final removed = _recordingPauseTokens.remove(token);
+    if (removed && !_isRecordingPaused) {
+      _onPauseStateChanged(paused: false);
+    }
+  }
+
+  /// 兼容旧调用的录制暂停开关，使用独立兼容令牌避免干扰其他作用域。
   void setRecordingPaused(bool paused) {
-    if (_isDisposed || _isRecordingPaused == paused) return;
-    _isRecordingPaused = paused;
+    if (_isDisposed) return;
+    if (paused) {
+      final wasPaused = _isRecordingPaused;
+      final added = _recordingPauseTokens.add(_legacyPauseToken);
+      if (added && !wasPaused) {
+        _onPauseStateChanged(paused: true);
+      }
+    } else {
+      final removed = _recordingPauseTokens.remove(_legacyPauseToken);
+      if (removed && !_isRecordingPaused) {
+        _onPauseStateChanged(paused: false);
+      }
+    }
+  }
+
+  void _onPauseStateChanged({required bool paused}) {
     if (paused) {
       sendOverlayCommand('stop_all_navigation');
     }
@@ -106,7 +145,7 @@ class HotkeyService {
 
   Future<void> dispose() async {
     _isDisposed = true;
-    _isRecordingPaused = false;
+    _recordingPauseTokens.clear();
     _targetOverlayHotkeysEnabled = false;
     _overlayHotkeysRegistered = false;
     await _windowsHotkeyPollingService?.dispose();

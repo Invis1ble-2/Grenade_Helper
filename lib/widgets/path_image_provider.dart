@@ -8,10 +8,11 @@ typedef FileVersionFingerprint = ({int size, int modifiedMicroseconds});
 
 /// 读取本地文件的体积与修改时间指纹，文件不存在或不可读时返回 null。
 FileVersionFingerprint? readFileVersionFingerprint(File file) {
-  if (!file.existsSync()) return null;
   try {
     final stat = file.statSync();
-    if (stat.type == FileSystemEntityType.notFound) return null;
+    if (stat.type != FileSystemEntityType.file || stat.size <= 0) {
+      return null;
+    }
     return (
       size: stat.size,
       modifiedMicroseconds: stat.modified.microsecondsSinceEpoch,

@@ -294,7 +294,7 @@ class ImportPreviewEntityTombstoneTile extends StatelessWidget {
       LanSyncEntityTombstoneType.tag => (
           Icons.sell_outlined,
           '标签：${(item.payload['tagName'] as String? ?? item.entityKey).trim()}',
-          '${item.mapName} · ${TagDimension.getName(item.payload['dimension'] as int? ?? TagDimension.custom)} · $deletedAtText',
+          '${item.mapName} · ${TagDimension.getName((item.payload['dimension'] as num?)?.toInt() ?? TagDimension.custom)} · $deletedAtText',
         ),
       LanSyncEntityTombstoneType.area => (
           Icons.polyline_outlined,

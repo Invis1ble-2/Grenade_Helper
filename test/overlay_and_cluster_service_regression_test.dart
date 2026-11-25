@@ -11,7 +11,9 @@ import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/overlay_snapshot.dart';
 import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/services/grenade_cluster_service.dart';
+import 'package:grenade_helper/services/hotkey_service.dart';
 import 'package:grenade_helper/services/media_handle_service.dart';
+import 'package:grenade_helper/services/overlay/overlay_navigation_runner.dart';
 import 'package:grenade_helper/services/overlay/overlay_snap_coordinator.dart';
 import 'package:grenade_helper/services/overlay_ipc_client.dart';
 import 'package:grenade_helper/services/overlay_ipc_server.dart';
@@ -1058,6 +1060,172 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 140));
       expect(coordinator.isSnapConfirmed, isTrue);
       expect(confirmCount, 1);
+    });
+  });
+
+  group('第七轮悬浮窗队列回滚与导航心跳回归', () {
+    test('WindowService 异步 showOverlay 后接 hideOverlay 严格串行且失败安全回滚不自锁',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      const trayChannel = MethodChannel('tray_manager');
+      const navChannel = MethodChannel('grenade_helper/windows_navigation');
+      final trayPayloads = <String>[];
+      final hotkeyEnabledCalls = <bool>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(trayChannel, (call) async {
+        if (call.method == 'setContextMenu') {
+          trayPayloads.add('${call.arguments}');
+        }
+        return true;
+      });
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(navChannel, (call) async {
+        if (call.method == 'setOverlayHotkeysEnabled') {
+          hotkeyEnabledCalls.add(call.arguments as bool);
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(trayChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(navChannel, null);
+      });
+
+      final settings = SettingsService();
+      final hotkeyService = HotkeyService(settings);
+      await hotkeyService.init();
+      final service = WindowService(settings);
+      service.setHotkeyService(hotkeyService);
+      addTearDown(() async {
+        await service.dispose();
+        await hotkeyService.dispose();
+      });
+
+      // 1) 异步 onShowOverlay 尚未完成时追加 hideOverlay，须等待 show 完成后再串行执行 hide
+      final showGate = Completer<void>();
+      final timeline = <String>[];
+      service.onShowOverlay = () async {
+        timeline.add('show_start');
+        await showGate.future;
+        timeline.add('show_end');
+      };
+      service.onHideOverlay = () async {
+        timeline.add('hide');
+      };
+
+      final fShow = service.showOverlay();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      final fHide = service.hideOverlay();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(timeline, equals(['show_start']));
+
+      showGate.complete();
+      await Future.wait([fShow, fHide]);
+      expect(timeline, equals(['show_start', 'show_end', 'hide']));
+      expect(service.isOverlayVisible, isFalse);
+
+      // 2) onShowOverlay 抛异常时回滚状态、注销热键并刷新托盘，且不自锁后续恢复
+      var shouldThrow = true;
+      service.onShowOverlay = () async {
+        if (shouldThrow) {
+          throw StateError('spawn failed');
+        }
+      };
+      await service.showOverlay();
+      expect(service.isOverlayVisible, isFalse);
+      expect(hotkeyEnabledCalls.last, isFalse);
+      expect(trayPayloads.last, contains('显示悬浮窗'));
+
+      shouldThrow = false;
+      await service.showOverlay();
+      expect(service.isOverlayVisible, isTrue);
+      expect(hotkeyEnabledCalls.last, isTrue);
+      expect(trayPayloads.last, contains('隐藏悬浮窗'));
+    });
+
+    test('OverlayNavigationRunner 区分非心跳与单轴独立心跳并在停止后清理定时器', () async {
+      final runner = OverlayNavigationRunner();
+      addTearDown(runner.dispose);
+
+      // 1) useHeartbeat: false 超过 80ms 超时窗口仍持续激活直到显式 stop
+      var moveTicks = 0;
+      var heartbeatStops = 0;
+      var explicitStops = 0;
+      runner.start(
+        NavigationDirection.up,
+        useHeartbeat: false,
+        onMoveTick: () => moveTicks++,
+        onAllStoppedByHeartbeat: () => heartbeatStops++,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 140));
+      expect(runner.isActive, isTrue);
+      expect(moveTicks, greaterThan(2));
+      expect(heartbeatStops, 0);
+
+      runner.stop(
+        NavigationDirection.up,
+        onAllStopped: () => explicitStops++,
+      );
+      expect(runner.isActive, isFalse);
+      expect(explicitStops, 1);
+
+      // 2) 轮询心跳模式：仅续命单轴不连坐另一轴，全部方向停止时清理 _heartbeatTimer
+      runner.start(
+        NavigationDirection.up,
+        useHeartbeat: true,
+        onMoveTick: () {},
+        onAllStoppedByHeartbeat: () => heartbeatStops++,
+      );
+      runner.start(
+        NavigationDirection.right,
+        useHeartbeat: true,
+        onMoveTick: () {},
+        onAllStoppedByHeartbeat: () => heartbeatStops++,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 55));
+      runner.start(
+        NavigationDirection.up,
+        useHeartbeat: true,
+        onMoveTick: () {},
+        onAllStoppedByHeartbeat: () => heartbeatStops++,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 55));
+      expect(runner.activeDirections, equals({NavigationDirection.up}));
+      expect(heartbeatStops, 0);
+
+      // 显式停止最后方向后，定时器应已清理，等待 >120ms 不再触发过期回调
+      runner.stop(
+        NavigationDirection.up,
+        onAllStopped: () => explicitStops++,
+      );
+      expect(runner.isActive, isFalse);
+      await Future<void>.delayed(const Duration(milliseconds: 140));
+      expect(heartbeatStops, 0);
+
+      // 若任由最后方向超时，应正常触发一次 onAllStoppedByHeartbeat
+      runner.start(
+        NavigationDirection.left,
+        useHeartbeat: true,
+        onMoveTick: () {},
+        onAllStoppedByHeartbeat: () => heartbeatStops++,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(runner.isActive, isFalse);
+      expect(heartbeatStops, 1);
+
+      // stopAll 同样清理定时器且不误报心跳停止
+      runner.start(
+        NavigationDirection.down,
+        useHeartbeat: true,
+        onMoveTick: () {},
+        onAllStoppedByHeartbeat: () => heartbeatStops++,
+      );
+      runner.stopAll(onStopped: () => explicitStops++);
+      await Future<void>.delayed(const Duration(milliseconds: 140));
+      expect(heartbeatStops, 1);
+      expect(explicitStops, 3);
     });
   });
 }

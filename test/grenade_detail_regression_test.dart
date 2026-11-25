@@ -13,6 +13,7 @@ import 'package:grenade_helper/providers.dart';
 import 'package:grenade_helper/screens/area_draw_screen.dart';
 import 'package:grenade_helper/screens/grenade_detail/detail_dialogs.dart';
 import 'package:grenade_helper/screens/grenade_detail_screen.dart';
+import 'package:grenade_helper/screens/impact_picker/impact_picker_widgets.dart';
 import 'package:grenade_helper/screens/impact_point_picker_screen.dart';
 import 'package:grenade_helper/services/media_handle_service.dart';
 import 'package:grenade_helper/theme/app_design_system.dart';
@@ -329,5 +330,188 @@ void main() {
         }
       });
     }
+  });
+
+  group('第七轮爆点详情、重合投掷点隐藏与缺失媒体占位回归', () {
+    testWidgets('零长重合爆点退出再进详情仍自动显示设置投掷点，且选点页不渲染重合假投掷点', (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory tempDir;
+      late Isar isar;
+      late Grenade gZero;
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_detail_zero_pt_');
+        isar = await _openTestIsar(tempDir, 'detail_zero_pt');
+        final map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        gZero = Grenade(
+          title: '未设真实投掷点烟',
+          type: GrenadeType.smoke,
+          xRatio: 0.45,
+          yRatio: 0.55,
+        )
+          ..impactXRatio = 0.45
+          ..impactYRatio = 0.55;
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.put(layer);
+          map.layers.add(layer);
+          await map.layers.save();
+          await isar.grenades.put(gZero);
+          gZero.layer.value = layer;
+          await gZero.layer.save();
+        });
+      });
+
+      try {
+        // 模拟退出详情后以默认的 pickThrowPoint: false 重进编辑态
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: GrenadeDetailScreen(
+                grenadeId: gZero.id,
+                isEditing: true,
+                pickThrowPoint: false,
+              ),
+            ),
+          ),
+        );
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+          if (find.text('投掷点位置').evaluate().isNotEmpty) break;
+        }
+
+        expect(find.text('投掷点位置'), findsOneWidget);
+        expect(find.text('尚未设置投掷点'), findsOneWidget);
+        expect(find.text('设置投掷点'), findsOneWidget);
+
+        await tester.ensureVisible(find.text('设置投掷点'));
+        await tester.pump();
+        await tester.tap(find.text('设置投掷点'));
+        await tester.pump();
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+          if (find.byType(ImpactPointPickerScreen).evaluate().isNotEmpty &&
+              find.byType(ImpactPointMarker).evaluate().isNotEmpty) {
+            break;
+          }
+        }
+
+        expect(find.byType(ImpactPointPickerScreen), findsOneWidget);
+        // 仅渲染爆点图标，跳过零长重合的假投掷点图标
+        expect(find.byType(ImpactPointMarker), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        for (var i = 0; i < 6; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump();
+        }
+        await tester.runAsync(() async {
+          await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      }
+    });
+
+    testWidgets('详情页缺失文件与 0 字节步骤图展示图片不存在占位不崩溃', (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory tempDir;
+      late Isar isar;
+      late Grenade gBrokenImg;
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_detail_broken_');
+        isar = await _openTestIsar(tempDir, 'detail_broken');
+        final zeroImg = File(p.join(tempDir.path, 'empty_step.png'))
+          ..createSync();
+        final missingPath = p.join(tempDir.path, 'non_existent_step.png');
+
+        final map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        gBrokenImg = Grenade(
+          title: '断图测试烟',
+          type: GrenadeType.smoke,
+          xRatio: 0.3,
+          yRatio: 0.3,
+        );
+        final step = GrenadeStep(title: '步骤1', description: '站位', stepIndex: 0);
+        final mMissing = StepMedia(
+          localPath: missingPath,
+          type: MediaType.image,
+          sortOrder: 0,
+        );
+        final mZero = StepMedia(
+          localPath: zeroImg.path,
+          type: MediaType.image,
+          sortOrder: 1,
+        );
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.put(layer);
+          map.layers.add(layer);
+          await map.layers.save();
+          await isar.grenades.put(gBrokenImg);
+          gBrokenImg.layer.value = layer;
+          await gBrokenImg.layer.save();
+          await isar.grenadeSteps.put(step);
+          gBrokenImg.steps.add(step);
+          await gBrokenImg.steps.save();
+          await isar.stepMedias.putAll([mMissing, mZero]);
+          step.medias.addAll([mMissing, mZero]);
+          await step.medias.save();
+        });
+      });
+      addTearDown(() async {
+        await tester.runAsync(() async {
+          await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: GrenadeDetailScreen(
+              grenadeId: gBrokenImg.id,
+              isEditing: false,
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        if (find.text('图片不存在或无法加载').evaluate().length == 2) break;
+      }
+
+      expect(find.text('图片不存在或无法加载'), findsNWidgets(2));
+      expect(find.byIcon(Icons.broken_image_outlined), findsNWidgets(2));
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    });
   });
 }

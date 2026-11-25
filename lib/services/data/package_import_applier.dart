@@ -83,6 +83,8 @@ class PackageImportApplier {
     Map<String, ImportAreaConflictResolution> areaResolutions = const {},
     ImportPackageMode mode = ImportPackageMode.normal,
   }) async {
+    final importableIds = collectImportableGrenadeIds(preview);
+    final hasImportableGrenades = importableIds.isNotEmpty;
     if (mode == ImportPackageMode.normal &&
         preview.totalCount > 0 &&
         selectedUniqueIds.isEmpty) {
@@ -95,6 +97,13 @@ class PackageImportApplier {
     final hasTombstones = allowAppliedTombstones &&
         (preview.grenadeTombstones.isNotEmpty ||
             preview.entityTombstones.isNotEmpty);
+    if (mode == ImportPackageMode.lanSync &&
+        hasImportableGrenades &&
+        selectedUniqueIds.isEmpty &&
+        !hasMetadataChanges &&
+        !hasTombstones) {
+      return '未选择任何道具';
+    }
     if (!hasGrenadeSelection && !hasMetadataChanges && !hasTombstones) {
       if (mode == ImportPackageMode.lanSync) {
         return '同步成功：数据已是最新';
@@ -105,17 +114,16 @@ class PackageImportApplier {
     final importFileName = p.basename(preview.filePath);
     final dataPath = isar.directory ?? '';
 
-    final importableIds = collectImportableGrenadeIds(preview);
     final hasExcludedImportable =
         importableIds.any((id) => !selectedUniqueIds.contains(id));
-    final isPartialNormalSelection = mode == ImportPackageMode.normal &&
-        (hasExcludedImportable ||
-            (preview.totalCount > 0 && selectedUniqueIds.isEmpty));
-    final allowedMapNames = isPartialNormalSelection
+    final isPartialSelection = hasExcludedImportable ||
+        (mode == ImportPackageMode.normal &&
+            preview.totalCount > 0 &&
+            selectedUniqueIds.isEmpty);
+    final allowedMapNames = isPartialSelection
         ? collectSelectedMapNames(preview, selectedUniqueIds)
         : null;
-    final scopedSelectionIds =
-        isPartialNormalSelection ? selectedUniqueIds : null;
+    final scopedSelectionIds = isPartialSelection ? selectedUniqueIds : null;
 
     final tombstoneResult = allowAppliedTombstones
         ? await tombstoneAndMapImporter.applyGrenadeTombstones(preview)
@@ -202,8 +210,10 @@ class PackageImportApplier {
             final layer = await resolveTargetLayerForImport(map, layerName);
             if (layer == null) continue;
 
-            final importedUniqueId =
-                item['uniqueId'] is String ? item['uniqueId'] as String : null;
+            final rawUniqueId = item['uniqueId'] is String
+                ? (item['uniqueId'] as String).trim()
+                : '';
+            final importedUniqueId = rawUniqueId.isEmpty ? null : rawUniqueId;
             final title = item['title'] as String? ?? previewItem.title;
             final xRatio = (item['x'] as num?)?.toDouble() ?? 0.0;
             final yRatio = (item['y'] as num?)?.toDouble() ?? 0.0;
@@ -333,7 +343,6 @@ class PackageImportApplier {
     final messages = <String>[];
     if (newCount > 0) messages.add('新增 $newCount 个');
     if (updatedCount > 0) messages.add('更新 $updatedCount 个');
-    if (skippedCount > 0) messages.add('跳过 $skippedCount 个较旧版本');
     if (tombstoneResult.deletedCount > 0) {
       messages.add('删除 ${tombstoneResult.deletedCount} 个');
     }
@@ -357,7 +366,7 @@ class PackageImportApplier {
     if (syncedMapCount > 0) {
       messages.add('地图同步 $syncedMapCount 张');
     }
-    if (!hasGrenadeSelection && !isPartialNormalSelection) {
+    if (!hasGrenadeSelection && !isPartialSelection) {
       if (preview.changedTagCount > 0) {
         messages.add('标签同步 ${preview.changedTagCount} 条');
       }
@@ -372,7 +381,17 @@ class PackageImportApplier {
       }
     }
 
+    if (messages.isEmpty && skippedCount > 0) {
+      return '未导入：跳过 $skippedCount 个较旧版本';
+    }
+    if (skippedCount > 0) {
+      messages.add('跳过 $skippedCount 个较旧版本');
+    }
+
     if (messages.isEmpty) {
+      if (hasImportableGrenades && selectedUniqueIds.isEmpty) {
+        return '未选择任何道具';
+      }
       return mode == ImportPackageMode.lanSync ? '同步成功：数据已是最新' : '没有可导入的道具';
     }
     sendOverlayCommand('reload_data');

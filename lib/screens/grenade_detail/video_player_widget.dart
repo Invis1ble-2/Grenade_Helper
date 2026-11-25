@@ -71,6 +71,9 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
   Future<void> _disposeControllersAsync() async {
     final chewie = _chewieController;
     final video = _videoController;
+    if (chewie != null && chewie.isFullScreen && mounted && !_disposed) {
+      chewie.exitFullScreen();
+    }
     _chewieController = null;
     _videoController = null;
     if (mounted && !_disposed) setState(() {});

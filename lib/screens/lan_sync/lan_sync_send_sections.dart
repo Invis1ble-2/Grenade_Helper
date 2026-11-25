@@ -264,12 +264,16 @@ class LanSyncSendSection extends StatelessWidget {
               ChoiceChip(
                 label: const Text('全量'),
                 selected: sendMode == LanSyncMode.full,
-                onSelected: (_) => onSendModeChanged(LanSyncMode.full),
+                onSelected: isSendingAll
+                    ? null
+                    : (_) => onSendModeChanged(LanSyncMode.full),
               ),
               ChoiceChip(
                 label: const Text('增量'),
                 selected: sendMode == LanSyncMode.incremental,
-                onSelected: (_) => onSendModeChanged(LanSyncMode.incremental),
+                onSelected: isSendingAll
+                    ? null
+                    : (_) => onSendModeChanged(LanSyncMode.incremental),
               ),
             ],
           ),
@@ -291,18 +295,22 @@ class LanSyncSendSection extends StatelessWidget {
         ChoiceChip(
           label: const Text('全部'),
           selected: sendScope == LanSendScope.all,
-          onSelected: (_) => onSendScopeChanged(LanSendScope.all),
+          onSelected:
+              isSendingAll ? null : (_) => onSendScopeChanged(LanSendScope.all),
         ),
         ChoiceChip(
           label: const Text('按地图'),
           selected: sendScope == LanSendScope.map,
-          onSelected: (_) => onSendScopeChanged(LanSendScope.map),
+          onSelected:
+              isSendingAll ? null : (_) => onSendScopeChanged(LanSendScope.map),
         ),
         if (sendMode != LanSyncMode.incremental)
           ChoiceChip(
             label: const Text('按道具'),
             selected: sendScope == LanSendScope.grenades,
-            onSelected: (_) => onSendScopeChanged(LanSendScope.grenades),
+            onSelected: isSendingAll
+                ? null
+                : (_) => onSendScopeChanged(LanSendScope.grenades),
           ),
       ],
     );
@@ -314,13 +322,13 @@ class LanSyncSendSection extends StatelessWidget {
       runSpacing: 8,
       children: [
         OutlinedButton.icon(
-          onPressed: onPickMapForSend,
+          onPressed: isSendingAll ? null : onPickMapForSend,
           icon: const Icon(Icons.map_outlined),
           label: const Text('选择地图'),
         ),
         if (sendMode != LanSyncMode.incremental)
           OutlinedButton.icon(
-            onPressed: onPickGrenadesForSend,
+            onPressed: isSendingAll ? null : onPickGrenadesForSend,
             icon: const Icon(Icons.list_alt),
             label: Text(
               selectedGrenadesCount == 0

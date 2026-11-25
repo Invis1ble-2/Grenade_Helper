@@ -305,19 +305,19 @@ class _AreaAutoTagPreviewScreenState
   }
 
   Widget _buildLayerImage(BoxConstraints constraints) {
+    final fallback = Container(
+      width: constraints.maxWidth,
+      height: constraints.maxHeight,
+      color: Colors.black,
+    );
     final provider = imageProviderFromPath(_layer!.assetPath);
-    if (provider == null) {
-      return Container(
-        width: constraints.maxWidth,
-        height: constraints.maxHeight,
-        color: Colors.black,
-      );
-    }
+    if (provider == null) return fallback;
     return Image(
       image: provider,
       width: constraints.maxWidth,
       height: constraints.maxHeight,
       fit: BoxFit.contain,
+      errorBuilder: (_, __, ___) => fallback,
     );
   }
 

@@ -3,12 +3,97 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:isar_community/isar.dart';
+import 'package:path/path.dart' as p;
 
 import '../../models.dart';
 import '../../models/map_area.dart';
 import '../../models/tag.dart';
 import 'data_package_models.dart';
 import 'package_archive_codec.dart';
+
+final RegExp _windowsReservedPackageStemPattern = RegExp(
+  r'^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$',
+  caseSensitive: false,
+);
+
+/// 分配归档内大小写无关的唯一媒体与资源文件名
+class PackageArchiveNameAllocator {
+  final Set<String> _usedLowerNames = <String>{
+    packageDataFileName.toLowerCase(),
+    packageManifestFileName.toLowerCase(),
+  };
+  final Map<String, String> _assignedBySourceKey = <String, String>{};
+  final Map<String, String> _archiveNameBySourcePath = <String, String>{};
+
+  Map<String, String> get archiveNameBySourcePath =>
+      Map<String, String>.unmodifiable(_archiveNameBySourcePath);
+
+  String allocate(String rawPath) {
+    final trimmed = rawPath.trim();
+    if (trimmed.isEmpty) return '';
+    final absPath = p.normalize(File(trimmed).absolute.path);
+    final sourceKey = Platform.isWindows ? absPath.toLowerCase() : absPath;
+    final existing = _assignedBySourceKey[sourceKey];
+    if (existing != null) {
+      _archiveNameBySourcePath[rawPath] = existing;
+      _archiveNameBySourcePath[trimmed] = existing;
+      _archiveNameBySourcePath[File(trimmed).path] = existing;
+      return existing;
+    }
+
+    final baseName = extractArchiveFileNameFromPackagePath(trimmed);
+    final effectiveBase = baseName.isEmpty ? 'media' : baseName;
+    var candidate = effectiveBase;
+    if (_usedLowerNames.contains(candidate.toLowerCase())) {
+      final rawStem = p.basenameWithoutExtension(effectiveBase);
+      final ext = p.extension(effectiveBase);
+      final stem = rawStem.isEmpty ? 'media' : rawStem;
+      var suffix = 2;
+      do {
+        candidate = '${stem}_$suffix$ext';
+        suffix++;
+      } while (_usedLowerNames.contains(candidate.toLowerCase()));
+    }
+
+    _usedLowerNames.add(candidate.toLowerCase());
+    _assignedBySourceKey[sourceKey] = candidate;
+    _archiveNameBySourcePath[rawPath] = candidate;
+    _archiveNameBySourcePath[trimmed] = candidate;
+    _archiveNameBySourcePath[File(trimmed).path] = candidate;
+    return candidate;
+  }
+}
+
+/// 清洗导出或传输包文件名主名，非法或系统保留名返回空串
+String sanitizePackageFileStem(String rawName) {
+  var sanitized = rawName
+      .trim()
+      .replaceAll(RegExp(r'[\x00-\x1F]'), '')
+      .replaceAll(RegExp(r'[\\/:*?"<>|]'), '_')
+      .trim();
+  while (true) {
+    sanitized = sanitized.replaceFirst(RegExp(r'[.\s]+$'), '').trim();
+    if (sanitized.toLowerCase().endsWith('.cs2pkg')) {
+      sanitized = sanitized.substring(0, sanitized.length - 7).trim();
+      continue;
+    }
+    break;
+  }
+  if (sanitized.isEmpty) return '';
+  if (RegExp(r'^\.+$').hasMatch(sanitized)) return '';
+  if (_windowsReservedPackageStemPattern.hasMatch(sanitized)) return '';
+  return sanitized;
+}
+
+/// 清洗完整包文件名并确保带 `.cs2pkg` 后缀，非法时回退默认文件名
+String sanitizePackageFileName(
+  String? rawName, {
+  required String fallbackFileName,
+}) {
+  final stem = sanitizePackageFileStem(rawName ?? '');
+  if (stem.isEmpty) return fallbackFileName;
+  return '$stem.cs2pkg';
+}
 
 bool isAssetPath(String path) {
   return path.trim().replaceAll('\\', '/').toLowerCase().startsWith('assets/');
@@ -315,7 +400,7 @@ PackageImpactGroupRef? readImpactGroupRef(Map<String, dynamic> item) {
   final mapName = (raw['mapName'] as String? ?? '').trim();
   final layerName = (raw['layerName'] as String? ?? '').trim();
   final name = (raw['name'] as String? ?? '').trim();
-  final type = raw['type'] as int?;
+  final type = (raw['type'] as num?)?.toInt();
   final x = (raw['impactXRatio'] as num?)?.toDouble();
   final y = (raw['impactYRatio'] as num?)?.toDouble();
   if (mapName.isEmpty ||

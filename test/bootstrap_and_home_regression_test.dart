@@ -680,5 +680,166 @@ void main() {
         });
       }
     });
+
+    testWidgets('HomeScreen 切离 Tab 与 dispose 自动结算待删地图，搜索先结算后快照 excludedMapIds',
+        (tester) async {
+      late Directory tempDir;
+      late Isar isar;
+      late GameMap mapTab;
+      late GameMap mapSearch;
+      late GameMap mapDispose;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('home_flush_tab_disp_');
+        isar = await _openTestIsar(tempDir, 'home_flush_tab_disp');
+        mapTab = GameMap(name: 'TabFlushMap', backgroundPath: '');
+        mapSearch = GameMap(name: 'SearchFlushMap', backgroundPath: '');
+        mapDispose = GameMap(name: 'DisposeFlushMap', backgroundPath: '');
+        final layerTab = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        final layerSearch =
+            MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        final layerDispose =
+            MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        final gSearch = Grenade(
+          title: '待删地图专属道具X',
+          type: GrenadeType.smoke,
+          xRatio: 0.4,
+          yRatio: 0.4,
+        );
+        isar.writeTxnSync(() {
+          isar.gameMaps.putAllSync([mapTab, mapSearch, mapDispose]);
+          isar.mapLayers.putAllSync([layerTab, layerSearch, layerDispose]);
+          layerTab.map.value = mapTab;
+          layerSearch.map.value = mapSearch;
+          layerDispose.map.value = mapDispose;
+          layerTab.map.saveSync();
+          layerSearch.map.saveSync();
+          layerDispose.map.saveSync();
+          mapTab.layers.add(layerTab);
+          mapSearch.layers.add(layerSearch);
+          mapDispose.layers.add(layerDispose);
+          mapTab.layers.saveSync();
+          mapSearch.layers.saveSync();
+          mapDispose.layers.saveSync();
+          isar.grenades.putSync(gSearch);
+          gSearch.layer.value = layerSearch;
+          gSearch.layer.saveSync();
+        });
+      });
+
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      try {
+        var isActiveTab = true;
+        late StateSetter rebuildHome;
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.light(),
+              home: StatefulBuilder(
+                builder: (_, setState) {
+                  rebuildHome = setState;
+                  return HomeScreen(isActiveTab: isActiveTab);
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 500));
+
+        // 1) 滑动删除第一张后立即切离 Tab，触发 didUpdateWidget 结算物理删除
+        await tester.drag(find.text('TabFlushMap'), const Offset(-500, 0));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text('已移除「TabFlushMap」'), findsOneWidget);
+        expect(isar.gameMaps.getSync(mapTab.id), isNotNull);
+
+        rebuildHome(() => isActiveTab = false);
+        await tester.pump();
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+          if (isar.gameMaps.getSync(mapTab.id) == null) break;
+        }
+        expect(isar.gameMaps.getSync(mapTab.id), isNull);
+
+        rebuildHome(() => isActiveTab = true);
+        await tester.pump();
+
+        // 2) 滑动删除第二张并在撤销期直接点搜索，先结算物理删库再进搜索快照
+        await tester.drag(find.text('SearchFlushMap'), const Offset(-500, 0));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text('已移除「SearchFlushMap」'), findsOneWidget);
+
+        await tester.tap(find.byIcon(Icons.search_rounded));
+        await tester.pump();
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+          if (isar.gameMaps.getSync(mapSearch.id) == null &&
+              find.byType(IconButton).evaluate().isNotEmpty) {
+            break;
+          }
+        }
+        expect(isar.gameMaps.getSync(mapSearch.id), isNull);
+        await tester.enterText(find.byType(TextField).last, '待删地图专属道具X');
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(
+          find.descendant(
+            of: find.byType(ListView),
+            matching: find.text('待删地图专属道具X'),
+          ),
+          findsNothing,
+        );
+
+        await tester.tap(find.byIcon(Icons.arrow_back));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+
+        // 3) 滑动删除第三张并在 4s 撤销期内直接销毁 HomeScreen，dispose 应物理清除
+        await tester.drag(find.text('DisposeFlushMap'), const Offset(-500, 0));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text('已移除「DisposeFlushMap」'), findsOneWidget);
+        expect(isar.gameMaps.getSync(mapDispose.id), isNotNull);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump();
+          if (isar.gameMaps.getSync(mapDispose.id) == null) break;
+        }
+        expect(isar.gameMaps.getSync(mapDispose.id), isNull);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 5));
+        for (var i = 0; i < 20; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump();
+        }
+        await tester.runAsync(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+          await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      }
+    });
   });
 }

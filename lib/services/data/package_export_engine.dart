@@ -68,6 +68,7 @@ class PackageExportEngine {
   Future<PackageMapData?> buildPackageMapData(
     GameMap map, {
     Set<String>? filesToZip,
+    PackageArchiveNameAllocator? archiveNameAllocator,
   }) async {
     final mapName = map.name.trim();
     if (mapName.isEmpty) return null;
@@ -78,37 +79,31 @@ class PackageExportEngine {
         if (orderCompare != 0) return orderCompare;
         return a.name.compareTo(b.name);
       });
-    String sanitizeMapExportPath(String rawPath) {
+    final allocator = archiveNameAllocator ?? PackageArchiveNameAllocator();
+    String resolveMapExportPath(String rawPath) {
       final trimmed = rawPath.trim();
       if (trimmed.isEmpty || isAssetPath(trimmed)) return trimmed;
-      return p.basename(trimmed);
+      if (filesToZip != null) {
+        addMapFileToZipIfNeeded(trimmed, filesToZip);
+      }
+      return allocator.allocate(trimmed);
     }
 
     final layerPayloads = <PackageMapLayerData>[];
     for (final layer in layers) {
       final layerName = layer.name.trim();
       if (layerName.isEmpty) continue;
-      final assetPath = layer.assetPath.trim();
       layerPayloads.add(PackageMapLayerData(
         name: layerName,
-        assetPath: sanitizeMapExportPath(assetPath),
+        assetPath: resolveMapExportPath(layer.assetPath),
         sortOrder: layer.sortOrder,
       ));
-      if (filesToZip != null) {
-        addMapFileToZipIfNeeded(assetPath, filesToZip);
-      }
     }
 
-    final backgroundPath = map.backgroundPath.trim();
-    final iconPath = map.iconPath.trim();
-    if (filesToZip != null) {
-      addMapFileToZipIfNeeded(backgroundPath, filesToZip);
-      addMapFileToZipIfNeeded(iconPath, filesToZip);
-    }
     return PackageMapData(
       mapName: mapName,
-      backgroundPath: sanitizeMapExportPath(backgroundPath),
-      iconPath: sanitizeMapExportPath(iconPath),
+      backgroundPath: resolveMapExportPath(map.backgroundPath),
+      iconPath: resolveMapExportPath(map.iconPath),
       layers: layerPayloads,
     );
   }
@@ -221,9 +216,13 @@ class PackageExportEngine {
     }
   }
 
-  Future<ExportBundle> buildExportBundle(List<Grenade> grenades) async {
+  Future<ExportBundle> buildExportBundle(
+    List<Grenade> grenades, {
+    PackageArchiveNameAllocator? archiveNameAllocator,
+  }) async {
     final exportList = <Map<String, dynamic>>[];
     final filesToZip = <String>{};
+    final allocator = archiveNameAllocator ?? PackageArchiveNameAllocator();
     final usedMapIds = <int>{};
     final usedFolderIds = <int>{};
     final usedImpactGroupIds = <int>{};
@@ -248,12 +247,20 @@ class PackageExportEngine {
           });
         final mediaData = <Map<String, dynamic>>[];
         for (final m in orderedMedias) {
+          final localPath = m.localPath.trim();
+          final archivePath = localPath.isEmpty
+              ? ''
+              : (isAssetPath(localPath)
+                  ? localPath
+                  : allocator.allocate(localPath));
           mediaData.add({
-            'path': p.basename(m.localPath),
+            'path': archivePath,
             'type': m.type,
             'sortOrder': m.sortOrder,
           });
-          filesToZip.add(m.localPath);
+          if (localPath.isNotEmpty) {
+            filesToZip.add(localPath);
+          }
         }
         stepsData.add({
           'title': s.title,
@@ -407,7 +414,11 @@ class PackageExportEngine {
       ..sort((a, b) => a.name.compareTo(b.name));
     for (final map in orderedMaps) {
       if (isBuiltinAssetMap(map)) continue;
-      final payload = await buildPackageMapData(map, filesToZip: filesToZip);
+      final payload = await buildPackageMapData(
+        map,
+        filesToZip: filesToZip,
+        archiveNameAllocator: allocator,
+      );
       if (payload == null) continue;
       mapsData.add(payload.toJson());
     }
@@ -451,6 +462,7 @@ class PackageExportEngine {
       favoriteFolders: folderBundle.payloads,
       impactGroups: groupBundle.payloads,
       filesToZip: filesToZip,
+      archiveNameBySourcePath: allocator.archiveNameBySourcePath,
     );
   }
 
@@ -495,12 +507,19 @@ class PackageExportEngine {
 
     int mediaBytes = 0;
     int mediaFileCount = 0;
-    final addedNames = <String>{packageDataFileName};
+    final addedNamesLower = <String>{
+      packageDataFileName.toLowerCase(),
+      packageManifestFileName.toLowerCase(),
+    };
     for (final filePath in exportBundle.filesToZip) {
       final file = File(filePath);
       if (!await file.exists()) continue;
-      final fileName = p.basename(filePath);
-      if (!addedNames.add(fileName)) continue;
+      final fileName = (exportBundle.archiveNameBySourcePath[filePath] ??
+              p.basename(filePath))
+          .trim();
+      if (fileName.isEmpty || !addedNamesLower.add(fileName.toLowerCase())) {
+        continue;
+      }
       final sizeBytes = await file.length();
       mediaBytes += sizeBytes;
       mediaFileCount++;
@@ -611,6 +630,7 @@ class PackageExportEngine {
           filesToCopy: exportBundle.filesToZip.toList(),
           schemaVersion: exportSchemaVersion,
           packageType: packageTypeExport,
+          archiveNameBySourcePath: exportBundle.archiveNameBySourcePath,
         ),
       );
 
@@ -709,14 +729,8 @@ class PackageExportEngine {
     }
   }
 
-  String _sanitizeExportFileName(String rawName) {
-    var sanitized =
-        rawName.trim().replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
-    while (sanitized.toLowerCase().endsWith('.cs2pkg')) {
-      sanitized = sanitized.substring(0, sanitized.length - 7).trim();
-    }
-    return sanitized;
-  }
+  String _sanitizeExportFileName(String rawName) =>
+      sanitizePackageFileStem(rawName);
 
   Future<void> _saveToFolderWithCustomName(
     BuildContext context,

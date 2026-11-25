@@ -363,8 +363,31 @@ class MediaCleanupDelegate {
       }
     }
 
+    final impactGroupTombstones = <LanSyncEntityTombstoneEntry>[];
     await isar.writeTxn(() async {
+      final candidateGroupIds = <int>{};
+      final deletedImpactCoordsByLayer = <int, List<({double x, double y})>>{};
+
       for (final grenade in grenades) {
+        final persisted = await isar.grenades.get(grenade.id);
+        int? layerId = grenade.layer.value?.id;
+        if (persisted != null) {
+          await persisted.layer.load();
+          layerId = persisted.layer.value?.id ?? layerId;
+        }
+        final source = persisted ?? grenade;
+        if (source.impactGroupId != null) {
+          candidateGroupIds.add(source.impactGroupId!);
+        }
+        if (layerId != null &&
+            source.type != GrenadeType.wallbang &&
+            source.impactXRatio != null &&
+            source.impactYRatio != null) {
+          deletedImpactCoordsByLayer
+              .putIfAbsent(layerId, () => [])
+              .add((x: source.impactXRatio!, y: source.impactYRatio!));
+        }
+
         for (final step in grenade.steps) {
           await isar.stepMedias
               .deleteAll(step.medias.map((media) => media.id).toList());
@@ -377,6 +400,102 @@ class MediaCleanupDelegate {
             .deleteAll();
         await isar.grenades.delete(grenade.id);
       }
+
+      if (candidateGroupIds.isNotEmpty ||
+          deletedImpactCoordsByLayer.isNotEmpty) {
+        final affectedLayerIds = <int>{...deletedImpactCoordsByLayer.keys};
+        if (candidateGroupIds.isNotEmpty) {
+          final referencedGroups =
+              await isar.impactGroups.getAll(candidateGroupIds.toList());
+          for (final group in referencedGroups) {
+            if (group != null) {
+              affectedLayerIds.add(group.layerId);
+            }
+          }
+        }
+
+        for (final layerId in affectedLayerIds) {
+          final layerGroups = await isar.impactGroups
+              .filter()
+              .layerIdEqualTo(layerId)
+              .findAll();
+          if (layerGroups.isEmpty) continue;
+
+          final deletedCoords = deletedImpactCoordsByLayer[layerId] ?? const [];
+          final candidates = layerGroups.where((group) {
+            if (candidateGroupIds.contains(group.id)) return true;
+            return deletedCoords.any((pt) {
+              final dx = group.impactXRatio - pt.x;
+              final dy = group.impactYRatio - pt.y;
+              return dx * dx + dy * dy < 0.02 * 0.02;
+            });
+          }).toList(growable: false);
+          if (candidates.isEmpty) continue;
+
+          final remainingLayerGrenades = await isar.grenades
+              .filter()
+              .layer((q) => q.idEqualTo(layerId))
+              .findAll();
+          final groupsToDelete = <ImpactGroup>[];
+          for (final group in candidates) {
+            final refCount = await isar.grenades
+                .filter()
+                .impactGroupIdEqualTo(group.id)
+                .count();
+            if (refCount > 0) continue;
+
+            final hasSurvivingImpactNearby = remainingLayerGrenades.any((g) {
+              if (g.type == GrenadeType.wallbang) return false;
+              final gx = g.impactXRatio;
+              final gy = g.impactYRatio;
+              if (gx == null || gy == null) return false;
+              final dx = gx - group.impactXRatio;
+              final dy = gy - group.impactYRatio;
+              return dx * dx + dy * dy < 0.02 * 0.02;
+            });
+            if (!hasSurvivingImpactNearby) {
+              groupsToDelete.add(group);
+            }
+          }
+          if (groupsToDelete.isEmpty) continue;
+
+          final deleteIdSet = groupsToDelete.map((g) => g.id).toSet();
+          if (recordSyncTombstones) {
+            final layer = await isar.mapLayers.get(layerId);
+            GameMap? map;
+            if (layer != null) {
+              await layer.map.load();
+              map = layer.map.value;
+            }
+            if (map != null && layer != null && map.name.trim().isNotEmpty) {
+              final survivingSemanticKeys = <String>{
+                for (final other in layerGroups)
+                  if (!deleteIdSet.contains(other.id))
+                    buildImpactGroupTombstoneKey(
+                      mapName: map.name,
+                      layerName: layer.name,
+                      type: other.type,
+                      name: other.name,
+                      impactXRatio: other.impactXRatio,
+                      impactYRatio: other.impactYRatio,
+                    ),
+              };
+              final nowMs = DateTime.now().millisecondsSinceEpoch;
+              for (final group in groupsToDelete) {
+                final entry = _buildImpactGroupTombstoneEntry(
+                  map: map,
+                  layer: layer,
+                  group: group,
+                  deletedAtMs: nowMs,
+                );
+                if (survivingSemanticKeys.contains(entry.entityKey)) continue;
+                impactGroupTombstones.add(entry);
+              }
+            }
+          }
+          await isar.impactGroups.deleteAll(deleteIdSet.toList());
+        }
+      }
     });
 
     await deleteMediaFilesIfUnused(mediaPathsToCleanup);
@@ -384,7 +503,39 @@ class MediaCleanupDelegate {
     if (recordSyncTombstones && tombstones.isNotEmpty) {
       await LanSyncLocalStore().upsertGrenadeTombstones(tombstones);
     }
+    if (recordSyncTombstones && impactGroupTombstones.isNotEmpty) {
+      await LanSyncLocalStore().upsertEntityTombstones(impactGroupTombstones);
+    }
     return grenades.length;
+  }
+
+  LanSyncEntityTombstoneEntry _buildImpactGroupTombstoneEntry({
+    required GameMap map,
+    required MapLayer layer,
+    required ImpactGroup group,
+    required int deletedAtMs,
+  }) {
+    final entityKey = buildImpactGroupTombstoneKey(
+      mapName: map.name,
+      layerName: layer.name,
+      type: group.type,
+      name: group.name,
+      impactXRatio: group.impactXRatio,
+      impactYRatio: group.impactYRatio,
+    );
+    return LanSyncEntityTombstoneEntry(
+      entityType: LanSyncEntityTombstoneType.impactGroup,
+      entityKey: entityKey,
+      mapName: map.name,
+      deletedAt: deletedAtMs,
+      payload: {
+        'name': group.name,
+        'layerName': layer.name,
+        'type': group.type,
+        'impactXRatio': group.impactXRatio,
+        'impactYRatio': group.impactYRatio,
+      },
+    );
   }
 
   Future<int> deleteAllGrenadesForMap(GameMap map) async {
@@ -423,27 +574,12 @@ class MediaCleanupDelegate {
     });
 
     if (recordSyncTombstone && map != null && layer != null) {
-      final entityKey = buildImpactGroupTombstoneKey(
-        mapName: map.name,
-        layerName: layer.name,
-        type: group.type,
-        name: group.name,
-        impactXRatio: group.impactXRatio,
-        impactYRatio: group.impactYRatio,
-      );
       await LanSyncLocalStore().upsertEntityTombstones([
-        LanSyncEntityTombstoneEntry(
-          entityType: LanSyncEntityTombstoneType.impactGroup,
-          entityKey: entityKey,
-          mapName: map.name,
-          deletedAt: DateTime.now().millisecondsSinceEpoch,
-          payload: {
-            'name': group.name,
-            'layerName': layer.name,
-            'type': group.type,
-            'impactXRatio': group.impactXRatio,
-            'impactYRatio': group.impactYRatio,
-          },
+        _buildImpactGroupTombstoneEntry(
+          map: map,
+          layer: layer,
+          group: group,
+          deletedAtMs: DateTime.now().millisecondsSinceEpoch,
         ),
       ]);
     }

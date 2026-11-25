@@ -9,6 +9,8 @@ import 'package:isar_community/isar.dart';
 
 import '../models.dart';
 import '../providers.dart';
+import '../services/data/lan_sync_package_builder.dart';
+import '../services/data/package_export_engine.dart';
 import '../services/data/package_sync_helpers.dart';
 import '../services/data_service.dart';
 import '../services/lan_sync/lan_sync_discovery_service.dart';
@@ -30,6 +32,7 @@ typedef _IncrementalSyncPayload = ({
   List<Map<String, dynamic>> favoriteFolderPayloads,
   List<Map<String, dynamic>> impactGroupPayloads,
   Set<String> filesToZip,
+  Map<String, String> archiveNameBySourcePath,
   List<PackageGrenadeTombstoneData> grenadeTombstones,
   List<PackageEntityTombstoneData> entityTombstones,
 });
@@ -589,21 +592,34 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     }
   }
 
-  String _currentScopeSummary() {
-    switch (_sendScope) {
+  String _formatScopeSummary({
+    required LanSendScope sendScope,
+    required GameMap? selectedMap,
+    required List<Grenade> selectedGrenades,
+  }) {
+    switch (sendScope) {
       case LanSendScope.all:
         return '全部数据';
       case LanSendScope.map:
-        return _selectedMapForSend == null
-            ? '按地图（未选择）'
-            : '地图：${_selectedMapForSend!.name}';
+        return selectedMap == null ? '按地图（未选择）' : '地图：${selectedMap.name}';
       case LanSendScope.grenades:
-        return '按道具（${_selectedGrenadesForSend.length} 个）';
+        return '按道具（${selectedGrenades.length} 个）';
     }
   }
 
-  Set<String> _resolveScopeMapKeys(Isar isar) {
-    switch (_sendScope) {
+  String _currentScopeSummary() => _formatScopeSummary(
+        sendScope: _sendScope,
+        selectedMap: _selectedMapForSend,
+        selectedGrenades: _selectedGrenadesForSend,
+      );
+
+  Set<String> _resolveScopeMapKeysFor({
+    required Isar isar,
+    required LanSendScope sendScope,
+    required GameMap? selectedMap,
+    required List<Grenade> selectedGrenades,
+  }) {
+    switch (sendScope) {
       case LanSendScope.all:
         return isar.gameMaps
             .where()
@@ -612,11 +628,11 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
             .where((e) => e.isNotEmpty)
             .toSet();
       case LanSendScope.map:
-        final name = _selectedMapForSend?.name.trim() ?? '';
+        final name = selectedMap?.name.trim() ?? '';
         return name.isEmpty ? <String>{} : {name};
       case LanSendScope.grenades:
         final mapKeys = <String>{};
-        for (final grenade in _selectedGrenadesForSend) {
+        for (final grenade in selectedGrenades) {
           grenade.layer.loadSync();
           final layer = grenade.layer.value;
           if (layer == null) continue;
@@ -728,6 +744,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
 
   Future<_IncrementalSyncPayload> _prepareIncrementalSyncPayload({
     required DataService dataService,
+    required LanSendScope sendScope,
     required String host,
     required int port,
     required Set<String> scopeMapKeys,
@@ -737,7 +754,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     final manifestResp = await LanSyncTransferClient.fetchRemoteManifest(
       host: host,
       port: port,
-      scopeType: switch (_sendScope) {
+      scopeType: switch (sendScope) {
         LanSendScope.map => 'map',
         LanSendScope.grenades => 'grenades',
         LanSendScope.all => 'all',
@@ -764,6 +781,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     final favoriteFolderPayloads = <Map<String, dynamic>>[];
     final impactGroupPayloads = <Map<String, dynamic>>[];
     final filesToZip = <String>{};
+    final archiveNameBySourcePath = <String, String>{};
 
     // 使用 (normalizedMapName, rawEntityKey) 消解跨图条件键差异
     final localTagsByCompareKey = <String,
@@ -852,6 +870,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       }
       grenadePayloads.add(Map<String, dynamic>.from(entry.value.rawData));
       filesToZip.addAll(entry.value.filesToZip);
+      archiveNameBySourcePath.addAll(entry.value.archiveNameBySourcePath);
     }
     for (final entry in localTagsByCompareKey.entries) {
       if (_shouldSendIncrementalItem(
@@ -877,6 +896,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       }
       mapPayloads.add(Map<String, dynamic>.from(entry.value.rawData));
       filesToZip.addAll(entry.value.filesToZip);
+      archiveNameBySourcePath.addAll(entry.value.archiveNameBySourcePath);
     }
     for (final entry in localManifest.favoriteFolders.entries) {
       if (_shouldSendIncrementalItem(
@@ -1010,81 +1030,106 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       favoriteFolderPayloads: favoriteFolderPayloads,
       impactGroupPayloads: impactGroupPayloads,
       filesToZip: filesToZip,
+      archiveNameBySourcePath: archiveNameBySourcePath,
       grenadeTombstones: grenadeTombstones,
       entityTombstones: entityTombstones,
     );
   }
 
   Future<String> _buildSyncPackageForSend({
+    required Isar isar,
     required DataService dataService,
+    required LanSyncMode sendMode,
+    required LanSendScope sendScope,
+    required GameMap? selectedMap,
+    required List<Grenade> selectedGrenades,
     required Set<String> scopeMapKeys,
     required _IncrementalSyncPayload? incremental,
   }) async {
-    if (_sendScope == LanSendScope.grenades) {
+    if (sendScope == LanSendScope.grenades) {
       return dataService.buildLanSyncPackageToTemp(
         scopeType: 2,
-        explicitGrenades: _selectedGrenadesForSend,
+        explicitGrenades: selectedGrenades,
         grenadeTombstones: const [],
         entityTombstones: const [],
       );
     }
 
-    final isIncremental = _sendMode == LanSyncMode.incremental;
+    final isIncremental = sendMode == LanSyncMode.incremental;
     final fullManifest = isIncremental
         ? null
         : await dataService.buildLanSyncManifest(mapKeys: scopeMapKeys);
-    final isSingleMapFull = _sendScope == LanSendScope.map && !isIncremental;
-    return dataService.buildLanSyncPackageToTemp(
+    final isSingleMapFull = sendScope == LanSendScope.map && !isIncremental;
+    final archiveNameBySourcePath = isIncremental
+        ? incremental!.archiveNameBySourcePath
+        : <String, String>{
+            for (final item in fullManifest?.grenades.values ??
+                const <LanSyncManifestItem>[])
+              ...item.archiveNameBySourcePath,
+            for (final item
+                in fullManifest?.maps.values ?? const <LanSyncManifestItem>[])
+              ...item.archiveNameBySourcePath,
+          };
+    final explicitGrenadePayloads = isIncremental
+        ? incremental!.grenadePayloads
+        : fullManifest?.grenades.values
+                .map((item) => Map<String, dynamic>.from(item.rawData))
+                .toList(growable: false) ??
+            const [];
+    final explicitTagPayloads = isIncremental
+        ? incremental!.tagPayloads
+        : fullManifest?.tags.values
+                .map((item) => Map<String, dynamic>.from(item.rawData))
+                .toList(growable: false) ??
+            const [];
+    final explicitAreaPayloads = isIncremental
+        ? incremental!.areaPayloads
+        : fullManifest?.areas.values
+                .map((item) => Map<String, dynamic>.from(item.rawData))
+                .toList(growable: false) ??
+            const [];
+    final explicitMapPayloads = isIncremental
+        ? incremental!.mapPayloads
+        : fullManifest?.maps.values
+                .map((item) => Map<String, dynamic>.from(item.rawData))
+                .toList(growable: false) ??
+            const [];
+    final explicitFavoriteFolderPayloads = isIncremental
+        ? incremental!.favoriteFolderPayloads
+        : fullManifest?.favoriteFolders.values
+                .map((item) => Map<String, dynamic>.from(item.rawData))
+                .toList(growable: false) ??
+            const [];
+    final explicitImpactGroupPayloads = isIncremental
+        ? incremental!.impactGroupPayloads
+        : fullManifest?.impactGroups.values
+                .map((item) => Map<String, dynamic>.from(item.rawData))
+                .toList(growable: false) ??
+            const [];
+    final explicitFilesToZip = isIncremental
+        ? incremental!.filesToZip
+        : {
+            ...(fullManifest?.grenades.values
+                    .expand((item) => item.filesToZip)
+                    .toSet() ??
+                const <String>{}),
+            ...(fullManifest?.maps.values
+                    .expand((item) => item.filesToZip)
+                    .toSet() ??
+                const <String>{}),
+          };
+    final builder = LanSyncPackageBuilder(isar, PackageExportEngine(isar));
+    return builder.buildLanSyncPackageToTemp(
       scopeType: isSingleMapFull ? 1 : 2,
-      singleMap: isSingleMapFull ? _selectedMapForSend! : null,
-      explicitGrenadePayloads: isIncremental
-          ? incremental!.grenadePayloads
-          : fullManifest?.grenades.values
-                  .map((item) => Map<String, dynamic>.from(item.rawData))
-                  .toList(growable: false) ??
-              const [],
-      explicitTagPayloads: isIncremental
-          ? incremental!.tagPayloads
-          : fullManifest?.tags.values
-                  .map((item) => Map<String, dynamic>.from(item.rawData))
-                  .toList(growable: false) ??
-              const [],
-      explicitAreaPayloads: isIncremental
-          ? incremental!.areaPayloads
-          : fullManifest?.areas.values
-                  .map((item) => Map<String, dynamic>.from(item.rawData))
-                  .toList(growable: false) ??
-              const [],
-      explicitMapPayloads: isIncremental
-          ? incremental!.mapPayloads
-          : fullManifest?.maps.values
-                  .map((item) => Map<String, dynamic>.from(item.rawData))
-                  .toList(growable: false) ??
-              const [],
-      explicitFavoriteFolderPayloads: isIncremental
-          ? incremental!.favoriteFolderPayloads
-          : fullManifest?.favoriteFolders.values
-                  .map((item) => Map<String, dynamic>.from(item.rawData))
-                  .toList(growable: false) ??
-              const [],
-      explicitImpactGroupPayloads: isIncremental
-          ? incremental!.impactGroupPayloads
-          : fullManifest?.impactGroups.values
-                  .map((item) => Map<String, dynamic>.from(item.rawData))
-                  .toList(growable: false) ??
-              const [],
-      explicitFilesToZip: isIncremental
-          ? incremental!.filesToZip
-          : {
-              ...(fullManifest?.grenades.values
-                      .expand((item) => item.filesToZip)
-                      .toSet() ??
-                  const <String>{}),
-              ...(fullManifest?.maps.values
-                      .expand((item) => item.filesToZip)
-                      .toSet() ??
-                  const <String>{}),
-            },
+      singleMap: isSingleMapFull ? selectedMap : null,
+      explicitGrenadePayloads: explicitGrenadePayloads,
+      explicitTagPayloads: explicitTagPayloads,
+      explicitAreaPayloads: explicitAreaPayloads,
+      explicitMapPayloads: explicitMapPayloads,
+      explicitFavoriteFolderPayloads: explicitFavoriteFolderPayloads,
+      explicitImpactGroupPayloads: explicitImpactGroupPayloads,
+      explicitFilesToZip: explicitFilesToZip,
+      explicitArchiveNameBySourcePath: archiveNameBySourcePath,
       grenadeTombstones: incremental?.grenadeTombstones ?? const [],
       entityTombstones: incremental?.entityTombstones ?? const [],
     );
@@ -1104,29 +1149,56 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       return;
     }
 
-    if (_sendScope == LanSendScope.map && _selectedMapForSend == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('请先选择地图'),
-          backgroundColor: Colors.orange,
-          duration: Duration(seconds: 1),
-        ),
-      );
-      return;
+    final isar = ref.read(isarProvider);
+    final sendMode = _sendMode;
+    final sendScope = _sendScope;
+    GameMap? selectedMap = _selectedMapForSend;
+    List<Grenade> selectedGrenades = _selectedGrenadesForSend;
+
+    if (sendScope == LanSendScope.map) {
+      if (selectedMap != null) {
+        selectedMap = isar.gameMaps.getSync(selectedMap.id);
+        if (selectedMap == null && mounted) {
+          setState(() => _selectedMapForSend = null);
+        }
+      }
+      if (selectedMap == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('请先选择地图'),
+            backgroundColor: Colors.orange,
+            duration: Duration(seconds: 1),
+          ),
+        );
+        return;
+      }
     }
-    if (_sendScope == LanSendScope.grenades &&
-        _selectedGrenadesForSend.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('请先选择道具'),
-          backgroundColor: Colors.orange,
-          duration: Duration(seconds: 1),
-        ),
-      );
-      return;
+    if (sendScope == LanSendScope.grenades) {
+      final selectedIds =
+          selectedGrenades.map((g) => g.id).toList(growable: false);
+      final liveGrenades = selectedIds.isEmpty
+          ? const <Grenade>[]
+          : isar.grenades
+              .getAllSync(selectedIds)
+              .whereType<Grenade>()
+              .toList(growable: false);
+      if (liveGrenades.length != selectedGrenades.length && mounted) {
+        setState(() => _selectedGrenadesForSend = liveGrenades);
+      }
+      selectedGrenades = liveGrenades;
+      if (selectedGrenades.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('请先选择道具'),
+            backgroundColor: Colors.orange,
+            duration: Duration(seconds: 1),
+          ),
+        );
+        return;
+      }
     }
-    if (_sendMode == LanSyncMode.incremental &&
-        _sendScope == LanSendScope.grenades) {
+    if (sendMode == LanSyncMode.incremental &&
+        sendScope == LanSendScope.grenades) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('增量模式第一版暂不支持按道具发送'),
@@ -1136,6 +1208,12 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       return;
     }
 
+    final scopeSummary = _formatScopeSummary(
+      sendScope: sendScope,
+      selectedMap: selectedMap,
+      selectedGrenades: selectedGrenades,
+    );
+
     setState(() {
       _isSendingAll = true;
       _isWaitingForApproval = false;
@@ -1144,11 +1222,15 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     });
     String? packagePath;
     try {
-      final isar = ref.read(isarProvider);
       final dataService = DataService(isar);
-      final scopeMapKeys = _resolveScopeMapKeys(isar);
-      if (_sendScope == LanSendScope.all &&
-          _sendMode == LanSyncMode.incremental) {
+      final scopeMapKeys = _resolveScopeMapKeysFor(
+        isar: isar,
+        sendScope: sendScope,
+        selectedMap: selectedMap,
+        selectedGrenades: selectedGrenades,
+      );
+      if (sendScope == LanSendScope.all &&
+          sendMode == LanSyncMode.incremental) {
         final seenScopeNorms = scopeMapKeys.map(normalizeMapNameKey).toSet();
         final localGrenadeTombstones =
             await _localStore.loadGrenadeTombstones();
@@ -1173,7 +1255,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       final host = await _resolveConnectableHost(originalHost, port);
 
       _IncrementalSyncPayload? incremental;
-      if (_sendMode == LanSyncMode.incremental) {
+      if (sendMode == LanSyncMode.incremental) {
         if (scopeMapList.isEmpty) {
           if (!mounted || _disposed) return;
           ScaffoldMessenger.of(context).showSnackBar(
@@ -1186,6 +1268,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         }
         incremental = await _prepareIncrementalSyncPayload(
           dataService: dataService,
+          sendScope: sendScope,
           host: host,
           port: port,
           scopeMapKeys: scopeMapKeys,
@@ -1208,7 +1291,12 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       }
 
       packagePath = await _buildSyncPackageForSend(
+        isar: isar,
         dataService: dataService,
+        sendMode: sendMode,
+        sendScope: sendScope,
+        selectedMap: selectedMap,
+        selectedGrenades: selectedGrenades,
         scopeMapKeys: scopeMapKeys,
         incremental: incremental,
       );
@@ -1233,9 +1321,9 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         fileName: fileName,
         sizeBytes: fileSize,
         senderName: _receiveController.localDeviceName,
-        scopeSummary: _currentScopeSummary(),
-        syncMode: _sendMode == LanSyncMode.incremental ? 'delta' : 'full',
-        scopeType: switch (_sendScope) {
+        scopeSummary: scopeSummary,
+        syncMode: sendMode == LanSyncMode.incremental ? 'delta' : 'full',
+        scopeType: switch (sendScope) {
           LanSendScope.map => 'map',
           LanSendScope.grenades => 'grenades',
           LanSendScope.all => 'all',
@@ -1369,7 +1457,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         category: 'send',
         title: '发送成功',
         detail:
-            '$originalHost -> $host:$port · ${_currentScopeSummary()} · ${_sendMode == LanSyncMode.incremental ? "增量" : "全量"}',
+            '$originalHost -> $host:$port · $scopeSummary · ${sendMode == LanSyncMode.incremental ? "增量" : "全量"}',
         success: true,
       );
 
@@ -1377,19 +1465,19 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            _sendMode == LanSyncMode.incremental
+            sendMode == LanSyncMode.incremental
                 ? '增量同步完成（已收到导入确认）'
                 : '全量同步完成（已收到导入确认）',
           ),
           backgroundColor: Colors.green,
-          duration: Duration(seconds: 1),
+          duration: const Duration(seconds: 1),
         ),
       );
     } catch (e) {
       await _appendHistory(
         category: 'send',
         title: '发送失败',
-        detail: '$originalHost:$port · ${_currentScopeSummary()} · $e',
+        detail: '$originalHost:$port · $scopeSummary · $e',
         success: false,
       );
       if (!mounted) return;

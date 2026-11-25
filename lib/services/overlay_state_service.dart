@@ -233,10 +233,14 @@ class OverlayStateService extends ChangeNotifier {
 
   void nextStep() => _shiftStepIndex(1);
 
-  void startNavigation(NavigationDirection direction) {
+  void startNavigation(
+    NavigationDirection direction, {
+    bool useHeartbeat = true,
+  }) {
     if (_navigationLocked) return;
     _navigationRunner.start(
       direction,
+      useHeartbeat: useHeartbeat,
       onMoveTick: _updateCrosshairPosition,
       onAllStoppedByHeartbeat: _finishNavigationAndNotify,
     );

@@ -164,7 +164,9 @@ class OverlayIpcServer {
     }
 
     if (process != null) {
-      process.kill();
+      try {
+        process.kill();
+      } catch (_) {}
       _process = null;
     }
 
@@ -193,6 +195,12 @@ class OverlayIpcServer {
     }
 
     final socket = await WebSocketTransformer.upgrade(request);
+    if (_disposed) {
+      try {
+        await socket.close();
+      } catch (_) {}
+      return;
+    }
     await _closeSocketQuietly();
     _socket = socket;
 

@@ -19,6 +19,7 @@ class OverlayNavigationRunner {
 
   void start(
     NavigationDirection direction, {
+    bool useHeartbeat = true,
     required VoidCallback onMoveTick,
     required VoidCallback onAllStoppedByHeartbeat,
   }) {
@@ -30,12 +31,17 @@ class OverlayNavigationRunner {
     }
 
     _activeDirections.add(direction);
-    for (final dir in _activeDirections) {
-      _lastHeartbeat[dir] = now;
+    if (useHeartbeat) {
+      _lastHeartbeat[direction] = now;
+      _startHeartbeatTimer(onAllStoppedByHeartbeat);
+    } else {
+      _lastHeartbeat.remove(direction);
+      if (_lastHeartbeat.isEmpty) {
+        _stopHeartbeatTimer();
+      }
     }
 
     _startMoveTimer(onMoveTick);
-    _startHeartbeatTimer(onAllStoppedByHeartbeat);
   }
 
   void stop(
@@ -43,15 +49,20 @@ class OverlayNavigationRunner {
     required VoidCallback onAllStopped,
   }) {
     _activeDirections.remove(direction);
+    _lastHeartbeat.remove(direction);
     if (_activeDirections.isEmpty) {
       _stopMoveTimer();
+      _stopHeartbeatTimer();
       onAllStopped();
+    } else if (_lastHeartbeat.isEmpty) {
+      _stopHeartbeatTimer();
     }
   }
 
   void stopAll({required VoidCallback onStopped}) {
     _activeDirections.clear();
     _stopMoveTimer();
+    _stopHeartbeatTimer();
     onStopped();
   }
 
@@ -67,16 +78,14 @@ class OverlayNavigationRunner {
   }
 
   void _startHeartbeatTimer(VoidCallback onAllStoppedByHeartbeat) {
-    if (_heartbeatTimer != null) return;
+    if (_heartbeatTimer != null || _lastHeartbeat.isEmpty) return;
     _heartbeatTimer = Timer.periodic(_heartbeatInterval, (_) {
       final now = DateTime.now();
       final expired = <NavigationDirection>[];
 
-      for (final dir in _activeDirections) {
-        final last = _lastHeartbeat[dir];
-        if (last != null &&
-            now.difference(last).inMilliseconds > _heartbeatTimeoutMs) {
-          expired.add(dir);
+      for (final entry in _lastHeartbeat.entries) {
+        if (now.difference(entry.value).inMilliseconds > _heartbeatTimeoutMs) {
+          expired.add(entry.key);
         }
       }
 
@@ -87,21 +96,27 @@ class OverlayNavigationRunner {
         }
         if (_activeDirections.isEmpty) {
           _stopMoveTimer();
+          _stopHeartbeatTimer();
           onAllStoppedByHeartbeat();
+          return;
         }
       }
 
-      if (_activeDirections.isEmpty) {
-        _heartbeatTimer?.cancel();
-        _heartbeatTimer = null;
+      if (_lastHeartbeat.isEmpty) {
+        _stopHeartbeatTimer();
       }
     });
   }
 
-  void dispose() {
-    _moveTimer?.cancel();
-    _moveTimer = null;
+  void _stopHeartbeatTimer() {
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
+    _lastHeartbeat.clear();
+  }
+
+  void dispose() {
+    _activeDirections.clear();
+    _stopMoveTimer();
+    _stopHeartbeatTimer();
   }
 }

@@ -308,7 +308,10 @@ class _ExportSelectScreenState extends ConsumerState<ExportSelectScreen> {
             }
           });
         },
-        onOpenMap: (mapName) => setState(() => _currentMapName = mapName),
+        onOpenMap: (mapName) => setState(() {
+          _currentMapName = mapName;
+          _filterType = null;
+        }),
         bottomBar: _buildBottomActionBar(_selectedGrenadeIds.isNotEmpty),
       );
     }
@@ -368,7 +371,10 @@ class _ExportSelectScreenState extends ConsumerState<ExportSelectScreen> {
       canPop: widget.mode != 0 || _currentMapName == null,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) {
-          setState(() => _currentMapName = null);
+          setState(() {
+            _currentMapName = null;
+            _filterType = null;
+          });
         }
       },
       child: Scaffold(
@@ -377,7 +383,10 @@ class _ExportSelectScreenState extends ConsumerState<ExportSelectScreen> {
           leading: widget.mode == 0
               ? IconButton(
                   icon: const Icon(Icons.arrow_back),
-                  onPressed: () => setState(() => _currentMapName = null),
+                  onPressed: () => setState(() {
+                    _currentMapName = null;
+                    _filterType = null;
+                  }),
                 )
               : null,
         ),

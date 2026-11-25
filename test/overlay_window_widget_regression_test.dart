@@ -18,6 +18,7 @@ import 'package:grenade_helper/screens/grenade_detail/video_player_widget.dart';
 import 'package:grenade_helper/screens/grenade_preview_screen.dart';
 import 'package:grenade_helper/screens/import_preview/import_preview_items.dart';
 import 'package:grenade_helper/screens/import_preview_screen.dart';
+import 'package:grenade_helper/screens/overlay/overlay_hotkey_helper.dart';
 import 'package:grenade_helper/screens/overlay/overlay_media_preview.dart';
 import 'package:grenade_helper/screens/overlay/overlay_window_shared.dart';
 import 'package:grenade_helper/screens/overlay_window.dart';
@@ -26,6 +27,7 @@ import 'package:grenade_helper/services/media_handle_service.dart';
 import 'package:grenade_helper/services/overlay_state_service.dart';
 import 'package:grenade_helper/services/settings_service.dart';
 import 'package:grenade_helper/widgets/grenade_type_icon.dart';
+import 'package:grenade_helper/widgets/path_image_provider.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 
@@ -1073,6 +1075,273 @@ void main() {
     expect(state.isFullscreenPreviewActive, isTrue);
     expect(overlayKey.currentState!.persistedWindowPosition,
         const Offset(240, 140));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'OverlaySingleMediaItem 指纹刷新不漏位图，OverlayFullscreenPreview 单媒体长说明可滚动无溢出',
+      (tester) async {
+    tester.view.physicalSize = const Size(800, 560);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    // 1x1 合法 PNG 字节
+    const validPng = <int>[
+      0x89,
+      0x50,
+      0x4E,
+      0x47,
+      0x0D,
+      0x0A,
+      0x1A,
+      0x0A,
+      0x00,
+      0x00,
+      0x00,
+      0x0D,
+      0x49,
+      0x48,
+      0x44,
+      0x52,
+      0x00,
+      0x00,
+      0x00,
+      0x01,
+      0x00,
+      0x00,
+      0x00,
+      0x01,
+      0x08,
+      0x06,
+      0x00,
+      0x00,
+      0x00,
+      0x1F,
+      0x15,
+      0xC4,
+      0x89,
+      0x00,
+      0x00,
+      0x00,
+      0x0A,
+      0x49,
+      0x44,
+      0x41,
+      0x54,
+      0x78,
+      0x9C,
+      0x63,
+      0x00,
+      0x01,
+      0x00,
+      0x00,
+      0x05,
+      0x00,
+      0x01,
+      0x0D,
+      0x0A,
+      0x2D,
+      0xB4,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x49,
+      0x45,
+      0x4E,
+      0x44,
+      0xAE,
+      0x42,
+      0x60,
+      0x82,
+    ];
+
+    late Directory tempDir;
+    late File imageFile;
+    await tester.runAsync(() async {
+      tempDir = await Directory.systemTemp.createTemp('gh_ovl_single_media_');
+      imageFile = File(p.join(tempDir.path, 'step.png'))
+        ..writeAsBytesSync(validPng, flush: true);
+    });
+    addTearDown(() async {
+      await tester.runAsync(() async {
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+    });
+
+    final longDesc =
+        List.generate(24, (i) => '第 ${i + 1} 行长步骤说明内容：对准墙角参考线后跳投').join('\n');
+    final state = OverlayStateService();
+    addTearDown(state.dispose);
+    state.applyMapSnapshot(
+      OverlayMapSnapshot(
+        mapId: 1,
+        mapName: 'Mirage',
+        layerId: 10,
+        layerAssetPath: '',
+        grenades: [
+          OverlayGrenadeItem(
+            id: 1,
+            title: '长说明单媒体烟',
+            type: GrenadeType.smoke,
+            xRatio: 0.4,
+            yRatio: 0.4,
+            steps: [
+              OverlayStepItem(
+                stepIndex: 0,
+                title: '瞄点步骤',
+                description: longDesc,
+                medias: [
+                  OverlayMediaItem(
+                    localPath: imageFile.path,
+                    type: MediaType.image,
+                    sortOrder: 0,
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+
+    final videoKey = GlobalKey<VideoPlayerWidgetState>();
+    final scrollController = ScrollController();
+    addTearDown(scrollController.dispose);
+    late StateSetter rebuildHost;
+    var mediaItem = OverlayMediaItem(
+      localPath: imageFile.path,
+      type: MediaType.image,
+      sortOrder: 0,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (_, setState) {
+              rebuildHost = setState;
+              return SizedBox.expand(
+                child: OverlayFullscreenPreview(
+                  overlayState: state,
+                  hotkeys: _createTestHotkeys(),
+                  medias: [mediaItem],
+                  videoPlayerKey: videoKey,
+                  scrollController: scrollController,
+                  onToggleFullscreen: () {},
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    for (var i = 0; i < 20; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump();
+      if (find.byType(Image).evaluate().isNotEmpty) break;
+    }
+
+    expect(find.byType(SingleChildScrollView), findsOneWidget);
+    expect(scrollController.position.maxScrollExtent, greaterThan(0));
+    final firstProvider =
+        tester.widget<Image>(find.byType(Image)).image as VersionedFileImage;
+    expect(firstProvider.fileSize, validPng.length);
+    expect(tester.takeException(), isNull);
+
+    // 同路径覆写文件后 rebuild 触发 didUpdateWidget 刷新指纹且不抛异常
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      await imageFile.writeAsBytes([...validPng, 0x00, 0x02], flush: true);
+    });
+    rebuildHost(() {
+      mediaItem = OverlayMediaItem(
+        localPath: imageFile.path,
+        type: MediaType.image,
+        sortOrder: 0,
+      );
+    });
+    for (var i = 0; i < 20; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump();
+    }
+    final secondProvider =
+        tester.widget<Image>(find.byType(Image)).image as VersionedFileImage;
+    expect(secondProvider.fileSize, validPng.length + 2);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('OverlayStateService 非心跳键盘保活与 KeyRepeatEvent 方向匹配安全执行',
+      (tester) async {
+    final state = OverlayStateService();
+    addTearDown(state.dispose);
+    state.applyMapSnapshot(
+      const OverlayMapSnapshot(
+        mapId: 1,
+        mapName: 'Mirage',
+        layerId: 10,
+        layerAssetPath: '',
+        grenades: [
+          OverlayGrenadeItem(
+            id: 1,
+            title: '烟1',
+            type: GrenadeType.smoke,
+            xRatio: 0.5,
+            yRatio: 0.5,
+            steps: [],
+          ),
+        ],
+      ),
+    );
+    final hotkeys = _createTestHotkeys();
+
+    // 验证 KeyRepeatEvent 可被方向导航解析识别且 useHeartbeat: false 下长按超过 80ms 不熄火
+    expect(
+      resolveOverlayNavigationDirection(
+        hotkeys,
+        LogicalKeyboardKey.arrowRight,
+        hasAlt: false,
+        hasCtrl: false,
+        hasShift: false,
+        hasMeta: false,
+      ),
+      NavigationDirection.right,
+    );
+    state.startNavigation(NavigationDirection.right, useHeartbeat: false);
+    await tester.pump(const Duration(milliseconds: 140));
+    expect(
+        state.activeNavigationDirections, contains(NavigationDirection.right));
+    state.stopNavigation(NavigationDirection.right);
+    expect(state.activeNavigationDirections, isEmpty);
+
+    // 验证 OverlayWindow 接收 KeyRepeatEvent 过程安全无异常
+    await tester.pumpWidget(
+      _wrapOverlayApp(
+        overlayState: state,
+        hotkeys: hotkeys,
+      ),
+    );
+    await tester.pump();
+    final listener = tester.widget<KeyboardListener>(
+      find.descendant(
+        of: find.byType(OverlayWindow),
+        matching: find.byType(KeyboardListener),
+      ),
+    );
+    listener.onKeyEvent?.call(
+      const KeyRepeatEvent(
+        physicalKey: PhysicalKeyboardKey.arrowRight,
+        logicalKey: LogicalKeyboardKey.arrowRight,
+        timeStamp: Duration(milliseconds: 100),
+      ),
+    );
+    await tester.pump();
     expect(tester.takeException(), isNull);
   });
 }

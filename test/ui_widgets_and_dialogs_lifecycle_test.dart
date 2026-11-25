@@ -6,12 +6,16 @@ import 'dart:io';
 import 'package:chewie/chewie.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:grenade_helper/main.dart' show globalOverlayServer;
 import 'package:grenade_helper/models.dart';
 import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
+import 'package:grenade_helper/models/overlay_snapshot.dart';
 import 'package:grenade_helper/models/tag.dart';
+import 'package:grenade_helper/providers.dart';
 import 'package:grenade_helper/screens/grenade_detail/detail_dialogs.dart'
     as detail_dialogs;
 import 'package:grenade_helper/screens/grenade_detail/video_player_widget.dart';
@@ -20,8 +24,12 @@ import 'package:grenade_helper/screens/map/map_clustering.dart';
 import 'package:grenade_helper/screens/map/map_favorites_and_tags_sheets.dart'
     as map_sheets;
 import 'package:grenade_helper/screens/map/map_impact_dialogs.dart';
+import 'package:grenade_helper/screens/tag_manager/tag_manager_dialogs.dart';
+import 'package:grenade_helper/screens/tag_manager_screen.dart';
 import 'package:grenade_helper/services/favorite_folder_service.dart';
 import 'package:grenade_helper/services/media_handle_service.dart';
+import 'package:grenade_helper/services/overlay_ipc_server.dart';
+import 'package:grenade_helper/services/settings_service.dart';
 import 'package:grenade_helper/services/tag_service.dart';
 import 'package:grenade_helper/theme/app_design_system.dart';
 import 'package:grenade_helper/widgets/color_picker_widget.dart';
@@ -230,8 +238,18 @@ class _FakeVideoPlayerController extends VideoPlayerController {
 class _DelayedAndFailingTagService extends TagService {
   bool throwOnCreate = false;
   Completer<void>? pendingAddGate;
+  Completer<void>? pendingReadTagIdsGate;
+  int createTagCalls = 0;
 
   _DelayedAndFailingTagService(super.isar);
+
+  @override
+  Future<Set<int>> getGrenadeTagIds(int grenadeId) async {
+    if (pendingReadTagIdsGate != null) {
+      await pendingReadTagIdsGate!.future;
+    }
+    return super.getGrenadeTagIds(grenadeId);
+  }
 
   @override
   Future<Tag> createTag(
@@ -240,6 +258,7 @@ class _DelayedAndFailingTagService extends TagService {
     int color, {
     int dimension = TagDimension.custom,
   }) {
+    createTagCalls++;
     if (throwOnCreate) {
       throw StateError('模拟创建标签失败');
     }
@@ -252,6 +271,18 @@ class _DelayedAndFailingTagService extends TagService {
       await pendingAddGate!.future;
     }
     await super.addTagToGrenade(grenadeId, tagId);
+  }
+}
+
+class _RecordingOverlayIpcServer extends OverlayIpcServer {
+  final List<String> recordedCommands = [];
+
+  _RecordingOverlayIpcServer(Isar isar)
+      : super(isar: isar, settingsService: SettingsService());
+
+  @override
+  void sendCommand(String command, [Map<String, dynamic>? args]) {
+    recordedCommands.add(command);
   }
 }
 
@@ -1155,6 +1186,531 @@ void main() {
       expect(find.byType(Image), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('第七轮视频全屏、扩展维度、标签并发与指纹刷新回归', () {
+    testWidgets(
+        'InstantHideDesktopVideoControls 播放中进入全屏不触发构建期 setState 且安全退出全屏',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final videoController = _FakeVideoPlayerController();
+      final chewieController = ChewieController(
+        videoPlayerController: videoController,
+        autoInitialize: false,
+        autoPlay: false,
+        showControlsOnInitialize: false,
+        hideControlsTimer: const Duration(seconds: 2),
+        customControls: const InstantHideDesktopVideoControls(),
+      );
+      addTearDown(() async {
+        if (chewieController.isFullScreen) {
+          chewieController.exitFullScreen();
+        }
+        chewieController.dispose();
+        await videoController.dispose();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: SizedBox(
+              width: 640,
+              height: 360,
+              child: Chewie(controller: chewieController),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // 1) 起播后鼠标悬停唤出控制栏，点击底部全屏按钮进入全屏路由不抛构建期异常
+      await videoController.play();
+      await tester.pump();
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: Offset.zero);
+      addTearDown(mouse.removePointer);
+      await mouse.moveTo(tester.getCenter(find.byType(DesktopVideoBottomBar)));
+      await tester.pump(const Duration(milliseconds: 350));
+
+      await tester.tap(find.byIcon(Icons.fullscreen));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(chewieController.isFullScreen, isTrue);
+      expect(find.byIcon(Icons.fullscreen_exit), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // 2) 全屏播放下先调用 exitFullScreen 弹出全屏路由，再卸载并帧末销毁控制器无残留报错
+      chewieController.exitFullScreen();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(chewieController.isFullScreen, isFalse);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 80));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('VideoPlayerWidget 切视频与释放句柄安全退场不留残留访问', (tester) async {
+      late Directory tempDir;
+      late File fileA;
+      late File fileB;
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_vid_switch_');
+        fileA = File(p.join(tempDir.path, 'a.mp4'))
+          ..writeAsBytesSync(const [1, 2, 3, 4]);
+        fileB = File(p.join(tempDir.path, 'b.mp4'))
+          ..writeAsBytesSync(const [5, 6, 7, 8]);
+      });
+      addTearDown(() async {
+        await tester.runAsync(() async {
+          await MediaHandleService.releaseLocalPaths([fileA.path, fileB.path]);
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      var activeFile = fileA;
+      late StateSetter rebuildHost;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (_, setState) {
+                rebuildHost = setState;
+                return VideoPlayerWidget(file: activeFile);
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // 切换视频与触发旧路径句柄释放均应安全退场且不抛异常
+      rebuildHost(() => activeFile = fileB);
+      await tester.pump();
+      unawaited(MediaHandleService.releaseLocalPaths([fileA.path]));
+      await tester.pump(const Duration(milliseconds: 80));
+
+      unawaited(MediaHandleService.releaseLocalPaths([fileB.path]));
+      await tester.pump(const Duration(milliseconds: 80));
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 80));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('TagEditDialog 兼容未知扩展 dimension 不崩溃并正常保存回传', (tester) async {
+      const unknownDim = 42;
+      Map<String, dynamic>? dialogResult;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () async {
+                  dialogResult = await showDialog<Map<String, dynamic>>(
+                    context: ctx,
+                    builder: (_) => const TagEditDialog(
+                      initialName: '扩展维度标',
+                      initialColor: 0xFF4CAF50,
+                      initialDimension: unknownDim,
+                    ),
+                  );
+                },
+                child: const Text('打开编辑'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('打开编辑'));
+      await tester.pumpAndSettle();
+      expect(find.text('编辑标签'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.text('保存'));
+      await _waitDialogDismissed(tester);
+      expect(dialogResult?['action'], 'save');
+      expect(dialogResult?['dimension'], unknownDim);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('GrenadeTagEditor 并发写入作废旧 _loadData 不回退，且快速建标回调校验 grenadeId',
+        (tester) async {
+      late Directory dir;
+      late Isar isar;
+      late GameMap map;
+      late Grenade g1;
+      late Grenade g2;
+      late Tag tagA;
+      late _DelayedAndFailingTagService tagService;
+
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_tag_race_');
+        isar = await _openTestIsar(
+          dir,
+          'tag_race_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        map = GameMap(name: 'Inferno', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        g1 = Grenade(
+          title: '竞态道具1',
+          type: GrenadeType.smoke,
+          team: TeamType.ct,
+          xRatio: 0.2,
+          yRatio: 0.2,
+        );
+        g2 = Grenade(
+          title: '竞态道具2',
+          type: GrenadeType.flash,
+          team: TeamType.ct,
+          xRatio: 0.4,
+          yRatio: 0.4,
+        );
+        tagA = Tag(
+          tagUuid: 'race-tag-a',
+          name: '标签A',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.custom,
+          mapId: 0,
+        );
+        isar.writeTxnSync(() {
+          isar.gameMaps.putSync(map);
+          isar.mapLayers.putSync(layer);
+          map.layers.add(layer);
+          map.layers.saveSync();
+          tagA.mapId = map.id;
+          isar.tags.putSync(tagA);
+          isar.grenades.putAllSync([g1, g2]);
+          g1.layer.value = layer;
+          g2.layer.value = layer;
+          g1.layer.saveSync();
+          g2.layer.saveSync();
+        });
+        tagService = _DelayedAndFailingTagService(isar);
+      });
+      addTearDown(() async {
+        await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+      });
+
+      var activeGrenadeId = g1.id;
+      var activeTeam = TeamType.ct;
+      late StateSetter rebuildParent;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (_, setState) {
+                rebuildParent = setState;
+                return GrenadeTagEditor(
+                  grenadeId: activeGrenadeId,
+                  mapId: map.id,
+                  tagService: tagService,
+                  grenadeTeam: activeTeam,
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 20; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        if (find.text('标签A').evaluate().isNotEmpty) break;
+      }
+
+      // 1) 旧 _loadData 在读库途中，并发点击标签触发 _enqueueWrite 作废旧读取代数
+      tagService.pendingReadTagIdsGate = Completer<void>();
+      rebuildParent(() => activeTeam = TeamType.t);
+      await tester.pump();
+      await tester.tap(find.text('标签A'));
+      for (var i = 0; i < 20; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        if (find.text('1 个已选').evaluate().isNotEmpty) break;
+      }
+      expect(find.text('1 个已选'), findsOneWidget);
+
+      // 放行旧读取后应因 generation 已作废而跳过回退，保留最新选中态
+      tagService.pendingReadTagIdsGate!.complete();
+      tagService.pendingReadTagIdsGate = null;
+      for (var i = 0; i < 10; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      expect(find.text('1 个已选'), findsOneWidget);
+
+      // 2) 前序写入阻塞队列期间发起快速建标并切到 g2，校验目标 ID 拦截错写
+      tagService.pendingAddGate = Completer<void>();
+      await tester.tap(find.text('标签A'));
+      await tester.pump();
+      final callsBeforeQuick = tagService.createTagCalls;
+      await tester.tap(find.byTooltip('快速创建标签'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '跨道具防串标');
+      await tester.tap(find.text('创建'));
+      await tester.pump(const Duration(milliseconds: 280));
+      rebuildParent(() => activeGrenadeId = g2.id);
+      await tester.pump();
+
+      tagService.pendingAddGate!.complete();
+      tagService.pendingAddGate = null;
+      for (var i = 0; i < 25; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      expect(tagService.createTagCalls, callsBeforeQuick);
+      expect(isar.grenadeTags.filter().grenadeIdEqualTo(g2.id).countSync(), 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('TagManagerScreen 增删改标签及重命名分组触发悬浮窗 reload_data',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      late Directory dir;
+      late Isar isar;
+      late GameMap map;
+      late _RecordingOverlayIpcServer overlaySpy;
+      final previousOverlayServer = globalOverlayServer;
+
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_tag_mgr_reload_');
+        isar = await _openTestIsar(
+          dir,
+          'tag_mgr_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        isar.writeTxnSync(() {
+          isar.gameMaps.putSync(map);
+        });
+        overlaySpy = _RecordingOverlayIpcServer(isar);
+        globalOverlayServer = overlaySpy;
+      });
+      addTearDown(() async {
+        globalOverlayServer = previousOverlayServer;
+        await tester.runAsync(() => overlaySpy.dispose());
+        await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+      });
+
+      Future<void> waitForDialogTextField() async {
+        for (var i = 0; i < 30; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+          if (find.byType(TextField).evaluate().isNotEmpty) break;
+        }
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> waitDialogAndLoadDone(int expectedReloadCount) async {
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+          final done =
+              overlaySpy.recordedCommands.length >= expectedReloadCount &&
+                  find.byType(AlertDialog).evaluate().isEmpty &&
+                  find.byType(CircularProgressIndicator).evaluate().isEmpty;
+          if (done) break;
+        }
+        await tester.pump(const Duration(milliseconds: 60));
+        await tester.pump(const Duration(milliseconds: 280));
+      }
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: TagManagerScreen(mapId: map.id, mapName: map.name),
+          ),
+        ),
+      );
+      for (var i = 0; i < 30; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        if (find.byTooltip('新建标签').evaluate().isNotEmpty &&
+            find.byType(CircularProgressIndicator).evaluate().isEmpty) {
+          break;
+        }
+      }
+
+      // 1) 新建标签触发 reload_data
+      await tester.tap(find.byTooltip('新建标签'));
+      await waitForDialogTextField();
+      await tester.enterText(find.byType(TextField), '同步新建标');
+      await tester.tap(find.text('创建'));
+      await waitDialogAndLoadDone(1);
+      expect(overlaySpy.recordedCommands, hasLength(1));
+      expect(overlaySpy.recordedCommands.last, 'reload_data');
+
+      // 2) 编辑标签触发 reload_data
+      await tester.ensureVisible(find.text('同步新建标'));
+      await tester.pump();
+      await tester.tap(find.text('同步新建标'));
+      await waitForDialogTextField();
+      await tester.enterText(find.byType(TextField), '同步已改标');
+      await tester.tap(find.text('保存'));
+      await waitDialogAndLoadDone(2);
+      expect(overlaySpy.recordedCommands, hasLength(2));
+
+      // 3) 重命名分组触发 reload_data
+      await tester.ensureVisible(find.byIcon(Icons.edit).first);
+      await tester.pump();
+      await tester.tap(find.byIcon(Icons.edit).first);
+      await waitForDialogTextField();
+      await tester.enterText(find.byType(TextField), '自定义分组名');
+      await tester.tap(find.text('保存'));
+      await waitDialogAndLoadDone(3);
+      expect(overlaySpy.recordedCommands, hasLength(3));
+
+      // 4) 删除标签触发 reload_data
+      await tester.ensureVisible(find.text('同步已改标'));
+      await tester.pump();
+      await tester.longPress(find.text('同步已改标'));
+      for (var i = 0; i < 30; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 25));
+        if (find.text('删除').evaluate().isNotEmpty) break;
+      }
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除'));
+      await waitDialogAndLoadDone(4);
+      expect(
+          overlaySpy.recordedCommands, equals(List.filled(4, 'reload_data')));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('readFileVersionFingerprint 拦截 0 字节文件且 RadarMiniMap 快照变更重载新图指纹',
+        (tester) async {
+      late Directory dir;
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_zero_and_radar_');
+      });
+      addTearDown(() async {
+        PaintingBinding.instance.imageCache.clear();
+        PaintingBinding.instance.imageCache.clearLiveImages();
+        await tester.runAsync(() async {
+          for (var i = 0; i < 10; i++) {
+            if (!await dir.exists()) return;
+            try {
+              await dir.delete(recursive: true);
+              return;
+            } on FileSystemException {
+              if (i == 9) rethrow;
+              await Future<void>.delayed(const Duration(milliseconds: 50));
+            }
+          }
+        });
+      });
+
+      final emptyFile = File(p.join(dir.path, 'empty.png'))..createSync();
+      expect(readFileVersionFingerprint(emptyFile), isNull);
+      expect(imageProviderFromPath(emptyFile.path), isNull);
+      expect(readFileVersionFingerprint(File(dir.path)), isNull);
+
+      final radarFile = File(p.join(dir.path, 'radar_live.png'));
+      await tester.runAsync(() async {
+        await radarFile.writeAsBytes(_kValid1x1PngBytes, flush: true);
+      });
+
+      var grenades = <OverlayGrenadeItem>[
+        const OverlayGrenadeItem(
+          id: 1,
+          title: '烟1',
+          type: GrenadeType.smoke,
+          xRatio: 0.3,
+          yRatio: 0.3,
+          steps: [],
+        ),
+      ];
+      late StateSetter rebuildRadar;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (_, setState) {
+                rebuildRadar = setState;
+                return RadarMiniMap(
+                  key: const ValueKey('radar_snapshot_watch'),
+                  mapAssetPath: radarFile.path,
+                  currentGrenade: grenades.first,
+                  allGrenades: grenades,
+                  crosshairX: 0.3,
+                  crosshairY: 0.3,
+                  isSnapped: true,
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      for (var i = 0; i < 10; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      final firstImage =
+          tester.widget<Image>(find.byType(Image)).image as VersionedFileImage;
+      expect(firstImage.fileSize, _kValid1x1PngBytes.length);
+
+      // 同路径覆写新图并仅更换 allGrenades 快照引用，校验 RadarMiniMap 重读新指纹
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        await radarFile.writeAsBytes(
+          [..._kValid1x1PngBytes, 0x00, 0x01],
+          flush: true,
+        );
+      });
+      rebuildRadar(() {
+        grenades = List<OverlayGrenadeItem>.from(grenades);
+      });
+      await tester.pump();
+      for (var i = 0; i < 10; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+
+      final secondImage =
+          tester.widget<Image>(find.byType(Image)).image as VersionedFileImage;
+      expect(secondImage, isNot(equals(firstImage)));
+      expect(secondImage.fileSize, _kValid1x1PngBytes.length + 2);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      PaintingBinding.instance.imageCache.clear();
+      PaintingBinding.instance.imageCache.clearLiveImages();
       expect(tester.takeException(), isNull);
     });
   });

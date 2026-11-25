@@ -262,10 +262,19 @@ class BuiltinAreaImporter {
     if (uuidMatched != null) return uuidMatched;
 
     final normalizedName = name.trim().toLowerCase();
-    return existingAreaTags
+    final systemNameMatched = existingAreaTags
         .where(
           (tag) =>
               tag.isSystem && tag.name.trim().toLowerCase() == normalizedName,
+        )
+        .cast<Tag?>()
+        .firstOrNull;
+    if (systemNameMatched != null) return systemNameMatched;
+
+    return existingAreaTags
+        .where(
+          (tag) =>
+              !tag.isSystem && tag.name.trim().toLowerCase() == normalizedName,
         )
         .cast<Tag?>()
         .firstOrNull;

@@ -561,7 +561,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Future<void> _showHotkeyEditor(HotkeyAction action, String label) async {
-    globalHotkeyService?.setRecordingPaused(true);
+    final pauseToken = globalHotkeyService?.acquireRecordingPause();
     try {
       await showDialog<void>(
         context: context,
@@ -569,11 +569,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           action: action,
           label: label,
           currentConfig: _hotkeys[action],
-          onListeningChanged: (listening) {
-            if (listening) {
-              globalHotkeyService?.setRecordingPaused(true);
-            }
-          },
           onSave: (newConfig) async {
             final conflictAction = _findConflictingAction(action, newConfig);
             if (conflictAction != null) {
@@ -614,7 +609,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         ),
       );
     } finally {
-      globalHotkeyService?.setRecordingPaused(false);
+      globalHotkeyService?.releaseRecordingPause(pauseToken);
     }
   }
 

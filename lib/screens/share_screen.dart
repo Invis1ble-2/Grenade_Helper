@@ -110,6 +110,12 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
       }
     }
 
+    if (mapsWithDataCount == 0) {
+      return const Center(
+        child: Text('暂无可分享的地图数据', style: TextStyle(color: Colors.grey)),
+      );
+    }
+
     return _buildModeTab(
       context,
       icon: Icons.map,

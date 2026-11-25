@@ -58,7 +58,11 @@ class _ImpactPointPickerScreenState
   bool _isLoadingLayer = true;
   List<Map<String, dynamic>> _drawingStrokes = [];
 
-  bool get _throwMode => !widget.wallbangLineMode && widget.pickThrowPoint;
+  bool get _throwMode =>
+      !widget.wallbangLineMode &&
+      widget.pickThrowPoint &&
+      widget.initialX != null &&
+      widget.initialY != null;
   String get _targetName =>
       widget.wallbangLineMode ? '穿线方位' : (_throwMode ? '投掷点' : '爆点');
 
@@ -365,15 +369,26 @@ class _ImpactPointPickerScreenState
         : null;
     final throwPoint = _throwMode ? selected : _fixedPoint;
     final impactPoint = _throwMode ? _fixedPoint : selected;
+    final hasOverlappingThrowPoint = !widget.wallbangLineMode &&
+        throwPoint != null &&
+        impactPoint != null &&
+        isZeroLengthPointPair(
+          throwPoint.dx,
+          throwPoint.dy,
+          impactPoint.dx,
+          impactPoint.dy,
+        );
 
     return [
-      if (throwPoint != null)
+      if (throwPoint != null && !hasOverlappingThrowPoint)
         ImpactPointMarker.throwPoint(
           imageBounds: imageBounds,
           markerScale: markerScale,
           point: throwPoint,
         ),
-      if (throwPoint != null && impactPoint != null)
+      if (throwPoint != null &&
+          impactPoint != null &&
+          !hasOverlappingThrowPoint)
         _buildConnectionLine(imageBounds, markerScale, throwPoint, impactPoint),
       if (!widget.wallbangLineMode && impactPoint != null)
         ImpactPointMarker.impact(

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:isar_community/isar.dart';
 
+import '../main.dart' show sendOverlayCommand;
 import '../models.dart';
 import '../models/map_area.dart';
 import '../models/tag.dart';
@@ -265,6 +266,7 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
       builder: (_) => TagEditDialog(areaTemplateOptions: templateOptions),
     );
     if (result != null && result['action'] == 'save') {
+      var tagCreated = false;
       try {
         final createdTag = await _tagService.createTag(
           widget.mapId,
@@ -272,9 +274,15 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
           result['color'],
           dimension: result['dimension'],
         );
+        tagCreated = true;
         await _handleAreaTagPostSetup(createdTag, result);
+        sendOverlayCommand('reload_data');
         await _loadTags();
       } catch (e) {
+        if (tagCreated) {
+          sendOverlayCommand('reload_data');
+          await _loadTags();
+        }
         _showErrorSnackBar(_formatErrorMessage(e));
       }
     }
@@ -299,20 +307,21 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
       return;
     }
     if (result['action'] == 'save') {
-      final oldName = tag.name;
-      final oldColor = tag.colorValue;
-      final oldDimension = tag.dimension;
       tag.name = result['name'];
       tag.colorValue = result['color'];
       tag.dimension = result['dimension'];
+      var updatedInDb = false;
       try {
         await _tagService.updateTag(tag);
+        updatedInDb = true;
         await _handleAreaTagPostSetup(tag, result);
+        sendOverlayCommand('reload_data');
         await _loadTags();
       } catch (e) {
-        tag.name = oldName;
-        tag.colorValue = oldColor;
-        tag.dimension = oldDimension;
+        if (updatedInDb) {
+          sendOverlayCommand('reload_data');
+        }
+        await _loadTags();
         _showErrorSnackBar(_formatErrorMessage(e));
       }
     }
@@ -334,6 +343,7 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
         tag.id,
         deleteRelatedAreas: result?['deleteRelatedAreas'] == true,
       );
+      sendOverlayCommand('reload_data');
       await _loadTags();
     }
   }
@@ -342,6 +352,7 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
     final result = await showRenameTagGroupDialog(context, dimension);
     if (result == null) return;
     await _tagService.saveCustomDimensionName(dimension, result);
+    sendOverlayCommand('reload_data');
     if (mounted) setState(() {});
   }
 

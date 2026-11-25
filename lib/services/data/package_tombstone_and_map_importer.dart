@@ -211,7 +211,7 @@ class PackageTombstoneAndMapImporter {
                 .and()
                 .layerIdEqualTo(layer.id)
                 .findAll();
-          } else if (layerName == 'Default') {
+          } else if (layerLower == 'default') {
             matchedAreas = await isar.mapAreas
                 .filter()
                 .mapIdEqualTo(map.id)
@@ -367,7 +367,7 @@ class PackageTombstoneAndMapImporter {
           final layerName =
               (tombstone.payload['layerName'] as String? ?? '').trim();
           final name = (tombstone.payload['name'] as String? ?? '').trim();
-          final type = tombstone.payload['type'] as int?;
+          final type = (tombstone.payload['type'] as num?)?.toInt();
           final impactXRatio =
               (tombstone.payload['impactXRatio'] as num?)?.toDouble();
           final impactYRatio =
@@ -637,7 +637,10 @@ class PackageTombstoneAndMapImporter {
         final seenLayerNames = <String>{};
         for (final sharedLayer in sharedLayers) {
           final layerName = sharedLayer.name.trim();
-          if (layerName.isEmpty || !seenLayerNames.add(layerName)) continue;
+          if (layerName.isEmpty ||
+              !seenLayerNames.add(layerName.toLowerCase())) {
+            continue;
+          }
           final nextAssetPath = await resolveImportedMapPath(
             preview: preview,
             packageArchive: packageArchive,
@@ -706,7 +709,9 @@ class PackageTombstoneAndMapImporter {
       final seenLayerNames = <String>{};
       for (final sharedLayer in sharedLayers) {
         final layerName = sharedLayer.name.trim();
-        if (layerName.isEmpty || !seenLayerNames.add(layerName)) continue;
+        if (layerName.isEmpty || !seenLayerNames.add(layerName.toLowerCase())) {
+          continue;
+        }
         final localLayer =
             layerByName[layerName] ?? layerByLowerName[layerName.toLowerCase()];
         final nextAssetPath = await resolveImportedMapPath(

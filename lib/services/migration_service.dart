@@ -169,22 +169,43 @@ class MigrationService {
     final relativeSegmentsByFile = <String, List<String>>{};
     final rootDir = Directory(dataDir);
     if (rootDir.existsSync()) {
-      for (final entity
-          in rootDir.listSync(recursive: true, followLinks: false)) {
-        if (entity is! File) continue;
-        final rel = p.relative(entity.path, from: dataDir);
-        final segments = p
-            .split(rel)
-            .where((s) => s.isNotEmpty && s != '.')
-            .toList(growable: false);
-        if (segments.isEmpty) continue;
-        if (segments.any((s) => s.toLowerCase() == 'flutter_assets')) continue;
-        final baseName = p.basename(entity.path);
-        final baseKey = Platform.isWindows ? baseName.toLowerCase() : baseName;
-        filesByBaseName.putIfAbsent(baseKey, () => <String>[]).add(entity.path);
-        relativeSegmentsByFile[entity.path] = Platform.isWindows
-            ? segments.map((s) => s.toLowerCase()).toList(growable: false)
-            : segments;
+      final pendingDirs = <Directory>[rootDir];
+      while (pendingDirs.isNotEmpty) {
+        final dir = pendingDirs.removeLast();
+        List<FileSystemEntity> entities;
+        try {
+          entities = dir.listSync(recursive: false, followLinks: false);
+        } on FileSystemException {
+          continue;
+        }
+        for (final entity in entities) {
+          if (entity is Directory) {
+            if (p.basename(entity.path).toLowerCase() == 'flutter_assets') {
+              continue;
+            }
+            pendingDirs.add(entity);
+            continue;
+          }
+          if (entity is! File) continue;
+          final rel = p.relative(entity.path, from: dataDir);
+          final segments = p
+              .split(rel)
+              .where((s) => s.isNotEmpty && s != '.')
+              .toList(growable: false);
+          if (segments.isEmpty) continue;
+          if (segments.any((s) => s.toLowerCase() == 'flutter_assets')) {
+            continue;
+          }
+          final baseName = p.basename(entity.path);
+          final baseKey =
+              Platform.isWindows ? baseName.toLowerCase() : baseName;
+          filesByBaseName
+              .putIfAbsent(baseKey, () => <String>[])
+              .add(entity.path);
+          relativeSegmentsByFile[entity.path] = Platform.isWindows
+              ? segments.map((s) => s.toLowerCase()).toList(growable: false)
+              : segments;
+        }
       }
     }
 
@@ -226,15 +247,34 @@ class MigrationService {
           trimmed.replaceAll('\\', '/').toLowerCase().startsWith('assets/')) {
         return null;
       }
+      final isAbs = p.isAbsolute(trimmed);
+      if (!isAbs) {
+        final underDataDir = p.normalize(p.join(dataDir, trimmed));
+        final normUnder = MediaHandleService.normalizePath(underDataDir);
+        if (normUnder.isNotEmpty &&
+            p.isWithin(normalizedDataDir, normUnder) &&
+            File(underDataDir).existsSync()) {
+          return underDataDir;
+        }
+      }
       final normalized = MediaHandleService.normalizePath(trimmed);
-      if (normalized.isEmpty || p.isWithin(normalizedDataDir, normalized)) {
+      if (isAbs &&
+          (normalized.isEmpty || p.isWithin(normalizedDataDir, normalized))) {
         return null;
       }
       final fileName = p.posix.basename(trimmed.replaceAll('\\', '/')).trim();
-      if (fileName.isEmpty) return null;
+      if (fileName.isEmpty) {
+        return !isAbs && File(trimmed).existsSync()
+            ? p.normalize(File(trimmed).absolute.path)
+            : null;
+      }
       final baseKey = Platform.isWindows ? fileName.toLowerCase() : fileName;
       final candidates = filesByBaseName[baseKey];
-      if (candidates == null || candidates.isEmpty) return null;
+      if (candidates == null || candidates.isEmpty) {
+        return !isAbs && File(trimmed).existsSync()
+            ? p.normalize(File(trimmed).absolute.path)
+            : null;
+      }
 
       // 多候选时优先按多级子路径消歧，再回退顶层或唯一同名文件
       if (candidates.length > 1) {
@@ -255,7 +295,10 @@ class MigrationService {
           if (suffixMatches.length == 1) return suffixMatches.single;
         }
         final directCandidate = p.join(dataDir, fileName);
-        return File(directCandidate).existsSync() ? directCandidate : null;
+        if (File(directCandidate).existsSync()) return directCandidate;
+        return !isAbs && File(trimmed).existsSync()
+            ? p.normalize(File(trimmed).absolute.path)
+            : null;
       }
 
       return candidates.single;

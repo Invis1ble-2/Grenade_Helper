@@ -8,12 +8,15 @@ import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/services/data/media_cleanup_delegate.dart';
+import 'package:grenade_helper/services/data/package_sync_helpers.dart';
 import 'package:grenade_helper/services/data_service.dart';
+import 'package:grenade_helper/services/lan_sync/lan_sync_local_store.dart';
 import 'package:grenade_helper/services/media_handle_service.dart';
 import 'package:grenade_helper/services/migration_service.dart';
 import 'package:grenade_helper/services/settings_service.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
 
 Future<void> _initIsarCoreForTest() async {
   final libraries = <Abi, String>{};
@@ -592,6 +595,125 @@ void main() {
     expect(
       orphanNames,
       equals({p.basename(orphanTopJpg.path), p.basename(orphanTopMp4.path)}),
+    );
+  });
+
+  test('MediaCleanupDelegate.deleteGrenades 删除爆点最后道具时删除孤立分组并写入墓碑', () async {
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = await Directory.systemTemp.createTemp('gh_orphan_group_');
+    final isar = await _openTestIsar(tempDir, 'orphan_group_test');
+    addTearDown(() async {
+      await isar.close(deleteFromDisk: true);
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    final map = GameMap(name: 'Mirage', backgroundPath: '');
+    final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+    final emptyGroup = ImpactGroup(
+      name: '孤立烟组',
+      type: GrenadeType.smoke,
+      layerId: 0,
+      impactXRatio: 0.4,
+      impactYRatio: 0.4,
+    );
+    final keepGroup = ImpactGroup(
+      name: '留守火组',
+      type: GrenadeType.molotov,
+      layerId: 0,
+      impactXRatio: 0.7,
+      impactYRatio: 0.7,
+    );
+    late Grenade gDeleteOnly;
+    late Grenade gDeleteWithSurvivor;
+    late Grenade gSurvivor;
+
+    await isar.writeTxn(() async {
+      await isar.gameMaps.put(map);
+      layer.map.value = map;
+      await isar.mapLayers.put(layer);
+      await layer.map.save();
+      map.layers.add(layer);
+      await map.layers.save();
+
+      emptyGroup.layerId = layer.id;
+      keepGroup.layerId = layer.id;
+      await isar.impactGroups.putAll([emptyGroup, keepGroup]);
+
+      gDeleteOnly = Grenade(
+        title: '最后颗烟',
+        type: GrenadeType.smoke,
+        xRatio: 0.2,
+        yRatio: 0.2,
+        uniqueId: 'del-last-smoke',
+      )
+        ..impactXRatio = 0.4
+        ..impactYRatio = 0.4
+        ..impactGroupId = emptyGroup.id;
+      gDeleteWithSurvivor = Grenade(
+        title: '被删火',
+        type: GrenadeType.molotov,
+        xRatio: 0.3,
+        yRatio: 0.3,
+        uniqueId: 'del-first-molly',
+      )
+        ..impactXRatio = 0.7
+        ..impactYRatio = 0.7
+        ..impactGroupId = keepGroup.id;
+      gSurvivor = Grenade(
+        title: '留守火',
+        type: GrenadeType.molotov,
+        xRatio: 0.35,
+        yRatio: 0.35,
+        uniqueId: 'keep-second-molly',
+      )
+        ..impactXRatio = 0.7
+        ..impactYRatio = 0.7
+        ..impactGroupId = keepGroup.id;
+      await isar.grenades.putAll([gDeleteOnly, gDeleteWithSurvivor, gSurvivor]);
+      for (final g in [gDeleteOnly, gDeleteWithSurvivor, gSurvivor]) {
+        g.layer.value = layer;
+        await g.layer.save();
+        layer.grenades.add(g);
+      }
+      await layer.grenades.save();
+    });
+
+    final deletedCount = await MediaCleanupDelegate(isar).deleteGrenades(
+      [gDeleteOnly, gDeleteWithSurvivor],
+      recordSyncTombstones: true,
+    );
+    expect(deletedCount, 2);
+    expect(await isar.impactGroups.get(emptyGroup.id), isNull);
+    expect(await isar.impactGroups.get(keepGroup.id), isNotNull);
+
+    final entityTombstones = await LanSyncLocalStore().loadEntityTombstones(
+      entityTypes: [LanSyncEntityTombstoneType.impactGroup],
+    );
+    final deletedKey = buildImpactGroupTombstoneKey(
+      mapName: 'Mirage',
+      layerName: 'Default',
+      type: GrenadeType.smoke,
+      name: '孤立烟组',
+      impactXRatio: 0.4,
+      impactYRatio: 0.4,
+    );
+    final keptKey = buildImpactGroupTombstoneKey(
+      mapName: 'Mirage',
+      layerName: 'Default',
+      type: GrenadeType.molotov,
+      name: '留守火组',
+      impactXRatio: 0.7,
+      impactYRatio: 0.7,
+    );
+    expect(
+      entityTombstones.values.any((e) => e.entityKey == deletedKey),
+      isTrue,
+    );
+    expect(
+      entityTombstones.values.any((e) => e.entityKey == keptKey),
+      isFalse,
     );
   });
 }

@@ -9,6 +9,7 @@ import '../../models/tag.dart';
 import '../../services/tag_service.dart';
 import '../../theme/app_design_system.dart';
 import '../../widgets/grenade_tag_editor.dart';
+import '../../widgets/path_image_provider.dart';
 import 'video_player_widget.dart';
 
 /// 默认作者占位文案。
@@ -43,9 +44,7 @@ class ImpactPointSectionCard extends StatelessWidget {
     final hasImpactPoint = hasValidImpactPoint(grenade);
     final hasWallbangLine = hasValidWallbangLine(grenade);
     final hasTargetPoint = isWallbang ? hasWallbangLine : hasImpactPoint;
-    final throwMode =
-        !isWallbang && isEditing && pickThrowPoint && hasImpactPoint;
-    // 投掷点与爆点重合视为未单独设置投掷点
+    // 投掷点与爆点重合视为未单独设置投掷点，自动允许补设真实投掷点
     final hasThrowPoint = hasImpactPoint &&
         !isZeroLengthPointPair(
           grenade.xRatio,
@@ -53,6 +52,10 @@ class ImpactPointSectionCard extends StatelessWidget {
           grenade.impactXRatio!,
           grenade.impactYRatio!,
         );
+    final throwMode = !isWallbang &&
+        isEditing &&
+        hasImpactPoint &&
+        (pickThrowPoint || !hasThrowPoint);
     final pointSet = throwMode ? hasThrowPoint : hasTargetPoint;
     final accentColor =
         isWallbang ? Colors.cyan : Theme.of(context).colorScheme.primary;
@@ -81,7 +84,7 @@ class ImpactPointSectionCard extends StatelessWidget {
         (isWallbang &&
             grenade.impactXRatio != null &&
             grenade.impactYRatio != null);
-    final canClear = !throwMode && (hasTargetPoint || hasResidualImpactData);
+    final canClear = hasTargetPoint || hasResidualImpactData;
 
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
@@ -321,8 +324,37 @@ class StepMediaItemRow extends StatelessWidget {
     required this.onDeleteMedia,
   });
 
+  Widget _buildMissingImagePlaceholder(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      color: Colors.black26,
+      alignment: Alignment.center,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.broken_image_outlined,
+            size: 32,
+            color: Theme.of(context).hintColor,
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '图片不存在或无法加载',
+            style: TextStyle(
+              color: Theme.of(context).hintColor,
+              fontSize: 12,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final imageProvider = media.type == MediaType.image
+        ? imageProviderFromPath(media.localPath)
+        : null;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
       child: Row(
@@ -368,14 +400,18 @@ class StepMediaItemRow extends StatelessWidget {
                 AspectRatio(
                   aspectRatio: 16 / 9,
                   child: media.type == MediaType.image
-                      ? GestureDetector(
-                          onTap: onOpenFullscreenImage,
-                          child: Image.file(
-                            File(media.localPath),
-                            fit: BoxFit.contain,
-                            width: double.infinity,
-                          ),
-                        )
+                      ? (imageProvider == null
+                          ? _buildMissingImagePlaceholder(context)
+                          : GestureDetector(
+                              onTap: onOpenFullscreenImage,
+                              child: Image(
+                                image: imageProvider,
+                                fit: BoxFit.contain,
+                                width: double.infinity,
+                                errorBuilder: (ctx, _, __) =>
+                                    _buildMissingImagePlaceholder(ctx),
+                              ),
+                            ))
                       : VideoPlayerWidget(
                           key: ValueKey('video_${media.id}_${media.localPath}'),
                           file: File(media.localPath),

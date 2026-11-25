@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/cloud_package.dart';
+import 'data/package_sync_helpers.dart';
 
 /// 云端道具包下载与索引服务
 class CloudPackageService {
@@ -34,8 +35,9 @@ class CloudPackageService {
           .get(Uri.parse('${kIndexBaseUrl}index.json'))
           .timeout(const Duration(seconds: 15));
       if (response.statusCode == 200) {
-        final json = jsonDecode(response.body) as Map<String, dynamic>;
-        return CloudPackageIndex.fromJson(json);
+        final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+        if (decoded is! Map) return null;
+        return CloudPackageIndex.fromJson(Map<String, dynamic>.from(decoded));
       }
     } catch (e) {
       debugPrint('获取索引失败: $e');
@@ -94,7 +96,9 @@ class CloudPackageService {
         ..headers['User-Agent'] = _userAgent;
 
       client = http.Client();
+      final previousClient = _activeClients[activeKey];
       _activeClients[activeKey] = client;
+      previousClient?.close();
       if (activeKey != url) {
         _taskKeysByUrl.putIfAbsent(url, () => <String>{}).add(activeKey);
       }
@@ -118,12 +122,10 @@ class CloudPackageService {
       final rawSegment = parsedUri != null && parsedUri.pathSegments.isNotEmpty
           ? parsedUri.pathSegments.last
           : '';
-      var fileName = rawSegment.replaceAll(RegExp(r'[<>:"/\\|?*]'), '').trim();
-      if (fileName.isEmpty || fileName == '.' || fileName == '..') {
-        fileName = 'package.cs2pkg';
-      } else if (!fileName.toLowerCase().endsWith('.cs2pkg')) {
-        fileName = '$fileName.cs2pkg';
-      }
+      final fileName = sanitizePackageFileName(
+        rawSegment,
+        fallbackFileName: 'package.cs2pkg',
+      );
       final uniqueDirName =
           '.dl_${DateTime.now().microsecondsSinceEpoch}_${++_downloadSeq}';
       workDir = Directory(p.join(tempDir.path, uniqueDirName));
@@ -134,7 +136,8 @@ class CloudPackageService {
       sink = tempPartFile.openWrite();
       var received = 0;
 
-      await for (final chunk in response.stream) {
+      await for (final chunk
+          in response.stream.timeout(const Duration(seconds: 30))) {
         if (received + chunk.length > _maxRemotePackageSizeBytes) {
           debugPrint('下载失败，文件超过上限');
           return null;
@@ -183,12 +186,12 @@ class CloudPackageService {
       if (client != null) {
         if (identical(_activeClients[activeKey], client)) {
           _activeClients.remove(activeKey);
-        }
-        final urlKeys = _taskKeysByUrl[url];
-        if (urlKeys != null) {
-          urlKeys.remove(activeKey);
-          if (urlKeys.isEmpty) {
-            _taskKeysByUrl.remove(url);
+          final urlKeys = _taskKeysByUrl[url];
+          if (urlKeys != null) {
+            urlKeys.remove(activeKey);
+            if (urlKeys.isEmpty) {
+              _taskKeysByUrl.remove(url);
+            }
           }
         }
         client.close();
