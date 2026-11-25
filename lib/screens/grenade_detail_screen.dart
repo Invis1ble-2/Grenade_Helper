@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:isar_community/isar.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../main.dart' show sendOverlayCommand;
@@ -61,6 +62,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   List<Tag>? _grenadeTags;
   List<String> _authorHistory = [];
   int _loadGeneration = 0;
+  late final Isar _isar = ref.read(isarProvider);
 
   @override
   void initState() {
@@ -94,10 +96,10 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _loadData({bool resetTitle = true}) async {
+    if (!mounted) return;
     final generation = ++_loadGeneration;
     try {
-      final isar = ref.read(isarProvider);
-      final loaded = await isar.grenades.get(widget.grenadeId);
+      final loaded = await _isar.grenades.get(widget.grenadeId);
       List<Tag>? resolvedTags;
       if (loaded != null) {
         loaded.steps.loadSync();
@@ -111,7 +113,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
           await layer.map.load();
           mapId = layer.map.value?.id;
         }
-        final tagService = TagService(isar);
+        final tagService = TagService(_isar);
         final boundTags = await tagService.getGrenadeTags(loaded.id);
         final allMapTags =
             mapId != null ? await tagService.getAllTags(mapId) : const <Tag>[];
@@ -153,16 +155,35 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     await prefs.setStringList(_authorHistoryKey, _authorHistory);
   }
 
+  Future<void> _touchGrenadeInTxn(int grenadeId, DateTime now) async {
+    final latest = await _isar.grenades.get(grenadeId);
+    if (latest == null) return;
+    latest.hasLocalEdits = true;
+    latest.updatedAt = now;
+    await _isar.grenades.put(latest);
+  }
+
+  Future<void> _applyLocalEditAndRefresh(
+    Grenade? target,
+    DateTime now,
+  ) async {
+    if (target != null) {
+      target.hasLocalEdits = true;
+      target.updatedAt = now;
+    }
+    if (mounted) {
+      setState(() {});
+    }
+    sendOverlayCommand('reload_data');
+    if (!mounted) return;
+    await _loadData(resetTitle: false);
+  }
+
   Future<void> _markAsLocallyEdited() async {
     if (grenade == null) return;
-    final isar = ref.read(isarProvider);
     final now = DateTime.now();
-    await isar.writeTxn(() async {
-      final latest = await isar.grenades.get(grenade!.id);
-      if (latest == null) return;
-      latest.hasLocalEdits = true;
-      latest.updatedAt = now;
-      await isar.grenades.put(latest);
+    await _isar.writeTxn(() async {
+      await _touchGrenadeInTxn(grenade!.id, now);
     });
     grenade!.hasLocalEdits = true;
     grenade!.updatedAt = now;
@@ -177,23 +198,22 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     bool cleanupOrphanedGroup = false,
   }) async {
     if (grenade == null) return;
-    final isar = ref.read(isarProvider);
     final now = DateTime.now();
     Grenade? persisted;
     DeletedImpactGroupSnapshot? deletedGroupSnapshot;
-    await isar.writeTxn(() async {
-      final latest = await isar.grenades.get(grenade!.id);
+    await _isar.writeTxn(() async {
+      final latest = await _isar.grenades.get(grenade!.id);
       if (latest == null) return;
       final prevGroupId = latest.impactGroupId;
       updater(latest);
       latest.updatedAt = now;
       latest.hasLocalEdits = true;
-      await isar.grenades.put(latest);
+      await _isar.grenades.put(latest);
       if (cleanupOrphanedGroup &&
           prevGroupId != null &&
           latest.impactGroupId == null) {
         deletedGroupSnapshot =
-            await detachAndDeleteEmptyImpactGroupInTxn(isar, prevGroupId);
+            await detachAndDeleteEmptyImpactGroupInTxn(_isar, prevGroupId);
       }
       persisted = latest;
     });
@@ -306,8 +326,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
 
   Future<void> _handleFavoriteAction() async {
     if (grenade == null) return;
-    final isar = ref.read(isarProvider);
-    final folderService = FavoriteFolderService(isar);
+    final folderService = FavoriteFolderService(_isar);
 
     if (grenade!.isFavorite) {
       await folderService.setFavorite(grenade!.id, favorite: false);
@@ -353,12 +372,11 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
 
   Future<void> _updateImpactPoint(double x, double y) async {
     if (grenade == null) return;
-    final isar = ref.read(isarProvider);
     final now = DateTime.now();
     Grenade? persisted;
     DeletedImpactGroupSnapshot? deletedGroupSnapshot;
-    await isar.writeTxn(() async {
-      final target = await isar.grenades.get(grenade!.id);
+    await _isar.writeTxn(() async {
+      final target = await _isar.grenades.get(grenade!.id);
       if (target == null) return;
       final prevGroupId = target.impactGroupId;
       final oldX = target.impactXRatio;
@@ -377,7 +395,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
           );
         }
         if (target.impactGroupId != null) {
-          final group = await isar.impactGroups.get(target.impactGroupId!);
+          final group = await _isar.impactGroups.get(target.impactGroupId!);
           if (group == null || group.type != target.type) {
             target.impactGroupId = null;
           } else {
@@ -391,10 +409,10 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
       }
       target.updatedAt = now;
       target.hasLocalEdits = true;
-      await isar.grenades.put(target);
+      await _isar.grenades.put(target);
       if (prevGroupId != null && target.impactGroupId == null) {
         deletedGroupSnapshot =
-            await detachAndDeleteEmptyImpactGroupInTxn(isar, prevGroupId);
+            await detachAndDeleteEmptyImpactGroupInTxn(_isar, prevGroupId);
       }
       persisted = target;
     });
@@ -541,21 +559,21 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     );
 
     if (result == null || !result.containsKey('strokes')) return;
-    final isar = ref.read(isarProvider);
+    final currentGrenade = grenade;
+    if (currentGrenade == null) return;
     final newStrokes = result['strokes'] as String?;
-    await isar.writeTxn(() async {
-      final g = await isar.grenades.get(grenade!.id);
+    final now = DateTime.now();
+    await _isar.writeTxn(() async {
+      final g = await _isar.grenades.get(currentGrenade.id);
       if (g != null) {
         g.impactAreaStrokes = newStrokes;
-        g.updatedAt = DateTime.now();
-        await isar.grenades.put(g);
+        g.hasLocalEdits = true;
+        g.updatedAt = now;
+        await _isar.grenades.put(g);
       }
     });
-    grenade!.impactAreaStrokes = newStrokes;
-    grenade!.updatedAt = DateTime.now();
-    await _markAsLocallyEdited();
-    await _loadData(resetTitle: false);
-    sendOverlayCommand('reload_data');
+    currentGrenade.impactAreaStrokes = newStrokes;
+    await _applyLocalEditAndRefresh(currentGrenade, now);
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
@@ -604,8 +622,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     );
     if (confirm != true) return;
 
-    final isar = ref.read(isarProvider);
-    await DataService(isar).deleteGrenades([grenade!]);
+    await DataService(_isar).deleteGrenades([grenade!]);
     sendOverlayCommand('reload_data');
     if (mounted) Navigator.pop(context);
   }
@@ -643,7 +660,8 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     String? mediaPath,
     int? mediaType,
   }) async {
-    final isar = ref.read(isarProvider);
+    final currentGrenade = grenade;
+    if (currentGrenade == null) return;
     final sorted = _sortedSteps();
     final nextStepIndex = sorted.isEmpty ? 0 : sorted.last.stepIndex + 1;
     final step = GrenadeStep(
@@ -651,11 +669,12 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
       description: desc,
       stepIndex: nextStepIndex,
     );
+    final now = DateTime.now();
 
     try {
-      await isar.writeTxn(() async {
-        await isar.grenadeSteps.put(step);
-        step.grenade.value = grenade;
+      await _isar.writeTxn(() async {
+        await _isar.grenadeSteps.put(step);
+        step.grenade.value = currentGrenade;
         await step.grenade.save();
 
         if (mediaPath != null && mediaType != null) {
@@ -664,20 +683,16 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
             type: mediaType,
             sortOrder: 0,
           );
-          await isar.stepMedias.put(media);
+          await _isar.stepMedias.put(media);
           media.step.value = step;
           await media.step.save();
           step.medias.add(media);
           await step.medias.save();
         }
 
-        grenade!.steps.add(step);
-        await grenade!.steps.save();
-        final latest = await isar.grenades.get(grenade!.id);
-        if (latest != null) {
-          latest.updatedAt = DateTime.now();
-          await isar.grenades.put(latest);
-        }
+        currentGrenade.steps.add(step);
+        await currentGrenade.steps.save();
+        await _touchGrenadeInTxn(currentGrenade.id, now);
       });
     } catch (_) {
       if (mediaPath != null) {
@@ -685,9 +700,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
       }
       rethrow;
     }
-    await _markAsLocallyEdited();
-    await _loadData(resetTitle: false);
-    sendOverlayCommand('reload_data');
+    await _applyLocalEditAndRefresh(currentGrenade, now);
   }
 
   Future<bool> _pickMediaForNewStep(
@@ -695,7 +708,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     String desc,
     bool isImage,
   ) async {
-    final dataPath = ref.read(isarProvider).directory ?? '';
+    final dataPath = _isar.directory ?? '';
     final path = await pickAndProcessDetailMedia(
       context,
       dataPath: dataPath,
@@ -716,10 +729,9 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _appendMediaToStep(GrenadeStep step, bool isImage) async {
-    final isar = ref.read(isarProvider);
     final path = await pickAndProcessDetailMedia(
       context,
-      dataPath: isar.directory ?? '',
+      dataPath: _isar.directory ?? '',
       isImage: isImage,
     );
     if (path == null) return;
@@ -739,21 +751,24 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
       type: isImage ? MediaType.image : MediaType.video,
       sortOrder: maxSortOrder + 1,
     );
+    final currentGrenade = grenade;
+    final now = DateTime.now();
     try {
-      await isar.writeTxn(() async {
-        await isar.stepMedias.put(media);
+      await _isar.writeTxn(() async {
+        await _isar.stepMedias.put(media);
         media.step.value = step;
         await media.step.save();
         step.medias.add(media);
         await step.medias.save();
+        if (currentGrenade != null) {
+          await _touchGrenadeInTxn(currentGrenade.id, now);
+        }
       });
     } catch (_) {
       await DataService.deleteMediaFile(path);
       rethrow;
     }
-    await _markAsLocallyEdited();
-    await _loadData(resetTitle: false);
-    sendOverlayCommand('reload_data');
+    await _applyLocalEditAndRefresh(currentGrenade, now);
   }
 
   Future<void> _editStep(GrenadeStep step) async {
@@ -764,20 +779,17 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     );
     if (result == null || !mounted) return;
 
-    final isar = ref.read(isarProvider);
+    final currentGrenade = grenade;
+    final now = DateTime.now();
     step.title = result.title;
     step.description = result.description;
-    await isar.writeTxn(() async {
-      await isar.grenadeSteps.put(step);
-      final latest = await isar.grenades.get(grenade!.id);
-      if (latest != null) {
-        latest.updatedAt = DateTime.now();
-        await isar.grenades.put(latest);
+    await _isar.writeTxn(() async {
+      await _isar.grenadeSteps.put(step);
+      if (currentGrenade != null) {
+        await _touchGrenadeInTxn(currentGrenade.id, now);
       }
     });
-    await _markAsLocallyEdited();
-    await _loadData(resetTitle: false);
-    sendOverlayCommand('reload_data');
+    await _applyLocalEditAndRefresh(currentGrenade, now);
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
@@ -791,7 +803,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     if (grenade == null) return;
     final updated = await editDetailStepImage(
       context,
-      isar: ref.read(isarProvider),
+      isar: _isar,
       grenade: grenade!,
       media: media,
       onCommitted: () async {
@@ -818,8 +830,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     );
     if (confirm != true) return;
 
-    final isar = ref.read(isarProvider);
-    await DataService(isar).deleteStepMedia(media);
+    await DataService(_isar).deleteStepMedia(media);
     await _markAsLocallyEdited();
     await _loadData(resetTitle: false);
     sendOverlayCommand('reload_data');
@@ -832,8 +843,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
       content: '确定要删除这个步骤及其关联媒体文件吗？',
     );
     if (confirm != true || !mounted) return;
-    final isar = ref.read(isarProvider);
-    await DataService(isar).deleteStep(step);
+    await DataService(_isar).deleteStep(step);
     await _markAsLocallyEdited();
     await _loadData(resetTitle: false);
     sendOverlayCommand('reload_data');
@@ -879,23 +889,17 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     fromMedia.sortOrder = toMedia.sortOrder;
     toMedia.sortOrder = tempOrder;
 
-    final isar = ref.read(isarProvider);
     final updatedMedias = needNormalize ? mediaList : [fromMedia, toMedia];
-    await isar.writeTxn(() async {
-      await isar.stepMedias.putAll(updatedMedias);
-      final currentGrenade = grenade;
+    final currentGrenade = grenade;
+    final now = DateTime.now();
+    await _isar.writeTxn(() async {
+      await _isar.stepMedias.putAll(updatedMedias);
       if (currentGrenade != null) {
-        final latest = await isar.grenades.get(currentGrenade.id);
-        if (latest != null) {
-          latest.updatedAt = DateTime.now();
-          await isar.grenades.put(latest);
-        }
+        await _touchGrenadeInTxn(currentGrenade.id, now);
       }
     });
 
-    await _markAsLocallyEdited();
-    await _loadData(resetTitle: false);
-    sendOverlayCommand('reload_data');
+    await _applyLocalEditAndRefresh(currentGrenade, now);
   }
 
   Future<void> _editAuthor() async {
@@ -1079,7 +1083,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     }
 
     final mapId = _resolveMapIdSync();
-    final tagService = TagService(ref.read(isarProvider));
+    final tagService = TagService(_isar);
 
     return ListView(
       controller: _stepScrollController,

@@ -110,21 +110,11 @@ class PackageImportApplier {
     final scopedSelectionIds =
         allowedMapNames != null ? selectedUniqueIds : null;
 
-    final tombstoneResult = allowAppliedTombstones
-        ? await tombstoneAndMapImporter.applyGrenadeTombstones(
-            preview,
-            allowedMapNames: allowedMapNames,
-          )
-        : (deletedCount: 0, skippedCount: 0);
-    final entityTombstoneResult = allowAppliedTombstones
-        ? await tombstoneAndMapImporter.applyEntityTombstones(
-            preview,
-            allowedMapNames: allowedMapNames,
-          )
-        : const EntityTombstoneApplyResult(
-            deletedCount: 0,
-            skippedCount: 0,
-          );
+    var tombstoneResult = (deletedCount: 0, skippedCount: 0);
+    var entityTombstoneResult = const EntityTombstoneApplyResult(
+      deletedCount: 0,
+      skippedCount: 0,
+    );
     final selectedTagUuids = collectImportTagUuids(
       preview,
       selectedUniqueIds,
@@ -150,6 +140,19 @@ class PackageImportApplier {
           hasGrenadeSelection || preview.maps.isNotEmpty;
       if (shouldOpenPackageArchive && packageArchive == null) {
         return '文件格式错误或无数据';
+      }
+
+      // 归档校验通过后再执行墓碑删除，避免损坏或缺失归档导致半落库
+      if (allowAppliedTombstones) {
+        tombstoneResult = await tombstoneAndMapImporter.applyGrenadeTombstones(
+          preview,
+          allowedMapNames: allowedMapNames,
+        );
+        entityTombstoneResult =
+            await tombstoneAndMapImporter.applyEntityTombstones(
+          preview,
+          allowedMapNames: allowedMapNames,
+        );
       }
 
       syncedMapCount = await tombstoneAndMapImporter.upsertMapsForImport(

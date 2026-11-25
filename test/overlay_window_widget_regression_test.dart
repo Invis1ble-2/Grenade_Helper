@@ -1426,4 +1426,284 @@ void main() {
     expect(state.crosshairY, yBeforeBlur);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('OverlayWindow 第1步无媒体第2步有媒体时停第2步进出全屏不退回第1步，无导航失焦不丢步骤索引',
+      (tester) async {
+    tester.view.physicalSize = const Size(1200, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    const validPng = <int>[
+      0x89,
+      0x50,
+      0x4E,
+      0x47,
+      0x0D,
+      0x0A,
+      0x1A,
+      0x0A,
+      0x00,
+      0x00,
+      0x00,
+      0x0D,
+      0x49,
+      0x48,
+      0x44,
+      0x52,
+      0x00,
+      0x00,
+      0x00,
+      0x01,
+      0x00,
+      0x00,
+      0x00,
+      0x01,
+      0x08,
+      0x06,
+      0x00,
+      0x00,
+      0x00,
+      0x1F,
+      0x15,
+      0xC4,
+      0x89,
+      0x00,
+      0x00,
+      0x00,
+      0x0A,
+      0x49,
+      0x44,
+      0x41,
+      0x54,
+      0x78,
+      0x9C,
+      0x63,
+      0x00,
+      0x01,
+      0x00,
+      0x00,
+      0x05,
+      0x00,
+      0x01,
+      0x0D,
+      0x0A,
+      0x2D,
+      0xB4,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x49,
+      0x45,
+      0x4E,
+      0x44,
+      0xAE,
+      0x42,
+      0x60,
+      0x82,
+    ];
+    late Directory tempDir;
+    late File step2Image;
+    await tester.runAsync(() async {
+      tempDir = await Directory.systemTemp.createTemp('gh_ovl_step2_fs_');
+      step2Image = File(p.join(tempDir.path, 'step2.png'))
+        ..writeAsBytesSync(validPng, flush: true);
+    });
+
+    const channel = MethodChannel('window_manager');
+    var enterCalls = 0;
+    var exitCalls = 0;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'getBounds') {
+        return <String, dynamic>{
+          'x': 120.0,
+          'y': 100.0,
+          'width': 550.0,
+          'height': 850.0,
+        };
+      }
+      if (call.method == 'setFullScreen') {
+        final args = call.arguments;
+        final isFull =
+            args is Map ? args['isFullScreen'] == true : args == true;
+        if (isFull) {
+          enterCalls++;
+        } else {
+          exitCalls++;
+        }
+      }
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    final state = OverlayStateService();
+    addTearDown(state.dispose);
+    final externalFocus = FocusNode();
+    addTearDown(externalFocus.dispose);
+
+    try {
+      state.applyMapSnapshot(
+        OverlayMapSnapshot(
+          mapId: 1,
+          mapName: 'Mirage',
+          layerId: 10,
+          layerAssetPath: '',
+          grenades: [
+            OverlayGrenadeItem(
+              id: 1,
+              title: '双步烟雾',
+              type: GrenadeType.smoke,
+              xRatio: 0.45,
+              yRatio: 0.45,
+              steps: [
+                const OverlayStepItem(
+                  stepIndex: 0,
+                  title: '第一步无图',
+                  description: '先站位',
+                  medias: [],
+                ),
+                OverlayStepItem(
+                  stepIndex: 1,
+                  title: '第二步有图',
+                  description: '瞄准参考点',
+                  medias: [
+                    OverlayMediaItem(
+                      localPath: step2Image.path,
+                      type: MediaType.image,
+                      sortOrder: 0,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      state.nextStep();
+      expect(state.currentStepIndex, 1);
+
+      final overlayKey = GlobalKey<OverlayWindowState>();
+      final hotkeys =
+          _createTestHotkeys(fullscreenKey: LogicalKeyboardKey.keyF);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Column(
+            children: [
+              Focus(
+                focusNode: externalFocus,
+                child: const SizedBox(width: 40, height: 20),
+              ),
+              SizedBox(
+                width: 900,
+                height: 750,
+                child: OverlayWindow(
+                  key: overlayKey,
+                  initialHotkeys: hotkeys,
+                  overlayState: state,
+                  isVisible: true,
+                  onClose: () async {},
+                  onMinimize: () async {},
+                  onStartDrag: () {},
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final overlayListener = tester.widget<KeyboardListener>(
+        find.descendant(
+          of: find.byType(OverlayWindow),
+          matching: find.byType(KeyboardListener),
+        ),
+      );
+      overlayListener.focusNode.requestFocus();
+      await tester.pump();
+      expect(overlayListener.focusNode.hasFocus, isTrue);
+      expect(state.activeNavigationDirections, isEmpty);
+
+      // 1) 无活跃方向导航时失焦应保留第2步步骤索引
+      externalFocus.requestFocus();
+      await tester.pump();
+      expect(overlayListener.focusNode.hasFocus, isFalse);
+      expect(state.currentStepIndex, 1);
+
+      // 2) 重新聚焦并触发全屏预览热键动作，应保持在第2步进入全屏且不闪退回第1步
+      overlayListener.focusNode.requestFocus();
+      await tester.pump();
+      expect(
+        resolveOverlayKeyDownAction(
+          const KeyDownEvent(
+            physicalKey: PhysicalKeyboardKey.keyF,
+            logicalKey: LogicalKeyboardKey.keyF,
+            timeStamp: Duration(milliseconds: 10),
+          ),
+          hotkeys,
+        ),
+        HotkeyAction.toggleMediaFullscreenPreview,
+      );
+      await overlayKey.currentState!.toggleMediaFullscreenPreview();
+      await tester.pump();
+      for (var i = 0; i < 20; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        if (state.isFullscreenPreviewActive &&
+            find.byType(OverlayFullscreenPreview).evaluate().isNotEmpty) {
+          break;
+        }
+      }
+
+      expect(enterCalls, 1);
+      expect(state.isFullscreenPreviewActive, isTrue);
+      expect(state.currentStepIndex, 1);
+      expect(find.byType(OverlayFullscreenPreview), findsOneWidget);
+      expect(find.byType(Image), findsOneWidget);
+
+      await overlayKey.currentState!.toggleMediaFullscreenPreview();
+      await tester.pump();
+      for (var i = 0; i < 20; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        if (!state.isFullscreenPreviewActive) break;
+      }
+
+      expect(exitCalls, 1);
+      expect(state.isFullscreenPreviewActive, isFalse);
+      expect(state.currentStepIndex, 1);
+      expect(tester.takeException(), isNull);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      for (var i = 0; i < 16; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 30)),
+        );
+        await tester.pump(const Duration(milliseconds: 30));
+      }
+      PaintingBinding.instance.imageCache.clear();
+      PaintingBinding.instance.imageCache.clearLiveImages();
+      await tester.runAsync(() async {
+        for (var i = 0; i < 10; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 30));
+          try {
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+            break;
+          } on FileSystemException {
+            if (i == 9) rethrow;
+          }
+        }
+      });
+    }
+  });
 }

@@ -635,7 +635,7 @@ class GrenadeStepCard extends StatelessWidget {
 }
 
 /// 响应式步骤导航与主体布局壳。
-class GrenadeResponsiveStepLayout extends StatelessWidget {
+class GrenadeResponsiveStepLayout extends StatefulWidget {
   final List<GrenadeStep> steps;
   final ValueChanged<GrenadeStep> onSelectStep;
   final Widget content;
@@ -648,7 +648,20 @@ class GrenadeResponsiveStepLayout extends StatelessWidget {
   });
 
   @override
+  State<GrenadeResponsiveStepLayout> createState() =>
+      _GrenadeResponsiveStepLayoutState();
+}
+
+class _GrenadeResponsiveStepLayoutState
+    extends State<GrenadeResponsiveStepLayout> {
+  final GlobalKey _contentKey = GlobalKey();
+
+  @override
   Widget build(BuildContext context) {
+    final steps = widget.steps;
+    final contentSlot = Expanded(
+      child: KeyedSubtree(key: _contentKey, child: widget.content),
+    );
     return LayoutBuilder(
       builder: (context, constraints) {
         if (constraints.maxWidth < AppBreakpoints.mobile) {
@@ -676,11 +689,11 @@ class GrenadeResponsiveStepLayout extends StatelessWidget {
                             ? '步骤 ${index + 1}'
                             : steps[index].title,
                       ),
-                      onPressed: () => onSelectStep(steps[index]),
+                      onPressed: () => widget.onSelectStep(steps[index]),
                     ),
                   ),
                 ),
-              Expanded(child: content),
+              contentSlot,
             ],
           );
         }
@@ -736,7 +749,7 @@ class GrenadeResponsiveStepLayout extends StatelessWidget {
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                           ),
-                          onTap: () => onSelectStep(steps[index]),
+                          onTap: () => widget.onSelectStep(steps[index]),
                         ),
                       ),
                     ),
@@ -745,7 +758,7 @@ class GrenadeResponsiveStepLayout extends StatelessWidget {
               ),
             ),
             VerticalDivider(width: 1, color: context.appTheme.subtleBorder),
-            Expanded(child: content),
+            contentSlot,
           ],
         );
       },

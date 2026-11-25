@@ -1323,5 +1323,152 @@ void main() {
       await serverEarlyExit.dispose().timeout(const Duration(seconds: 3));
       expect(hiddenCallsOnExit, greaterThanOrEqualTo(0));
     });
+
+    test(
+        'OverlayStateService 位于第2步调 stopAllNavigation 或 setNavigationLocked(true) 保留当前步骤，切另一道具才归零',
+        () {
+      final state = OverlayStateService();
+      addTearDown(state.dispose);
+      final g1 = _makeGrenade(
+        id: 1,
+        x: 0.25,
+        y: 0.25,
+        title: '道具一',
+        steps: [_makeStep(0), _makeStep(1)],
+      );
+      final g2 = _makeGrenade(
+        id: 2,
+        x: 0.75,
+        y: 0.75,
+        title: '道具二',
+        steps: [_makeStep(0), _makeStep(1)],
+      );
+      state.applyMapSnapshot(_makeSnapshot(grenades: [g1, g2]));
+      expect(state.currentGrenade?.id, 1);
+      expect(state.isSnapped, isTrue);
+
+      state.nextStep();
+      expect(state.currentStepIndex, 1);
+
+      state.startNavigation(NavigationDirection.right, useHeartbeat: false);
+      state.stopAllNavigation();
+      expect(state.currentGrenade?.id, 1);
+      expect(state.currentStepIndex, 1);
+
+      state.setNavigationLocked(true);
+      expect(state.currentGrenade?.id, 1);
+      expect(state.currentStepIndex, 1);
+      state.setNavigationLocked(false);
+
+      for (var i = 0; i < 40; i++) {
+        state.navigateDirection(NavigationDirection.right);
+        state.navigateDirection(NavigationDirection.down);
+        if (state.currentGrenade?.id == 2 && state.isSnapped) break;
+      }
+      expect(state.currentGrenade?.id, 2);
+      expect(state.isSnapped, isTrue);
+      expect(state.currentStepIndex, 0);
+    });
+
+    test(
+        'OverlayIpcServer 单调用方 ensureRunning 失败不泄露 completer.future 异步异常，并发 dispose 不残留 watcher',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      await _initIsarCoreForOverlayTest();
+      SharedPreferences.setMockInitialValues({});
+      final tmpDir = await Directory.systemTemp.createTemp('gh_ovl_zone_leak_');
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+      final isar = await Isar.open(
+        [
+          GameMapSchema,
+          MapLayerSchema,
+          GrenadeSchema,
+          GrenadeStepSchema,
+          StepMediaSchema,
+          ImportHistorySchema,
+          ImpactGroupSchema,
+          FavoriteFolderSchema,
+          TagSchema,
+          GrenadeTagSchema,
+          MapAreaSchema,
+        ],
+        directory: tmpDir.path,
+        name: 'ovl_zone_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        await isar.close(deleteFromDisk: true);
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+
+      final settings = SettingsService();
+      await settings.init();
+      final map = GameMap(name: 'Mirage', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        layer.map.value = map;
+        await layer.map.save();
+        map.layers.add(layer);
+        await map.layers.save();
+      });
+
+      final zoneErrors = <Object>[];
+      await runZonedGuarded(() async {
+        // 1) 单调用方调用 ensureRunning 失败不应向根 Zone 泄露未监听 completer.future 异常
+        final singleServer = OverlayIpcServer(
+          isar: isar,
+          settingsService: settings,
+        );
+        addTearDown(singleServer.dispose);
+        Object? startError;
+        try {
+          await singleServer
+              .ensureRunning()
+              .timeout(const Duration(seconds: 4));
+        } catch (e) {
+          startError = e;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+        expect(startError, isNotNull);
+        expect(singleServer.isConnected, isFalse);
+        await singleServer.dispose();
+
+        // 2) 并发 ensureRunning / setActiveMap / dispose 竞态不泄漏 watcher 且 Isar 写入无残留回调报错
+        final raceServer = OverlayIpcServer(
+          isar: isar,
+          settingsService: settings,
+        );
+        addTearDown(raceServer.dispose);
+        final startFut = raceServer.ensureRunning().catchError((Object _) {});
+        raceServer.setActiveMap(map, layer);
+        await raceServer.dispose().timeout(const Duration(seconds: 3));
+        await startFut.timeout(const Duration(seconds: 4));
+        raceServer.setActiveMap(map, layer);
+
+        await isar.writeTxn(() async {
+          final g = Grenade(
+            title: '竞态写入道具',
+            type: GrenadeType.smoke,
+            xRatio: 0.3,
+            yRatio: 0.3,
+          );
+          await isar.grenades.put(g);
+          g.layer.value = layer;
+          await g.layer.save();
+        });
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+        expect(raceServer.isConnected, isFalse);
+      }, (error, stack) {
+        zoneErrors.add(error);
+      });
+      expect(zoneErrors, isEmpty);
+    });
   });
 }

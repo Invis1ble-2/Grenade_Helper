@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -74,6 +75,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
 
   GrenadeCluster? _joystickCluster;
   Offset? _joystickOriginalOffset;
+  Offset? _joystickDragOffset;
 
   GrenadeCluster? _joystickImpactCluster;
   Offset? _joystickImpactOriginalOffset;
@@ -357,9 +359,15 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     _draggingCluster = null;
     _dragOffset = null;
     _dragAnchorOffset = null;
+    _joystickCluster = null;
+    _joystickOriginalOffset = null;
+    _joystickDragOffset = null;
     _draggingImpactCluster = null;
     _impactDragOffset = null;
     _impactDragAnchorOffset = null;
+    _joystickImpactCluster = null;
+    _joystickImpactOriginalOffset = null;
+    _impactJoystickDragOffset = null;
     _movingSingleGrenade = null;
     _movingSingleImpactGrenade = null;
     _isBatchedClusterLongPressDragActive = false;
@@ -458,7 +466,10 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   }
 
   bool _shouldUseJoystickMoveOnMobile() {
-    if (!(Platform.isAndroid || Platform.isIOS)) return false;
+    if (defaultTargetPlatform != TargetPlatform.android &&
+        defaultTargetPlatform != TargetPlatform.iOS) {
+      return false;
+    }
     return (globalSettingsService?.getMarkerMoveMode() ?? 0) == 1;
   }
 
@@ -2221,6 +2232,17 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     setState(() => _cancelInteractiveMoveOrPick());
   }
 
+  void _refreshSelectedClusterIfMoved(GrenadeCluster movedCluster) {
+    if (_selectedClusterForImpact != null &&
+        isSameCluster(_selectedClusterForImpact, movedCluster) &&
+        movedCluster.grenades.isNotEmpty) {
+      final layerId = _resolveCurrentLayerId();
+      if (layerId != null) {
+        _reselectClusterAfterMove(movedCluster.grenades.first.id, layerId);
+      }
+    }
+  }
+
   void _onClusterDragEnd() {
     if (_draggingCluster == null || _dragOffset == null) {
       setState(() {
@@ -2230,8 +2252,9 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       });
       return;
     }
+    final movedCluster = _draggingCluster!;
     _persistGrenadesCoordsSync(
-      _draggingCluster!.grenades,
+      movedCluster.grenades,
       _dragOffset!.dx.clamp(0.0, 1.0),
       _dragOffset!.dy.clamp(0.0, 1.0),
       isImpact: false,
@@ -2242,6 +2265,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       _dragOffset = null;
       _dragAnchorOffset = null;
     });
+    _refreshSelectedClusterIfMoved(movedCluster);
   }
 
   void _onImpactClusterDragEnd() {
@@ -2253,20 +2277,22 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       });
       return;
     }
+    final movedCluster = _draggingImpactCluster!;
     _persistGrenadesCoordsSync(
-      _draggingImpactCluster!.grenades,
+      movedCluster.grenades,
       _impactDragOffset!.dx.clamp(0.0, 1.0),
       _impactDragOffset!.dy.clamp(0.0, 1.0),
       isImpact: true,
       layerId: _resolveCurrentLayerId(),
-      oldX: _draggingImpactCluster!.xRatio,
-      oldY: _draggingImpactCluster!.yRatio,
+      oldX: movedCluster.xRatio,
+      oldY: movedCluster.yRatio,
     );
     setState(() {
       _draggingImpactCluster = null;
       _impactDragOffset = null;
       _impactDragAnchorOffset = null;
     });
+    _refreshSelectedClusterIfMoved(movedCluster);
   }
 
   Future<void> _showJoystickSheet(GrenadeCluster cluster) async {
@@ -2278,7 +2304,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     setState(() {
       _joystickCluster = cluster;
       _joystickOriginalOffset = Offset(cluster.xRatio, cluster.yRatio);
-      _dragOffset = Offset(cluster.xRatio, cluster.yRatio);
+      _joystickDragOffset = Offset(cluster.xRatio, cluster.yRatio);
     });
 
     await showJoystickBottomSheet(
@@ -2298,15 +2324,17 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   }
 
   void _handleJoystickMove(Offset direction, int speedLevel) {
-    if (_joystickCluster == null || _dragOffset == null) return;
+    if (_joystickCluster == null || _joystickDragOffset == null) return;
 
     // 速度档位步长：1档=0.0005，5档=0.0025
     final step = 0.0005 + (speedLevel - 1) * 0.0005;
-    final newX = (_dragOffset!.dx + direction.dx * step).clamp(0.0, 1.0);
-    final newY = (_dragOffset!.dy + direction.dy * step).clamp(0.0, 1.0);
+    final newX =
+        (_joystickDragOffset!.dx + direction.dx * step).clamp(0.0, 1.0);
+    final newY =
+        (_joystickDragOffset!.dy + direction.dy * step).clamp(0.0, 1.0);
 
     setState(() {
-      _dragOffset = Offset(newX, newY);
+      _joystickDragOffset = Offset(newX, newY);
     });
     _centerMapOnPoint(newX, newY);
   }
@@ -2331,15 +2359,16 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   }
 
   void _confirmJoystickMove() {
-    if (_joystickCluster == null || _dragOffset == null) {
+    if (_joystickCluster == null || _joystickDragOffset == null) {
       _cancelJoystickMove();
       return;
     }
 
+    final movedCluster = _joystickCluster!;
     _persistGrenadesCoordsSync(
-      _joystickCluster!.grenades,
-      _dragOffset!.dx,
-      _dragOffset!.dy,
+      movedCluster.grenades,
+      _joystickDragOffset!.dx,
+      _joystickDragOffset!.dy,
       isImpact: false,
       reloadFromDb: true,
     );
@@ -2347,16 +2376,17 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     setState(() {
       _joystickCluster = null;
       _joystickOriginalOffset = null;
-      _dragOffset = null;
+      _joystickDragOffset = null;
     });
+    _refreshSelectedClusterIfMoved(movedCluster);
   }
 
   void _cancelJoystickMove() {
     setState(() {
-      _dragOffset = _joystickOriginalOffset;
+      _joystickDragOffset = _joystickOriginalOffset;
       _joystickCluster = null;
       _joystickOriginalOffset = null;
-      _dragOffset = null;
+      _joystickDragOffset = null;
     });
   }
 
@@ -2412,14 +2442,15 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       return;
     }
 
+    final movedCluster = _joystickImpactCluster!;
     _persistGrenadesCoordsSync(
-      _joystickImpactCluster!.grenades,
+      movedCluster.grenades,
       _impactJoystickDragOffset!.dx.clamp(0.0, 1.0),
       _impactJoystickDragOffset!.dy.clamp(0.0, 1.0),
       isImpact: true,
       layerId: _resolveCurrentLayerId(),
-      oldX: _joystickImpactCluster!.xRatio,
-      oldY: _joystickImpactCluster!.yRatio,
+      oldX: movedCluster.xRatio,
+      oldY: movedCluster.yRatio,
     );
     _showStatusSnackBar("✓ 爆点已移动", Colors.purpleAccent, hideCurrent: false);
     setState(() {
@@ -2427,6 +2458,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       _joystickImpactOriginalOffset = null;
       _impactJoystickDragOffset = null;
     });
+    _refreshSelectedClusterIfMoved(movedCluster);
   }
 
   void _cancelJoystickMoveForImpact() {
@@ -2518,7 +2550,11 @@ class _MapScreenState extends ConsumerState<MapScreen> {
               });
             }
           : null,
-      onLongPressEnd: isEditMode ? (_) => _onImpactClusterDragEnd() : null,
+      onLongPressEnd: isEditMode
+          ? (_) {
+              if (_impactDragAnchorOffset != null) _onImpactClusterDragEnd();
+            }
+          : null,
       onLongPressCancel: isEditMode ? _cancelActiveLongPressDrag : null,
     );
   }
@@ -2533,11 +2569,14 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   }) {
     double? overrideX;
     double? overrideY;
-    if ((isSameCluster(_draggingCluster, cluster) ||
-            isSameCluster(_joystickCluster, cluster)) &&
-        _dragOffset != null) {
+    if (isSameCluster(_draggingCluster, cluster) && _dragOffset != null) {
       overrideX = _dragOffset!.dx;
       overrideY = _dragOffset!.dy;
+    }
+    if (isSameCluster(_joystickCluster, cluster) &&
+        _joystickDragOffset != null) {
+      overrideX = _joystickDragOffset!.dx;
+      overrideY = _joystickDragOffset!.dy;
     }
 
     return MapThrowClusterMarker(
@@ -2568,7 +2607,11 @@ class _MapScreenState extends ConsumerState<MapScreen> {
               });
             }
           : null,
-      onLongPressEnd: isEditMode ? (_) => _onClusterDragEnd() : null,
+      onLongPressEnd: isEditMode
+          ? (_) {
+              if (_dragAnchorOffset != null) _onClusterDragEnd();
+            }
+          : null,
       onLongPressCancel: isEditMode ? _cancelActiveLongPressDrag : null,
     );
   }
@@ -2579,6 +2622,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       if (!next &&
           (_isInteractiveMoveOrPickActive ||
               _draggingCluster != null ||
+              _joystickCluster != null ||
+              _joystickImpactCluster != null ||
               _isBatchedClusterLongPressDragActive)) {
         setState(() => _cancelInteractiveMoveOrPick(hideSnackBar: false));
       }

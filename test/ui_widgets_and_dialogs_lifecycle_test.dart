@@ -18,12 +18,14 @@ import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/providers.dart';
 import 'package:grenade_helper/screens/grenade_detail/detail_dialogs.dart'
     as detail_dialogs;
+import 'package:grenade_helper/screens/grenade_detail/detail_step_widgets.dart';
 import 'package:grenade_helper/screens/grenade_detail/video_player_widget.dart';
 import 'package:grenade_helper/screens/lan_sync/lan_sync_send_sections.dart';
 import 'package:grenade_helper/screens/map/map_clustering.dart';
 import 'package:grenade_helper/screens/map/map_favorites_and_tags_sheets.dart'
     as map_sheets;
 import 'package:grenade_helper/screens/map/map_impact_dialogs.dart';
+import 'package:grenade_helper/screens/map/map_providers.dart';
 import 'package:grenade_helper/screens/tag_manager/tag_manager_dialogs.dart';
 import 'package:grenade_helper/screens/tag_manager_screen.dart';
 import 'package:grenade_helper/services/favorite_folder_service.dart';
@@ -1951,6 +1953,437 @@ void main() {
       expect(find.byType(Chewie), findsNothing);
       expect(fakePlatform.disposedPlayerIds, contains(playerId));
     });
+
+    testWidgets('showTagFilterSheet 数据库查询异步挂起期间宿主卸载退页不抛 StateError',
+        (tester) async {
+      late Directory tempDir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layer;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_tag_sheet_disp_');
+        isar = await _openTestIsar(
+          tempDir,
+          'tag_sheet_disp_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.put(layer);
+          layer.map.value = map;
+          await layer.map.save();
+          map.layers.add(layer);
+          await map.layers.save();
+        });
+      });
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        await tester.runAsync(() => _closeAndDeleteDir(tempDir, isar));
+      });
+
+      var showCallerHost = true;
+      late StateSetter rebuildRoot;
+      late ProviderContainer rootContainer;
+      var sheetCompleted = false;
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            isarProvider.overrideWithValue(isar),
+            selectedTagIdsProvider.overrideWith((_) => {99999}),
+          ],
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: Consumer(
+              builder: (ctx, ref, _) {
+                rootContainer = ProviderScope.containerOf(ctx);
+                return StatefulBuilder(
+                  builder: (_, setState) {
+                    rebuildRoot = setState;
+                    return showCallerHost
+                        ? Consumer(
+                            builder: (callerCtx, callerRef, __) => Scaffold(
+                              body: Center(
+                                child: ElevatedButton(
+                                  onPressed: () {
+                                    unawaited(
+                                      map_sheets
+                                          .showTagFilterSheet(
+                                            hostContext: callerCtx,
+                                            ref: callerRef,
+                                            gameMap: map,
+                                            layerId: layer.id,
+                                          )
+                                          .whenComplete(
+                                              () => sheetCompleted = true),
+                                    );
+                                  },
+                                  child: const Text('打开标签筛选'),
+                                ),
+                              ),
+                            ),
+                          )
+                        : const Scaffold(body: Center(child: Text('宿主已退页')));
+                  },
+                );
+              },
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('打开标签筛选'));
+      // 立即卸载调用方 Consumer，使 hostContext.mounted == false 且 callerRef 失效
+      rebuildRoot(() => showCallerHost = false);
+      await tester.pump();
+      expect(find.text('宿主已退页'), findsOneWidget);
+
+      for (var i = 0; i < 60; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        if (sheetCompleted) break;
+      }
+      expect(sheetCompleted, isTrue);
+      expect(tester.takeException(), isNull);
+      expect(find.text('标签筛选'), findsNothing);
+      expect(rootContainer.read(selectedTagIdsProvider), equals({99999}));
+    });
+
+    testWidgets('VideoPlayerWidget 全屏叠弹窗卸载与外部弹出全屏后卸载安全，跨720断点不重建状态',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final prevPlatform = VideoPlayerPlatform.instance;
+      final fakePlatform = _FakeVideoPlayerPlatform();
+      VideoPlayerPlatform.instance = fakePlatform;
+      addTearDown(() async {
+        VideoPlayerPlatform.instance = prevPlatform;
+        await fakePlatform.closeAll();
+      });
+
+      late Directory tempDir;
+      late File fileA;
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_vid_guard_720_');
+        fileA = File(p.join(tempDir.path, 'guard.mp4'))
+          ..writeAsBytesSync(const [1, 2, 3, 4]);
+      });
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 450));
+        await tester.runAsync(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      // ① 全屏播放叠加 ModalBottomSheet 时父组件卸载，一并关闭弹窗与全屏路由且无残留
+      var showVideo1 = true;
+      late StateSetter rebuild1;
+      final navKey1 = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey1,
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 640,
+                height: 360,
+                child: StatefulBuilder(
+                  builder: (_, setState) {
+                    rebuild1 = setState;
+                    return showVideo1
+                        ? VideoPlayerWidget(file: fileA)
+                        : const SizedBox.shrink();
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 30; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        if (find.byType(Chewie).evaluate().isNotEmpty) break;
+      }
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: Offset.zero);
+      addTearDown(mouse.removePointer);
+      await mouse.moveTo(tester.getCenter(find.byType(DesktopVideoBottomBar)));
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.tap(find.byIcon(Icons.fullscreen));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.byIcon(Icons.fullscreen_exit), findsOneWidget);
+
+      unawaited(
+        showModalBottomSheet<void>(
+          context: navKey1.currentContext!,
+          builder: (_) => const SizedBox(
+            height: 160,
+            child: Center(child: Text('倍速弹窗')),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('倍速弹窗'), findsOneWidget);
+      final player1 = fakePlatform.createdPlayerIds.single;
+
+      rebuild1(() => showVideo1 = false);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+      for (var i = 0; i < 30; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump(const Duration(milliseconds: 30));
+        if (fakePlatform.disposedPlayerIds.contains(player1) &&
+            !navKey1.currentState!.canPop() &&
+            find.text('倍速弹窗').evaluate().isEmpty &&
+            find.byIcon(Icons.fullscreen_exit).evaluate().isEmpty) {
+          break;
+        }
+      }
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('倍速弹窗'), findsNothing);
+      expect(find.byIcon(Icons.fullscreen_exit), findsNothing);
+      expect(navKey1.currentState!.canPop(), isFalse);
+      expect(fakePlatform.disposedPlayerIds, contains(player1));
+
+      // ② 全屏路由已被外部弹出且栈顶为其他业务页时卸载 VideoPlayerWidget，不误弹底层业务页
+      var showVideo2 = true;
+      late StateSetter rebuild2;
+      final navKey2 = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey2,
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 640,
+                height: 360,
+                child: StatefulBuilder(
+                  builder: (_, setState) {
+                    rebuild2 = setState;
+                    return showVideo2
+                        ? VideoPlayerWidget(file: fileA)
+                        : const SizedBox.shrink();
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 30; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        if (find.byType(Chewie).evaluate().isNotEmpty) break;
+      }
+      await mouse.moveTo(tester.getCenter(find.byType(DesktopVideoBottomBar)));
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.tap(find.byIcon(Icons.fullscreen));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.byIcon(Icons.fullscreen_exit), findsOneWidget);
+
+      navKey2.currentState!.pop();
+      await tester.pumpAndSettle();
+      unawaited(
+        navKey2.currentState!.push(
+          MaterialPageRoute<void>(
+            builder: (_) => const Scaffold(body: Center(child: Text('底层业务页面'))),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('底层业务页面'), findsOneWidget);
+
+      rebuild2(() => showVideo2 = false);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+      for (var i = 0; i < 15; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      expect(tester.takeException(), isNull);
+      expect(find.text('底层业务页面'), findsOneWidget);
+      expect(navKey2.currentState!.canPop(), isTrue);
+
+      // ③ 窗口宽度跨越 720 断点切换 GrenadeResponsiveStepLayout 时 VideoPlayerWidgetState 保持存活
+      var layoutWidth = 600.0;
+      late StateSetter rebuild3;
+      final step = GrenadeStep(title: '步骤1', description: '看点', stepIndex: 0)
+        ..id = 1;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (_, setState) {
+                rebuild3 = setState;
+                return SizedBox(
+                  width: layoutWidth,
+                  height: 700,
+                  child: GrenadeResponsiveStepLayout(
+                    steps: [step],
+                    onSelectStep: (_) {},
+                    content: SizedBox(
+                      height: 300,
+                      child: VideoPlayerWidget(file: fileA),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 30; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        if (find.byType(Chewie).evaluate().isNotEmpty) break;
+      }
+      final createdBeforeSwitch = fakePlatform.createdPlayerIds.length;
+      final stateNarrow =
+          tester.state<VideoPlayerWidgetState>(find.byType(VideoPlayerWidget));
+
+      rebuild3(() => layoutWidth = 1000.0);
+      await tester.pump();
+      final stateWide =
+          tester.state<VideoPlayerWidgetState>(find.byType(VideoPlayerWidget));
+      expect(identical(stateWide, stateNarrow), isTrue);
+      expect(fakePlatform.createdPlayerIds.length, createdBeforeSwitch);
+
+      rebuild3(() => layoutWidth = 600.0);
+      await tester.pump();
+      final stateBackNarrow =
+          tester.state<VideoPlayerWidgetState>(find.byType(VideoPlayerWidget));
+      expect(identical(stateBackNarrow, stateNarrow), isTrue);
+      expect(fakePlatform.createdPlayerIds.length, createdBeforeSwitch);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('VideoPlayerWidget 切至文件B销毁旧文件A窗口期外部释放A句柄不误杀新视频B',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final prevPlatform = VideoPlayerPlatform.instance;
+      final fakePlatform = _FakeVideoPlayerPlatform();
+      VideoPlayerPlatform.instance = fakePlatform;
+      addTearDown(() async {
+        VideoPlayerPlatform.instance = prevPlatform;
+        await fakePlatform.closeAll();
+      });
+
+      late Directory tempDir;
+      late File fileA;
+      late File fileB;
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_vid_switch_rel_');
+        fileA = File(p.join(tempDir.path, 'switch_a.mp4'))
+          ..writeAsBytesSync(const [1, 2, 3, 4]);
+        fileB = File(p.join(tempDir.path, 'switch_b.mp4'))
+          ..writeAsBytesSync(const [5, 6, 7, 8]);
+      });
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 200));
+        await tester.runAsync(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      var activeFile = fileA;
+      late StateSetter rebuildHost;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 640,
+                height: 360,
+                child: StatefulBuilder(
+                  builder: (_, setState) {
+                    rebuildHost = setState;
+                    return VideoPlayerWidget(file: activeFile);
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 30; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        if (find.byType(Chewie).evaluate().isNotEmpty) break;
+      }
+      final playerAId = fakePlatform.createdPlayerIds.single;
+
+      final disposeGateA = Completer<void>();
+      addTearDown(() {
+        if (!disposeGateA.isCompleted) {
+          disposeGateA.complete();
+        }
+      });
+      fakePlatform.disposeGateBuilder =
+          (id) => id == playerAId ? disposeGateA : null;
+
+      // 切换至文件 B，旧控制器 A 在异步销毁窗口期卡在 disposeGateA 上
+      rebuildHost(() => activeFile = fileB);
+      await tester.pump();
+      for (var i = 0; i < 10; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 15)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+        if (fakePlatform.disposedPlayerIds.contains(playerAId)) break;
+      }
+      expect(fakePlatform.disposedPlayerIds, contains(playerAId));
+
+      // 在销毁 A 的异步窗口期内触发外部释放 fileA 句柄，不应中断新视频 B 初始化
+      var releaseDone = false;
+      unawaited(
+        MediaHandleService.releaseLocalPaths([fileA.path])
+            .whenComplete(() => releaseDone = true),
+      );
+      await tester.pump();
+
+      disposeGateA.complete();
+      for (var i = 0; i < 30; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 15)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+        if (releaseDone &&
+            fakePlatform.createdPlayerIds.length >= 2 &&
+            find.byType(Chewie).evaluate().isNotEmpty) {
+          break;
+        }
+      }
+
+      expect(releaseDone, isTrue);
+      expect(fakePlatform.createdPlayerIds, hasLength(2));
+      expect(find.byType(Chewie), findsOneWidget);
+      expect(find.textContaining('播放失败'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
   });
 }
 
@@ -1960,6 +2393,7 @@ class _FakeVideoPlayerPlatform extends VideoPlayerPlatform {
   final List<int> createdPlayerIds = [];
   final List<int> disposedPlayerIds = [];
   final Map<int, int> pauseCountByPlayer = {};
+  Completer<void>? Function(int playerId)? disposeGateBuilder;
 
   Future<void> closeAll() async {
     for (final ctrl in _streams.values) {
@@ -1976,6 +2410,10 @@ class _FakeVideoPlayerPlatform extends VideoPlayerPlatform {
   @override
   Future<void> dispose(int playerId) async {
     disposedPlayerIds.add(playerId);
+    final gate = disposeGateBuilder?.call(playerId);
+    if (gate != null && !gate.isCompleted) {
+      await gate.future;
+    }
     final ctrl = _streams.remove(playerId);
     if (ctrl != null && !ctrl.isClosed) {
       await ctrl.close();

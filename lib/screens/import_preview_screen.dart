@@ -152,12 +152,21 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
 
   int _metadataChangeCount() => _preview?.metadataChangeCount ?? 0;
 
-  int _tombstoneCount(PackagePreviewResult preview) {
+  int _tombstoneCount(
+    PackagePreviewResult preview, [
+    Set<String>? allowedMapNames,
+  ]) {
     if (widget.importMode != ImportPackageMode.lanSync ||
         !preview.canApplyTombstones) {
       return 0;
     }
-    return preview.grenadeTombstones.length + preview.entityTombstones.length;
+    final grenadeCount = preview.grenadeTombstones
+        .where((item) => isMapNameAllowed(allowedMapNames, item.mapName))
+        .length;
+    final entityCount = preview.entityTombstones
+        .where((item) => isMapNameAllowed(allowedMapNames, item.mapName))
+        .length;
+    return grenadeCount + entityCount;
   }
 
   void _toggleSelectAll() {
@@ -529,8 +538,9 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
   }
 
   Widget _buildBottomActionBar(PackagePreviewResult preview) {
-    final tombstoneCount = _tombstoneCount(preview);
-    final metadataCount = _metadataChangeCount();
+    final allowedMapNames = resolveImportAllowedMapNames(preview, _selectedIds);
+    final tombstoneCount = _tombstoneCount(preview, allowedMapNames);
+    final metadataCount = preview.metadataChangeCountForMaps(allowedMapNames);
     final hasImportableGrenades =
         collectImportableGrenadeIds(preview).isNotEmpty;
     final blockDeselectedAll = hasImportableGrenades && _selectedIds.isEmpty;

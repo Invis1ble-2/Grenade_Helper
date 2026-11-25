@@ -62,7 +62,8 @@ class OverlayWindowState extends State<OverlayWindow> {
   }
 
   void _onFocusChanged() {
-    if (!_focusNode.hasFocus) {
+    if (!_focusNode.hasFocus &&
+        widget.overlayState.activeNavigationDirections.isNotEmpty) {
       widget.overlayState.stopAllNavigation();
     }
   }

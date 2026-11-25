@@ -436,6 +436,8 @@ class PackagePreviewParser {
           changedFavoriteFolderCount: metadataPreviewCounts.favoriteFolders,
           changedImpactGroupCount: metadataPreviewCounts.impactGroups,
           changedMapCount: metadataPreviewCounts.maps,
+          metadataChangeCountByMap:
+              metadataPreviewCounts.metadataChangeCountByMap,
         );
       });
     } catch (_) {
@@ -451,15 +453,17 @@ class PackagePreviewParser {
     required List<PackageMapData> maps,
     required Map<String, String> packageFileHashes,
   }) async {
-    final changedTags = await _countChangedPreviewTags(tags);
-    final changedAreas = await _countChangedPreviewAreas(areas, tags);
+    final byMap = <String, int>{};
+    final changedTags = await _countChangedPreviewTags(tags, byMap);
+    final changedAreas = await _countChangedPreviewAreas(areas, tags, byMap);
     final changedFavoriteFolders =
-        await _countChangedPreviewFavoriteFolders(favoriteFolders);
+        await _countChangedPreviewFavoriteFolders(favoriteFolders, byMap);
     final changedImpactGroups =
-        await _countChangedPreviewImpactGroups(impactGroups);
+        await _countChangedPreviewImpactGroups(impactGroups, byMap);
     final changedMaps = await _countChangedPreviewMaps(
       maps,
       packageFileHashes: packageFileHashes,
+      byMap: byMap,
     );
     return MetadataPreviewCounts(
       tags: changedTags,
@@ -467,11 +471,19 @@ class PackagePreviewParser {
       favoriteFolders: changedFavoriteFolders,
       impactGroups: changedImpactGroups,
       maps: changedMaps,
+      metadataChangeCountByMap: Map<String, int>.unmodifiable(byMap),
     );
+  }
+
+  void _recordMapMetadataChange(Map<String, int> byMap, String mapName) {
+    final normKey = normalizeMapNameKey(mapName);
+    if (normKey.isEmpty) return;
+    byMap[normKey] = (byMap[normKey] ?? 0) + 1;
   }
 
   Future<int> _countChangedPreviewTags(
     List<PackageTagData> tags,
+    Map<String, int> byMap,
   ) async {
     if (tags.isEmpty) return 0;
     final mapNames =
@@ -485,6 +497,7 @@ class PackagePreviewParser {
       final map = context.mapByName[shared.mapName.trim()];
       if (map == null) {
         count++;
+        _recordMapMetadataChange(byMap, shared.mapName);
         continue;
       }
       final localByUuid = context.findByMapAndUuid(map.id, shared.tagUuid);
@@ -498,6 +511,7 @@ class PackagePreviewParser {
             (shared.updatedAt > localByUuid.updatedAt.millisecondsSinceEpoch &&
                 contentDifferent)) {
           count++;
+          _recordMapMetadataChange(byMap, shared.mapName);
         }
         continue;
       }
@@ -514,10 +528,12 @@ class PackagePreviewParser {
             (shared.updatedAt > semanticTag.updatedAt.millisecondsSinceEpoch &&
                 contentDifferent)) {
           count++;
+          _recordMapMetadataChange(byMap, shared.mapName);
         }
         continue;
       }
       count++;
+      _recordMapMetadataChange(byMap, shared.mapName);
     }
     return count;
   }
@@ -525,6 +541,7 @@ class PackagePreviewParser {
   Future<int> _countChangedPreviewAreas(
     List<PackageAreaData> areas,
     List<PackageTagData> tags,
+    Map<String, int> byMap,
   ) async {
     if (areas.isEmpty) return 0;
     final dedupedShared = <String, PackageAreaData>{};
@@ -585,6 +602,7 @@ class PackagePreviewParser {
               '$normMap|${trimmedLayer.toLowerCase()}'];
       if (map == null || localTag == null || layerId == null) {
         count++;
+        _recordMapMetadataChange(byMap, shared.mapName);
         continue;
       }
       final cacheKey = '${map.id}|${localTag.id}';
@@ -599,6 +617,7 @@ class PackagePreviewParser {
           existing.where((a) => a.layerId == layerId).toList(growable: false);
       if (sameLayer.isEmpty) {
         count++;
+        _recordMapMetadataChange(byMap, shared.mapName);
         continue;
       }
       if (sameLayer
@@ -620,6 +639,7 @@ class PackagePreviewParser {
           (shared.updatedAt > target.updatedAt.millisecondsSinceEpoch &&
               contentDifferent)) {
         count++;
+        _recordMapMetadataChange(byMap, shared.mapName);
       }
     }
     return count;
@@ -627,6 +647,7 @@ class PackagePreviewParser {
 
   Future<int> _countChangedPreviewFavoriteFolders(
     List<PackageFavoriteFolderData> favoriteFolders,
+    Map<String, int> byMap,
   ) async {
     if (favoriteFolders.isEmpty) return 0;
     final sharedByKey = <String, PackageFavoriteFolderData>{};
@@ -669,6 +690,7 @@ class PackagePreviewParser {
       final map = mapByNormName[normalizeMapNameKey(shared.mapName)];
       if (map == null) {
         count++;
+        _recordMapMetadataChange(byMap, shared.mapName);
         continue;
       }
       final normalizedNameKey = shared.nameKey.trim().isEmpty
@@ -677,6 +699,7 @@ class PackagePreviewParser {
       final local = localByMapIdAndNameKey['${map.id}|$normalizedNameKey'];
       if (local == null) {
         count++;
+        _recordMapMetadataChange(byMap, shared.mapName);
         continue;
       }
       final nextName = shared.name.isEmpty ? local.name : shared.name;
@@ -690,6 +713,7 @@ class PackagePreviewParser {
             contentDifferent: true,
           )) {
         count++;
+        _recordMapMetadataChange(byMap, shared.mapName);
       }
     }
     return count;
@@ -697,6 +721,7 @@ class PackagePreviewParser {
 
   Future<int> _countChangedPreviewImpactGroups(
     List<PackageImpactGroupData> impactGroups,
+    Map<String, int> byMap,
   ) async {
     if (impactGroups.isEmpty) return 0;
     final sharedByKey = <String, PackageImpactGroupData>{};
@@ -770,6 +795,7 @@ class PackagePreviewParser {
       final layer = resolveLayer(entry.value.mapName, entry.value.layerName);
       if (layer == null || !localBySemanticKey.containsKey(entry.key)) {
         count++;
+        _recordMapMetadataChange(byMap, entry.value.mapName);
       }
     }
     return count;
@@ -778,6 +804,7 @@ class PackagePreviewParser {
   Future<int> _countChangedPreviewMaps(
     List<PackageMapData> maps, {
     required Map<String, String> packageFileHashes,
+    required Map<String, int> byMap,
   }) async {
     if (maps.isEmpty) return 0;
     var count = 0;
@@ -791,6 +818,7 @@ class PackagePreviewParser {
             packageFileHashes: packageFileHashes,
           )) {
         count++;
+        _recordMapMetadataChange(byMap, shared.mapName);
       }
     }
     return count;

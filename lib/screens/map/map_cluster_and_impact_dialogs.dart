@@ -197,7 +197,9 @@ class _MapClusterListPanelContentState
   void didUpdateWidget(covariant MapClusterListPanelContent oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.layerId != widget.layerId ||
-        !isSameCluster(oldWidget.cluster, widget.cluster)) {
+        !isSameCluster(oldWidget.cluster, widget.cluster) ||
+        oldWidget.cluster.xRatio != widget.cluster.xRatio ||
+        oldWidget.cluster.yRatio != widget.cluster.yRatio) {
       _isMultiSelectMode = false;
       _selectedIds.clear();
       _reloadGroups();

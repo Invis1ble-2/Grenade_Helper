@@ -138,28 +138,21 @@ class PackageImportEntityUpserter {
         continue;
       }
 
-      final sharedUpdated =
-          DateTime.fromMillisecondsSinceEpoch(shared.updatedAt);
-      if (shouldApplyIncomingUpdate(
-        sharedUpdatedAtMs: shared.updatedAt,
-        localUpdatedAtMs: local.updatedAt.millisecondsSinceEpoch,
-        contentDifferent:
-            local.name != (shared.name.isEmpty ? local.name : shared.name) ||
-                local.nameKey != normalizedNameKey ||
-                local.sortOrder != shared.sortOrder,
-      )) {
-        final nextName = shared.name.isEmpty ? local.name : shared.name;
-        final changed = local.name != nextName ||
-            local.nameKey != normalizedNameKey ||
-            local.sortOrder != shared.sortOrder ||
-            local.updatedAt != sharedUpdated;
-        if (changed) {
-          local.name = nextName;
-          local.nameKey = normalizedNameKey;
-          local.sortOrder = shared.sortOrder;
-          local.updatedAt = sharedUpdated;
-          toUpdate.add(local);
-        }
+      final nextName = shared.name.isEmpty ? local.name : shared.name;
+      final contentDifferent = local.name != nextName ||
+          local.nameKey != normalizedNameKey ||
+          local.sortOrder != shared.sortOrder;
+      if (contentDifferent &&
+          shouldApplyIncomingUpdate(
+            sharedUpdatedAtMs: shared.updatedAt,
+            localUpdatedAtMs: local.updatedAt.millisecondsSinceEpoch,
+            contentDifferent: true,
+          )) {
+        local.name = nextName;
+        local.nameKey = normalizedNameKey;
+        local.sortOrder = shared.sortOrder;
+        local.updatedAt = DateTime.fromMillisecondsSinceEpoch(shared.updatedAt);
+        toUpdate.add(local);
       }
     }
 
@@ -595,6 +588,7 @@ class PackageImportEntityUpserter {
       final semanticKey = semanticTagKey(map.id, shared.dimension, shared.name);
       final semanticTag = context.localBySemantic[semanticKey];
       if (semanticTag != null) {
+        final isPendingCreate = semanticTag.id == Isar.autoIncrement;
         final canAdoptSharedUuid = !isOccupiedByOtherMap(tagUuid, map.id);
         final contentDifferent = isTagDifferent(semanticTag, shared) ||
             (canAdoptSharedUuid && semanticTag.tagUuid != tagUuid);
@@ -624,17 +618,26 @@ class PackageImportEntityUpserter {
                 oldUuid: oldTagUuid);
           }
           applySharedFieldsAndSyncSemantic(semanticTag, shared, map.id);
-          if (wasSystem &&
+          if (!isPendingCreate &&
+              wasSystem &&
               (!semanticTag.isSystem || uuidChanged) &&
               oldTagUuid.isNotEmpty) {
             demotedSystemTags.add((mapId: map.id, oldUuid: oldTagUuid));
           }
-          toPut.add(semanticTag);
-          if (nameOrColorChanged) {
-            tagsNeedingAreaSync.add(semanticTag);
+          if (!isPendingCreate) {
+            toPut.add(semanticTag);
+            if (nameOrColorChanged) {
+              tagsNeedingAreaSync.add(semanticTag);
+            }
           }
         }
-        recordTagIdMapping(mapName, tagUuid, semanticTag.id);
+        if (isPendingCreate) {
+          createdMappings.add(
+            (mapName: mapName, sharedUuid: tagUuid, tag: semanticTag),
+          );
+        } else {
+          recordTagIdMapping(mapName, tagUuid, semanticTag.id);
+        }
         continue;
       }
 

@@ -235,7 +235,7 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
 
   Widget _buildImportTab() {
     final content = Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(32),
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,

@@ -181,30 +181,39 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
   }
 
   Future<void> _editArea(MapArea area) async {
+    final MapLayer? layer;
     if (area.layerId == null) {
-      _showMessage('该区域未关联楼层，无法编辑', backgroundColor: Colors.red);
-      return;
+      await widget.gameMap.layers.load();
+      if (!mounted) return;
+      final layers = widget.gameMap.layers.toList()
+        ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+      if (layers.isEmpty) {
+        _showMessage('当前地图没有楼层，无法编辑', backgroundColor: Colors.red);
+        return;
+      }
+      layer = layers.length == 1 ? layers.first : await _selectLayer(layers);
+      if (layer == null || !mounted) return;
+    } else {
+      layer = await ref.read(isarProvider).mapLayers.get(area.layerId!);
+      if (layer == null) {
+        _showMessage('关联楼层不存在', backgroundColor: Colors.red);
+        return;
+      }
+      if (!mounted) return;
     }
-
-    final layer = await ref.read(isarProvider).mapLayers.get(area.layerId!);
-    if (layer == null) {
-      _showMessage('关联楼层不存在', backgroundColor: Colors.red);
-      return;
-    }
-    if (!mounted) return;
 
     final result = await Navigator.push<bool>(
       context,
       MaterialPageRoute(
         builder: (_) => AreaDrawScreen(
           gameMap: widget.gameMap,
-          layer: layer,
+          layer: layer!,
           area: area,
           existingTagId: area.tagId,
         ),
       ),
     );
-    if (result == true) _loadAreas();
+    if (result == true && mounted) _loadAreas();
   }
 
   Future<void> _openAreaAutoTag(MapArea area) async {

@@ -107,6 +107,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   void _updateDataPath(String path) {
+    if (!mounted) return;
     _dataPathEpoch++;
     setState(() => _currentDataPath = path);
   }
@@ -549,9 +550,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     if (confirmed == true && widget.settingsService != null) {
       _mutationEpoch++;
       await widget.settingsService!.resetHotkeys();
-      setState(() {
-        _hotkeys = widget.settingsService!.getHotkeys();
-      });
+      final hotkeys = widget.settingsService!.getHotkeys();
+      if (mounted) {
+        setState(() {
+          _hotkeys = hotkeys;
+        });
+      } else {
+        _hotkeys = hotkeys;
+      }
       await widget.onHotkeysReset?.call();
       _notifyOverlayReloadHotkeys(_hotkeys);
       debugPrint('[Settings] Hotkeys reset, notified overlay to reload');

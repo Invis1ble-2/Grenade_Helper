@@ -1054,11 +1054,12 @@ class _RenameImpactPointDialogState extends State<_RenameImpactPointDialog> {
           final fresh = await isar.grenades.get(grenade.id);
           if (fresh != null) {
             final now = DateTime.now();
-            fresh.description = trimmed;
+            final nextDesc = trimmed.isEmpty ? null : trimmed;
+            fresh.description = nextDesc;
             fresh.updatedAt = now;
             fresh.hasLocalEdits = true;
             await isar.grenades.put(fresh);
-            grenade.description = trimmed;
+            grenade.description = nextDesc;
             grenade.updatedAt = now;
             grenade.hasLocalEdits = true;
             updated = true;

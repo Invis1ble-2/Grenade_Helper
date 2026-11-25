@@ -418,12 +418,15 @@ class OverlayStateService extends ChangeNotifier {
       isMoving: _navigationRunner.isActive,
       ignoreCurrent: ignoreCurrent,
       onSelectGrenade: (targetGrenade) {
+        final previousIndex = _currentGrenadeIndex;
         final globalIdx = _filteredGrenades
             .indexWhere((grenade) => grenade.id == targetGrenade.id);
         if (globalIdx >= 0) {
           _currentGrenadeIndex = globalIdx;
+          if (globalIdx != previousIndex) {
+            _currentStepIndex = 0;
+          }
         }
-        _currentStepIndex = 0;
       },
       onSnapConfirmed: notifyListeners,
     );

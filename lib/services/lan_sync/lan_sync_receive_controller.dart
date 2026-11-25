@@ -320,7 +320,10 @@ class LanSyncReceiveController extends ChangeNotifier {
       unawaited(server.close(force: true));
     }
     for (final task in _tasks) {
-      if (task.status == LanReceiveTaskStatus.imported) continue;
+      if (task.status == LanReceiveTaskStatus.imported ||
+          task.status == LanReceiveTaskStatus.importing) {
+        continue;
+      }
       final path = task.filePath.trim();
       if (path.isEmpty) continue;
       try {

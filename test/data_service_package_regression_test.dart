@@ -3668,5 +3668,50 @@ void main() {
       await tester.pump();
       expect(tester.takeException(), isNull);
     }, timeout: const Timeout(Duration(seconds: 30)));
+
+    testWidgets('ImportScreen 窄高视口(360x400)模拟软键盘渲染无溢出', (tester) async {
+      tester.view.physicalSize = const Size(360, 400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory dbDir;
+      late Isar isar;
+      await tester.runAsync(() async {
+        dbDir = await Directory.systemTemp.createTemp('gh_import_narrow_');
+        isar = await _openTestIsar(
+          dbDir,
+          'import_narrow_${DateTime.now().microsecondsSinceEpoch}',
+        );
+      });
+      try {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: const MaterialApp(home: ImportScreen()),
+          ),
+        );
+        for (var i = 0; i < 10; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+        }
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('选择文件'), findsOneWidget);
+        expect(find.text('浏览在线道具库'), findsOneWidget);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        await tester.runAsync(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 40));
+          await isar.close();
+          if (await dbDir.exists()) {
+            await dbDir.delete(recursive: true);
+          }
+        });
+      }
+      expect(tester.takeException(), isNull);
+    });
   });
 }

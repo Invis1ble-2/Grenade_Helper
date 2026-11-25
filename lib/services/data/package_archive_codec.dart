@@ -156,16 +156,20 @@ Future<T> withOpenedCs2PackageArchive<T>(
   String filePath,
   Future<T> Function(Archive? archive) action,
 ) async {
+  if (filePath.trim().isEmpty || !File(filePath).existsSync()) {
+    return await action(null);
+  }
   InputFileStream? openedInput;
   Archive? openedArchive;
   for (final password in [_cs2PackagePassword, null]) {
-    final input = InputFileStream(filePath);
+    InputFileStream? input;
     try {
+      input = InputFileStream(filePath);
       openedArchive = ZipDecoder().decodeStream(input, password: password);
       openedInput = input;
       break;
     } catch (_) {
-      input.closeSync();
+      input?.closeSync();
     }
   }
   try {

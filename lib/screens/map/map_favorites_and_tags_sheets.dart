@@ -817,6 +817,7 @@ Future<void> showTagFilterSheet({
       .where((tag) =>
           tag.dimension != TagDimension.area || areaTagIds.contains(tag.id))
       .toList();
+  if (!hostContext.mounted) return;
   final validTagIds = tags.map((e) => e.id).toSet();
   final selectedBefore = ref.read(selectedTagIdsProvider);
   final selectedSanitized =
@@ -824,7 +825,6 @@ Future<void> showTagFilterSheet({
   if (selectedBefore.length != selectedSanitized.length) {
     ref.read(selectedTagIdsProvider.notifier).state = selectedSanitized;
   }
-  if (!hostContext.mounted) return;
   Set<int> selectedIds = Set<int>.from(
     ref.read(selectedTagIdsProvider),
   );

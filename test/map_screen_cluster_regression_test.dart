@@ -2,9 +2,13 @@ import 'dart:convert';
 import 'dart:ffi' show Abi;
 import 'dart:io';
 
+import 'package:flutter/foundation.dart'
+    show debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:grenade_helper/bootstrap/app_globals.dart'
+    show globalSettingsService;
 import 'package:grenade_helper/models.dart';
 import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
@@ -27,10 +31,12 @@ import 'package:grenade_helper/screens/map_screen.dart';
 import 'package:grenade_helper/services/data/package_sync_helpers.dart';
 import 'package:grenade_helper/services/favorite_folder_service.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_local_store.dart';
+import 'package:grenade_helper/services/settings_service.dart';
 import 'package:grenade_helper/services/tag_service.dart';
 import 'package:grenade_helper/theme/app_design_system.dart';
 import 'package:grenade_helper/widgets/grenade_type_icon.dart';
 import 'package:grenade_helper/widgets/joystick/joystick_pad.dart';
+import 'package:grenade_helper/widgets/joystick_widget.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:photo_view/photo_view.dart';
@@ -4871,5 +4877,438 @@ void main() {
         await _closeTestIsarSafely(tester, isar, tempDir);
       }
     });
+
+    testWidgets(
+        'MapScreen 保持底部爆点面板打开期间长按拖拽保存后刷新 _selectedClusterForImpact 且自定义分组不消失',
+        timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      late Directory tempDir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layer;
+      late ImpactGroup group;
+      late Grenade g1;
+      late Grenade g2;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_panel_keep_drag_');
+        isar = await _openTestIsar(tempDir, 'panel_keep_drag_test');
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        isar.writeTxnSync(() {
+          isar.gameMaps.putSync(map);
+          isar.mapLayers.putSync(layer);
+          map.layers.add(layer);
+          map.layers.saveSync();
+          group = ImpactGroup(
+            name: 'A点烟组',
+            type: GrenadeType.smoke,
+            impactXRatio: 0.35,
+            impactYRatio: 0.30,
+            layerId: layer.id,
+          );
+          isar.impactGroups.putSync(group);
+          g1 = Grenade(
+            title: '一号分组烟',
+            type: GrenadeType.smoke,
+            team: TeamType.t,
+            xRatio: 0.15,
+            yRatio: 0.20,
+          )
+            ..impactXRatio = 0.35
+            ..impactYRatio = 0.30
+            ..impactGroupId = group.id;
+          g2 = Grenade(
+            title: '二号同点烟',
+            type: GrenadeType.smoke,
+            team: TeamType.t,
+            xRatio: 0.20,
+            yRatio: 0.25,
+          )
+            ..impactXRatio = 0.35
+            ..impactYRatio = 0.30;
+          isar.grenades.putAllSync([g1, g2]);
+          for (final g in [g1, g2]) {
+            g.layer.value = layer;
+            g.layer.saveSync();
+          }
+        });
+        await TagService(isar).initializeSystemTags(map.id, map.name);
+      });
+
+      try {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: MapScreen(gameMap: map),
+            ),
+          ),
+        );
+        await _waitForMapReady(tester, isar: isar);
+
+        await tester.tap(find.text('编辑'));
+        await tester.pump();
+        await _pumpUntil(
+          tester,
+          () => find.textContaining('当前为编辑模式').evaluate().isNotEmpty,
+        );
+        await _dismissShortSnackBar(tester);
+
+        await tester.tap(find.byTooltip('开启爆点浏览模式'));
+        await tester.pump();
+        await _pumpUntil(
+          tester,
+          () => find.text('已开启爆点浏览模式').evaluate().isNotEmpty,
+        );
+        await _dismissShortSnackBar(tester);
+
+        await _tapMapAndOpenPanel(
+          tester,
+          0.35,
+          0.30,
+          () => find.text('A点烟组').evaluate().isNotEmpty,
+        );
+        expect(find.byType(MapClusterListPanel), findsOneWidget);
+        expect(find.text('A点烟组'), findsOneWidget);
+
+        // 保持底部面板打开期间直接长按上方地图标记拖拽到 (0.65, 0.30) 保存
+        final dragGesture =
+            await tester.startGesture(_ratioToMapGlobal(tester, 0.35, 0.30));
+        await tester.pump(const Duration(milliseconds: 650));
+        await dragGesture.moveTo(_ratioToMapGlobal(tester, 0.65, 0.30));
+        await tester.pump();
+        await dragGesture.up();
+        await tester.pump();
+        await _pumpUntil(
+          tester,
+          () => (isar.impactGroups.getSync(group.id)?.impactXRatio ?? 0) > 0.55,
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+        await _pumpUntil(
+          tester,
+          () => find.text('A点烟组').evaluate().isNotEmpty,
+        );
+
+        // 面板保持打开、自定义分组不消失，且面板内新建爆点分组写入刷新后的新坐标
+        expect(find.byType(MapClusterListPanel), findsOneWidget);
+        expect(find.text('A点烟组'), findsOneWidget);
+        await tester.tap(find.byTooltip('添加爆点分组'));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField).last, '新坐标分组');
+        await tester.tap(find.text('创建'));
+        await tester.pump();
+        await _pumpUntil(
+          tester,
+          () =>
+              isar.impactGroups.filter().nameEqualTo('新坐标分组').findFirstSync() !=
+                  null &&
+              find.text('添加爆点分组').evaluate().isEmpty &&
+              find.text('创建').evaluate().isEmpty,
+        );
+        await tester.pump(const Duration(milliseconds: 350));
+
+        final createdGroup =
+            isar.impactGroups.filter().nameEqualTo('新坐标分组').findFirstSync()!;
+        expect(createdGroup.impactXRatio, closeTo(0.65, 0.03));
+        expect(createdGroup.impactYRatio, closeTo(0.30, 0.03));
+        expect(find.text('A点烟组'), findsOneWidget);
+        await tester.scrollUntilVisible(
+          find.text('新坐标分组'),
+          80,
+          scrollable: find.descendant(
+            of: find.byType(MapClusterListPanel),
+            matching: find.byType(Scrollable),
+          ),
+        );
+        expect(find.text('新坐标分组'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 5));
+        await _closeTestIsarSafely(tester, isar, tempDir);
+      }
+    });
+
+    testWidgets(
+        'showRenameImpactPointDialog 单道具爆点清空输入保存写入 null 而非空串，面板回退显示未命名爆点',
+        timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+      late Directory tempDir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layer;
+      late Grenade gSolo;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_rename_solo_null_');
+        isar = await _openTestIsar(tempDir, 'rename_solo_null');
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        gSolo = Grenade(
+          title: '单爆点测试烟',
+          type: GrenadeType.smoke,
+          xRatio: 0.2,
+          yRatio: 0.2,
+          hasLocalEdits: false,
+        )
+          ..impactXRatio = 0.5
+          ..impactYRatio = 0.5
+          ..description = '原单爆点说明';
+        isar.writeTxnSync(() {
+          isar.gameMaps.putSync(map);
+          isar.mapLayers.putSync(layer);
+          map.layers.add(layer);
+          map.layers.saveSync();
+          isar.grenades.putSync(gSolo);
+          gSolo.layer.value = layer;
+          gSolo.layer.saveSync();
+        });
+      });
+
+      try {
+        var renameDone = false;
+        late StateSetter rebuildPanel;
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: Scaffold(
+                body: StatefulBuilder(
+                  builder: (ctx, setState) {
+                    rebuildPanel = setState;
+                    return Column(
+                      children: [
+                        ElevatedButton(
+                          onPressed: () => showRenameImpactPointDialog(
+                            context: ctx,
+                            isar: isar,
+                            grenade: gSolo,
+                            onSuccess: () {
+                              renameDone = true;
+                              if (ctx.mounted) {
+                                rebuildPanel(() {});
+                              }
+                            },
+                          ),
+                          child: const Text('触发单爆点重命名'),
+                        ),
+                        Expanded(
+                          child: MapClusterListPanelContent(
+                            cluster: GrenadeCluster(
+                              xRatio: 0.5,
+                              yRatio: 0.5,
+                              grenades: [gSolo],
+                            ),
+                            grenades: [gSolo],
+                            layerId: layer.id,
+                            isEditMode: true,
+                            isImpactMode: true,
+                            useLegacyMarkers: false,
+                            selectedImpactTypeFilter: null,
+                            selectedImpactGroupId: null,
+                            onSelectImpactFilter: (_, __) {},
+                            onTapGrenade: (_) {},
+                            onStartMoveSingleGrenade: (_) {},
+                            onStartMoveSingleGrenadeImpact: (_) {},
+                            onClearWallbangLine: (_, __) async {},
+                            onOpenImpactAreaDrawing: (_) async {},
+                            onOpenGroupImpactAreaDrawing: (_, __, ___) async {},
+                            onParentRefresh: () {},
+                            onDeleteGrenadesInBatch: (_) async {},
+                            onStartMoveCluster: () {},
+                            onStartMoveImpactCluster: () {},
+                            onCreateGrenadeAtCluster: () {},
+                            onClosePanel: () {},
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(find.text('原单爆点说明'), findsOneWidget);
+
+        await tester.tap(find.text('触发单爆点重命名'));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField).last, '   ');
+        await tester.tap(find.text('保存'));
+        await _pumpUntil(
+          tester,
+          () =>
+              renameDone &&
+              isar.grenades.getSync(gSolo.id)?.description == null,
+        );
+        await tester.pump();
+
+        final saved = isar.grenades.getSync(gSolo.id)!;
+        expect(saved.description, isNull);
+        expect(saved.hasLocalEdits, isTrue);
+        expect(gSolo.description, isNull);
+        expect(find.text('未命名爆点'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await _closeTestIsarSafely(tester, isar, tempDir);
+      }
+    });
+
+    testWidgets(
+        '移动端投掷点摇杆模式 打开面板长按弹出摇杆并松手触发 onLongPressEnd 不清空 _joystickDragOffset 且可移动保存',
+        timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final prevSettings = globalSettingsService;
+      globalSettingsService = _JoystickMoveSettingsService();
+      addTearDown(() => globalSettingsService = prevSettings);
+      SharedPreferences.setMockInitialValues({
+        'joystick_opacity': 0.8,
+        'joystick_speed': 5,
+      });
+      addTearDown(() => SharedPreferences.setMockInitialValues({}));
+
+      late Directory tempDir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layer;
+      late Grenade g1;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_mobile_joystick_');
+        isar = await _openTestIsar(tempDir, 'mobile_joystick');
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        g1 = Grenade(
+          title: '摇杆移动烟',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          xRatio: 0.35,
+          yRatio: 0.30,
+        )
+          ..impactXRatio = 0.70
+          ..impactYRatio = 0.70;
+        isar.writeTxnSync(() {
+          isar.gameMaps.putSync(map);
+          isar.mapLayers.putSync(layer);
+          layer.map.value = map;
+          layer.map.saveSync();
+          map.layers.add(layer);
+          map.layers.saveSync();
+          isar.grenades.putSync(g1);
+          g1.layer.value = layer;
+          g1.layer.saveSync();
+        });
+        await TagService(isar).initializeSystemTags(map.id, map.name);
+      });
+
+      try {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: MapScreen(gameMap: map),
+            ),
+          ),
+        );
+        await _waitForMapReady(tester, isar: isar);
+
+        await tester.tap(find.text('编辑'));
+        await tester.pump();
+        await _pumpUntil(
+          tester,
+          () => find.textContaining('当前为编辑模式').evaluate().isNotEmpty,
+        );
+        await _dismissShortSnackBar(tester);
+
+        await _tapMapAndOpenPanel(
+          tester,
+          0.35,
+          0.30,
+          () => find.text('摇杆移动烟').evaluate().isNotEmpty,
+        );
+        expect(find.byType(MapClusterListPanel), findsOneWidget);
+
+        // 保持底部面板打开期间长按投掷点触发摇杆弹窗，再松手触发 onLongPressEnd
+        final longPress =
+            await tester.startGesture(_ratioToMapGlobal(tester, 0.35, 0.30));
+        await tester.pump(const Duration(milliseconds: 650));
+        await _pumpUntil(
+          tester,
+          () => find.byType(JoystickBottomSheet).evaluate().isNotEmpty,
+        );
+        await tester.pump(const Duration(milliseconds: 350));
+
+        await longPress.up();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        expect(find.byType(JoystickBottomSheet), findsOneWidget);
+        expect(find.byType(JoystickPad), findsOneWidget);
+        final markerAfterRelease = tester.widget<MapThrowClusterMarker>(
+          find.byType(MapThrowClusterMarker).first,
+        );
+        expect(markerAfterRelease.overrideX, closeTo(0.35, 0.001));
+        expect(markerAfterRelease.overrideY, closeTo(0.30, 0.001));
+
+        // 拖动摇杆向右移动并验证 _joystickDragOffset 驱动标记实时更新
+        final padCenter = tester.getCenter(find.byType(JoystickPad));
+        final joyDrag = await tester.startGesture(padCenter);
+        await tester.pump();
+        await joyDrag.moveBy(const Offset(30, 0));
+        for (var i = 0; i < 12; i++) {
+          await tester.pump(const Duration(milliseconds: 32));
+        }
+        await joyDrag.up();
+        await tester.pump();
+
+        final markerAfterMove = tester.widget<MapThrowClusterMarker>(
+          find.byType(MapThrowClusterMarker).first,
+        );
+        expect(markerAfterMove.overrideX, isNotNull);
+        expect(markerAfterMove.overrideX!, greaterThan(0.37));
+
+        await tester.tap(find.text('确认'));
+        await tester.pump();
+        await _pumpUntil(
+          tester,
+          () =>
+              isar.grenades.getSync(g1.id)!.xRatio > 0.37 &&
+              find.byType(JoystickBottomSheet).evaluate().isEmpty,
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+
+        final saved = isar.grenades.getSync(g1.id)!;
+        expect(saved.xRatio, greaterThan(0.37));
+        expect(saved.yRatio, closeTo(0.30, 0.01));
+        expect(saved.hasLocalEdits, isTrue);
+        final refreshedPanel = tester.widget<MapClusterListPanel>(
+          find.byType(MapClusterListPanel),
+        );
+        expect(refreshedPanel.cluster.xRatio, greaterThan(0.37));
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 5));
+        await _closeTestIsarSafely(tester, isar, tempDir);
+      }
+    });
   });
+}
+
+class _JoystickMoveSettingsService extends SettingsService {
+  @override
+  int getMarkerMoveMode() => 1;
 }

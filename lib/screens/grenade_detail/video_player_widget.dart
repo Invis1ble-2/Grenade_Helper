@@ -26,10 +26,17 @@ class VideoPlayerWidget extends StatefulWidget {
 }
 
 /// 视频播放组件状态，向外部暴露播放控制并接入文件句柄释放服务。
-class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
+class VideoPlayerWidgetState extends State<VideoPlayerWidget>
+    with AutomaticKeepAliveClientMixin<VideoPlayerWidget> {
   VideoPlayerController? _videoController;
   ChewieController? _chewieController;
   NavigatorState? _rootNavigator;
+  ModalRoute<dynamic>? _fullScreenRoute;
+  final ValueNotifier<bool> _closingFullScreenNotifier =
+      ValueNotifier<bool>(false);
+  int _activeFullScreenShellCount = 0;
+  bool _closingNotifierDisposed = false;
+  bool _wasControllerFullScreen = false;
   Future<void>? _activeDisposeFuture;
   String? _errorMessage;
   int _initGeneration = 0;
@@ -38,10 +45,117 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
   bool _disposed = false;
 
   @override
+  bool get wantKeepAlive => _chewieController?.isFullScreen == true;
+
+  @override
   void initState() {
     super.initState();
-    MediaHandleService.register(this, widget.file.path, _releaseForDeletion);
+    _registerMediaHandle(widget.file.path);
     _initFuture = _initVideo(generation: ++_initGeneration);
+  }
+
+  void _registerMediaHandle(String path) {
+    MediaHandleService.register(this, path, () => _releaseForDeletion(path));
+  }
+
+  void _onChewieControllerChanged() {
+    final isFullScreen = _chewieController?.isFullScreen == true;
+    if (isFullScreen == _wasControllerFullScreen) return;
+    _wasControllerFullScreen = isFullScreen;
+    if (mounted && !_disposed) {
+      updateKeepAlive();
+    }
+  }
+
+  void _setClosingFullScreen(bool value) {
+    if (_closingNotifierDisposed) return;
+    if (_closingFullScreenNotifier.value != value) {
+      _closingFullScreenNotifier.value = value;
+    }
+  }
+
+  void _scheduleClosingFullScreen() {
+    if (_closingNotifierDisposed) return;
+    // 避开 finalizeTree 锁树阶段同步触发 ValueListenableBuilder.setState
+    scheduleMicrotask(() => _setClosingFullScreen(true));
+  }
+
+  void _disposeClosingNotifierIfSafe() {
+    if (!_disposed || _closingNotifierDisposed) return;
+    if (_activeDisposeFuture != null || _activeFullScreenShellCount > 0) {
+      return;
+    }
+    final route = _fullScreenRoute;
+    if (route != null && route.isActive) return;
+    _closingNotifierDisposed = true;
+    _closingFullScreenNotifier.dispose();
+  }
+
+  Widget _buildFullScreenRoutePage(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    ChewieControllerProvider controllerProvider,
+  ) {
+    final route = ModalRoute.of(context);
+    if (route != null && !identical(_fullScreenRoute, route)) {
+      _fullScreenRoute = route;
+      route.completed.whenComplete(() {
+        if (identical(_fullScreenRoute, route)) {
+          _fullScreenRoute = null;
+        }
+        _disposeClosingNotifierIfSafe();
+      });
+    }
+    return _FullScreenShellGuard(
+      onMount: () => _activeFullScreenShellCount++,
+      onUnmount: () {
+        if (_activeFullScreenShellCount > 0) {
+          _activeFullScreenShellCount--;
+        }
+        scheduleMicrotask(_disposeClosingNotifierIfSafe);
+      },
+      child: AnimatedBuilder(
+        animation: animation,
+        builder: (ctx, _) => Scaffold(
+          resizeToAvoidBottomInset: false,
+          body: ValueListenableBuilder<bool>(
+            valueListenable: _closingFullScreenNotifier,
+            builder: (_, closing, child) =>
+                closing ? const ColoredBox(color: Colors.black) : child!,
+            child: Container(
+              alignment: Alignment.center,
+              color: Colors.black,
+              child: controllerProvider,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _popFullScreenRouteOnNextTurn(
+    NavigatorState navigator,
+    ModalRoute<dynamic> fullScreenRoute,
+  ) {
+    final completer = Completer<void>();
+    // 使用 Timer.run 而非帧回调，防止桌面窗口最小化不出帧时挂起
+    Timer.run(() {
+      try {
+        _setClosingFullScreen(true);
+        if (navigator.mounted && fullScreenRoute.isActive) {
+          navigator.popUntil((r) => identical(r, fullScreenRoute));
+          if (fullScreenRoute.isActive) {
+            navigator.pop();
+          }
+        }
+      } finally {
+        if (!completer.isCompleted) {
+          completer.complete();
+        }
+      }
+    });
+    return completer.future;
   }
 
   @override
@@ -72,7 +186,7 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
     await _disposeControllersAsync();
     if (!mounted || _released || targetGen != _initGeneration) return;
     // 旧控制器彻底释放后再注册新路径，确保切换前删除旧文件仍可触发句柄释放。
-    MediaHandleService.register(this, widget.file.path, _releaseForDeletion);
+    _registerMediaHandle(widget.file.path);
     await _initVideo(generation: targetGen);
   }
 
@@ -93,40 +207,76 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
     }
   }
 
+  Future<void> _awaitFullScreenRouteExit(
+    ModalRoute<dynamic> fullScreenRoute,
+    NavigatorState? navigator,
+  ) async {
+    await fullScreenRoute.completed.timeout(
+      const Duration(milliseconds: 400),
+      onTimeout: () {
+        if (navigator != null &&
+            navigator.mounted &&
+            fullScreenRoute.isActive) {
+          navigator.removeRoute(fullScreenRoute);
+        }
+      },
+    );
+    await Future<void>.delayed(Duration.zero);
+  }
+
   Future<void> _performDisposeControllersAsync() async {
     final chewie = _chewieController;
     final video = _videoController;
-    if (chewie == null && video == null) return;
-    if (chewie != null && chewie.isFullScreen) {
+    final fullScreenRoute = _fullScreenRoute;
+    if (chewie == null && video == null && fullScreenRoute == null) return;
+
+    final isFullScreen =
+        (chewie != null && chewie.isFullScreen) || fullScreenRoute != null;
+    if (isFullScreen) {
+      final navigator = fullScreenRoute?.navigator ?? _rootNavigator;
       if (mounted && !_disposed) {
-        chewie.exitFullScreen();
-        // 等待全屏路由 300ms 退场动画完成后再置空并重建，防止渲染访问已销毁控制器
-        await Future<void>.delayed(const Duration(milliseconds: 350));
-        _chewieController = null;
-        _videoController = null;
-        if (mounted && !_disposed) setState(() {});
-        await _waitForEndOfFrame();
+        if (fullScreenRoute != null &&
+            fullScreenRoute.isActive &&
+            navigator != null &&
+            navigator.mounted) {
+          navigator.popUntil((r) => identical(r, fullScreenRoute));
+        }
+        if (chewie != null && chewie.isFullScreen) {
+          chewie.exitFullScreen();
+        }
+        if (fullScreenRoute != null) {
+          await _awaitFullScreenRouteExit(fullScreenRoute, navigator);
+        } else {
+          // 未记录到全屏路由引用时沿用退场动画缓冲等待
+          await Future<void>.delayed(const Duration(milliseconds: 350));
+        }
       } else {
+        chewie?.removeListener(_onChewieControllerChanged);
+        _wasControllerFullScreen = false;
         unawaited(video?.pause());
+        _scheduleClosingFullScreen();
         _chewieController = null;
         _videoController = null;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (_rootNavigator?.mounted == true && _rootNavigator!.canPop()) {
-            _rootNavigator!.pop();
+        if (fullScreenRoute != null && navigator != null && navigator.mounted) {
+          if (fullScreenRoute.isActive) {
+            await _popFullScreenRouteOnNextTurn(navigator, fullScreenRoute);
           }
-        });
-        await Future<void>.delayed(const Duration(milliseconds: 350));
+          await _awaitFullScreenRouteExit(fullScreenRoute, navigator);
+        }
       }
-      chewie.dispose();
-      if (video != null) {
-        await video.dispose();
-      }
-      return;
     }
+
+    chewie?.removeListener(_onChewieControllerChanged);
+    _wasControllerFullScreen = false;
     _chewieController = null;
     _videoController = null;
-    if (mounted && !_disposed) setState(() {});
-    await _waitForEndOfFrame();
+    if (mounted && !_disposed) {
+      updateKeepAlive();
+      setState(() {});
+      await _waitForEndOfFrame();
+    } else if (!isFullScreen) {
+      await _waitForEndOfFrame();
+    }
     chewie?.dispose();
     if (video != null) {
       await video.dispose();
@@ -149,7 +299,13 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
     fallbackTimer.cancel();
   }
 
-  Future<void> _releaseForDeletion() async {
+  Future<void> _releaseForDeletion(String targetPath) async {
+    final currentPath = MediaHandleService.normalizePath(widget.file.path);
+    final releasePath = MediaHandleService.normalizePath(targetPath);
+    if (currentPath != releasePath) {
+      await _disposeControllersAsync();
+      return;
+    }
     _released = true;
     _initGeneration++;
     final pendingInit = _initFuture;
@@ -164,6 +320,7 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
 
   Future<void> _initVideo({required int generation}) async {
     if (!mounted || _released || generation != _initGeneration) return;
+    _setClosingFullScreen(false);
     VideoPlayerController? controller;
     try {
       controller = VideoPlayerController.file(widget.file);
@@ -183,6 +340,7 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
         customControls: SettingsService.isDesktop
             ? const InstantHideDesktopVideoControls()
             : null,
+        routePageBuilder: _buildFullScreenRoutePage,
         errorBuilder: (context, errorMessage) {
           return Center(
             child: Text(
@@ -192,6 +350,11 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
           );
         },
       );
+      _wasControllerFullScreen = _chewieController!.isFullScreen;
+      _chewieController!.addListener(_onChewieControllerChanged);
+      if (mounted && !_disposed) {
+        updateKeepAlive();
+      }
       setState(() {});
     } catch (e) {
       await controller?.dispose();
@@ -228,12 +391,19 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
     _disposed = true;
     MediaHandleService.unregister(this);
     _initGeneration++;
-    unawaited(_disposeControllersAsync());
+    if (_fullScreenRoute != null) {
+      unawaited(_videoController?.pause());
+      _scheduleClosingFullScreen();
+    }
+    unawaited(
+      _disposeControllersAsync().whenComplete(_disposeClosingNotifierIfSafe),
+    );
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     if (_released) {
       return Container(color: Colors.black, height: 200);
     }
@@ -261,4 +431,36 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
       child: Chewie(controller: _chewieController!),
     );
   }
+}
+
+class _FullScreenShellGuard extends StatefulWidget {
+  final VoidCallback onMount;
+  final VoidCallback onUnmount;
+  final Widget child;
+
+  const _FullScreenShellGuard({
+    required this.onMount,
+    required this.onUnmount,
+    required this.child,
+  });
+
+  @override
+  State<_FullScreenShellGuard> createState() => _FullScreenShellGuardState();
+}
+
+class _FullScreenShellGuardState extends State<_FullScreenShellGuard> {
+  @override
+  void initState() {
+    super.initState();
+    widget.onMount();
+  }
+
+  @override
+  void dispose() {
+    widget.onUnmount();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }

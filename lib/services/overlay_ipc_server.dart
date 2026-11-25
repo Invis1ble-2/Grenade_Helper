@@ -48,6 +48,7 @@ class OverlayIpcServer {
       _socket != null && _socket!.readyState == WebSocket.open;
 
   void setActiveMap(GameMap map, MapLayer layer) {
+    if (_disposed) return;
     _activeMap = map;
     _activeLayer = layer;
     _rebindGrenadeWatcher();
@@ -75,6 +76,7 @@ class OverlayIpcServer {
     if (isConnected) return;
 
     final completer = Completer<void>();
+    completer.future.ignore();
     _startingFuture = completer.future;
     try {
       await _startServerIfNeeded();
@@ -202,12 +204,14 @@ class OverlayIpcServer {
 
     final socket = await WebSocketTransformer.upgrade(request);
     if (_disposed) {
-      try {
-        await socket.close();
-      } catch (_) {}
+      await _closeWebSocketQuietly(socket);
       return;
     }
     await _closeSocketQuietly();
+    if (_disposed) {
+      await _closeWebSocketQuietly(socket);
+      return;
+    }
     _socket = socket;
 
     socket.listen(
@@ -296,6 +300,7 @@ class OverlayIpcServer {
     if (identical(_readyCompleter, ready)) {
       _readyCompleter = null;
     }
+    if (_disposed) return;
     _rebindGrenadeWatcher();
   }
 
@@ -367,7 +372,7 @@ class OverlayIpcServer {
 
   void _rebindGrenadeWatcher() {
     _cancelGrenadeWatcher();
-    if (!isConnected || _activeLayer == null) return;
+    if (_disposed || !isConnected || _activeLayer == null) return;
 
     final layerId = _activeLayer!.id;
     _grenadeWatcher = isar.grenades
@@ -398,10 +403,14 @@ class OverlayIpcServer {
   }
 
   Future<void> _closeSocketQuietly() async {
-    try {
-      await _socket?.close();
-    } catch (_) {}
+    await _closeWebSocketQuietly(_socket);
     _socket = null;
+  }
+
+  Future<void> _closeWebSocketQuietly(WebSocket? socket) async {
+    try {
+      await socket?.close();
+    } catch (_) {}
   }
 
   void _pushCurrentMapSnapshot() {

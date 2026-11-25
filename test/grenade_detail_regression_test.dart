@@ -842,5 +842,254 @@ void main() {
         });
       }
     });
+
+    testWidgets(
+        'GrenadeDetailScreen 修改标题保存与交换媒体排序后立即退页不抛 ref 异常且 hasLocalEdits 落库',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      const pngBytes = <int>[
+        0x89,
+        0x50,
+        0x4E,
+        0x47,
+        0x0D,
+        0x0A,
+        0x1A,
+        0x0A,
+        0x00,
+        0x00,
+        0x00,
+        0x0D,
+        0x49,
+        0x48,
+        0x44,
+        0x52,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x08,
+        0x06,
+        0x00,
+        0x00,
+        0x00,
+        0x1F,
+        0x15,
+        0xC4,
+        0x89,
+        0x00,
+        0x00,
+        0x00,
+        0x0A,
+        0x49,
+        0x44,
+        0x41,
+        0x54,
+        0x78,
+        0x9C,
+        0x63,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x05,
+        0x00,
+        0x01,
+        0x0D,
+        0x0A,
+        0x2D,
+        0xB4,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x49,
+        0x45,
+        0x4E,
+        0x44,
+        0xAE,
+        0x42,
+        0x60,
+        0x82,
+      ];
+
+      late Directory tempDir;
+      late Isar isar;
+      late Grenade gTitle;
+      late Grenade gMedia;
+      late StepMedia m1;
+      late StepMedia m2;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_detail_fast_pop_');
+        isar = await _openTestIsar(tempDir, 'detail_fast_pop');
+        final f1 = File(p.join(tempDir.path, 'fast_1.png'))
+          ..writeAsBytesSync(pngBytes);
+        final f2 = File(p.join(tempDir.path, 'fast_2.png'))
+          ..writeAsBytesSync(pngBytes);
+
+        final map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        gTitle = Grenade(
+          title: '待改标题烟',
+          type: GrenadeType.smoke,
+          xRatio: 0.3,
+          yRatio: 0.3,
+          hasLocalEdits: false,
+        );
+        gMedia = Grenade(
+          title: '待排媒体烟',
+          type: GrenadeType.smoke,
+          xRatio: 0.4,
+          yRatio: 0.4,
+          hasLocalEdits: false,
+        );
+        final step = GrenadeStep(title: '步骤', description: '说明', stepIndex: 0);
+        m1 = StepMedia(localPath: f1.path, type: MediaType.image, sortOrder: 0);
+        m2 = StepMedia(localPath: f2.path, type: MediaType.image, sortOrder: 1);
+
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.put(layer);
+          map.layers.add(layer);
+          await map.layers.save();
+          await isar.grenades.putAll([gTitle, gMedia]);
+          gTitle.layer.value = layer;
+          gMedia.layer.value = layer;
+          await gTitle.layer.save();
+          await gMedia.layer.save();
+          await isar.grenadeSteps.put(step);
+          gMedia.steps.add(step);
+          await gMedia.steps.save();
+          await isar.stepMedias.putAll([m1, m2]);
+          step.medias.addAll([m1, m2]);
+          await step.medias.save();
+        });
+      });
+
+      final navKey = GlobalKey<NavigatorState>();
+      try {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              navigatorKey: navKey,
+              theme: AppTheme.dark(),
+              home: Builder(
+                builder: (ctx) => Scaffold(
+                  body: Column(
+                    children: [
+                      ElevatedButton(
+                        onPressed: () => Navigator.push(
+                          ctx,
+                          MaterialPageRoute(
+                            builder: (_) => GrenadeDetailScreen(
+                              grenadeId: gTitle.id,
+                              isEditing: true,
+                            ),
+                          ),
+                        ),
+                        child: const Text('打开标题编辑'),
+                      ),
+                      ElevatedButton(
+                        onPressed: () => Navigator.push(
+                          ctx,
+                          MaterialPageRoute(
+                            builder: (_) => GrenadeDetailScreen(
+                              grenadeId: gMedia.id,
+                              isEditing: true,
+                            ),
+                          ),
+                        ),
+                        child: const Text('打开排序编辑'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        // 1) 修改标题点击保存后立即返回退页，事务期间不抛 ref 异常且落库成功
+        await tester.tap(find.text('打开标题编辑'));
+        await tester.pump();
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 20));
+          if (find.byTooltip('保存标题').evaluate().isNotEmpty) break;
+        }
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.enterText(find.byType(TextField).first, '快速退页新标题');
+        await tester.tap(find.byTooltip('保存标题'));
+        navKey.currentState!.pop();
+        await tester.pump();
+        for (var i = 0; i < 30; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 20));
+          final updated = isar.grenades.getSync(gTitle.id);
+          if (updated != null && updated.title == '快速退页新标题') break;
+        }
+        expect(tester.takeException(), isNull);
+        final savedTitleGrenade = isar.grenades.getSync(gTitle.id)!;
+        expect(savedTitleGrenade.title, '快速退页新标题');
+        expect(savedTitleGrenade.hasLocalEdits, isTrue);
+        await tester.pumpAndSettle();
+
+        // 2) 点击交换媒体排序下移后立即退页，事务不抛 ref 异常且顺序与 hasLocalEdits 落库
+        await tester.tap(find.text('打开排序编辑'));
+        await tester.pump();
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 20));
+          if (find.byTooltip('下移').evaluate().isNotEmpty) break;
+        }
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.tap(find.byTooltip('下移').first);
+        navKey.currentState!.pop();
+        await tester.pump();
+        for (var i = 0; i < 30; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 20));
+          final gNow = isar.grenades.getSync(gMedia.id);
+          if (gNow != null && gNow.hasLocalEdits) break;
+        }
+        expect(tester.takeException(), isNull);
+        expect(isar.stepMedias.getSync(m1.id)!.sortOrder, 1);
+        expect(isar.stepMedias.getSync(m2.id)!.sortOrder, 0);
+        expect(isar.grenades.getSync(gMedia.id)!.hasLocalEdits, isTrue);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        for (var i = 0; i < 16; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 30)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+        }
+        PaintingBinding.instance.imageCache.clear();
+        PaintingBinding.instance.imageCache.clearLiveImages();
+        await tester.runAsync(() async {
+          await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      }
+    });
   });
 }

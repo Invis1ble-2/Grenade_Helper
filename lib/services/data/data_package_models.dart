@@ -186,6 +186,7 @@ class PackagePreviewResult {
   final int changedFavoriteFolderCount;
   final int changedImpactGroupCount;
   final int changedMapCount;
+  final Map<String, int> metadataChangeCountByMap;
 
   PackagePreviewResult({
     required this.grenadesByMap,
@@ -211,6 +212,7 @@ class PackagePreviewResult {
     this.changedFavoriteFolderCount = 0,
     this.changedImpactGroupCount = 0,
     this.changedMapCount = 0,
+    this.metadataChangeCountByMap = const {},
   }) : tags = (tags != null && tags.isNotEmpty)
             ? List<PackageTagData>.unmodifiable(tags)
             : List<PackageTagData>.unmodifiable(tagsByUuid.values);
@@ -228,6 +230,20 @@ class PackagePreviewResult {
       changedFavoriteFolderCount +
       changedImpactGroupCount +
       changedMapCount;
+
+  int metadataChangeCountForMaps(Set<String>? allowedMapNames) {
+    if (allowedMapNames == null) return metadataChangeCount;
+    if (allowedMapNames.isEmpty) return 0;
+    if (metadataChangeCountByMap.isEmpty) return metadataChangeCount;
+    var total = 0;
+    final seen = <String>{};
+    for (final mapName in allowedMapNames) {
+      final normKey = normalizeMapNameKey(mapName);
+      if (normKey.isEmpty || !seen.add(normKey)) continue;
+      total += metadataChangeCountByMap[normKey] ?? 0;
+    }
+    return total;
+  }
 
   List<String> get mapNames {
     final ordered = <String>[];
@@ -722,6 +738,7 @@ class MetadataPreviewCounts {
   final int favoriteFolders;
   final int impactGroups;
   final int maps;
+  final Map<String, int> metadataChangeCountByMap;
 
   const MetadataPreviewCounts({
     this.tags = 0,
@@ -729,6 +746,7 @@ class MetadataPreviewCounts {
     this.favoriteFolders = 0,
     this.impactGroups = 0,
     this.maps = 0,
+    this.metadataChangeCountByMap = const {},
   });
 }
 

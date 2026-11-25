@@ -996,31 +996,150 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
           .add(entry);
     }
 
-    final entityTombstones = remoteOnlyEntityTargets
-        .map((target) {
-          LanSyncEntityTombstoneEntry? tombstone;
-          if (target.normMap.isNotEmpty) {
-            tombstone = entityTombstonesByScopedComposite[
-                '${target.entityType}|${target.normMap}|${target.rawEntityKey}'];
-          } else {
-            final candidates = entityTombstonesByComposite[
-                '${target.entityType}|${target.rawEntityKey}'];
-            if (candidates != null && candidates.length == 1) {
-              tombstone = candidates.single;
-            }
-          }
-          if (tombstone == null) return null;
-          if (tombstone.deletedAt <= target.remote.updatedAtMs) return null;
-          return PackageEntityTombstoneData(
-            entityType: tombstone.entityType,
-            entityKey: tombstone.entityKey,
-            mapName: tombstone.mapName,
-            deletedAt: tombstone.deletedAt,
-            payload: tombstone.payload,
-          );
-        })
-        .whereType<PackageEntityTombstoneData>()
-        .toList(growable: false);
+    final entityTombstones = <PackageEntityTombstoneData>[];
+    final addedEntityTombstoneKeys = <String>{};
+
+    void appendEntityTombstone(LanSyncEntityTombstoneEntry entry) {
+      final normMap = normalizeMapNameKey(entry.mapName);
+      final dedupeKey =
+          '${entry.entityType.trim()}|$normMap|${entry.entityKey.trim()}';
+      if (!addedEntityTombstoneKeys.add(dedupeKey)) return;
+      entityTombstones.add(PackageEntityTombstoneData(
+        entityType: entry.entityType,
+        entityKey: entry.entityKey,
+        mapName: entry.mapName,
+        deletedAt: entry.deletedAt,
+        payload: entry.payload,
+      ));
+    }
+
+    bool isDownstreamFavoriteTombstoneConsistent(
+      LanSyncEntityTombstoneEntry candidate,
+      int minDeletedAt,
+      Set<String> branchVisited,
+    ) {
+      if (candidate.deletedAt < minDeletedAt) return false;
+      final normMap = normalizeMapNameKey(candidate.mapName);
+      final nameKey = normalizeFolderNameKey(
+        candidate.payload['nameKey'] as String? ?? '',
+      );
+      if (normMap.isEmpty || nameKey.isEmpty) return false;
+      final manifestKey = buildFavoriteFolderTombstoneKey(
+        mapName: normMap,
+        nameKey: nameKey,
+      );
+      final localFolder = localManifest.favoriteFolders[manifestKey];
+      if (localFolder == null ||
+          localFolder.updatedAtMs < candidate.deletedAt) {
+        return true;
+      }
+      final renamedTo = normalizeFolderNameKey(
+        candidate.payload['renamedToNameKey'] as String? ?? '',
+      );
+      if (renamedTo.isEmpty ||
+          renamedTo == nameKey ||
+          !branchVisited.add(renamedTo)) {
+        return false;
+      }
+      final targetManifestKey = buildFavoriteFolderTombstoneKey(
+        mapName: normMap,
+        nameKey: renamedTo,
+      );
+      if (localManifest.favoriteFolders.containsKey(targetManifestKey)) {
+        return true;
+      }
+      final next = entityTombstonesByScopedComposite[
+          '${LanSyncEntityTombstoneType.favoriteFolder}|$normMap|$targetManifestKey'];
+      if (next == null) return false;
+      return isDownstreamFavoriteTombstoneConsistent(
+        next,
+        candidate.deletedAt,
+        branchVisited,
+      );
+    }
+
+    for (final target in remoteOnlyEntityTargets) {
+      LanSyncEntityTombstoneEntry? tombstone;
+      if (target.normMap.isNotEmpty) {
+        tombstone = entityTombstonesByScopedComposite[
+            '${target.entityType}|${target.normMap}|${target.rawEntityKey}'];
+      } else {
+        final candidates = entityTombstonesByComposite[
+            '${target.entityType}|${target.rawEntityKey}'];
+        if (candidates != null && candidates.length == 1) {
+          tombstone = candidates.single;
+        }
+      }
+      if (tombstone == null) continue;
+      if (tombstone.deletedAt <= target.remote.updatedAtMs) continue;
+      appendEntityTombstone(tombstone);
+      if (tombstone.entityType != LanSyncEntityTombstoneType.favoriteFolder) {
+        continue;
+      }
+      // 沿同地图下游改名链补齐后续收藏夹墓碑，避免远端改名停在中间状态
+      var current = tombstone;
+      final visited = <String>{};
+      final startNameKey = normalizeFolderNameKey(
+        current.payload['nameKey'] as String? ?? '',
+      );
+      if (startNameKey.isNotEmpty) {
+        visited.add(startNameKey);
+      }
+      while (true) {
+        final currentNameKey = normalizeFolderNameKey(
+          current.payload['nameKey'] as String? ?? '',
+        );
+        final renamedTo = normalizeFolderNameKey(
+          current.payload['renamedToNameKey'] as String? ?? '',
+        );
+        if (renamedTo.isEmpty ||
+            renamedTo == currentNameKey ||
+            !visited.add(renamedTo)) {
+          break;
+        }
+        final currentNormMap = target.normMap.isNotEmpty
+            ? target.normMap
+            : normalizeMapNameKey(current.mapName);
+        if (currentNormMap.isEmpty) break;
+        final nextEntityKey = buildFavoriteFolderTombstoneKey(
+          mapName: currentNormMap,
+          nameKey: renamedTo,
+        );
+        final next = entityTombstonesByScopedComposite[
+            '${LanSyncEntityTombstoneType.favoriteFolder}|$currentNormMap|$nextEntityKey'];
+        if (next == null ||
+            !isDownstreamFavoriteTombstoneConsistent(
+              next,
+              current.deletedAt,
+              Set<String>.from(visited),
+            )) {
+          break;
+        }
+        appendEntityTombstone(next);
+        current = next;
+      }
+    }
+
+    bool isFavoriteRenameTombstone(PackageEntityTombstoneData item) {
+      if (item.entityType != LanSyncEntityTombstoneType.favoriteFolder) {
+        return false;
+      }
+      final nameKey =
+          normalizeFolderNameKey(item.payload['nameKey'] as String? ?? '');
+      final renamedTo = normalizeFolderNameKey(
+        item.payload['renamedToNameKey'] as String? ?? '',
+      );
+      return renamedTo.isNotEmpty && renamedTo != nameKey;
+    }
+
+    entityTombstones.sort((a, b) {
+      final timeCmp = a.deletedAt.compareTo(b.deletedAt);
+      if (timeCmp != 0) return timeCmp;
+      final aRename = isFavoriteRenameTombstone(a);
+      final bRename = isFavoriteRenameTombstone(b);
+      if (aRename == bRename) return 0;
+      return aRename ? -1 : 1;
+    });
 
     return (
       grenadePayloads: grenadePayloads,
@@ -1879,6 +1998,15 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         cancelDetail: '${task.fileName} · 区域冲突处理已取消',
       );
       if (areaResolutions == null) return;
+
+      if (!mounted || _disposed) {
+        await _cancelImportTask(
+          task,
+          transferRequestId,
+          '${task.fileName} · 已退出同步页面，导入取消',
+        );
+        return;
+      }
 
       final importResult = await dataService.importFromPreview(
         preview,

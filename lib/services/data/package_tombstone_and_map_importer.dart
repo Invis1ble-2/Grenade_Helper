@@ -131,8 +131,29 @@ class PackageTombstoneAndMapImporter {
       return map;
     }
 
+    bool isFavoriteRenameTombstone(PackageEntityTombstoneData item) {
+      if (item.entityType.trim() != LanSyncEntityTombstoneType.favoriteFolder) {
+        return false;
+      }
+      final renamedTo = normalizeFolderNameKey(
+          item.payload['renamedToNameKey'] as String? ?? '');
+      return renamedTo.isNotEmpty;
+    }
+
+    // 按时间升序执行且同毫秒改名优先于纯删除，保障收藏夹链式操作顺序一致
+    final orderedTombstones =
+        List<PackageEntityTombstoneData>.from(preview.entityTombstones)
+          ..sort((a, b) {
+            final timeCmp = a.deletedAt.compareTo(b.deletedAt);
+            if (timeCmp != 0) return timeCmp;
+            final aRename = isFavoriteRenameTombstone(a);
+            final bRename = isFavoriteRenameTombstone(b);
+            if (aRename == bRename) return 0;
+            return aRename ? -1 : 1;
+          });
+
     final pendingByScopedKey = <String, LanSyncEntityTombstoneEntry>{};
-    for (final tombstone in preview.entityTombstones) {
+    for (final tombstone in orderedTombstones) {
       final entityType = tombstone.entityType.trim();
       final entityKey = tombstone.entityKey.trim();
       final mapName = tombstone.mapName.trim();

@@ -3473,7 +3473,207 @@ void main() {
       expect(restoredBanana, isNotNull);
       expect(restoredBanana!.isSystem, isTrue);
     });
+
+    testWidgets('SettingsScreen 页面卸载后触发目录切换路径回调及等待确认框/异步重置期间退页不抛异常',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory rootDir;
+      late Directory dirA;
+      late Directory dirB;
+      late Isar isar;
+      await tester.runAsync(() async {
+        rootDir = await Directory.systemTemp.createTemp('gh_settings_disp_');
+        dirA = Directory(p.join(rootDir.path, 'dirA'))..createSync();
+        dirB = Directory(p.join(rootDir.path, 'dirB'))..createSync();
+        isar = await _openTestIsar(dirA, 'default');
+      });
+
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => rootDir.path);
+      final picker = _FakeSettingsDirPicker();
+      FilePicker.platform = picker;
+      addTearDown(() async {
+        FilePicker.platform = FilePickerWindows();
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        await tester.runAsync(() async {
+          await isar.close(deleteFromDisk: true);
+          if (await rootDir.exists()) {
+            await rootDir.delete(recursive: true);
+          }
+        });
+      });
+
+      final pathGate = Completer<void>();
+      final resetGate = Completer<void>();
+      final settings = _AsyncControlledSettingsService(
+        customDataPathGate: pathGate,
+        resetHotkeysGate: resetGate,
+      );
+      await tester.runAsync(() async {
+        await settings.init();
+        await settings.setCustomDataPath(dirB.path);
+      });
+      settings.enableGates = true;
+
+      var showSettings = true;
+      late StateSetter rebuildHost;
+
+      Widget buildHost(Key key) {
+        return ProviderScope(
+          key: key,
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: StatefulBuilder(
+              builder: (_, setState) {
+                rebuildHost = setState;
+                return showSettings
+                    ? SettingsScreen(
+                        settingsService: settings,
+                        isActiveTab: true,
+                      )
+                    : const Scaffold(body: Center(child: Text('已退出设置页')));
+              },
+            ),
+          ),
+        );
+      }
+
+      // 1) 目录切换挂起在 setCustomDataPath 时先卸载 SettingsScreen，随后释放完成触发 _updateDataPath
+      await tester.pumpWidget(buildHost(const ValueKey('settings_disp_1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('数据管理'));
+      await tester.pumpAndSettle();
+      picker.nextDir = dirA.path;
+      await tester.tap(find.text('更改目录'));
+      for (var i = 0; i < 40 && !settings.setCustomDataPathEntered; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      expect(settings.setCustomDataPathEntered, isTrue);
+
+      rebuildHost(() => showSettings = false);
+      await tester.pumpAndSettle();
+      expect(find.text('已退出设置页'), findsOneWidget);
+
+      pathGate.complete();
+      for (var i = 0; i < 30; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      expect(tester.takeException(), isNull);
+
+      // 2) 重置热键：先等待确认框期间退页再点确定；再测确认后异步 resetHotkeys 期间退页
+      showSettings = true;
+      await tester.pumpWidget(buildHost(const ValueKey('settings_disp_2')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('快捷键与悬浮窗'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('恢复默认快捷键'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('恢复默认快捷键'));
+      await tester.pumpAndSettle();
+      expect(find.text('恢复默认快捷键？'), findsOneWidget);
+
+      rebuildHost(() => showSettings = false);
+      await tester.pump();
+      await tester.tap(find.text('确定'));
+      for (var i = 0; i < 40 && !settings.resetHotkeysEntered; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      expect(settings.resetHotkeysEntered, isTrue);
+      resetGate.complete();
+      for (var i = 0; i < 30; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      expect(tester.takeException(), isNull);
+
+      // 3) 再次挂载确认框点确定后才退页，resetHotkeys 完成时同样安全无异常
+      final resetGate2 = Completer<void>();
+      settings.resetHotkeysGate = resetGate2;
+      settings.resetHotkeysEntered = false;
+      showSettings = true;
+      await tester.pumpWidget(buildHost(const ValueKey('settings_disp_3')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('快捷键与悬浮窗'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('恢复默认快捷键'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('恢复默认快捷键'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确定'));
+      for (var i = 0; i < 40 && !settings.resetHotkeysEntered; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      expect(settings.resetHotkeysEntered, isTrue);
+
+      rebuildHost(() => showSettings = false);
+      await tester.pumpAndSettle();
+      resetGate2.complete();
+      for (var i = 0; i < 30; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    });
   });
+}
+
+class _AsyncControlledSettingsService extends SettingsService {
+  final Completer<void> customDataPathGate;
+  Completer<void> resetHotkeysGate;
+  bool enableGates = false;
+  bool setCustomDataPathEntered = false;
+  bool resetHotkeysEntered = false;
+
+  _AsyncControlledSettingsService({
+    required this.customDataPathGate,
+    required this.resetHotkeysGate,
+  });
+
+  @override
+  Future<void> setCustomDataPath(String? path) async {
+    if (enableGates) {
+      setCustomDataPathEntered = true;
+      if (!customDataPathGate.isCompleted) {
+        await customDataPathGate.future;
+      }
+    }
+    await super.setCustomDataPath(path);
+  }
+
+  @override
+  Future<void> resetHotkeys() async {
+    if (enableGates) {
+      resetHotkeysEntered = true;
+      if (!resetHotkeysGate.isCompleted) {
+        await resetHotkeysGate.future;
+      }
+    }
+    await super.resetHotkeys();
+  }
 }
 
 class _DelayedDataPathSettingsService extends SettingsService {

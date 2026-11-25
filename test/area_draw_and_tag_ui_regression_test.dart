@@ -16,6 +16,7 @@ import 'package:grenade_helper/screens/area_auto_tag/area_scope_painter.dart';
 import 'package:grenade_helper/screens/area_draw/area_draw_models.dart';
 import 'package:grenade_helper/screens/area_draw/area_stroke_painter.dart';
 import 'package:grenade_helper/screens/area_draw_screen.dart';
+import 'package:grenade_helper/screens/area_manager_screen.dart';
 import 'package:grenade_helper/screens/default_area_tag_dev_editor_screen.dart';
 import 'package:grenade_helper/screens/tag_manager/tag_manager_dialogs.dart';
 import 'package:grenade_helper/services/area/area_geometry.dart';
@@ -1198,6 +1199,105 @@ void main() {
           .tagIdEqualTo(areaTag.id)
           .findAllSync();
       expect(remainingBindings, hasLength(1));
+    });
+
+    testWidgets(
+        'AreaManagerScreen 存在 layerId == null 历史全楼层区域时点编辑可选择楼层并进入 AreaDrawScreen',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory dir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layer1;
+      late MapLayer layer2;
+
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_area_mgr_null_layer_');
+        isar = await _openTestIsar(
+          dir,
+          'area_mgr_null_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        map = GameMap(name: 'Nuke', backgroundPath: '');
+        layer1 = MapLayer(name: 'Upper', assetPath: '', sortOrder: 0);
+        layer2 = MapLayer(name: 'Lower', assetPath: '', sortOrder: 1);
+        final areaTag = Tag(
+          tagUuid: 'legacy-global-area-tag',
+          name: '历史全层区',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          isSystem: false,
+          mapId: 1,
+        );
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.putAll([layer1, layer2]);
+          layer1.map.value = map;
+          layer2.map.value = map;
+          await layer1.map.save();
+          await layer2.map.save();
+          map.layers.addAll([layer1, layer2]);
+          await map.layers.save();
+
+          areaTag.mapId = map.id;
+          await isar.tags.put(areaTag);
+          await isar.mapAreas.put(
+            MapArea(
+              name: '历史全层区',
+              colorValue: 0xFF4CAF50,
+              strokes:
+                  '[{"isShape":true,"points":[{"x":0.2,"y":0.2},{"x":0.4,"y":0.2},{"x":0.3,"y":0.4}]}]',
+              mapId: map.id,
+              layerId: null,
+              tagId: areaTag.id,
+              createdAt: DateTime(2026, 1, 1),
+            ),
+          );
+        });
+      });
+      addTearDown(() async {
+        await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+      });
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(home: AreaManagerScreen(gameMap: map)),
+        ),
+      );
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.text('历史全层区').evaluate().isNotEmpty,
+      );
+
+      await tester.tap(find.byIcon(Icons.edit_outlined).first);
+      await tester.pump();
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.text('选择楼层').evaluate().isNotEmpty,
+      );
+
+      expect(find.text('该区域未关联楼层，无法编辑'), findsNothing);
+      expect(find.text('选择楼层'), findsOneWidget);
+      expect(find.text('Upper'), findsOneWidget);
+      expect(find.text('Lower'), findsOneWidget);
+
+      await tester.tap(find.text('Lower'));
+      await tester.pump();
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.byType(AreaDrawScreen).evaluate().isNotEmpty,
+      );
+      expect(find.byType(AreaDrawScreen), findsOneWidget);
+      final drawScreen =
+          tester.widget<AreaDrawScreen>(find.byType(AreaDrawScreen));
+      expect(drawScreen.layer?.id, layer2.id);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(tester.takeException(), isNull);
     });
   });
 }

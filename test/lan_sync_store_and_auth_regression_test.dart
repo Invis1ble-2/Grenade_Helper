@@ -26,6 +26,7 @@ import 'package:grenade_helper/services/data/lan_sync_package_builder.dart';
 import 'package:grenade_helper/services/data/package_export_engine.dart';
 import 'package:grenade_helper/services/data/package_sync_helpers.dart';
 import 'package:grenade_helper/services/data_service.dart';
+import 'package:grenade_helper/services/favorite_folder_service.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_auth.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_discovery_service.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_local_store.dart';
@@ -2257,14 +2258,657 @@ void main() {
         }
       }, _DirectHttpOverrides());
     });
+
+    test(
+        'LanSyncReceiveController.dispose 保留 importing 与 imported 包文件并清理 receiving/pending/failed',
+        () async {
+      final dbDir =
+          await Directory.systemTemp.createTemp('gh_lan_disp_keep_db_');
+      final tmpDir =
+          await Directory.systemTemp.createTemp('gh_lan_disp_keep_tmp_');
+      final isar = await _openTestIsar(
+        dbDir,
+        'lan_disp_keep_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      _mockTempPathProvider(tmpDir);
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await dbDir.exists()) {
+          await dbDir.delete(recursive: true);
+        }
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final controller = LanSyncReceiveController(
+          isar: isar,
+          stableNodeId: 'receiver-dispose-keep',
+        );
+        controller.setRequireAuthForUpload(false);
+        var disposed = false;
+        addTearDown(() {
+          if (!disposed) {
+            disposed = true;
+            controller.dispose();
+          }
+        });
+        await controller.start(preferredPort: 0);
+        final port = controller.port!;
+        final client = HttpClient();
+        addTearDown(() => client.close(force: true));
+
+        Future<LanReceivedPackageTask> uploadTask(String fileName) async {
+          final bytes = utf8.encode('payload-$fileName');
+          final reqResp = await LanSyncTransferClient.requestTransfer(
+            host: '127.0.0.1',
+            port: port,
+            fileName: fileName,
+            sizeBytes: bytes.length,
+          );
+          expect(reqResp.ok, isTrue);
+          await controller.approveIncomingRequest(reqResp.requestId);
+          final req = await client.post(
+            InternetAddress.loopbackIPv4.address,
+            port,
+            controller.uploadPath,
+          );
+          req.headers.set('x-transfer-request-id', reqResp.requestId);
+          req.add(bytes);
+          final resp = await req.close();
+          await resp.drain<void>();
+          expect(resp.statusCode, HttpStatus.ok);
+          return controller.tasks.first;
+        }
+
+        final importingTask = await uploadTask('keep_importing.cs2pkg');
+        final importedTask = await uploadTask('keep_imported.cs2pkg');
+        final pendingTask = await uploadTask('drop_pending.cs2pkg');
+        final failedTask = await uploadTask('drop_failed.cs2pkg');
+        final receivingTask = await uploadTask('drop_receiving.cs2pkg');
+
+        await controller.markTaskStatus(
+          importingTask.id,
+          LanReceiveTaskStatus.importing,
+        );
+        await controller.markTaskStatus(
+          importedTask.id,
+          LanReceiveTaskStatus.imported,
+        );
+        await controller.markTaskStatus(
+          failedTask.id,
+          LanReceiveTaskStatus.failed,
+        );
+        await controller.markTaskStatus(
+          receivingTask.id,
+          LanReceiveTaskStatus.receiving,
+        );
+        expect(pendingTask.status, LanReceiveTaskStatus.pending);
+
+        for (final task in [
+          importingTask,
+          importedTask,
+          pendingTask,
+          failedTask,
+          receivingTask,
+        ]) {
+          expect(File(task.filePath).existsSync(), isTrue);
+        }
+
+        disposed = true;
+        controller.dispose();
+
+        expect(File(importingTask.filePath).existsSync(), isTrue);
+        expect(File(importedTask.filePath).existsSync(), isTrue);
+        expect(File(pendingTask.filePath).existsSync(), isFalse);
+        expect(File(failedTask.filePath).existsSync(), isFalse);
+        expect(File(receivingTask.filePath).existsSync(), isFalse);
+      }, _DirectHttpOverrides());
+    });
+
+    test(
+        'LanReceiveRequestRouter writeJson 断连不泄露异常，且 pair/transfer/manifest 异步遇 isDisposed 返回 503',
+        () async {
+      final zoneErrors = <Object>[];
+      await runZonedGuarded(() async {
+        await HttpOverrides.runWithHttpOverrides(() async {
+          final tempDir =
+              await Directory.systemTemp.createTemp('gh_lan_router_race_');
+          final isar = await _openTestIsar(
+            tempDir,
+            'lan_router_race_${DateTime.now().microsecondsSinceEpoch}',
+          );
+          final delegate = _RaceDisposingRouterDelegate(isar);
+          final router = LanReceiveRequestRouter(delegate);
+
+          final disconnectServer =
+              await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          final raceServer =
+              await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          delegate.boundPort = raceServer.port;
+          raceServer.listen(router.handleRequest);
+          addTearDown(() async {
+            await disconnectServer.close(force: true);
+            await raceServer.close(force: true);
+            await isar.close(deleteFromDisk: true);
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+
+          // 1) 客户端发请求后立即强拆连接，随后服务端调用 writeJson 写大数据响应应安全吞异常
+          final writeDone = Completer<void>();
+          final reqReceived = Completer<void>();
+          disconnectServer.listen((req) async {
+            if (!reqReceived.isCompleted) reqReceived.complete();
+            await Future<void>.delayed(const Duration(milliseconds: 40));
+            await router.writeJson(req.response, HttpStatus.ok, {
+              'ok': true,
+              'padding': List<String>.filled(2048, 'chunk').join(),
+            });
+            if (!writeDone.isCompleted) writeDone.complete();
+          });
+          final abortSock = await Socket.connect(
+            InternetAddress.loopbackIPv4,
+            disconnectServer.port,
+          );
+          abortSock.write(
+            'GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n',
+          );
+          await abortSock.flush();
+          await reqReceived.future;
+          abortSock.destroy();
+          await writeDone.future;
+
+          Future<String> sendSplitJsonAndReadResponse({
+            required String path,
+            required String firstHalf,
+            required String secondHalf,
+            required VoidCallback beforeSecondHalf,
+          }) async {
+            final fullBytes = utf8.encode('$firstHalf$secondHalf');
+            final sock = await Socket.connect(
+              InternetAddress.loopbackIPv4,
+              raceServer.port,
+            );
+            try {
+              sock.write(
+                'POST $path HTTP/1.1\r\n'
+                'Host: 127.0.0.1:${raceServer.port}\r\n'
+                'Content-Type: application/json\r\n'
+                'Content-Length: ${fullBytes.length}\r\n'
+                'Connection: close\r\n\r\n',
+              );
+              sock.add(utf8.encode(firstHalf));
+              await sock.flush();
+              await Future<void>.delayed(const Duration(milliseconds: 25));
+              beforeSecondHalf();
+              sock.add(utf8.encode(secondHalf));
+              await sock.flush();
+              final raw = await utf8.decodeStream(sock);
+              return raw;
+            } finally {
+              sock.destroy();
+            }
+          }
+
+          // 2) pairPath 与 transferRequestPath 在读取请求体异步期间发生 dispose 返回 503
+          delegate.isDisposed = false;
+          final pairResp = await sendSplitJsonAndReadResponse(
+            path: LanReceiveRequestRouter.pairPath,
+            firstHalf: '{"pairCode":"123456"',
+            secondHalf: ',"peerId":"peer-1","deviceName":"D1"}',
+            beforeSecondHalf: () => delegate.isDisposed = true,
+          );
+          expect(pairResp, contains('503'));
+          expect(pairResp, contains('receiver_disposed'));
+
+          delegate.isDisposed = false;
+          final transferResp = await sendSplitJsonAndReadResponse(
+            path: LanReceiveRequestRouter.transferRequestPath,
+            firstHalf: '{"fileName":"test.cs2pkg"',
+            secondHalf: ',"sizeBytes":128}',
+            beforeSecondHalf: () => delegate.isDisposed = true,
+          );
+          expect(transferResp, contains('503'));
+          expect(transferResp, contains('receiver_disposed'));
+
+          // 3) transferManifestPath 在请求体读取期间及 buildLanSyncManifest 之后发生 dispose 均返回 503
+          delegate.isDisposed = false;
+          final manifestResp1 = await sendSplitJsonAndReadResponse(
+            path: LanReceiveRequestRouter.transferManifestPath,
+            firstHalf: '{"manifestSchemaVersion":',
+            secondHalf: '1,"scopeMapKeys":[]}',
+            beforeSecondHalf: () => delegate.isDisposed = true,
+          );
+          expect(manifestResp1, contains('503'));
+          expect(manifestResp1, contains('receiver_disposed'));
+
+          delegate.resetIsDisposedCheckSchedule(checksBeforeDispose: 2);
+          final client = HttpClient();
+          try {
+            final req = await client.post(
+              InternetAddress.loopbackIPv4.address,
+              raceServer.port,
+              LanReceiveRequestRouter.transferManifestPath,
+            );
+            req.headers.contentType = ContentType.json;
+            req.write(jsonEncode({
+              'manifestSchemaVersion': 1,
+              'scopeMapKeys': const <String>[],
+            }));
+            final resp = await req.close();
+            final body = jsonDecode(await utf8.decodeStream(resp)) as Map;
+            expect(resp.statusCode, HttpStatus.serviceUnavailable);
+            expect(body['error'], 'receiver_disposed');
+          } finally {
+            client.close(force: true);
+          }
+        }, _DirectHttpOverrides());
+      }, (error, stack) {
+        zoneErrors.add(error);
+      });
+      expect(zoneErrors, isEmpty);
+    });
+
+    testWidgets('LanSyncScreen 增量同步远端仅持A时完整携带A->B->C与X->Y->删Y链式墓碑且远端导入无僵尸',
+        (tester) async {
+      late Directory dbDirA;
+      late Directory dbDirB;
+      late Directory tmpDir;
+      late Isar isarA;
+      late Isar isarB;
+      await tester.runAsync(() async {
+        dbDirA = await Directory.systemTemp.createTemp('gh_lan_chain_a_');
+        dbDirB = await Directory.systemTemp.createTemp('gh_lan_chain_b_');
+        tmpDir = await Directory.systemTemp.createTemp('gh_lan_chain_tmp_');
+        isarA = await _openTestIsar(
+          dbDirA,
+          'lan_chain_a_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        isarB = await _openTestIsar(
+          dbDirB,
+          'lan_chain_b_${DateTime.now().microsecondsSinceEpoch}',
+        );
+      });
+      _mockTempPathProvider(tmpDir);
+      addTearDown(() async {
+        await tester.runAsync(() async {
+          await isarA.close();
+          await isarB.close();
+          if (await dbDirA.exists()) {
+            await dbDirA.delete(recursive: true);
+          }
+          if (await dbDirB.exists()) {
+            await dbDirB.delete(recursive: true);
+          }
+          if (await tmpDir.exists()) {
+            await tmpDir.delete(recursive: true);
+          }
+        });
+      });
+
+      final t0 = DateTime(2026, 11, 25, 10, 0).millisecondsSinceEpoch;
+      final t1 = DateTime(2026, 11, 25, 10, 5).millisecondsSinceEpoch;
+      final t1B = t1 + 1000;
+      final t2 = DateTime(2026, 11, 25, 10, 10).millisecondsSinceEpoch;
+      final t2B = t2 + 1000;
+
+      await tester.runAsync(() async {
+        final mapA1 = GameMap(name: 'MapA', backgroundPath: '');
+        final layerA1 = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        final mapB1 = GameMap(name: 'MapB', backgroundPath: '');
+        final layerB1 = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        await isarA.writeTxn(() async {
+          await isarA.gameMaps.putAll([mapA1, mapB1]);
+          await isarA.mapLayers.putAll([layerA1, layerB1]);
+          layerA1.map.value = mapA1;
+          layerB1.map.value = mapB1;
+          await layerA1.map.save();
+          await layerB1.map.save();
+          mapA1.layers.add(layerA1);
+          mapB1.layers.add(layerB1);
+          await mapA1.layers.save();
+          await mapB1.layers.save();
+
+          await isarA.favoriteFolders.put(
+            FavoriteFolder(
+              mapId: mapA1.id,
+              name: 'C',
+              nameKey: 'c',
+              sortOrder: 1,
+              created: DateTime.fromMillisecondsSinceEpoch(t0),
+              updated: DateTime.fromMillisecondsSinceEpoch(t2),
+            ),
+          );
+        });
+
+        await LanSyncLocalStore().upsertEntityTombstones([
+          LanSyncEntityTombstoneEntry(
+            entityType: LanSyncEntityTombstoneType.favoriteFolder,
+            entityKey:
+                buildFavoriteFolderTombstoneKey(mapName: 'MapA', nameKey: 'a'),
+            mapName: 'MapA',
+            deletedAt: t1,
+            payload: const {
+              'nameKey': 'a',
+              'renamedToNameKey': 'b',
+              'renamedToName': 'B',
+            },
+          ),
+          LanSyncEntityTombstoneEntry(
+            entityType: LanSyncEntityTombstoneType.favoriteFolder,
+            entityKey:
+                buildFavoriteFolderTombstoneKey(mapName: 'MapA', nameKey: 'b'),
+            mapName: 'MapA',
+            deletedAt: t2,
+            payload: const {
+              'nameKey': 'b',
+              'renamedToNameKey': 'c',
+              'renamedToName': 'C',
+            },
+          ),
+          LanSyncEntityTombstoneEntry(
+            entityType: LanSyncEntityTombstoneType.favoriteFolder,
+            entityKey:
+                buildFavoriteFolderTombstoneKey(mapName: 'MapB', nameKey: 'x'),
+            mapName: 'MapB',
+            deletedAt: t1B,
+            payload: const {
+              'nameKey': 'x',
+              'renamedToNameKey': 'y',
+              'renamedToName': 'Y',
+            },
+          ),
+          LanSyncEntityTombstoneEntry(
+            entityType: LanSyncEntityTombstoneType.favoriteFolder,
+            entityKey:
+                buildFavoriteFolderTombstoneKey(mapName: 'MapB', nameKey: 'y'),
+            mapName: 'MapB',
+            deletedAt: t2B,
+            payload: const {
+              'nameKey': 'y',
+              'deleteStrategy': 'moveToDefault',
+            },
+          ),
+        ]);
+
+        // 远端库 B 仅持有起点夹 A 与 X 及其挂载的道具
+        final mapA2 = GameMap(name: 'MapA', backgroundPath: '');
+        final layerA2 = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        final mapB2 = GameMap(name: 'MapB', backgroundPath: '');
+        final layerB2 = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        final remoteA = FavoriteFolder(
+          mapId: mapA2.id,
+          name: 'A',
+          nameKey: 'a',
+          created: DateTime.fromMillisecondsSinceEpoch(t0),
+          updated: DateTime.fromMillisecondsSinceEpoch(t0),
+        );
+        final remoteX = FavoriteFolder(
+          mapId: mapB2.id,
+          name: 'X',
+          nameKey: 'x',
+          created: DateTime.fromMillisecondsSinceEpoch(t0),
+          updated: DateTime.fromMillisecondsSinceEpoch(t0),
+        );
+        await isarB.writeTxn(() async {
+          await isarB.gameMaps.putAll([mapA2, mapB2]);
+          await isarB.mapLayers.putAll([layerA2, layerB2]);
+          layerA2.map.value = mapA2;
+          layerB2.map.value = mapB2;
+          await layerA2.map.save();
+          await layerB2.map.save();
+          mapA2.layers.add(layerA2);
+          mapB2.layers.add(layerB2);
+          await mapA2.layers.save();
+          await mapB2.layers.save();
+
+          remoteA.mapId = mapA2.id;
+          remoteX.mapId = mapB2.id;
+          await isarB.favoriteFolders.putAll([remoteA, remoteX]);
+
+          final ga = Grenade(
+            title: 'A线道具',
+            type: GrenadeType.smoke,
+            xRatio: 0.3,
+            yRatio: 0.3,
+            isFavorite: true,
+            uniqueId: 'chain-ga',
+            created: DateTime.fromMillisecondsSinceEpoch(t0),
+            updated: DateTime.fromMillisecondsSinceEpoch(t0),
+          )..favoriteFolderId = remoteA.id;
+          final gx = Grenade(
+            title: 'X线道具',
+            type: GrenadeType.flash,
+            xRatio: 0.4,
+            yRatio: 0.4,
+            isFavorite: true,
+            uniqueId: 'chain-gx',
+            created: DateTime.fromMillisecondsSinceEpoch(t0),
+            updated: DateTime.fromMillisecondsSinceEpoch(t0),
+          )..favoriteFolderId = remoteX.id;
+          await isarB.grenades.putAll([ga, gx]);
+          ga.layer.value = layerA2;
+          gx.layer.value = layerB2;
+          await ga.layer.save();
+          await gx.layer.save();
+        });
+      });
+
+      await HttpOverrides.runWithHttpOverrides(() async {
+        List<int>? uploadedBytes;
+        final uploadedDone = Completer<void>();
+        final server = await tester.runAsync(
+          () => HttpServer.bind(InternetAddress.loopbackIPv4, 0),
+        );
+        addTearDown(() async {
+          await tester.runAsync(() => server!.close(force: true));
+        });
+
+        server!.listen((req) async {
+          if (req.uri.path == '/v1/transfer/manifest') {
+            await req.drain<void>();
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode({
+                'ok': true,
+                'manifestSchemaVersion': 1,
+                'generatedAtMs': DateTime.now().millisecondsSinceEpoch,
+                'grenadesByMap': const {},
+                'entitiesByType': {
+                  'tag': const {},
+                  'area': const {},
+                  'map': const {},
+                  'impactGroup': const {},
+                  'favoriteFolder': {
+                    buildFavoriteFolderTombstoneKey(
+                      mapName: 'MapA',
+                      nameKey: 'a',
+                    ): {
+                      'digest': 'remote-folder-a',
+                      'updatedAtMs': t0,
+                      'mapName': 'MapA',
+                    },
+                    buildFavoriteFolderTombstoneKey(
+                      mapName: 'MapB',
+                      nameKey: 'x',
+                    ): {
+                      'digest': 'remote-folder-x',
+                      'updatedAtMs': t0,
+                      'mapName': 'MapB',
+                    },
+                  },
+                },
+              }),
+            );
+            await req.response.close();
+            return;
+          }
+          if (req.uri.path == '/v1/transfer/request') {
+            await req.drain<void>();
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode({
+                'ok': true,
+                'requestId': 'req-chain-1',
+                'status': 'pending',
+              }),
+            );
+            await req.response.close();
+            return;
+          }
+          if (req.uri.path == '/v1/transfer/request_status') {
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode({
+                'ok': true,
+                'requestId': 'req-chain-1',
+                'status': uploadedDone.isCompleted ? 'imported' : 'approved',
+              }),
+            );
+            await req.response.close();
+            return;
+          }
+          if (req.uri.path == '/v1/transfer/package') {
+            final bytes = <int>[];
+            await for (final chunk in req) {
+              bytes.addAll(chunk);
+            }
+            uploadedBytes = bytes;
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode({'ok': true, 'syncEnvelopeId': 'env-chain-1'}),
+            );
+            await req.response.close();
+            if (!uploadedDone.isCompleted) {
+              uploadedDone.complete();
+            }
+            return;
+          }
+          req.response.statusCode = HttpStatus.notFound;
+          await req.response.close();
+        });
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isarA)],
+            child: const MaterialApp(home: LanSyncScreen()),
+          ),
+        );
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)),
+          );
+          await tester.pump(const Duration(milliseconds: 100));
+          if (find.text('增量').evaluate().isNotEmpty) break;
+        }
+        await tester.tap(find.text('增量'));
+        await tester.pump();
+
+        final sendSection = tester.widget<LanSyncSendSection>(
+          find.byType(LanSyncSendSection),
+        );
+        sendSection.onSendToHostPort('127.0.0.1', server.port);
+        await tester.pump();
+
+        for (var i = 0; i < 120 && !uploadedDone.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)),
+          );
+          await tester.pump(const Duration(milliseconds: 200));
+        }
+
+        expect(uploadedDone.isCompleted, isTrue);
+        final pkgFile = File(p.join(tmpDir.path, 'uploaded_chain.cs2pkg'))
+          ..writeAsBytesSync(uploadedBytes!);
+        await tester.runAsync(() async {
+          final remoteService = DataService(isarB);
+          final preview = await remoteService.previewPackage(
+            pkgFile.path,
+            mode: ImportPackageMode.lanSync,
+          );
+          expect(preview, isNotNull);
+          final tombs = preview!.entityTombstones;
+          expect(
+            tombs.map((e) => e.entityKey).toList(),
+            equals([
+              buildFavoriteFolderTombstoneKey(mapName: 'MapA', nameKey: 'a'),
+              buildFavoriteFolderTombstoneKey(mapName: 'MapB', nameKey: 'x'),
+              buildFavoriteFolderTombstoneKey(mapName: 'MapA', nameKey: 'b'),
+              buildFavoriteFolderTombstoneKey(mapName: 'MapB', nameKey: 'y'),
+            ]),
+          );
+
+          await remoteService.importFromPreview(
+            preview,
+            const {},
+            mode: ImportPackageMode.lanSync,
+          );
+
+          final mapA2 =
+              await isarB.gameMaps.filter().nameEqualTo('MapA').findFirst();
+          final mapB2 =
+              await isarB.gameMaps.filter().nameEqualTo('MapB').findFirst();
+          final foldersA = await isarB.favoriteFolders
+              .filter()
+              .mapIdEqualTo(mapA2!.id)
+              .findAll();
+          expect(foldersA.map((f) => f.nameKey).toList(), equals(['c']));
+          final ga = await isarB.grenades
+              .filter()
+              .uniqueIdEqualTo('chain-ga')
+              .findFirst();
+          expect(ga!.favoriteFolderId, foldersA.single.id);
+
+          final foldersB = await isarB.favoriteFolders
+              .filter()
+              .mapIdEqualTo(mapB2!.id)
+              .findAll();
+          expect(foldersB.any((f) => f.nameKey == 'x' || f.nameKey == 'y'),
+              isFalse);
+          final defaultB = foldersB
+              .where((f) => f.name == FavoriteFolderService.defaultFolderName)
+              .single;
+          final gx = await isarB.grenades
+              .filter()
+              .uniqueIdEqualTo('chain-gx')
+              .findFirst();
+          expect(gx!.favoriteFolderId, defaultB.id);
+        });
+
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)),
+          );
+          await tester.pump(const Duration(milliseconds: 200));
+          final currentSection = tester.widget<LanSyncSendSection>(
+            find.byType(LanSyncSendSection),
+          );
+          if (!currentSection.isSendingAll &&
+              !currentSection.isScanningDevices) {
+            break;
+          }
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 2));
+        expect(tester.takeException(), isNull);
+      }, _DirectHttpOverrides());
+    });
   });
 }
 
 class _RaceDisposingRouterDelegate implements LanReceiveRouterDelegate {
   @override
   final Isar isar;
-  @override
-  bool isDisposed = false;
+  bool _disposedFlag = false;
+  int _disposeAfterChecks = 0;
+  int _isDisposedCheckCount = 0;
   int? boundPort;
   bool disposeOnUpdateIncoming = false;
   bool disposeOnUpdateTask = false;
@@ -2272,6 +2916,30 @@ class _RaceDisposingRouterDelegate implements LanReceiveRouterDelegate {
   final List<String> createdTaskFilePaths = [];
 
   _RaceDisposingRouterDelegate(this.isar);
+
+  set isDisposed(bool value) {
+    _disposedFlag = value;
+    _disposeAfterChecks = 0;
+    _isDisposedCheckCount = 0;
+  }
+
+  void resetIsDisposedCheckSchedule({required int checksBeforeDispose}) {
+    _disposedFlag = false;
+    _disposeAfterChecks = checksBeforeDispose;
+    _isDisposedCheckCount = 0;
+  }
+
+  @override
+  bool get isDisposed {
+    if (_disposeAfterChecks > 0) {
+      _isDisposedCheckCount++;
+      if (_isDisposedCheckCount >= _disposeAfterChecks) {
+        _disposedFlag = true;
+        _disposeAfterChecks = 0;
+      }
+    }
+    return _disposedFlag;
+  }
 
   @override
   int? get port => boundPort;

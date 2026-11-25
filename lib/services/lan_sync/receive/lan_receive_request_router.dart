@@ -72,7 +72,7 @@ class LanReceiveRequestRouter {
     try {
       final path = request.uri.path;
       if (request.method == 'GET' && path == healthPath) {
-        _handleHealth(request);
+        await _handleHealth(request);
         return;
       }
       if (request.method == 'POST' && path == pairPath) {
@@ -84,7 +84,7 @@ class LanReceiveRequestRouter {
         return;
       }
       if (request.method == 'GET' && path == transferRequestStatusPath) {
-        _handleTransferRequestStatus(request);
+        await _handleTransferRequestStatus(request);
         return;
       }
       if (request.method == 'POST' && path == transferManifestPath) {
@@ -96,14 +96,14 @@ class LanReceiveRequestRouter {
         return;
       }
 
-      writeJson(request.response, HttpStatus.notFound, {
+      await writeJson(request.response, HttpStatus.notFound, {
         'ok': false,
         'error': 'not_found',
       });
     } catch (e) {
       _delegate.reportRequestError('处理请求失败: $e');
       try {
-        writeJson(request.response, HttpStatus.internalServerError, {
+        await writeJson(request.response, HttpStatus.internalServerError, {
           'ok': false,
           'error': 'internal_error',
           'message': '$e',
@@ -116,9 +116,9 @@ class LanReceiveRequestRouter {
     }
   }
 
-  void _handleHealth(HttpRequest request) {
+  Future<void> _handleHealth(HttpRequest request) async {
     // deviceId/deviceName 保留用于兼容旧版客户端健康检查解析
-    writeJson(request.response, HttpStatus.ok, {
+    await writeJson(request.response, HttpStatus.ok, {
       'ok': true,
       'service': 'grenade_helper_lan_sync_receiver',
       'port': _delegate.port,
@@ -140,20 +140,24 @@ class LanReceiveRequestRouter {
   Future<void> _handlePairRequest(HttpRequest request) async {
     final body = await _decodeJsonBody(request);
     if (body == null) return;
+    if (_delegate.isDisposed) {
+      await _writeServiceUnavailable(request.response);
+      return;
+    }
 
     final pairCode = (body['pairCode'] as String? ?? '').trim();
     final peerId = (body['peerId'] as String? ?? '').trim();
     final deviceName = (body['deviceName'] as String? ?? '').trim();
 
     if (pairCode.isEmpty || peerId.isEmpty) {
-      writeJson(request.response, HttpStatus.badRequest, {
+      await writeJson(request.response, HttpStatus.badRequest, {
         'ok': false,
         'error': 'missing_fields',
       });
       return;
     }
     if (!_delegate.verifyPairCode(pairCode)) {
-      writeJson(request.response, HttpStatus.unauthorized, {
+      await writeJson(request.response, HttpStatus.unauthorized, {
         'ok': false,
         'error': 'invalid_pair_code',
       });
@@ -164,7 +168,7 @@ class LanReceiveRequestRouter {
     _delegate.saveTrustedPeerSecret(peerId, secret);
     _delegate.clearPairCode();
 
-    writeJson(request.response, HttpStatus.ok, {
+    await writeJson(request.response, HttpStatus.ok, {
       'ok': true,
       'peerId': peerId,
       'sharedSecret': secret,
@@ -178,11 +182,15 @@ class LanReceiveRequestRouter {
   Future<void> _handleTransferRequest(HttpRequest request) async {
     final body = await _decodeJsonBody(request);
     if (body == null) return;
+    if (_delegate.isDisposed) {
+      await _writeServiceUnavailable(request.response);
+      return;
+    }
 
     final fileName = _normalizePackageFileName(body['fileName'] as String?);
     final sizeBytes = (body['sizeBytes'] as num?)?.toInt() ?? 0;
     if (sizeBytes <= 0) {
-      writeJson(request.response, HttpStatus.badRequest, {
+      await writeJson(request.response, HttpStatus.badRequest, {
         'ok': false,
         'error': 'invalid_size',
       });
@@ -218,7 +226,7 @@ class LanReceiveRequestRouter {
     );
     _delegate.prependIncomingRequest(incoming);
 
-    writeJson(request.response, HttpStatus.ok, {
+    await writeJson(request.response, HttpStatus.ok, {
       'ok': true,
       'requestId': id,
       'status': 'pending',
@@ -232,11 +240,15 @@ class LanReceiveRequestRouter {
   Future<void> _handleTransferManifest(HttpRequest request) async {
     final body = await _decodeJsonBody(request);
     if (body == null) return;
+    if (_delegate.isDisposed) {
+      await _writeServiceUnavailable(request.response);
+      return;
+    }
 
     final manifestSchemaVersion =
         (body['manifestSchemaVersion'] as num?)?.toInt() ?? 0;
     if (manifestSchemaVersion != 1) {
-      writeJson(request.response, HttpStatus.preconditionFailed, {
+      await writeJson(request.response, HttpStatus.preconditionFailed, {
         'ok': false,
         'error': 'unsupported_manifest_schema',
       });
@@ -248,6 +260,10 @@ class LanReceiveRequestRouter {
     final manifest = await DataService(_delegate.isar).buildLanSyncManifest(
       mapKeys: scopeMapKeys,
     );
+    if (_delegate.isDisposed) {
+      await _writeServiceUnavailable(request.response);
+      return;
+    }
     Map<String, dynamic> encodeEntityMap(
       Map<String, LanSyncManifestItem> items,
     ) {
@@ -270,16 +286,16 @@ class LanReceiveRequestRouter {
       LanSyncEntityTombstoneType.impactGroup:
           encodeEntityMap(manifest.impactGroups),
     };
-    writeJson(request.response, HttpStatus.ok, {
+    await writeJson(request.response, HttpStatus.ok, {
       'ok': true,
       ...manifestJson,
     });
   }
 
-  void _handleTransferRequestStatus(HttpRequest request) {
+  Future<void> _handleTransferRequestStatus(HttpRequest request) async {
     final id = (request.uri.queryParameters['id'] ?? '').trim();
     if (id.isEmpty) {
-      writeJson(request.response, HttpStatus.badRequest, {
+      await writeJson(request.response, HttpStatus.badRequest, {
         'ok': false,
         'error': 'missing_id',
       });
@@ -287,13 +303,13 @@ class LanReceiveRequestRouter {
     }
     final incoming = _delegate.findIncomingRequest(id);
     if (incoming == null) {
-      writeJson(request.response, HttpStatus.notFound, {
+      await writeJson(request.response, HttpStatus.notFound, {
         'ok': false,
         'error': 'request_not_found',
       });
       return;
     }
-    writeJson(request.response, HttpStatus.ok, {
+    await writeJson(request.response, HttpStatus.ok, {
       'ok': true,
       'requestId': incoming.id,
       'status': incoming.status.name,
@@ -310,7 +326,7 @@ class LanReceiveRequestRouter {
     final incomingRequestId =
         (request.headers.value('x-transfer-request-id') ?? '').trim();
     if (incomingRequestId.isEmpty) {
-      writeJson(request.response, HttpStatus.preconditionFailed, {
+      await writeJson(request.response, HttpStatus.preconditionFailed, {
         'ok': false,
         'error': 'missing_transfer_request_id',
       });
@@ -318,14 +334,14 @@ class LanReceiveRequestRouter {
     }
     final incoming = _delegate.findIncomingRequest(incomingRequestId);
     if (incoming == null) {
-      writeJson(request.response, HttpStatus.notFound, {
+      await writeJson(request.response, HttpStatus.notFound, {
         'ok': false,
         'error': 'request_not_found',
       });
       return;
     }
     if (incoming.status == LanIncomingTransferRequestStatus.rejected) {
-      writeJson(request.response, HttpStatus.forbidden, {
+      await writeJson(request.response, HttpStatus.forbidden, {
         'ok': false,
         'error': 'request_rejected',
         'message': incoming.message,
@@ -333,7 +349,7 @@ class LanReceiveRequestRouter {
       return;
     }
     if (incoming.status != LanIncomingTransferRequestStatus.approved) {
-      writeJson(request.response, HttpStatus.preconditionFailed, {
+      await writeJson(request.response, HttpStatus.preconditionFailed, {
         'ok': false,
         'error': 'request_not_approved',
       });
@@ -350,7 +366,7 @@ class LanReceiveRequestRouter {
         _delegate.trustedPeerSecrets,
       );
       if (precheckError != null) {
-        writeJson(request.response, HttpStatus.unauthorized, {
+        await writeJson(request.response, HttpStatus.unauthorized, {
           'ok': false,
           'error': precheckError,
         });
@@ -400,7 +416,7 @@ class LanReceiveRequestRouter {
     );
 
     if (expectedBytes != null && expectedBytes > maxImportPackageSizeBytes) {
-      _failUpload(
+      await _failUpload(
         response: request.response,
         taskId: taskId,
         incomingId: incoming.id,
@@ -513,7 +529,7 @@ class LanReceiveRequestRouter {
       final shouldRestoreApproved = uploadErrorCode == 'upload_stream_error' ||
           uploadErrorCode == 'upload_timeout' ||
           uploadErrorStatus == HttpStatus.unauthorized;
-      _failUpload(
+      await _failUpload(
         response: request.response,
         taskId: taskId,
         incomingId: incoming.id,
@@ -530,7 +546,7 @@ class LanReceiveRequestRouter {
 
     if (size <= 0) {
       await _deleteFileQuietly(file);
-      _failUpload(
+      await _failUpload(
         response: request.response,
         taskId: taskId,
         incomingId: incoming.id,
@@ -542,7 +558,7 @@ class LanReceiveRequestRouter {
     }
     if (expectedBytes != null && expectedBytes > 0 && size != expectedBytes) {
       await _deleteFileQuietly(file);
-      _failUpload(
+      await _failUpload(
         response: request.response,
         taskId: taskId,
         incomingId: incoming.id,
@@ -568,7 +584,7 @@ class LanReceiveRequestRouter {
       clearImportSummary: true,
     );
 
-    writeJson(request.response, HttpStatus.ok, {
+    await writeJson(request.response, HttpStatus.ok, {
       'ok': true,
       'transferRequestId': incomingRequestId,
       'taskId': taskId,
@@ -627,7 +643,7 @@ class LanReceiveRequestRouter {
     } catch (_) {}
   }
 
-  void _failUpload({
+  Future<void> _failUpload({
     required HttpResponse response,
     required String taskId,
     required String incomingId,
@@ -637,7 +653,7 @@ class LanReceiveRequestRouter {
     int? receivedBytes,
     LanIncomingTransferRequestStatus incomingStatus =
         LanIncomingTransferRequestStatus.importFailed,
-  }) {
+  }) async {
     _delegate.updateTask(
       taskId,
       status: LanReceiveTaskStatus.failed,
@@ -650,7 +666,7 @@ class LanReceiveRequestRouter {
       incomingStatus,
       message: taskMessage,
     );
-    writeJson(response, statusCode, {
+    await writeJson(response, statusCode, {
       'ok': false,
       'error': errorCode,
     });
@@ -659,7 +675,7 @@ class LanReceiveRequestRouter {
   Future<Map<String, dynamic>?> _decodeJsonBody(HttpRequest request) async {
     final declaredLength = request.contentLength;
     if (declaredLength > _maxJsonBodyBytes) {
-      writeJson(request.response, HttpStatus.requestEntityTooLarge, {
+      await writeJson(request.response, HttpStatus.requestEntityTooLarge, {
         'ok': false,
         'error': 'body_too_large',
       });
@@ -675,7 +691,7 @@ class LanReceiveRequestRouter {
         },
       )) {
         if (builder.length + chunk.length > _maxJsonBodyBytes) {
-          writeJson(request.response, HttpStatus.requestEntityTooLarge, {
+          await writeJson(request.response, HttpStatus.requestEntityTooLarge, {
             'ok': false,
             'error': 'body_too_large',
           });
@@ -690,13 +706,13 @@ class LanReceiveRequestRouter {
       }
       return Map<String, dynamic>.from(decoded);
     } on TimeoutException {
-      writeJson(request.response, HttpStatus.requestTimeout, {
+      await writeJson(request.response, HttpStatus.requestTimeout, {
         'ok': false,
         'error': 'request_timeout',
       });
       return null;
     } catch (_) {
-      writeJson(request.response, HttpStatus.badRequest, {
+      await writeJson(request.response, HttpStatus.badRequest, {
         'ok': false,
         'error': 'bad_json',
       });
@@ -744,26 +760,23 @@ class LanReceiveRequestRouter {
     );
   }
 
-  Future<void> _writeServiceUnavailable(HttpResponse response) async {
-    try {
-      response.statusCode = HttpStatus.serviceUnavailable;
-      response.headers.contentType = ContentType.json;
-      response.write(jsonEncode(const {
-        'ok': false,
-        'error': 'receiver_disposed',
-      }));
-      await response.close();
-    } catch (_) {}
+  Future<void> _writeServiceUnavailable(HttpResponse response) {
+    return writeJson(response, HttpStatus.serviceUnavailable, const {
+      'ok': false,
+      'error': 'receiver_disposed',
+    });
   }
 
-  void writeJson(
+  Future<void> writeJson(
     HttpResponse response,
     int statusCode,
     Map<String, dynamic> body,
-  ) {
-    response.statusCode = statusCode;
-    response.headers.contentType = ContentType.json;
-    response.write(jsonEncode(body));
-    response.close();
+  ) async {
+    try {
+      response.statusCode = statusCode;
+      response.headers.contentType = ContentType.json;
+      response.write(jsonEncode(body));
+      await response.close();
+    } catch (_) {}
   }
 }
