@@ -38,12 +38,16 @@ class PackageConflictCollector {
 
     final context = await buildLocalTagContext(isar, tagMapNames);
     final conflicts = <TagConflictItem>[];
+    final localTagByUuid = <String, Tag>{};
 
     for (final uuid in usedUuids) {
       final shared = preview.tagsByUuid[uuid];
       if (shared == null) continue;
-      final localByUuid = context.localByUuid[uuid];
+      final map = context.mapByName[shared.mapName];
+      if (map == null) continue;
+      final localByUuid = context.findByMapAndUuid(map.id, uuid);
       if (localByUuid != null) {
+        localTagByUuid[uuid] = localByUuid;
         final contentDifferent = isTagDifferent(localByUuid, shared);
         if (requiresManualConflictResolution(
           sharedUpdatedAtMs: shared.updatedAt,
@@ -59,8 +63,6 @@ class PackageConflictCollector {
         continue;
       }
 
-      final map = context.mapByName[shared.mapName];
-      if (map == null) continue;
       final semanticKey = semanticTagKey(map.id, shared.dimension, shared.name);
       final semanticTag = context.localBySemantic[semanticKey];
       if (semanticTag != null) {
@@ -82,7 +84,7 @@ class PackageConflictCollector {
 
     return ImportConflictBundle(
       tagConflicts: conflicts,
-      localTagByUuid: context.localByUuid,
+      localTagByUuid: localTagByUuid,
     );
   }
 
@@ -119,9 +121,9 @@ class PackageConflictCollector {
       final sharedTag = preview.tagsByUuid[tagUuid];
       if (sharedTag == null) continue;
 
-      Tag? localTag = context.localByUuid[tagUuid];
       final map = context.mapByName[sharedTag.mapName];
       if (map == null) continue;
+      Tag? localTag = context.findByMapAndUuid(map.id, tagUuid);
 
       if (localTag == null) {
         final semanticKey =

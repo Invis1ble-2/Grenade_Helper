@@ -11,7 +11,10 @@ import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/services/cloud_package_service.dart';
 import 'package:grenade_helper/services/data/data_package_models.dart';
+import 'package:grenade_helper/services/data/media_cleanup_delegate.dart';
 import 'package:grenade_helper/services/data/package_archive_codec.dart';
+import 'package:grenade_helper/services/data/package_sync_helpers.dart';
+import 'package:grenade_helper/services/data/package_tombstone_and_map_importer.dart';
 import 'package:grenade_helper/services/data_service.dart';
 import 'package:grenade_helper/services/favorite_folder_service.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_local_store.dart';
@@ -1195,5 +1198,414 @@ void main() {
       expectedSizeBytes: preview.packageFileSizes['dup.jpg'],
     );
     expect(readBytes, equals([1, 2, 3, 4]));
+  });
+
+  test('PackageTombstoneAndMapImporter 保留远端原 deletedAt 写入未跳过墓碑且不降级本地较新墓碑',
+      () async {
+    final tempDir = await Directory.systemTemp.createTemp('gh_tomb_persist_');
+    final isar = await _openTestIsar(tempDir, 'tomb_persist');
+    addTearDown(() async {
+      await isar.close(deleteFromDisk: true);
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    SharedPreferences.setMockInitialValues({});
+    final map = GameMap(name: 'Mirage', backgroundPath: '');
+    final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+    await isar.writeTxn(() async {
+      await isar.gameMaps.put(map);
+      await isar.mapLayers.put(layer);
+      map.layers.add(layer);
+      await map.layers.save();
+    });
+
+    final baseNow = DateTime.now();
+    final tCreated = baseNow.subtract(const Duration(hours: 2));
+    final tRemoteOlderDelete =
+        baseNow.subtract(const Duration(minutes: 40)).millisecondsSinceEpoch;
+    final tRemoteGrenadeDelete =
+        baseNow.subtract(const Duration(minutes: 30)).millisecondsSinceEpoch;
+    final tRemoteTagDelete =
+        baseNow.subtract(const Duration(minutes: 25)).millisecondsSinceEpoch;
+    final tNewerEntity = baseNow.subtract(const Duration(minutes: 10));
+    final tLocalNewerTomb =
+        baseNow.subtract(const Duration(minutes: 5)).millisecondsSinceEpoch;
+
+    final olderEntity = Tag(
+      tagUuid: 'tag-newer-local',
+      name: '本地较新标签',
+      colorValue: 0xFF4CAF50,
+      dimension: TagDimension.custom,
+      mapId: map.id,
+      updated: tNewerEntity,
+    );
+    final newerLocalGrenade = Grenade(
+      title: '本地较新道具',
+      type: GrenadeType.smoke,
+      xRatio: 0.2,
+      yRatio: 0.2,
+      uniqueId: 'g-newer-local',
+      created: tCreated,
+      updated: tNewerEntity,
+    );
+    await isar.writeTxn(() async {
+      await isar.tags.put(olderEntity);
+      await isar.grenades.put(newerLocalGrenade);
+      newerLocalGrenade.layer.value = layer;
+      await newerLocalGrenade.layer.save();
+    });
+
+    final store = LanSyncLocalStore();
+    await store.upsertGrenadeTombstones([
+      LanSyncGrenadeTombstoneEntry(
+        uniqueId: 'g-local-newer-tomb',
+        mapName: 'Mirage',
+        deletedAt: tLocalNewerTomb,
+      ),
+    ]);
+    await store.upsertEntityTombstones([
+      LanSyncEntityTombstoneEntry(
+        entityType: LanSyncEntityTombstoneType.tag,
+        entityKey: 'tag-local-newer-tomb',
+        mapName: 'Mirage',
+        deletedAt: tLocalNewerTomb,
+      ),
+    ]);
+
+    final preview = PackagePreviewResult(
+      grenadesByMap: const {},
+      filePath: 'dummy.cs2pkg',
+      memoryImages: const {},
+      schemaVersion: lanSyncSchemaVersion,
+      packageType: packageTypeLanSync,
+      isTrustedPackage: true,
+      isLegacyPackage: false,
+      grenadeTombstones: [
+        PackageGrenadeTombstoneData(
+          uniqueId: 'g-missing-local',
+          mapName: 'Mirage',
+          deletedAt: tRemoteGrenadeDelete,
+        ),
+        PackageGrenadeTombstoneData(
+          uniqueId: 'g-newer-local',
+          mapName: 'Mirage',
+          deletedAt: tRemoteOlderDelete,
+        ),
+        PackageGrenadeTombstoneData(
+          uniqueId: 'g-local-newer-tomb',
+          mapName: 'Mirage',
+          deletedAt: tRemoteOlderDelete,
+        ),
+      ],
+      entityTombstones: [
+        PackageEntityTombstoneData(
+          entityType: LanSyncEntityTombstoneType.tag,
+          entityKey: 'tag-missing-local',
+          mapName: 'Mirage',
+          deletedAt: tRemoteTagDelete,
+          payload: const {'tagUuid': 'tag-missing-local'},
+        ),
+        PackageEntityTombstoneData(
+          entityType: LanSyncEntityTombstoneType.tag,
+          entityKey: 'tag-newer-local',
+          mapName: 'Mirage',
+          deletedAt: tRemoteOlderDelete,
+          payload: const {'tagUuid': 'tag-newer-local'},
+        ),
+        PackageEntityTombstoneData(
+          entityType: LanSyncEntityTombstoneType.tag,
+          entityKey: 'tag-local-newer-tomb',
+          mapName: 'Mirage',
+          deletedAt: tRemoteOlderDelete,
+          payload: const {'tagUuid': 'tag-local-newer-tomb'},
+        ),
+      ],
+    );
+
+    final importer =
+        PackageTombstoneAndMapImporter(isar, MediaCleanupDelegate(isar));
+    final gRes = await importer.applyGrenadeTombstones(preview);
+    expect(gRes.deletedCount, 0);
+    expect(gRes.skippedCount, 1);
+
+    final eRes = await importer.applyEntityTombstones(preview);
+    expect(eRes.deletedCount, 0);
+    expect(eRes.skippedCount, 1);
+
+    final gTombs = await store.loadGrenadeTombstones();
+    expect(gTombs['g-missing-local']?.deletedAt, tRemoteGrenadeDelete);
+    expect(gTombs.containsKey('g-newer-local'), isFalse);
+    expect(gTombs['g-local-newer-tomb']?.deletedAt, tLocalNewerTomb);
+
+    final eTombs = await store.loadEntityTombstones();
+    final missingTagKey = buildEntityTombstoneKey(
+      entityType: LanSyncEntityTombstoneType.tag,
+      entityKey: 'tag-missing-local',
+    );
+    final skippedTagKey = buildEntityTombstoneKey(
+      entityType: LanSyncEntityTombstoneType.tag,
+      entityKey: 'tag-newer-local',
+    );
+    final newerTagKey = buildEntityTombstoneKey(
+      entityType: LanSyncEntityTombstoneType.tag,
+      entityKey: 'tag-local-newer-tomb',
+    );
+    expect(eTombs[missingTagKey]?.deletedAt, tRemoteTagDelete);
+    expect(eTombs.containsKey(skippedTagKey), isFalse);
+    expect(eTombs[newerTagKey]?.deletedAt, tLocalNewerTomb);
+  });
+
+  test('远端道具与实体墓碑支持 A→B→C 多端接力传递（即使 B 本地不存在对应实体）', () async {
+    final rootDir = await Directory.systemTemp.createTemp('gh_tomb_abc_');
+    final dirB = Directory(p.join(rootDir.path, 'b'))..createSync();
+    final dirC = Directory(p.join(rootDir.path, 'c'))..createSync();
+    final tmpDir = Directory(p.join(rootDir.path, 'tmp'))..createSync();
+    _mockTempPathProvider(tmpDir);
+    final isarB = await _openTestIsar(dirB, 'node_b');
+    final isarC = await _openTestIsar(dirC, 'node_c');
+    addTearDown(() async {
+      await isarB.close(deleteFromDisk: true);
+      await isarC.close(deleteFromDisk: true);
+      if (await rootDir.exists()) {
+        await rootDir.delete(recursive: true);
+      }
+    });
+
+    final oldTime = DateTime.now().subtract(const Duration(minutes: 30));
+    final deleteAtMs =
+        oldTime.add(const Duration(minutes: 10)).millisecondsSinceEpoch;
+
+    // 仅在 C 端预置将被 A 删除的旧道具与旧收藏夹、旧爆点分组，B 端为空白节点
+    final mapB = GameMap(name: 'Mirage', backgroundPath: '');
+    final layerB = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+    await isarB.writeTxn(() async {
+      await isarB.gameMaps.put(mapB);
+      await isarB.mapLayers.put(layerB);
+      mapB.layers.add(layerB);
+      await mapB.layers.save();
+    });
+
+    final mapC = GameMap(name: 'Mirage', backgroundPath: '');
+    final layerC = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+    late FavoriteFolder cFolder;
+    late ImpactGroup cGroup;
+    late Grenade cGrenade;
+    await isarC.writeTxn(() async {
+      await isarC.gameMaps.put(mapC);
+      await isarC.mapLayers.put(layerC);
+      mapC.layers.add(layerC);
+      await mapC.layers.save();
+      cFolder = FavoriteFolder(
+        mapId: mapC.id,
+        name: 'A端已删收藏夹',
+        nameKey: 'a端已删收藏夹',
+        created: oldTime,
+        updated: oldTime,
+      );
+      await isarC.favoriteFolders.put(cFolder);
+      cGroup = ImpactGroup(
+        name: 'A端已删分组',
+        type: GrenadeType.smoke,
+        impactXRatio: 0.4,
+        impactYRatio: 0.5,
+        layerId: layerC.id,
+        created: oldTime,
+        updated: oldTime,
+      );
+      await isarC.impactGroups.put(cGroup);
+      cGrenade = Grenade(
+        title: 'A端已删道具',
+        type: GrenadeType.smoke,
+        xRatio: 0.2,
+        yRatio: 0.3,
+        uniqueId: 'g-abc-deleted',
+        created: oldTime,
+        updated: oldTime,
+      );
+      await isarC.grenades.put(cGrenade);
+      cGrenade.layer.value = layerC;
+      await cGrenade.layer.save();
+    });
+
+    // A 端打包墓碑发给 B
+    final pkgAB = p.join(rootDir.path, 'a_to_b.cs2pkg');
+    final groupKey = buildImpactGroupTombstoneKey(
+      mapName: 'Mirage',
+      layerName: 'Default',
+      type: GrenadeType.smoke,
+      name: 'A端已删分组',
+      impactXRatio: 0.4,
+      impactYRatio: 0.5,
+    );
+    await packageFilesInIsolate(
+      PackageParams(
+        exportDirPath: p.join(rootDir.path, 'stage_ab'),
+        zipPath: pkgAB,
+        jsonData: jsonEncode({
+          'schemaVersion': lanSyncSchemaVersion,
+          'grenadeTombstones': [
+            {
+              'uniqueId': 'g-abc-deleted',
+              'mapName': 'Mirage',
+              'deletedAt': deleteAtMs,
+            },
+          ],
+          'entityTombstones': [
+            {
+              'entityType': LanSyncEntityTombstoneType.favoriteFolder,
+              'entityKey': 'mirage|a端已删收藏夹',
+              'mapName': 'Mirage',
+              'deletedAt': deleteAtMs,
+              'payload': {'nameKey': 'a端已删收藏夹'},
+            },
+            {
+              'entityType': LanSyncEntityTombstoneType.impactGroup,
+              'entityKey': groupKey,
+              'mapName': 'Mirage',
+              'deletedAt': deleteAtMs,
+              'payload': {
+                'name': 'A端已删分组',
+                'layerName': 'Default',
+                'type': GrenadeType.smoke,
+                'impactXRatio': 0.4,
+                'impactYRatio': 0.5,
+              },
+            },
+          ],
+        }),
+        filesToCopy: const [],
+        schemaVersion: lanSyncSchemaVersion,
+        packageType: packageTypeLanSync,
+      ),
+    );
+
+    // B 端导入（B 端本地没有上述道具与实体）
+    SharedPreferences.setMockInitialValues({});
+    final serviceB = DataService(isarB);
+    final previewB = await serviceB.previewPackage(
+      pkgAB,
+      mode: ImportPackageMode.lanSync,
+      requireTrustedPackage: true,
+    );
+    expect(previewB, isNotNull);
+    await serviceB.importFromPreview(
+      previewB!,
+      const {},
+      mode: ImportPackageMode.lanSync,
+    );
+
+    // B 端应已持久化 A 的墓碑并从本地存储读取打包转交 C
+    final storeB = LanSyncLocalStore();
+    final bGrenadeTombs = await storeB.loadGrenadeTombstones();
+    final bEntityTombs = await storeB.loadEntityTombstones();
+    expect(bGrenadeTombs['g-abc-deleted']?.deletedAt, deleteAtMs);
+    expect(bEntityTombs, hasLength(2));
+
+    final pkgBC = await serviceB.buildLanSyncPackageToTemp(
+      scopeType: 2,
+      grenadeTombstones: bGrenadeTombs.values
+          .map((e) => PackageGrenadeTombstoneData(
+                uniqueId: e.uniqueId,
+                mapName: e.mapName,
+                deletedAt: e.deletedAt,
+              ))
+          .toList(growable: false),
+      entityTombstones: bEntityTombs.values
+          .map((e) => PackageEntityTombstoneData(
+                entityType: e.entityType,
+                entityKey: e.entityKey,
+                mapName: e.mapName,
+                deletedAt: e.deletedAt,
+                payload: e.payload,
+              ))
+          .toList(growable: false),
+    );
+
+    // 切换至独立的 C 端状态并导入 B→C 同步包
+    SharedPreferences.setMockInitialValues({});
+    final serviceC = DataService(isarC);
+    final previewC = await serviceC.previewPackage(
+      pkgBC,
+      mode: ImportPackageMode.lanSync,
+      requireTrustedPackage: true,
+    );
+    expect(previewC, isNotNull);
+    await serviceC.importFromPreview(
+      previewC!,
+      const {},
+      mode: ImportPackageMode.lanSync,
+    );
+
+    expect(isarC.grenades.getSync(cGrenade.id), isNull);
+    expect(isarC.favoriteFolders.getSync(cFolder.id), isNull);
+    expect(isarC.impactGroups.getSync(cGroup.id), isNull);
+    expect(
+      (await LanSyncLocalStore().loadGrenadeTombstones())['g-abc-deleted']
+          ?.deletedAt,
+      deleteAtMs,
+    );
+  });
+
+  test('packageFilesInIsolate 成功及失败路径均清理临时 exportDir 且不误删输出包', () async {
+    final rootDir = await Directory.systemTemp.createTemp('gh_export_cleanup_');
+    addTearDown(() async {
+      if (await rootDir.exists()) {
+        await rootDir.delete(recursive: true);
+      }
+    });
+
+    // 成功路径：临时目录应被清理，外部输出 .cs2pkg 文件完整保留
+    final successStageDir = Directory(p.join(rootDir.path, 'stage_ok'));
+    final successZipPath = p.join(rootDir.path, 'out_ok.cs2pkg');
+    await packageFilesInIsolate(
+      PackageParams(
+        exportDirPath: successStageDir.path,
+        zipPath: successZipPath,
+        jsonData: jsonEncode({'schemaVersion': exportSchemaVersion}),
+        filesToCopy: const [],
+        schemaVersion: exportSchemaVersion,
+        packageType: packageTypeExport,
+      ),
+    );
+    expect(successStageDir.existsSync(), isFalse);
+    expect(File(successZipPath).existsSync(), isTrue);
+
+    // 失败路径：zipPath 指向已存在目录引发创建失败后仍应清理临时 exportDir
+    final failStageDir = Directory(p.join(rootDir.path, 'stage_fail'));
+    final blockingDir = Directory(p.join(rootDir.path, 'bad_zip_target'))
+      ..createSync();
+    await expectLater(
+      () => packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: failStageDir.path,
+          zipPath: blockingDir.path,
+          jsonData: jsonEncode({'schemaVersion': exportSchemaVersion}),
+          filesToCopy: const [],
+          schemaVersion: exportSchemaVersion,
+          packageType: packageTypeExport,
+        ),
+      ),
+      throwsA(anything),
+    );
+    expect(failStageDir.existsSync(), isFalse);
+    expect(blockingDir.existsSync(), isTrue);
+
+    // 防误删守卫：若 zipPath 位于 exportDir 内部则不删除 exportDir 与输出包
+    final nestedStageDir = Directory(p.join(rootDir.path, 'stage_nested'));
+    final nestedZipPath = p.join(nestedStageDir.path, 'inside.cs2pkg');
+    await packageFilesInIsolate(
+      PackageParams(
+        exportDirPath: nestedStageDir.path,
+        zipPath: nestedZipPath,
+        jsonData: jsonEncode({'schemaVersion': exportSchemaVersion}),
+        filesToCopy: const [],
+        schemaVersion: exportSchemaVersion,
+        packageType: packageTypeExport,
+      ),
+    );
+    expect(nestedStageDir.existsSync(), isTrue);
+    expect(File(nestedZipPath).existsSync(), isTrue);
   });
 }

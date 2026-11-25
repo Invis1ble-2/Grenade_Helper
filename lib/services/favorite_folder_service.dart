@@ -119,13 +119,45 @@ class FavoriteFolderService {
       excludeFolderId: folder.id,
     );
 
+    final oldName = folder.name;
+    final oldNameKey = folder.nameKey.trim().isEmpty
+        ? normalizeFolderName(folder.name)
+        : normalizeFolderName(folder.nameKey);
+    final now = DateTime.now();
+    final map = await isar.gameMaps.get(folder.mapId);
+    final grenades = await _getFavoriteGrenadesInFolder(folder.id);
+
     folder.name = parsed.displayName;
     folder.nameKey = parsed.nameKey;
-    folder.updatedAt = DateTime.now();
+    folder.updatedAt = now;
+    for (final grenade in grenades) {
+      grenade.updatedAt = now;
+      grenade.hasLocalEdits = true;
+    }
 
     await isar.writeTxn(() async {
       await isar.favoriteFolders.put(folder);
+      if (grenades.isNotEmpty) {
+        await isar.grenades.putAll(grenades);
+      }
     });
+
+    if (map != null && oldNameKey.isNotEmpty && oldNameKey != parsed.nameKey) {
+      final entityKey =
+          '${map.name.trim().toLowerCase()}|${oldNameKey.trim().toLowerCase()}';
+      await LanSyncLocalStore().upsertEntityTombstones([
+        LanSyncEntityTombstoneEntry(
+          entityType: LanSyncEntityTombstoneType.favoriteFolder,
+          entityKey: entityKey,
+          mapName: map.name,
+          deletedAt: now.millisecondsSinceEpoch,
+          payload: {
+            'name': oldName,
+            'nameKey': oldNameKey,
+          },
+        ),
+      ]);
+    }
   }
 
   Future<List<Grenade>> _getFavoriteGrenadesInFolder(int folderId) {

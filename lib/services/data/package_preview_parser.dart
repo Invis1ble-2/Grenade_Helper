@@ -434,7 +434,7 @@ class PackagePreviewParser {
         count++;
         continue;
       }
-      final localByUuid = context.localByUuid[shared.tagUuid];
+      final localByUuid = context.findByMapAndUuid(map.id, shared.tagUuid);
       if (localByUuid != null) {
         final contentDifferent = isTagDifferent(localByUuid, shared);
         if (requiresManualConflictResolution(
@@ -497,12 +497,12 @@ class PackagePreviewParser {
         layerIdByMapAndName['${map.name}|${layer.name}'] = layer.id;
       }
     }
-    final localTagByUuid = <String, Tag>{};
+    final localTagByMapAndUuid = <String, Tag>{};
     final allTags = await isar.tags.where().findAll();
     for (final tag in allTags) {
       final uuid = tag.tagUuid.trim();
       if (uuid.isNotEmpty) {
-        localTagByUuid[uuid] = tag;
+        localTagByMapAndUuid['${tag.mapId}|$uuid'] = tag;
       }
     }
 
@@ -510,13 +510,12 @@ class PackagePreviewParser {
     var count = 0;
     for (final shared in dedupedShared.values) {
       final map = mapByName[shared.mapName];
-      final localTag = localTagByUuid[shared.tagUuid];
+      final localTag = map == null
+          ? null
+          : localTagByMapAndUuid['${map.id}|${shared.tagUuid.trim()}'];
       final layerId =
           layerIdByMapAndName['${shared.mapName}|${shared.layerName}'];
-      if (map == null ||
-          localTag == null ||
-          localTag.mapId != map.id ||
-          layerId == null) {
+      if (map == null || localTag == null || layerId == null) {
         count++;
         continue;
       }

@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:isar_community/isar.dart';
 import 'package:photo_view/photo_view.dart';
 
 import '../models.dart';
@@ -43,7 +42,8 @@ class _AreaAutoTagPreviewScreenState
   List<Grenade> _grenades = [];
   Set<int> _inAreaThrowIds = {};
   Set<int> _inAreaImpactIds = {};
-  List<AreaStrokeData> _strokes = [];
+  Set<int> _existingTagGrenadeIds = {};
+  List<List<AreaStrokeData>> _strokeGroups = [];
 
   @override
   void initState() {
@@ -51,7 +51,8 @@ class _AreaAutoTagPreviewScreenState
     _photoViewController = PhotoViewController();
     final isar = ref.read(isarProvider);
     _areaService = AreaService(isar);
-    _strokes = parseAreaStrokes(widget.area.strokes);
+    final initialStrokes = parseAreaStrokes(widget.area.strokes);
+    _strokeGroups = initialStrokes.isEmpty ? [] : [initialStrokes];
     _loadData();
   }
 
@@ -61,58 +62,26 @@ class _AreaAutoTagPreviewScreenState
     super.dispose();
   }
 
-  Future<void> _loadData() async {
-    setState(() => _isLoading = true);
-    final isar = ref.read(isarProvider);
-
-    MapLayer? layer;
-    if (widget.area.layerId != null) {
-      layer = await isar.mapLayers.get(widget.area.layerId!);
-    } else {
-      widget.gameMap.layers.loadSync();
-      if (widget.gameMap.layers.isNotEmpty) {
-        layer = widget.gameMap.layers.first;
-      }
+  Future<void> _loadData({bool showLoading = true}) async {
+    if (showLoading) {
+      setState(() => _isLoading = true);
     }
-
-    if (layer == null) {
+    try {
+      final evaluation = await _areaService.evaluateAreaScope(widget.area);
       if (!mounted) return;
       setState(() {
-        _layer = null;
-        _grenades = [];
-        _inAreaThrowIds = {};
-        _inAreaImpactIds = {};
-        _isLoading = false;
+        _layer = evaluation.previewLayer;
+        _grenades = evaluation.grenades;
+        _inAreaThrowIds = evaluation.inAreaThrowIds;
+        _inAreaImpactIds = evaluation.inAreaImpactIds;
+        _existingTagGrenadeIds = evaluation.existingTagGrenadeIds;
+        _strokeGroups = evaluation.previewLayerStrokeGroups;
       });
-      return;
-    }
-
-    final grenades = await isar.grenades
-        .filter()
-        .layer((q) => q.idEqualTo(layer!.id))
-        .findAll();
-
-    final inAreaThrowIds = <int>{};
-    final inAreaImpactIds = <int>{};
-    for (final g in grenades) {
-      if (_areaService.isPointInArea(g.xRatio, g.yRatio, widget.area)) {
-        inAreaThrowIds.add(g.id);
-      }
-      if (hasValidImpactPoint(g) &&
-          _areaService.isPointInArea(
-              g.impactXRatio!, g.impactYRatio!, widget.area)) {
-        inAreaImpactIds.add(g.id);
+    } finally {
+      if (mounted) {
+        setState(() => _isLoading = false);
       }
     }
-
-    if (!mounted) return;
-    setState(() {
-      _layer = layer;
-      _grenades = grenades;
-      _inAreaThrowIds = inAreaThrowIds;
-      _inAreaImpactIds = inAreaImpactIds;
-      _isLoading = false;
-    });
   }
 
   Future<void> _syncAreaTag() async {
@@ -130,6 +99,20 @@ class _AreaAutoTagPreviewScreenState
           '${_tagByImpact ? "按爆点" : "按站位"}同步：处理${result.processedGrenades}个，命中${result.matchedGrenades}个，新增${result.addedLinks}条，移除${result.removedLinks}条'),
       backgroundColor: Colors.green,
     ));
+    await _loadData(showLoading: false);
+  }
+
+  ({int existing, int willAdd, int willRemove}) _buildSyncPreviewCounts() {
+    final candidates =
+        _tagByImpact ? _grenades.where(hasValidImpactPoint) : _grenades;
+    final candidateIds = candidates.map((g) => g.id).toSet();
+    final targetIds = _tagByImpact ? _inAreaImpactIds : _inAreaThrowIds;
+    final existingInScope = _existingTagGrenadeIds.intersection(candidateIds);
+    return (
+      existing: existingInScope.length,
+      willAdd: targetIds.difference(existingInScope).length,
+      willRemove: existingInScope.difference(targetIds).length,
+    );
   }
 
   int get _displayTotal {
@@ -196,6 +179,7 @@ class _AreaAutoTagPreviewScreenState
                       onShowOnlyMatchedChanged: (v) =>
                           setState(() => _showOnlyMatched = v),
                     ),
+                    _buildSyncDiffBanner(context),
                     Expanded(child: _buildMapPreview()),
                     AreaPreviewBottomBar(
                       isLoading: _isLoading,
@@ -205,6 +189,23 @@ class _AreaAutoTagPreviewScreenState
                     ),
                   ],
                 ),
+    );
+  }
+
+  Widget _buildSyncDiffBanner(BuildContext context) {
+    final counts = _buildSyncPreviewCounts();
+    final modeLabel = _tagByImpact ? '按爆点' : '按站位';
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      color: Theme.of(context).colorScheme.surfaceContainerHighest,
+      child: Text(
+        '$modeLabel同步预览：已有标签 ${counts.existing} · 预计新增 +${counts.willAdd} · 预计移除 -${counts.willRemove}',
+        style: TextStyle(
+          fontSize: 12,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+      ),
     );
   }
 
@@ -223,13 +224,15 @@ class _AreaAutoTagPreviewScreenState
             child: Stack(
               children: [
                 _buildLayerImage(constraints),
-                Positioned.fill(
-                  child: IgnorePointer(
-                    child: CustomPaint(
-                      painter: AreaScopePainter(
-                        strokes: _strokes,
-                        color: Color(widget.area.colorValue),
-                        imageBounds: imageBounds,
+                ..._strokeGroups.map(
+                  (strokes) => Positioned.fill(
+                    child: IgnorePointer(
+                      child: CustomPaint(
+                        painter: AreaScopePainter(
+                          strokes: strokes,
+                          color: Color(widget.area.colorValue),
+                          imageBounds: imageBounds,
+                        ),
                       ),
                     ),
                   ),

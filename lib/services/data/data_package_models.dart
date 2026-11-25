@@ -687,10 +687,18 @@ class LocalTagContext {
   final Map<String, GameMap> mapByName;
   final Map<String, Tag> localByUuid;
   final Map<String, Tag> localBySemantic;
+  final Map<String, Tag> localByMapAndUuid;
 
   const LocalTagContext({
     required this.mapByName,
     required this.localByUuid,
     required this.localBySemantic,
+    this.localByMapAndUuid = const {},
   });
+
+  Tag? findByMapAndUuid(int mapId, String uuid) {
+    final normalized = uuid.trim();
+    if (normalized.isEmpty) return null;
+    return localByMapAndUuid['$mapId|$normalized'];
+  }
 }

@@ -409,6 +409,61 @@ class PackageImportEntityUpserter {
       return owners != null && owners.any((id) => id != targetMapId);
     }
 
+    void syncMapAndUuidCache(
+      int mapId,
+      String newUuid,
+      Tag tag, {
+      String? oldUuid,
+    }) {
+      final normalizedNew = newUuid.trim();
+      final normalizedOld = (oldUuid ?? '').trim();
+      if (normalizedOld.isNotEmpty && normalizedOld != normalizedNew) {
+        final oldKey = '$mapId|$normalizedOld';
+        if (tagsByMapAndUuid[oldKey]?.id == tag.id) {
+          tagsByMapAndUuid.remove(oldKey);
+        }
+      }
+      if (normalizedNew.isNotEmpty) {
+        tagsByMapAndUuid['$mapId|$normalizedNew'] = tag;
+      }
+      try {
+        if (normalizedOld.isNotEmpty && normalizedOld != normalizedNew) {
+          final oldKey = '$mapId|$normalizedOld';
+          if (context.localByMapAndUuid[oldKey]?.id == tag.id) {
+            context.localByMapAndUuid.remove(oldKey);
+          }
+        }
+        if (normalizedNew.isNotEmpty) {
+          context.localByMapAndUuid['$mapId|$normalizedNew'] = tag;
+        }
+      } on UnsupportedError {
+        // 忽略不可变映射场景
+      }
+    }
+
+    void applySharedFieldsAndSyncSemantic(
+      Tag target,
+      PackageTagData shared,
+      int mapId,
+    ) {
+      final oldSemanticKey =
+          semanticTagKey(mapId, target.dimension, target.name);
+      target.name = shared.name;
+      target.dimension = shared.dimension;
+      target.colorValue = shared.colorValue;
+      target.groupName = shared.groupName;
+      target.isSystem = shared.isSystem;
+      target.updatedAt = DateTime.fromMillisecondsSinceEpoch(shared.updatedAt);
+      final newSemanticKey =
+          semanticTagKey(mapId, target.dimension, target.name);
+      if (oldSemanticKey != newSemanticKey) {
+        if (context.localBySemantic[oldSemanticKey]?.id == target.id) {
+          context.localBySemantic.remove(oldSemanticKey);
+        }
+        context.localBySemantic[newSemanticKey] = target;
+      }
+    }
+
     final toPut = <Tag>[];
     final toCreate = <Tag>[];
     final createdMappings = <({String sharedUuid, Tag tag})>[];
@@ -423,11 +478,8 @@ class PackageImportEntityUpserter {
       final map = context.mapByName[shared.mapName];
       if (map == null) continue;
 
-      final contextCandidate = context.localByUuid[tagUuid];
-      final localByUuid =
-          (contextCandidate != null && contextCandidate.mapId == map.id)
-              ? contextCandidate
-              : tagsByMapAndUuid['${map.id}|$tagUuid'];
+      final localByUuid = context.findByMapAndUuid(map.id, tagUuid) ??
+          tagsByMapAndUuid['${map.id}|$tagUuid'];
       if (localByUuid != null) {
         final resolution = tagResolutions[tagUuid];
         final shouldApplyShared =
@@ -444,13 +496,7 @@ class PackageImportEntityUpserter {
             )) {
           final nameOrColorChanged = localByUuid.name != shared.name ||
               localByUuid.colorValue != shared.colorValue;
-          localByUuid.name = shared.name;
-          localByUuid.dimension = shared.dimension;
-          localByUuid.colorValue = shared.colorValue;
-          localByUuid.groupName = shared.groupName;
-          localByUuid.isSystem = shared.isSystem;
-          localByUuid.updatedAt =
-              DateTime.fromMillisecondsSinceEpoch(sharedUpdatedAt);
+          applySharedFieldsAndSyncSemantic(localByUuid, shared, map.id);
           toPut.add(localByUuid);
           if (nameOrColorChanged) {
             tagsNeedingAreaSync.add(localByUuid);
@@ -482,18 +528,14 @@ class PackageImportEntityUpserter {
           final nameOrColorChanged = semanticTag.name != shared.name ||
               semanticTag.colorValue != shared.colorValue;
           if (canAdoptSharedUuid) {
+            final oldTagUuid = semanticTag.tagUuid;
             semanticTag.tagUuid = tagUuid;
             tagMapIdsByUuid.putIfAbsent(tagUuid, () => <int>{}).add(map.id);
-            tagsByMapAndUuid['${map.id}|$tagUuid'] = semanticTag;
             context.localByUuid[tagUuid] = semanticTag;
+            syncMapAndUuidCache(map.id, tagUuid, semanticTag,
+                oldUuid: oldTagUuid);
           }
-          semanticTag.name = shared.name;
-          semanticTag.dimension = shared.dimension;
-          semanticTag.colorValue = shared.colorValue;
-          semanticTag.groupName = shared.groupName;
-          semanticTag.isSystem = shared.isSystem;
-          semanticTag.updatedAt =
-              DateTime.fromMillisecondsSinceEpoch(sharedUpdatedAt);
+          applySharedFieldsAndSyncSemantic(semanticTag, shared, map.id);
           toPut.add(semanticTag);
           if (nameOrColorChanged) {
             tagsNeedingAreaSync.add(semanticTag);
@@ -526,7 +568,7 @@ class PackageImportEntityUpserter {
       );
       toCreate.add(newTag);
       createdMappings.add((sharedUuid: tagUuid, tag: newTag));
-      tagsByMapAndUuid['${map.id}|$assignedUuid'] = newTag;
+      syncMapAndUuidCache(map.id, assignedUuid, newTag);
       context.localBySemantic[semanticKey] = newTag;
     }
 

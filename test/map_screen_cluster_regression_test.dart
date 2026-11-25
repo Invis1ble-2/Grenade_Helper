@@ -17,11 +17,14 @@ import 'package:grenade_helper/screens/map/map_canvas_overlays.dart';
 import 'package:grenade_helper/screens/map/map_cluster_and_impact_dialogs.dart';
 import 'package:grenade_helper/screens/map/map_clustering.dart';
 import 'package:grenade_helper/screens/map/map_favorites_and_tags_sheets.dart';
+import 'package:grenade_helper/screens/map/map_impact_dialogs.dart';
 import 'package:grenade_helper/screens/map/map_markers_and_lines.dart';
 import 'package:grenade_helper/screens/map/map_painters.dart';
 import 'package:grenade_helper/screens/map/map_providers.dart';
 import 'package:grenade_helper/screens/map_screen.dart';
+import 'package:grenade_helper/services/data/package_sync_helpers.dart';
 import 'package:grenade_helper/services/favorite_folder_service.dart';
+import 'package:grenade_helper/services/lan_sync/lan_sync_local_store.dart';
 import 'package:grenade_helper/services/tag_service.dart';
 import 'package:grenade_helper/theme/app_design_system.dart';
 import 'package:grenade_helper/widgets/joystick/joystick_pad.dart';
@@ -2392,6 +2395,323 @@ void main() {
       final countAtCancel = moves.length;
       await tester.pump(const Duration(milliseconds: 120));
       expect(moves.length, countAtCancel);
+    });
+
+    testWidgets('MapClusterListPanelContent 处于空爆点子视图时不渲染移动爆点按钮也不触发回调',
+        timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+      late Directory tempDir;
+      late Isar isar;
+      late MapLayer layer;
+      late ImpactGroup emptyGroup;
+      late ImpactGroup activeGroup;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_empty_subview_');
+        isar = await _openTestIsar(tempDir, 'empty_subview_test');
+        layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        emptyGroup = ImpactGroup(
+          name: '空分组',
+          type: GrenadeType.smoke,
+          impactXRatio: 0.4,
+          impactYRatio: 0.4,
+          layerId: layer.id,
+        );
+        activeGroup = ImpactGroup(
+          name: '有道具分组',
+          type: GrenadeType.smoke,
+          impactXRatio: 0.4,
+          impactYRatio: 0.4,
+          layerId: layer.id,
+        );
+        isar.writeTxnSync(() {
+          isar.mapLayers.putSync(layer);
+          emptyGroup.layerId = layer.id;
+          activeGroup.layerId = layer.id;
+          isar.impactGroups.putAllSync([emptyGroup, activeGroup]);
+        });
+      });
+
+      final g1 = _makeGrenade(
+        id: 1,
+        xRatio: 0.1,
+        yRatio: 0.1,
+        impactXRatio: 0.4,
+        impactYRatio: 0.4,
+      )..impactGroupId = activeGroup.id;
+      final g2 = _makeGrenade(
+        id: 2,
+        xRatio: 0.2,
+        yRatio: 0.2,
+        impactXRatio: 0.4,
+        impactYRatio: 0.4,
+      )..impactGroupId = activeGroup.id;
+      final cluster = GrenadeCluster(
+        xRatio: 0.4,
+        yRatio: 0.4,
+        grenades: [g1, g2],
+      );
+
+      var moveClusterCalls = 0;
+      var moveSubClusterCalls = 0;
+
+      Widget buildPanel({
+        int? selectedGroupId,
+        int? selectedTypeFilter,
+      }) {
+        return ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: Scaffold(
+              body: Align(
+                alignment: Alignment.bottomCenter,
+                child: MapClusterListPanelContent(
+                  grenades: [g1, g2],
+                  cluster: cluster,
+                  layerId: layer.id,
+                  isEditMode: true,
+                  isImpactMode: true,
+                  useLegacyMarkers: false,
+                  selectedImpactTypeFilter: selectedTypeFilter,
+                  selectedImpactGroupId: selectedGroupId,
+                  onClosePanel: () {},
+                  onSelectImpactFilter: (_, __) {},
+                  onStartMoveCluster: () {},
+                  onStartMoveImpactCluster: () => moveClusterCalls++,
+                  onStartMoveImpactSubCluster: (_) => moveSubClusterCalls++,
+                  onCreateGrenadeAtCluster: () {},
+                  onTapGrenade: (_) {},
+                  onStartMoveSingleGrenade: (_) {},
+                  onStartMoveSingleGrenadeImpact: (_) {},
+                  onClearWallbangLine: (_, __) async {},
+                  onOpenImpactAreaDrawing: (_) async {},
+                  onOpenGroupImpactAreaDrawing: (_, __, ___) async {},
+                  onDeleteGrenadesInBatch: (_) async {},
+                  onParentRefresh: () {},
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      try {
+        await tester.pumpWidget(buildPanel(selectedGroupId: emptyGroup.id));
+        await _pumpUntil(
+          tester,
+          () => find.text('空分组 (0)').evaluate().isNotEmpty,
+        );
+
+        expect(find.byTooltip('移动爆点'), findsNothing);
+        expect(moveClusterCalls, 0);
+        expect(moveSubClusterCalls, 0);
+
+        await tester.pumpWidget(
+          buildPanel(selectedTypeFilter: GrenadeType.he),
+        );
+        await tester.pump();
+        expect(find.text('手雷 (0)'), findsOneWidget);
+        expect(find.byTooltip('移动爆点'), findsNothing);
+
+        // 切到全簇全量道具子视图时重新渲染移动爆点按钮并可正常触发
+        await tester.pumpWidget(buildPanel(selectedGroupId: activeGroup.id));
+        await _pumpUntil(
+          tester,
+          () => find.byTooltip('移动爆点').evaluate().isNotEmpty,
+        );
+        await tester.tap(find.byTooltip('移动爆点'));
+        await tester.pump();
+        expect(moveClusterCalls, 1);
+      } finally {
+        await _closeTestIsarSafely(tester, isar, tempDir);
+      }
+    });
+
+    testWidgets('showRenameImpactPointDialog 校验空输入与同爆点同类型重名，合法改名同步关联道具并写入墓碑',
+        timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+      late Directory tempDir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layer;
+      late ImpactGroup groupA;
+      late ImpactGroup groupB;
+      late ImpactGroup farSameNameGroup;
+      late ImpactGroup samePointFlashGroup;
+      late Grenade linkedGrenade;
+      late Grenade unrelatedGrenade;
+      final oldTime = DateTime(2026, 1, 1);
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_rename_group_');
+        isar = await _openTestIsar(tempDir, 'rename_group_test');
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        isar.writeTxnSync(() {
+          isar.gameMaps.putSync(map);
+          isar.mapLayers.putSync(layer);
+          map.layers.add(layer);
+          map.layers.saveSync();
+        });
+        groupA = ImpactGroup(
+          name: 'A门烟',
+          type: GrenadeType.smoke,
+          impactXRatio: 0.35,
+          impactYRatio: 0.45,
+          layerId: layer.id,
+          created: oldTime,
+          updated: oldTime,
+        );
+        groupB = ImpactGroup(
+          name: 'VIP烟',
+          type: GrenadeType.smoke,
+          impactXRatio: 0.355,
+          impactYRatio: 0.455,
+          layerId: layer.id,
+          created: oldTime,
+          updated: oldTime,
+        );
+        farSameNameGroup = ImpactGroup(
+          name: '远点烟',
+          type: GrenadeType.smoke,
+          impactXRatio: 0.80,
+          impactYRatio: 0.80,
+          layerId: layer.id,
+          created: oldTime,
+          updated: oldTime,
+        );
+        samePointFlashGroup = ImpactGroup(
+          name: '同点不同类',
+          type: GrenadeType.flash,
+          impactXRatio: 0.35,
+          impactYRatio: 0.45,
+          layerId: layer.id,
+          created: oldTime,
+          updated: oldTime,
+        );
+        isar.writeTxnSync(() {
+          isar.impactGroups.putAllSync([
+            groupA,
+            groupB,
+            farSameNameGroup,
+            samePointFlashGroup,
+          ]);
+        });
+        linkedGrenade = Grenade(
+          title: '关联A门烟',
+          type: GrenadeType.smoke,
+          xRatio: 0.1,
+          yRatio: 0.1,
+          created: oldTime,
+          updated: oldTime,
+          hasLocalEdits: false,
+        )
+          ..impactGroupId = groupA.id
+          ..impactXRatio = 0.35
+          ..impactYRatio = 0.45;
+        unrelatedGrenade = Grenade(
+          title: '其他组道具',
+          type: GrenadeType.smoke,
+          xRatio: 0.2,
+          yRatio: 0.2,
+          created: oldTime,
+          updated: oldTime,
+          hasLocalEdits: false,
+        )
+          ..impactGroupId = groupB.id
+          ..impactXRatio = 0.355
+          ..impactYRatio = 0.455;
+        isar.writeTxnSync(() {
+          isar.grenades.putAllSync([linkedGrenade, unrelatedGrenade]);
+        });
+      });
+
+      var onSuccessCount = 0;
+
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.dark(),
+            home: Scaffold(
+              body: Builder(
+                builder: (ctx) => ElevatedButton(
+                  onPressed: () => showRenameImpactPointDialog(
+                    context: ctx,
+                    isar: isar,
+                    group: groupA,
+                    onSuccess: () => onSuccessCount++,
+                  ),
+                  child: const Text('重命名分组'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('重命名分组'));
+        await tester.pumpAndSettle();
+        expect(find.text('重命名分组'), findsNWidgets(2));
+
+        // 拦截纯空白输入
+        await tester.enterText(find.byType(TextField), '   ');
+        await tester.tap(find.text('保存'));
+        await tester.pump();
+        expect(find.text('分组名称不能为空'), findsOneWidget);
+        expect(onSuccessCount, 0);
+
+        // 拦截同爆点同类型（距离 < 0.02）重名（不区分大小写与前后空白）
+        await tester.enterText(find.byType(TextField), ' vip烟 ');
+        await tester.tap(find.text('保存'));
+        await _pumpUntil(
+          tester,
+          () => find.text('同一爆点下已存在同名分组').evaluate().isNotEmpty,
+        );
+        expect(find.text('同一爆点下已存在同名分组'), findsOneWidget);
+        expect(onSuccessCount, 0);
+
+        // 远距离同类型同名允许合法改名，并同步关联道具与写入旧语义键墓碑
+        await tester.enterText(find.byType(TextField), '远点烟');
+        await tester.tap(find.text('保存'));
+        await _pumpUntil(tester, () => onSuccessCount == 1);
+        await tester.pumpAndSettle();
+
+        expect(find.text('保存'), findsNothing);
+        expect(groupA.name, '远点烟');
+
+        final savedGroup =
+            await tester.runAsync(() => isar.impactGroups.get(groupA.id));
+        expect(savedGroup?.name, '远点烟');
+        expect(savedGroup!.updatedAt.isAfter(oldTime), isTrue);
+
+        final savedLinked =
+            await tester.runAsync(() => isar.grenades.get(linkedGrenade.id));
+        final savedUnrelated =
+            await tester.runAsync(() => isar.grenades.get(unrelatedGrenade.id));
+        expect(savedLinked?.hasLocalEdits, isTrue);
+        expect(savedLinked!.updatedAt.isAfter(oldTime), isTrue);
+        expect(savedUnrelated?.hasLocalEdits, isFalse);
+        expect(savedUnrelated?.updatedAt, oldTime);
+
+        final tombstones = await tester.runAsync(
+          () => LanSyncLocalStore().loadEntityTombstones(
+            entityTypes: const [LanSyncEntityTombstoneType.impactGroup],
+          ),
+        );
+        final expectedKey = buildEntityTombstoneKey(
+          entityType: LanSyncEntityTombstoneType.impactGroup,
+          entityKey: buildImpactGroupTombstoneKey(
+            mapName: 'Mirage',
+            layerName: 'Default',
+            type: GrenadeType.smoke,
+            name: 'A门烟',
+            impactXRatio: 0.35,
+            impactYRatio: 0.45,
+          ),
+        );
+        expect(tombstones!.keys, equals([expectedKey]));
+        expect(tombstones[expectedKey]!.payload['name'], 'A门烟');
+      } finally {
+        await _closeTestIsarSafely(tester, isar, tempDir);
+      }
     });
   });
 }

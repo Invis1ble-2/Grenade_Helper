@@ -16,52 +16,100 @@ class DesktopSettingsStorage {
   };
 
   static const JsonEncoder _prettyJsonEncoder = JsonEncoder.withIndent('  ');
+  static Future<void> _ioChain = Future<void>.value();
 
-  static Future<Map<String, dynamic>> loadSettingsFile(File file) async {
-    try {
-      if (await file.exists()) {
-        final content = await file.readAsString();
-        if (content.isNotEmpty) {
-          final decoded = jsonDecode(content) as Map<String, dynamic>;
-          debugPrint('[Settings] Loaded ${decoded.length} settings from file');
-          return decoded;
+  static Future<T> _enqueueIo<T>(Future<T> Function() action) {
+    final next = _ioChain.then((_) => action());
+    _ioChain = next.then<void>((_) {}, onError: (_) {});
+    return next;
+  }
+
+  static Future<Map<String, dynamic>> loadSettingsFile(File file) {
+    return _enqueueIo(() async {
+      try {
+        if (await file.exists()) {
+          final content = await file.readAsString();
+          if (content.isNotEmpty) {
+            final decoded = jsonDecode(content);
+            if (decoded is Map<String, dynamic>) {
+              debugPrint(
+                  '[Settings] Loaded ${decoded.length} settings from file');
+              return decoded;
+            }
+            if (decoded is Map) {
+              final normalized = Map<String, dynamic>.from(decoded);
+              debugPrint(
+                  '[Settings] Loaded ${normalized.length} settings from file');
+              return normalized;
+            }
+          }
         }
+      } catch (e) {
+        debugPrint('[Settings] Error loading settings from file: $e');
       }
-    } catch (e) {
-      debugPrint('[Settings] Error loading settings from file: $e');
-    }
-    return {};
+      return {};
+    });
   }
 
   /// 读文件最新内容并合并写入，避免并发保存相互覆盖。
   static Future<Map<String, dynamic>?> saveSettingsEntries(
     File file,
     Map<String, dynamic> updates,
-  ) async {
-    try {
-      Map<String, dynamic> fileData = {};
-      if (await file.exists()) {
-        final content = await file.readAsString();
-        if (content.isNotEmpty) {
-          try {
-            fileData = jsonDecode(content) as Map<String, dynamic>;
-          } catch (_) {}
+  ) {
+    return _enqueueIo(() async {
+      try {
+        Map<String, dynamic> fileData = {};
+        if (await file.exists()) {
+          final content = await file.readAsString();
+          if (content.isNotEmpty) {
+            try {
+              final decoded = jsonDecode(content);
+              if (decoded is Map<String, dynamic>) {
+                fileData = decoded;
+              } else if (decoded is Map) {
+                fileData = Map<String, dynamic>.from(decoded);
+              }
+            } catch (_) {}
+          }
         }
-      }
 
-      for (final entry in updates.entries) {
-        fileData[entry.key] = entry.value;
-      }
+        final nextCache = Map<String, dynamic>.from(fileData);
+        for (final entry in updates.entries) {
+          if (entry.value == null) {
+            fileData.remove(entry.key);
+            nextCache.remove(entry.key);
+          } else {
+            fileData[entry.key] = entry.value;
+            nextCache[entry.key] = entry.value;
+          }
+        }
 
-      await file.writeAsString(
-        _prettyJsonEncoder.convert(fileData),
-        flush: true,
-      );
-      return fileData;
-    } catch (e) {
-      debugPrint('[Settings] Error saving values to file: $e');
-      return null;
-    }
+        if (!await file.parent.exists()) {
+          await file.parent.create(recursive: true);
+        }
+        final encoded = _prettyJsonEncoder.convert(fileData);
+        final tmpFile = File('${file.path}.tmp');
+        await tmpFile.writeAsString(encoded, flush: true);
+        try {
+          await tmpFile.rename(file.path);
+        } catch (_) {
+          // Windows 目标被占用或覆盖受阻时回退直接覆写并清理临时文件
+          try {
+            await file.writeAsString(encoded, flush: true);
+          } finally {
+            if (await tmpFile.exists()) {
+              try {
+                await tmpFile.delete();
+              } catch (_) {}
+            }
+          }
+        }
+        return nextCache;
+      } catch (e) {
+        debugPrint('[Settings] Error saving values to file: $e');
+        return null;
+      }
+    });
   }
 
   static Future<void> migrateFromSharedPreferences({

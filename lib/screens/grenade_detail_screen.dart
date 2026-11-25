@@ -46,6 +46,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   static const String _authorHistoryKey = 'author_history';
 
   Grenade? grenade;
+  bool _isLoading = true;
   final _titleController = TextEditingController();
   final _stepScrollController = ScrollController();
   final Map<int, GlobalKey> _stepKeys = <int, GlobalKey>{};
@@ -87,41 +88,46 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
 
   Future<void> _loadData({bool resetTitle = true}) async {
     final generation = ++_loadGeneration;
-    final isar = ref.read(isarProvider);
-    final loaded = await isar.grenades.get(widget.grenadeId);
-    List<Tag>? resolvedTags;
-    if (loaded != null) {
-      loaded.steps.loadSync();
-      for (final step in loaded.steps) {
-        step.medias.loadSync();
+    try {
+      final isar = ref.read(isarProvider);
+      final loaded = await isar.grenades.get(widget.grenadeId);
+      List<Tag>? resolvedTags;
+      if (loaded != null) {
+        loaded.steps.loadSync();
+        for (final step in loaded.steps) {
+          step.medias.loadSync();
+        }
+        await loaded.layer.load();
+        final layer = loaded.layer.value;
+        int? mapId;
+        if (layer != null) {
+          await layer.map.load();
+          mapId = layer.map.value?.id;
+        }
+        final tagService = TagService(isar);
+        final boundTags = await tagService.getGrenadeTags(loaded.id);
+        final allMapTags =
+            mapId != null ? await tagService.getAllTags(mapId) : const <Tag>[];
+        resolvedTags = resolveDisplayedGrenadeTags(
+          allTags: allMapTags,
+          boundTags: boundTags,
+          grenadeTeam: loaded.team,
+        );
       }
-      await loaded.layer.load();
-      final layer = loaded.layer.value;
-      int? mapId;
-      if (layer != null) {
-        await layer.map.load();
-        mapId = layer.map.value?.id;
+      if (!mounted || generation != _loadGeneration) return;
+      grenade = loaded;
+      if (loaded != null) {
+        if (resetTitle) {
+          _titleController.text = loaded.title;
+          _originalTitle = loaded.title;
+        }
+        _grenadeTags = resolvedTags;
       }
-      final tagService = TagService(isar);
-      final boundTags = await tagService.getGrenadeTags(loaded.id);
-      final allMapTags =
-          mapId != null ? await tagService.getAllTags(mapId) : const <Tag>[];
-      resolvedTags = resolveDisplayedGrenadeTags(
-        allTags: allMapTags,
-        boundTags: boundTags,
-        grenadeTeam: loaded.team,
-      );
+    } finally {
+      if (mounted && generation == _loadGeneration) {
+        setState(() => _isLoading = false);
+      }
     }
-    if (!mounted || generation != _loadGeneration) return;
-    grenade = loaded;
-    if (loaded != null) {
-      if (resetTitle) {
-        _titleController.text = loaded.title;
-        _originalTitle = loaded.title;
-      }
-      _grenadeTags = resolvedTags;
-    }
-    setState(() {});
   }
 
   Future<void> _loadAuthorHistory() async {
@@ -554,15 +560,29 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _startAddStep() async {
-    final result = await showAddStepBottomSheet(context);
-    if (result == null || !mounted) return;
-    switch (result.action) {
-      case AddStepAction.textOnly:
-        await _saveStep(result.title, result.description);
-      case AddStepAction.withImage:
-        await _pickMediaForNewStep(result.title, result.description, true);
-      case AddStepAction.withVideo:
-        await _pickMediaForNewStep(result.title, result.description, false);
+    var title = '';
+    var description = '';
+    while (true) {
+      if (!mounted) return;
+      final result = await showAddStepBottomSheet(
+        context,
+        initialTitle: title,
+        initialDescription: description,
+      );
+      if (result == null || !mounted) return;
+      title = result.title;
+      description = result.description;
+      switch (result.action) {
+        case AddStepAction.textOnly:
+          await _saveStep(title, description);
+          return;
+        case AddStepAction.withImage:
+          final saved = await _pickMediaForNewStep(title, description, true);
+          if (saved || !mounted) return;
+        case AddStepAction.withVideo:
+          final saved = await _pickMediaForNewStep(title, description, false);
+          if (saved || !mounted) return;
+      }
     }
   }
 
@@ -619,7 +639,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     sendOverlayCommand('reload_data');
   }
 
-  Future<void> _pickMediaForNewStep(
+  Future<bool> _pickMediaForNewStep(
     String title,
     String desc,
     bool isImage,
@@ -630,10 +650,10 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
       dataPath: dataPath,
       isImage: isImage,
     );
-    if (path == null) return;
+    if (path == null) return false;
     if (!mounted) {
       await DataService.deleteMediaFile(path);
-      return;
+      return true;
     }
     await _saveStep(
       title,
@@ -641,6 +661,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
       mediaPath: path,
       mediaType: isImage ? MediaType.image : MediaType.video,
     );
+    return true;
   }
 
   Future<void> _appendMediaToStep(GrenadeStep step, bool isImage) async {
@@ -874,8 +895,14 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
 
   @override
   Widget build(BuildContext context) {
-    if (grenade == null) {
+    if (_isLoading) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    if (grenade == null) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('道具详情')),
+        body: const Center(child: Text('道具不存在或已被删除')),
+      );
     }
     final isEditing = widget.isEditing;
     final steps = _sortedSteps();

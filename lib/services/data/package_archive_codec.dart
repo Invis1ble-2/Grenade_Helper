@@ -243,83 +243,103 @@ Future<List<int>?> readPackageMediaBytesFromArchive({
 Future<void> packageFilesInIsolate(PackageParams params) async {
   final exportDir = Directory(params.exportDirPath);
   final createdAtMs = DateTime.now().millisecondsSinceEpoch;
+  ZipFileEncoder? encoder;
 
-  if (exportDir.existsSync()) exportDir.deleteSync(recursive: true);
-  exportDir.createSync(recursive: true);
+  try {
+    if (exportDir.existsSync()) exportDir.deleteSync(recursive: true);
+    exportDir.createSync(recursive: true);
 
-  final jsonFile = File(p.join(exportDir.path, packageDataFileName));
-  jsonFile.writeAsStringSync(params.jsonData);
+    final jsonFile = File(p.join(exportDir.path, packageDataFileName));
+    jsonFile.writeAsStringSync(params.jsonData);
 
-  final uniqueEntries = <({String sourcePath, String archiveName})>[];
-  final seenArchiveNames = <String>{
-    packageDataFileName,
-    packageManifestFileName,
-  };
-  for (final filePath in params.filesToCopy) {
-    final file = File(filePath);
-    if (!file.existsSync()) continue;
-    final archiveName = p.basename(filePath);
-    if (archiveName.isEmpty || !seenArchiveNames.add(archiveName)) continue;
-    uniqueEntries.add((sourcePath: filePath, archiveName: archiveName));
-  }
+    final uniqueEntries = <({String sourcePath, String archiveName})>[];
+    final seenArchiveNames = <String>{
+      packageDataFileName,
+      packageManifestFileName,
+    };
+    for (final filePath in params.filesToCopy) {
+      final file = File(filePath);
+      if (!file.existsSync()) continue;
+      final archiveName = p.basename(filePath);
+      if (archiveName.isEmpty || !seenArchiveNames.add(archiveName)) continue;
+      uniqueEntries.add((sourcePath: filePath, archiveName: archiveName));
+    }
 
-  for (final entry in uniqueEntries) {
-    File(entry.sourcePath).copySync(p.join(exportDir.path, entry.archiveName));
-  }
+    for (final entry in uniqueEntries) {
+      File(entry.sourcePath)
+          .copySync(p.join(exportDir.path, entry.archiveName));
+    }
 
-  final manifestFiles = <Map<String, dynamic>>[];
-  final stagedFiles = <File>[
-    jsonFile,
-    for (final entry in uniqueEntries)
-      File(p.join(exportDir.path, entry.archiveName)),
-  ]..sort((a, b) => p.basename(a.path).compareTo(p.basename(b.path)));
-  for (final stagedFile in stagedFiles) {
-    final bytes = stagedFile.readAsBytesSync();
-    final archiveName = p.basename(stagedFile.path);
-    manifestFiles.add({
-      'path': archiveName,
-      'kind': archiveName == packageDataFileName ? 'data' : 'media',
-      'sizeBytes': bytes.length,
-      'sha256': sha256BytesHex(bytes),
-    });
-  }
+    final manifestFiles = <Map<String, dynamic>>[];
+    final stagedFiles = <File>[
+      jsonFile,
+      for (final entry in uniqueEntries)
+        File(p.join(exportDir.path, entry.archiveName)),
+    ]..sort((a, b) => p.basename(a.path).compareTo(p.basename(b.path)));
+    for (final stagedFile in stagedFiles) {
+      final bytes = stagedFile.readAsBytesSync();
+      final archiveName = p.basename(stagedFile.path);
+      manifestFiles.add({
+        'path': archiveName,
+        'kind': archiveName == packageDataFileName ? 'data' : 'media',
+        'sizeBytes': bytes.length,
+        'sha256': sha256BytesHex(bytes),
+      });
+    }
 
-  final manifest = PackageManifestData(
-    manifestVersion: packageManifestVersion,
-    schemaVersion: params.schemaVersion,
-    packageType: params.packageType,
-    createdAt: createdAtMs,
-    files: manifestFiles
-        .map((raw) => PackageManifestFileEntry.fromJson(raw))
-        .toList(growable: false),
-    contentHmac: computePackageContentHmac(
+    final manifest = PackageManifestData(
+      manifestVersion: packageManifestVersion,
       schemaVersion: params.schemaVersion,
       packageType: params.packageType,
-      createdAtMs: createdAtMs,
-      files: manifestFiles,
-    ),
-  );
-  final manifestJson =
-      jsonEncode(canonicalizePackageJsonValue(manifest.toJson()));
-
-  // archive 4.x 默认使用 bestSpeed(1)，这里显式切到最高压缩并跳过已压缩媒体
-  final encoder = ZipFileEncoder(password: _cs2PackagePassword);
-  encoder.create(params.zipPath, level: exportArchiveCompressionLevel);
-  await encoder.addFile(
-    jsonFile,
-    packageDataFileName,
-    exportArchiveCompressionLevel,
-  );
-  encoder.addArchiveFile(
-      ArchiveFile.string(packageManifestFileName, manifestJson));
-  for (final entry in uniqueEntries) {
-    final archivedFile = File(p.join(exportDir.path, entry.archiveName));
-    if (!archivedFile.existsSync()) continue;
-    await encoder.addFile(
-      archivedFile,
-      entry.archiveName,
-      compressionLevelForArchiveEntry(entry.sourcePath),
+      createdAt: createdAtMs,
+      files: manifestFiles
+          .map((raw) => PackageManifestFileEntry.fromJson(raw))
+          .toList(growable: false),
+      contentHmac: computePackageContentHmac(
+        schemaVersion: params.schemaVersion,
+        packageType: params.packageType,
+        createdAtMs: createdAtMs,
+        files: manifestFiles,
+      ),
     );
+    final manifestJson =
+        jsonEncode(canonicalizePackageJsonValue(manifest.toJson()));
+
+    // archive 4.x 默认使用 bestSpeed(1)，这里显式切到最高压缩并跳过已压缩媒体
+    encoder = ZipFileEncoder(password: _cs2PackagePassword);
+    encoder.create(params.zipPath, level: exportArchiveCompressionLevel);
+    await encoder.addFile(
+      jsonFile,
+      packageDataFileName,
+      exportArchiveCompressionLevel,
+    );
+    encoder.addArchiveFile(
+        ArchiveFile.string(packageManifestFileName, manifestJson));
+    for (final entry in uniqueEntries) {
+      final archivedFile = File(p.join(exportDir.path, entry.archiveName));
+      if (!archivedFile.existsSync()) continue;
+      await encoder.addFile(
+        archivedFile,
+        entry.archiveName,
+        compressionLevelForArchiveEntry(entry.sourcePath),
+      );
+    }
+    await encoder.close();
+    encoder = null;
+  } finally {
+    if (encoder != null) {
+      try {
+        await encoder.close();
+      } catch (_) {}
+    }
+    final normalizedExportDir = p.normalize(exportDir.path);
+    final normalizedZipPath = p.normalize(params.zipPath);
+    if (!p.isWithin(normalizedExportDir, normalizedZipPath) &&
+        !p.equals(normalizedExportDir, normalizedZipPath) &&
+        exportDir.existsSync()) {
+      try {
+        exportDir.deleteSync(recursive: true);
+      } catch (_) {}
+    }
   }
-  await encoder.close();
 }

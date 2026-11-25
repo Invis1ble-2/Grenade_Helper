@@ -14,6 +14,8 @@ import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/screens/settings/settings_sections.dart';
 import 'package:grenade_helper/services/area_service.dart';
 import 'package:grenade_helper/services/favorite_folder_service.dart';
+import 'package:grenade_helper/services/lan_sync/lan_sync_local_store.dart';
+import 'package:grenade_helper/services/settings/desktop_settings_storage.dart';
 import 'package:grenade_helper/services/settings/hotkey_models.dart'
     show defaultHotkeyBindings;
 import 'package:grenade_helper/services/settings_service.dart';
@@ -530,6 +532,132 @@ void main() {
       expect(settings.getOverlayOpacity(), 0.75);
       expect(settings.getShowMapGrenadeList(), isTrue);
     });
+
+    test('DesktopSettingsStorage.saveSettingsEntries 并发多键写入不丢失且 null 移除键',
+        () async {
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_settings_concurrent_');
+      addTearDown(() async {
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      final settingsFile = File(p.join(rootDir.path, 'settings.json'));
+      // 并发提交多个不同键与删除操作验证串行落盘不相互覆盖
+      final futures = <Future<Map<String, dynamic>?>>[
+        for (var i = 0; i < 20; i++)
+          DesktopSettingsStorage.saveSettingsEntries(
+            settingsFile,
+            {'concurrent_key_$i': i},
+          ),
+      ];
+      final results = await Future.wait(futures);
+      final finalFromWrites = results.last!;
+      for (var i = 0; i < 20; i++) {
+        expect(finalFromWrites['concurrent_key_$i'], i);
+      }
+
+      final diskBeforeDelete =
+          await DesktopSettingsStorage.loadSettingsFile(settingsFile);
+      for (var i = 0; i < 20; i++) {
+        expect(diskBeforeDelete['concurrent_key_$i'], i);
+      }
+
+      final afterDelete = await Future.wait([
+        DesktopSettingsStorage.saveSettingsEntries(
+          settingsFile,
+          {'concurrent_key_3': null, 'concurrent_key_7': null},
+        ),
+        DesktopSettingsStorage.saveSettingsEntries(
+          settingsFile,
+          {'added_after': 'ok', 'concurrent_key_12': null},
+        ),
+      ]);
+      final latestCache = afterDelete.last!;
+      expect(latestCache.containsKey('concurrent_key_3'), isFalse);
+      expect(latestCache.containsKey('concurrent_key_7'), isFalse);
+      expect(latestCache.containsKey('concurrent_key_12'), isFalse);
+      expect(latestCache['added_after'], 'ok');
+      expect(latestCache['concurrent_key_0'], 0);
+      expect(latestCache['concurrent_key_19'], 19);
+
+      final diskAfterDelete =
+          jsonDecode(settingsFile.readAsStringSync()) as Map<String, dynamic>;
+      expect(diskAfterDelete.containsKey('concurrent_key_3'), isFalse);
+      expect(diskAfterDelete.containsKey('concurrent_key_7'), isFalse);
+      expect(diskAfterDelete.containsKey('concurrent_key_12'), isFalse);
+      expect(diskAfterDelete['added_after'], 'ok');
+      expect(File('${settingsFile.path}.tmp').existsSync(), isFalse);
+    });
+
+    test('SettingsService 并发多键保存不丢失且 resetHotkeys 传入 null 删除配置键', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_settings_service_conc_');
+      final appSupportDir = Directory(p.join(rootDir.path, 'app_support'))
+        ..createSync();
+      const pathProviderChannel =
+          MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathProviderChannel, (call) async {
+        if (call.method == 'getApplicationSupportDirectory') {
+          return appSupportDir.path;
+        }
+        return rootDir.path;
+      });
+      addTearDown(() async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathProviderChannel, null);
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      final settings = SettingsService();
+      await settings.init();
+      await Future.wait([
+        settings.setOverlayOpacity(0.66),
+        settings.setOverlaySize(2),
+        settings.setCloseToTray(false),
+        settings.setMapLineOpacity(0.45),
+        settings.saveHotkey(
+          HotkeyAction.nextGrenade,
+          const HotkeyConfig(key: LogicalKeyboardKey.keyN),
+        ),
+      ]);
+
+      expect(settings.getOverlayOpacity(), closeTo(0.66, 1e-9));
+      expect(settings.getOverlaySize(), 2);
+      expect(settings.getCloseToTray(), isFalse);
+      expect(settings.getMapLineOpacity(), closeTo(0.45, 1e-9));
+      expect(
+        settings.getHotkeys()[HotkeyAction.nextGrenade]?.key,
+        LogicalKeyboardKey.keyN,
+      );
+
+      final settingsFile =
+          File(p.join(appSupportDir.path, 'data', 'settings.json'));
+      var jsonOnDisk =
+          jsonDecode(settingsFile.readAsStringSync()) as Map<String, dynamic>;
+      expect(jsonOnDisk.containsKey('desktop_hotkeys'), isTrue);
+
+      await settings.resetHotkeys();
+      expect(
+        settings.getHotkeys()[HotkeyAction.nextGrenade]?.key,
+        LogicalKeyboardKey.pageDown,
+      );
+      jsonOnDisk =
+          jsonDecode(settingsFile.readAsStringSync()) as Map<String, dynamic>;
+      expect(jsonOnDisk.containsKey('desktop_hotkeys'), isFalse);
+      expect(jsonOnDisk['overlay_size'], 2);
+      expect(jsonOnDisk['close_to_tray'], isFalse);
+
+      await settings.reload();
+      expect(settings.getOverlayOpacity(), closeTo(0.66, 1e-9));
+      expect(settings.getOverlaySize(), 2);
+      expect(settings.getCloseToTray(), isFalse);
+    });
   });
 
   group('AreaService 与 FavoriteFolderService 核心纯逻辑回归', () {
@@ -1017,6 +1145,393 @@ void main() {
       expect(find.text('向上滚动'), findsOneWidget);
       expect(find.text('向下滚动'), findsOneWidget);
       expect(tester.takeException(), isNull);
+    });
+
+    test('AreaService.createArea 传入 existingTagId 改名系统预设标签时对称降级并防复活', () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_create_area_demote_');
+      final isar = await _openTestIsar(tempDir, 'create_area_demote');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(
+        name: 'Mirage',
+        backgroundPath: '',
+        iconPath: 'assets/icons/mirage_icon.svg',
+      );
+      final upperLayer = MapLayer(name: 'Upper', assetPath: '', sortOrder: 0);
+      final lowerLayer = MapLayer(name: 'Lower', assetPath: '', sortOrder: 1);
+      final oldSystemUuid = TagUuidService.buildSystemTagUuid(
+        mapName: 'Mirage',
+        mapIconPath: 'assets/icons/mirage_icon.svg',
+        dimension: TagDimension.area,
+        tagName: 'A1',
+      );
+      late Tag sysAreaTag;
+      late MapArea existingArea;
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.putAll([upperLayer, lowerLayer]);
+        map.layers.addAll([upperLayer, lowerLayer]);
+        await map.layers.save();
+        sysAreaTag = Tag(
+          tagUuid: oldSystemUuid,
+          name: 'A1',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          isSystem: true,
+          mapId: map.id,
+        );
+        await isar.tags.put(sysAreaTag);
+        existingArea = MapArea(
+          name: 'A1',
+          colorValue: 0xFF4CAF50,
+          strokes: '[]',
+          mapId: map.id,
+          layerId: upperLayer.id,
+          tagId: sysAreaTag.id,
+          createdAt: DateTime(2026, 11, 24),
+        );
+        await isar.mapAreas.put(existingArea);
+      });
+
+      final areaService = AreaService(isar);
+      final created = await areaService.createArea(
+        name: '自定义A1大坡',
+        colorValue: 0xFF2196F3,
+        strokes: '[{"points":[[0.2,0.2]]}]',
+        mapId: map.id,
+        layerId: lowerLayer.id,
+        existingTagId: sysAreaTag.id,
+      );
+
+      expect(created.tagId, sysAreaTag.id);
+      final updatedTag = await isar.tags.get(sysAreaTag.id);
+      expect(updatedTag, isNotNull);
+      expect(updatedTag!.isSystem, isFalse);
+      expect(updatedTag.name, '自定义A1大坡');
+      expect(updatedTag.colorValue, 0xFF2196F3);
+      expect(updatedTag.tagUuid, isNot(oldSystemUuid));
+
+      final syncedSibling = await isar.mapAreas.get(existingArea.id);
+      expect(syncedSibling?.name, '自定义A1大坡');
+      expect(syncedSibling?.colorValue, 0xFF2196F3);
+
+      final deletedUuids =
+          await SystemTagEnsurer(isar).loadDeletedSystemTagUuids(map.id);
+      expect(deletedUuids, contains(oldSystemUuid.trim().toLowerCase()));
+
+      // 再次校验系统标签初始化不会重新复活已降级的旧系统区域标签
+      await SystemTagEnsurer(isar).ensureForAllMaps();
+      final afterEnsure = await isar.tags
+          .filter()
+          .mapIdEqualTo(map.id)
+          .and()
+          .tagUuidEqualTo(oldSystemUuid)
+          .findAll();
+      expect(afterEnsure, isEmpty);
+    });
+
+    test('AreaService.updateArea 切换 layerId 且旧楼层无剩余同标签区域时写入旧楼层 area 墓碑',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_area_layer_tomb_');
+      final isar = await _openTestIsar(tempDir, 'area_layer_tomb');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(name: 'Nuke', backgroundPath: '');
+      final upperLayer = MapLayer(name: 'Upper', assetPath: '', sortOrder: 0);
+      final lowerLayer = MapLayer(name: 'Lower', assetPath: '', sortOrder: 1);
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.putAll([upperLayer, lowerLayer]);
+        map.layers.addAll([upperLayer, lowerLayer]);
+        await map.layers.save();
+      });
+
+      final areaService = AreaService(isar);
+      final areaA = await areaService.createArea(
+        name: '双层区域',
+        colorValue: 0xFF4CAF50,
+        strokes: '[]',
+        mapId: map.id,
+        layerId: upperLayer.id,
+      );
+      final areaB = await areaService.createArea(
+        name: '双层区域',
+        colorValue: 0xFF4CAF50,
+        strokes: '[]',
+        mapId: map.id,
+        layerId: upperLayer.id,
+        existingTagId: areaA.tagId,
+      );
+      final tag = (await isar.tags.get(areaA.tagId))!;
+
+      // 旧楼层仍有同标签区域 areaB 时切层不写入旧楼层墓碑
+      await areaService.updateArea(
+        area: areaA,
+        name: '双层区域',
+        colorValue: 0xFF4CAF50,
+        strokes: '[]',
+        layerId: lowerLayer.id,
+      );
+      var tombstones = await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const [LanSyncEntityTombstoneType.area],
+      );
+      expect(tombstones, isEmpty);
+
+      // 移走旧楼层最后一块区域 areaB 后应写入旧楼层 area 墓碑
+      await areaService.updateArea(
+        area: areaB,
+        name: '双层区域',
+        colorValue: 0xFF4CAF50,
+        strokes: '[]',
+        layerId: lowerLayer.id,
+      );
+      tombstones = await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const [LanSyncEntityTombstoneType.area],
+      );
+      final expectedCompositeKey =
+          '${LanSyncEntityTombstoneType.area}|${tag.tagUuid}|upper';
+      expect(tombstones.keys, equals([expectedCompositeKey]));
+      final entry = tombstones[expectedCompositeKey]!;
+      expect(entry.mapName, 'Nuke');
+      expect(entry.payload['tagUuid'], tag.tagUuid);
+      expect(entry.payload['layerName'], 'Upper');
+    });
+
+    test('AreaService.syncAreaTag 同楼层多块区域与 layerId==null 区域合并命中且不互相摘除标签',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_area_merge_hit_');
+      final isar = await _openTestIsar(tempDir, 'area_merge_hit');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      String squareStrokes(double min, double max) => jsonEncode([
+            {
+              'isShape': true,
+              'points': [
+                {'x': min, 'y': min},
+                {'x': max, 'y': min},
+                {'x': max, 'y': max},
+                {'x': min, 'y': max},
+              ],
+            },
+          ]);
+
+      final map = GameMap(name: 'Vertigo', backgroundPath: '');
+      final upperLayer = MapLayer(name: 'Upper', assetPath: '', sortOrder: 0);
+      final lowerLayer = MapLayer(name: 'Lower', assetPath: '', sortOrder: 1);
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.putAll([upperLayer, lowerLayer]);
+        map.layers.addAll([upperLayer, lowerLayer]);
+        await map.layers.save();
+      });
+
+      final areaService = AreaService(isar);
+      final upperBlockA = await areaService.createArea(
+        name: '中路复合区',
+        colorValue: 0xFF4CAF50,
+        mapId: map.id,
+        layerId: upperLayer.id,
+        strokes: squareStrokes(0.1, 0.25),
+      );
+      final upperBlockB = await areaService.createArea(
+        name: '中路复合区',
+        colorValue: 0xFF4CAF50,
+        mapId: map.id,
+        layerId: upperLayer.id,
+        existingTagId: upperBlockA.tagId,
+        strokes: squareStrokes(0.4, 0.55),
+      );
+      expect(upperBlockB.tagId, upperBlockA.tagId);
+      final globalArea = await areaService.createArea(
+        name: '中路复合区',
+        colorValue: 0xFF4CAF50,
+        mapId: map.id,
+        layerId: null,
+        existingTagId: upperBlockA.tagId,
+        strokes: squareStrokes(0.7, 0.85),
+      );
+
+      final gInBlockA = Grenade(
+        title: 'Upper BlockA',
+        type: GrenadeType.smoke,
+        xRatio: 0.15,
+        yRatio: 0.15,
+      );
+      final gInBlockB = Grenade(
+        title: 'Upper BlockB',
+        type: GrenadeType.smoke,
+        xRatio: 0.45,
+        yRatio: 0.45,
+      );
+      final gUpperOut = Grenade(
+        title: 'Upper Out',
+        type: GrenadeType.smoke,
+        xRatio: 0.62,
+        yRatio: 0.62,
+      );
+      final gLowerInGlobal = Grenade(
+        title: 'Lower In Global',
+        type: GrenadeType.smoke,
+        xRatio: 0.78,
+        yRatio: 0.78,
+      );
+      final gLowerInBlockAOnly = Grenade(
+        title: 'Lower In UpperBlockOnly',
+        type: GrenadeType.smoke,
+        xRatio: 0.15,
+        yRatio: 0.15,
+      );
+
+      await isar.writeTxn(() async {
+        await isar.grenades.putAll([
+          gInBlockA,
+          gInBlockB,
+          gUpperOut,
+          gLowerInGlobal,
+          gLowerInBlockAOnly,
+        ]);
+        for (final g in [gInBlockA, gInBlockB, gUpperOut]) {
+          g.layer.value = upperLayer;
+          await g.layer.save();
+        }
+        for (final g in [gLowerInGlobal, gLowerInBlockAOnly]) {
+          g.layer.value = lowerLayer;
+          await g.layer.save();
+        }
+        await isar.grenadeTags.putAll([
+          GrenadeTag(grenadeId: gInBlockB.id, tagId: upperBlockA.tagId),
+          GrenadeTag(grenadeId: gUpperOut.id, tagId: upperBlockA.tagId),
+          GrenadeTag(
+              grenadeId: gLowerInBlockAOnly.id, tagId: upperBlockA.tagId),
+        ]);
+      });
+
+      // 同步 upperBlockA 应合并 upperBlockB 与 globalArea，只移除上层越界的 gUpperOut
+      final layerSummary = await areaService.syncAreaTag(upperBlockA);
+      expect(layerSummary.matchedGrenades, 2);
+      expect(layerSummary.addedLinks, 1);
+      expect(layerSummary.removedLinks, 1);
+
+      var taggedIds = (await isar.grenadeTags
+              .filter()
+              .tagIdEqualTo(upperBlockA.tagId)
+              .findAll())
+          .map((e) => e.grenadeId)
+          .toSet();
+      expect(
+        taggedIds,
+        equals({gInBlockA.id, gInBlockB.id, gLowerInBlockAOnly.id}),
+      );
+
+      // 同步 layerId==null 全图区域应跨所有楼层合并命中并摘除下层越界标记
+      final globalSummary = await areaService.syncAreaTag(globalArea);
+      expect(globalSummary.processedGrenades, 5);
+      expect(globalSummary.matchedGrenades, 3);
+      expect(globalSummary.addedLinks, 1);
+      expect(globalSummary.removedLinks, 1);
+
+      taggedIds = (await isar.grenadeTags
+              .filter()
+              .tagIdEqualTo(upperBlockA.tagId)
+              .findAll())
+          .map((e) => e.grenadeId)
+          .toSet();
+      expect(
+          taggedIds, equals({gInBlockA.id, gInBlockB.id, gLowerInGlobal.id}));
+    });
+
+    test('FavoriteFolderService.renameFolder 写入旧 nameKey 墓碑并同步关联道具编辑状态',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_fav_rename_tomb_');
+      final isar = await _openTestIsar(tempDir, 'fav_rename_tomb');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final oldTime = DateTime(2026, 1, 1);
+      final map = GameMap(name: 'Inferno', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+      });
+
+      final folderService = FavoriteFolderService(isar);
+      final folder = await folderService.createFolder(map.id, 'A点爆弹夹');
+      final otherFolder = await folderService.createFolder(map.id, 'B点保留夹');
+      final linkedGrenade = Grenade(
+        title: '关联道具',
+        type: GrenadeType.smoke,
+        xRatio: 0.2,
+        yRatio: 0.2,
+        isFavorite: true,
+        favoriteFolderId: folder.id,
+        created: oldTime,
+        updated: oldTime,
+        hasLocalEdits: false,
+      );
+      final unrelatedGrenade = Grenade(
+        title: '无关道具',
+        type: GrenadeType.flash,
+        xRatio: 0.3,
+        yRatio: 0.3,
+        isFavorite: true,
+        favoriteFolderId: otherFolder.id,
+        created: oldTime,
+        updated: oldTime,
+        hasLocalEdits: false,
+      );
+      await isar.writeTxn(() async {
+        await isar.grenades.putAll([linkedGrenade, unrelatedGrenade]);
+      });
+
+      await folderService.renameFolder(folder.id, '新A点战术夹');
+
+      final reloadedFolder = await isar.favoriteFolders.get(folder.id);
+      expect(reloadedFolder?.name, '新A点战术夹');
+      expect(reloadedFolder?.nameKey, '新a点战术夹');
+
+      final reloadedLinked = await isar.grenades.get(linkedGrenade.id);
+      final reloadedUnrelated = await isar.grenades.get(unrelatedGrenade.id);
+      expect(reloadedLinked?.hasLocalEdits, isTrue);
+      expect(reloadedLinked!.updatedAt.isAfter(oldTime), isTrue);
+      expect(reloadedUnrelated?.hasLocalEdits, isFalse);
+      expect(reloadedUnrelated?.updatedAt, oldTime);
+
+      final tombstones = await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const [LanSyncEntityTombstoneType.favoriteFolder],
+      );
+      const expectedKey =
+          '${LanSyncEntityTombstoneType.favoriteFolder}|inferno|a点爆弹夹';
+      expect(tombstones.keys, equals([expectedKey]));
+      final entry = tombstones[expectedKey]!;
+      expect(entry.mapName, 'Inferno');
+      expect(entry.payload['name'], 'A点爆弹夹');
+      expect(entry.payload['nameKey'], 'a点爆弹夹');
     });
   });
 }

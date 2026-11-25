@@ -231,8 +231,8 @@ class _ImportHistoryDetailScreenState
     );
   }
 
-  void _openGrenadeDetail(int grenadeId) {
-    Navigator.push(
+  Future<void> _openGrenadeDetail(int grenadeId) async {
+    await Navigator.push<void>(
       context,
       MaterialPageRoute(
         builder: (_) => GrenadeDetailScreen(
@@ -241,6 +241,8 @@ class _ImportHistoryDetailScreenState
         ),
       ),
     );
+    if (!mounted) return;
+    await _loadData();
   }
 
   Future<void> _openFallbackGrenadeDetail(
@@ -248,13 +250,21 @@ class _ImportHistoryDetailScreenState
   ) async {
     final isar = ref.read(isarProvider);
     final uniqueId = previewItem.uniqueId.trim();
-    if (uniqueId.isEmpty) return;
-    final allGrenades = await isar.grenades.where().findAll();
-    final grenade = allGrenades
-        .where((item) => (item.uniqueId ?? '').trim() == uniqueId)
-        .firstOrNull;
-    if (!mounted || grenade == null) return;
-    _openGrenadeDetail(grenade.id);
+    Grenade? grenade;
+    if (uniqueId.isNotEmpty) {
+      final allGrenades = await isar.grenades.where().findAll();
+      grenade = allGrenades
+          .where((item) => (item.uniqueId ?? '').trim() == uniqueId)
+          .firstOrNull;
+    }
+    if (!mounted) return;
+    if (grenade == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('本地未找到该道具，可能已被删除')),
+      );
+      return;
+    }
+    await _openGrenadeDetail(grenade.id);
   }
 
   Widget _buildStatChip(String label, int count, Color color) {

@@ -334,12 +334,14 @@ Future<LocalTagContext> buildLocalTagContext(
 
   final localByUuid = <String, Tag>{};
   final localBySemantic = <String, Tag>{};
+  final localByMapAndUuid = <String, Tag>{};
   for (final map in mapByName.values) {
     final tags = await isar.tags.filter().mapIdEqualTo(map.id).findAll();
     for (final tag in tags) {
       final uuid = tag.tagUuid.trim();
       if (uuid.isNotEmpty) {
         localByUuid[uuid] = tag;
+        localByMapAndUuid['${map.id}|$uuid'] = tag;
       }
       localBySemantic[semanticTagKey(map.id, tag.dimension, tag.name)] = tag;
     }
@@ -349,6 +351,7 @@ Future<LocalTagContext> buildLocalTagContext(
     mapByName: mapByName,
     localByUuid: localByUuid,
     localBySemantic: localBySemantic,
+    localByMapAndUuid: localByMapAndUuid,
   );
 }
 

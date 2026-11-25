@@ -43,7 +43,6 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
       _released = false;
       _errorMessage = null;
       final targetGen = ++_initGeneration;
-      MediaHandleService.register(this, widget.file.path, _releaseForDeletion);
       final previousInit = _initFuture;
       _initFuture = _switchVideo(previousInit, targetGen);
     }
@@ -58,6 +57,8 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
     if (!mounted || _released || targetGen != _initGeneration) return;
     await _disposeControllersAsync();
     if (!mounted || _released || targetGen != _initGeneration) return;
+    // 旧控制器彻底释放后再注册新路径，确保切换前删除旧文件仍可触发句柄释放。
+    MediaHandleService.register(this, widget.file.path, _releaseForDeletion);
     await _initVideo(generation: targetGen);
   }
 

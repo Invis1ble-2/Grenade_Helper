@@ -5,7 +5,9 @@ import 'package:isar_community/isar.dart';
 import '../../main.dart';
 import '../../models.dart';
 import '../../providers.dart';
+import '../../services/data/package_sync_helpers.dart';
 import '../../services/data_service.dart';
+import '../../services/lan_sync/lan_sync_local_store.dart';
 import '../../widgets/grenade_type_icon.dart';
 import 'map_clustering.dart';
 import 'map_markers_and_lines.dart';
@@ -629,56 +631,169 @@ Future<void> showRenameImpactPointDialog({
   final isGroup = group != null;
   final TextEditingController controller = TextEditingController(
       text: isGroup ? group.name : (grenade?.description ?? ""));
+  String? errorText;
 
   await showDialog(
     context: context,
-    builder: (dialogContext) => AlertDialog(
-      title: Text(isGroup ? "重命名分组" : "重命名爆点"),
-      content: TextField(
-        controller: controller,
-        decoration: const InputDecoration(labelText: "名称"),
-        autofocus: true,
-      ),
-      actions: [
-        TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text("取消")),
-        TextButton(
-          onPressed: () async {
-            final newName = controller.text.trim();
-
-            var updated = false;
-            await isar.writeTxn(() async {
-              if (isGroup) {
-                group.name = newName;
-                group.updatedAt = DateTime.now();
-                await isar.impactGroups.put(group);
-                updated = true;
-              } else if (grenade != null) {
-                final fresh = await isar.grenades.get(grenade.id);
-                if (fresh != null) {
-                  final now = DateTime.now();
-                  fresh.description = newName;
-                  fresh.updatedAt = now;
-                  fresh.hasLocalEdits = true;
-                  await isar.grenades.put(fresh);
-                  grenade.description = newName;
-                  grenade.updatedAt = now;
-                  grenade.hasLocalEdits = true;
-                  updated = true;
-                }
-              }
-            });
-            if (updated) {
-              sendOverlayCommand('reload_data');
+    builder: (dialogContext) => StatefulBuilder(
+      builder: (dialogContext, setDialogState) => AlertDialog(
+        title: Text(isGroup ? "重命名分组" : "重命名爆点"),
+        content: TextField(
+          controller: controller,
+          decoration: InputDecoration(
+            labelText: "名称",
+            errorText: errorText,
+          ),
+          autofocus: true,
+          onChanged: (_) {
+            if (errorText != null) {
+              setDialogState(() => errorText = null);
             }
-            onSuccess();
-            if (!dialogContext.mounted) return;
-            Navigator.pop(dialogContext);
           },
-          child: const Text("保存"),
         ),
-      ],
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text("取消")),
+          TextButton(
+            onPressed: () async {
+              final trimmed = controller.text.trim();
+              if (isGroup) {
+                if (trimmed.isEmpty) {
+                  setDialogState(() => errorText = '分组名称不能为空');
+                  return;
+                }
+                final sameLayerTypeGroups = await isar.impactGroups
+                    .filter()
+                    .layerIdEqualTo(group.layerId)
+                    .typeEqualTo(group.type)
+                    .findAll();
+                final normalizedTarget = trimmed.toLowerCase();
+                final hasDuplicate = sameLayerTypeGroups.any((other) {
+                  if (other.id == group.id) return false;
+                  final dx = other.impactXRatio - group.impactXRatio;
+                  final dy = other.impactYRatio - group.impactYRatio;
+                  if (dx * dx + dy * dy >= 0.02 * 0.02) return false;
+                  return other.name.trim().toLowerCase() == normalizedTarget;
+                });
+                if (hasDuplicate) {
+                  if (!dialogContext.mounted) return;
+                  setDialogState(() => errorText = '同一爆点下已存在同名分组');
+                  return;
+                }
+                if (group.name.trim() == trimmed) {
+                  if (dialogContext.mounted) Navigator.pop(dialogContext);
+                  return;
+                }
+
+                final oldName = group.name;
+                final now = DateTime.now();
+                final linkedGrenades = await isar.grenades
+                    .filter()
+                    .impactGroupIdEqualTo(group.id)
+                    .findAll();
+                await isar.writeTxn(() async {
+                  final targetGroup =
+                      await isar.impactGroups.get(group.id) ?? group;
+                  targetGroup.name = trimmed;
+                  targetGroup.updatedAt = now;
+                  await isar.impactGroups.put(targetGroup);
+                  group.name = trimmed;
+                  group.updatedAt = now;
+                  for (final g in linkedGrenades) {
+                    g.updatedAt = now;
+                    g.hasLocalEdits = true;
+                    await isar.grenades.put(g);
+                  }
+                });
+
+                // 仅当旧语义键已不再被同层同类型其他分组占用时写入旧名称墓碑
+                if (oldName.trim().toLowerCase() != normalizedTarget) {
+                  final layer = await isar.mapLayers.get(group.layerId);
+                  if (layer != null) {
+                    await layer.map.load();
+                    final map = layer.map.value;
+                    if (map != null) {
+                      final oldEntityKey = buildImpactGroupTombstoneKey(
+                        mapName: map.name,
+                        layerName: layer.name,
+                        type: group.type,
+                        name: oldName,
+                        impactXRatio: group.impactXRatio,
+                        impactYRatio: group.impactYRatio,
+                      );
+                      final remainingGroups = await isar.impactGroups
+                          .filter()
+                          .layerIdEqualTo(group.layerId)
+                          .typeEqualTo(group.type)
+                          .findAll();
+                      final isOldKeyOccupied = remainingGroups.any((other) {
+                        final otherKey = buildImpactGroupTombstoneKey(
+                          mapName: map.name,
+                          layerName: layer.name,
+                          type: other.type,
+                          name: other.name,
+                          impactXRatio: other.impactXRatio,
+                          impactYRatio: other.impactYRatio,
+                        );
+                        return otherKey == oldEntityKey;
+                      });
+                      if (!isOldKeyOccupied) {
+                        await LanSyncLocalStore().upsertEntityTombstones([
+                          LanSyncEntityTombstoneEntry(
+                            entityType: LanSyncEntityTombstoneType.impactGroup,
+                            entityKey: oldEntityKey,
+                            mapName: map.name,
+                            deletedAt: now.millisecondsSinceEpoch,
+                            payload: {
+                              'name': oldName,
+                              'layerName': layer.name,
+                              'type': group.type,
+                              'impactXRatio': group.impactXRatio,
+                              'impactYRatio': group.impactYRatio,
+                            },
+                          ),
+                        ]);
+                      }
+                    }
+                  }
+                }
+
+                sendOverlayCommand('reload_data');
+                onSuccess();
+                if (!dialogContext.mounted) return;
+                Navigator.pop(dialogContext);
+                return;
+              }
+
+              var updated = false;
+              await isar.writeTxn(() async {
+                if (grenade != null) {
+                  final fresh = await isar.grenades.get(grenade.id);
+                  if (fresh != null) {
+                    final now = DateTime.now();
+                    fresh.description = trimmed;
+                    fresh.updatedAt = now;
+                    fresh.hasLocalEdits = true;
+                    await isar.grenades.put(fresh);
+                    grenade.description = trimmed;
+                    grenade.updatedAt = now;
+                    grenade.hasLocalEdits = true;
+                    updated = true;
+                  }
+                }
+              });
+              if (updated) {
+                sendOverlayCommand('reload_data');
+              }
+              onSuccess();
+              if (!dialogContext.mounted) return;
+              Navigator.pop(dialogContext);
+            },
+            child: const Text("保存"),
+          ),
+        ],
+      ),
     ),
   );
 }

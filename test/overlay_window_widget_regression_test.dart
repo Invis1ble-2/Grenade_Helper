@@ -16,6 +16,7 @@ import 'package:grenade_helper/providers.dart';
 import 'package:grenade_helper/screens/grenade_preview_screen.dart';
 import 'package:grenade_helper/screens/import_preview/import_preview_items.dart';
 import 'package:grenade_helper/screens/import_preview_screen.dart';
+import 'package:grenade_helper/screens/overlay/overlay_media_preview.dart';
 import 'package:grenade_helper/screens/overlay/overlay_window_shared.dart';
 import 'package:grenade_helper/screens/overlay_window.dart';
 import 'package:grenade_helper/services/data_service.dart';
@@ -630,5 +631,142 @@ void main() {
         }
       });
     }
+  });
+
+  testWidgets('OverlayWindow 全屏预览延迟尺寸变更并于失配或切空地图时自动退出且解锁', (tester) async {
+    tester.view.physicalSize = const Size(1200, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    const channel = MethodChannel('window_manager');
+    final methodCalls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      methodCalls.add(call);
+      if (call.method == 'getBounds') {
+        return <String, dynamic>{
+          'x': 120.0,
+          'y': 80.0,
+          'width': 550.0,
+          'height': 850.0,
+        };
+      }
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    final overlayKey = GlobalKey<OverlayWindowState>();
+    final state = OverlayStateService();
+    addTearDown(state.dispose);
+
+    state.applyMapSnapshot(
+      const OverlayMapSnapshot(
+        mapId: 1,
+        mapName: 'Mirage',
+        layerId: 10,
+        layerAssetPath: '',
+        grenades: [
+          OverlayGrenadeItem(
+            id: 1,
+            title: 'A1烟',
+            type: GrenadeType.smoke,
+            xRatio: 0.4,
+            yRatio: 0.4,
+            steps: [
+              OverlayStepItem(
+                stepIndex: 0,
+                title: '瞄点',
+                description: '对准屋檐',
+                medias: [
+                  OverlayMediaItem(
+                    localPath: 'missing_preview.png',
+                    type: MediaType.image,
+                    sortOrder: 0,
+                  ),
+                ],
+              ),
+              OverlayStepItem(
+                stepIndex: 1,
+                title: '无媒体步骤',
+                description: '仅文字说明',
+                medias: [],
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+
+    await tester.pumpWidget(
+      _wrapOverlayApp(
+        overlayKey: overlayKey,
+        overlayState: state,
+        hotkeys: _createTestHotkeys(),
+      ),
+    );
+    await tester.pump();
+
+    final overlayWindowState = overlayKey.currentState!;
+    await overlayWindowState.toggleMediaFullscreenPreview();
+    await tester.pump();
+
+    expect(state.isFullscreenPreviewActive, isTrue);
+    expect(state.navigationLocked, isTrue);
+    expect(overlayWindowState.blocksDirectionalNavigation, isTrue);
+    expect(overlayWindowState.persistedWindowPosition, const Offset(120, 80));
+    expect(find.byType(OverlayFullscreenPreview), findsOneWidget);
+
+    // 全屏期间修改尺寸仅更新索引而不触发 windowManager.setBounds
+    final boundsCallsBeforeResize =
+        methodCalls.where((c) => c.method == 'setBounds').length;
+    await state.setOverlaySize(2);
+    await tester.pump();
+    expect(state.overlaySizeIndex, 2);
+    expect(
+      methodCalls.where((c) => c.method == 'setBounds').length,
+      boundsCallsBeforeResize,
+    );
+
+    // 切换到无媒体步骤（失配条件）应自动退出全屏、解锁导航并按新尺寸恢复窗口 bounds
+    state.nextStep();
+    await tester.pump();
+    await tester.pump();
+
+    expect(state.isFullscreenPreviewActive, isFalse);
+    expect(state.navigationLocked, isFalse);
+    expect(overlayWindowState.blocksDirectionalNavigation, isFalse);
+    expect(find.byType(OverlayFullscreenPreview), findsNothing);
+
+    final setBoundsAfterExit =
+        methodCalls.where((c) => c.method == 'setBounds').toList();
+    expect(setBoundsAfterExit, hasLength(1));
+    final exitArgs = Map<dynamic, dynamic>.from(
+      setBoundsAfterExit.single.arguments as Map,
+    );
+    expect(exitArgs['x'], 120.0);
+    expect(exitArgs['y'], 80.0);
+    expect(exitArgs['width'], 600.0);
+    expect(exitArgs['height'], 950.0);
+
+    // 切回有媒体步骤再次进入全屏后清空地图，也应自动退出全屏并解锁
+    state.prevStep();
+    await tester.pump();
+    await overlayWindowState.toggleMediaFullscreenPreview();
+    await tester.pump();
+    expect(state.isFullscreenPreviewActive, isTrue);
+    expect(state.navigationLocked, isTrue);
+
+    state.clearMap();
+    await tester.pump();
+    await tester.pump();
+
+    expect(state.isFullscreenPreviewActive, isFalse);
+    expect(state.navigationLocked, isFalse);
+    expect(overlayWindowState.blocksDirectionalNavigation, isFalse);
+    expect(find.byType(OverlayFullscreenPreview), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 }

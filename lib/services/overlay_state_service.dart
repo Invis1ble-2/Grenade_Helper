@@ -35,12 +35,16 @@ class OverlayStateService extends ChangeNotifier {
 
   int _navSpeedLevel = 3;
   bool _navigationLocked = false;
+  bool _isFullscreenPreviewActive = false;
   double _overlayOpacity = 0.9;
   int _overlaySizeIndex = 1;
   VoidCallback? _videoTogglePlayPauseCallback;
 
   int get navSpeedLevel => _navSpeedLevel;
   bool get navigationLocked => _navigationLocked;
+  bool get isFullscreenPreviewActive => _isFullscreenPreviewActive;
+  Set<NavigationDirection> get activeNavigationDirections =>
+      Set<NavigationDirection>.unmodifiable(_navigationRunner.activeDirections);
   double get overlayOpacity => _overlayOpacity;
   int get overlaySizeIndex => _overlaySizeIndex;
 
@@ -128,6 +132,10 @@ class OverlayStateService extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setFullscreenPreviewActive(bool active) {
+    _isFullscreenPreviewActive = active;
+  }
+
   void setOpacity(double value) {
     _overlayOpacity = value;
     notifyListeners();
@@ -135,6 +143,10 @@ class OverlayStateService extends ChangeNotifier {
 
   Future<void> setOverlaySize(int index) async {
     _overlaySizeIndex = index;
+    if (_isFullscreenPreviewActive) {
+      notifyListeners();
+      return;
+    }
     final s = SettingsService.calculateSizePixels(index);
     try {
       await windowManager.setSize(Size(s.$1, s.$2));

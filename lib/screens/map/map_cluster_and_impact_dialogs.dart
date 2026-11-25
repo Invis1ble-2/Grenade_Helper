@@ -290,10 +290,10 @@ class _MapClusterListPanelContentState
                 }
               });
             }
-            final showTypeSelector = widget.isImpactMode &&
-                widget.grenades.length > 1 &&
-                widget.selectedImpactTypeFilter == null &&
-                widget.selectedImpactGroupId == null;
+            final isSubView = widget.selectedImpactGroupId != null ||
+                widget.selectedImpactTypeFilter != null;
+            final showTypeSelector =
+                widget.isImpactMode && widget.grenades.length > 1 && !isSubView;
             return Column(
               children: [
                 Container(
@@ -499,16 +499,16 @@ class _MapClusterListPanelContentState
                                 constraints: const BoxConstraints(
                                     minWidth: 32, minHeight: 32),
                               ),
-                            if (!_isMultiSelectMode && widget.isImpactMode)
+                            if (!_isMultiSelectMode &&
+                                widget.isImpactMode &&
+                                !(isSubView && displayGrenades.isEmpty))
                               IconButton(
                                 onPressed: () {
+                                  if (isSubView && displayGrenades.isEmpty) {
+                                    return;
+                                  }
                                   widget.onClosePanel();
-                                  final isSubView =
-                                      widget.selectedImpactGroupId != null ||
-                                          widget.selectedImpactTypeFilter !=
-                                              null;
                                   final isSubset = isSubView &&
-                                      displayGrenades.isNotEmpty &&
                                       displayGrenades.length <
                                           widget.grenades.length;
                                   if (isSubset &&

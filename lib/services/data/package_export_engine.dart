@@ -599,7 +599,14 @@ class PackageExportEngine {
       }
     }
 
-    if (!context.mounted) return;
+    if (!context.mounted) {
+      try {
+        if (await exportedFile.exists()) {
+          await exportedFile.delete();
+        }
+      } catch (_) {}
+      return;
+    }
 
     final isDesktop =
         Platform.isWindows || Platform.isMacOS || Platform.isLinux;
@@ -661,71 +668,88 @@ class PackageExportEngine {
     BuildContext context,
     String sourcePath,
   ) async {
-    final defaultFileName =
-        'cs2_tactics_${DateTime.now().year}${DateTime.now().month.toString().padLeft(2, '0')}${DateTime.now().day.toString().padLeft(2, '0')}';
+    String? destination;
+    try {
+      final defaultFileName =
+          'cs2_tactics_${DateTime.now().year}${DateTime.now().month.toString().padLeft(2, '0')}${DateTime.now().day.toString().padLeft(2, '0')}';
 
-    final fileNameController = TextEditingController(text: defaultFileName);
-    final customFileName = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('导出文件'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text('请输入文件名：'),
-            const SizedBox(height: 16),
-            TextField(
-              controller: fileNameController,
-              decoration: const InputDecoration(
-                suffixText: '.cs2pkg',
-                border: OutlineInputBorder(),
+      final fileNameController = TextEditingController(text: defaultFileName);
+      final customFileName = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('导出文件'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('请输入文件名：'),
+              const SizedBox(height: 16),
+              TextField(
+                controller: fileNameController,
+                decoration: const InputDecoration(
+                  suffixText: '.cs2pkg',
+                  border: OutlineInputBorder(),
+                ),
+                autofocus: true,
               ),
-              autofocus: true,
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, fileNameController.text),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.green,
+                foregroundColor: Colors.white,
+              ),
+              child: const Text('选择位置'),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(ctx, fileNameController.text),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.green,
-              foregroundColor: Colors.white,
-            ),
-            child: const Text('选择位置'),
-          ),
-        ],
-      ),
-    );
+      );
 
-    if (customFileName == null || customFileName.isEmpty) return;
-    if (!context.mounted) return;
+      if (customFileName == null || customFileName.isEmpty) return;
+      if (!context.mounted) return;
 
-    final outputDirectory =
-        await FilePicker.platform.getDirectoryPath(dialogTitle: '请选择保存位置');
-    if (outputDirectory == null) return;
+      final outputDirectory =
+          await FilePicker.platform.getDirectoryPath(dialogTitle: '请选择保存位置');
+      if (outputDirectory == null) return;
 
-    try {
-      final fileName = '$customFileName.cs2pkg';
-      final destination = p.join(outputDirectory, fileName);
+      try {
+        final fileName = '$customFileName.cs2pkg';
+        final targetPath = p.join(outputDirectory, fileName);
+        destination = targetPath;
 
-      final sourceFile = File(sourcePath);
-      await sourceFile.copy(destination);
+        if (!p.equals(p.normalize(sourcePath), p.normalize(targetPath))) {
+          final sourceFile = File(sourcePath);
+          await sourceFile.copy(targetPath);
+        }
 
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text('文件已保存至:\n$destination'),
-          backgroundColor: Colors.green,
-          duration: const Duration(seconds: 4),
-        ));
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text('文件已保存至:\n$targetPath'),
+            backgroundColor: Colors.green,
+            duration: const Duration(seconds: 4),
+          ));
+        }
+      } catch (e) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('保存失败: $e'), backgroundColor: Colors.red));
+        }
       }
-    } catch (e) {
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('保存失败: $e'), backgroundColor: Colors.red));
+    } finally {
+      final isSameTarget = destination != null &&
+          p.equals(p.normalize(sourcePath), p.normalize(destination));
+      if (!isSameTarget) {
+        final sourceFile = File(sourcePath);
+        try {
+          if (await sourceFile.exists()) {
+            await sourceFile.delete();
+          }
+        } catch (_) {}
       }
     }
   }

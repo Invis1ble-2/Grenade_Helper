@@ -209,9 +209,13 @@ Future<String?> showUnsavedTitleDialog(BuildContext context) {
 }
 
 /// 弹出新增步骤底部表单，取消返回 null。
-Future<AddStepResult?> showAddStepBottomSheet(BuildContext context) {
-  final titleController = TextEditingController();
-  final descController = TextEditingController();
+Future<AddStepResult?> showAddStepBottomSheet(
+  BuildContext context, {
+  String initialTitle = '',
+  String initialDescription = '',
+}) {
+  final titleController = TextEditingController(text: initialTitle);
+  final descController = TextEditingController(text: initialDescription);
 
   return showModalBottomSheet<AddStepResult>(
     context: context,

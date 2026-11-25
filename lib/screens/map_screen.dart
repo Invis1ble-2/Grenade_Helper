@@ -15,8 +15,10 @@ import '../models.dart';
 import '../models/grenade_tag.dart';
 import '../models/tag.dart';
 import '../providers.dart';
+import '../services/data/package_sync_helpers.dart';
 import '../services/data_service.dart';
 import '../services/favorite_folder_service.dart';
+import '../services/lan_sync/lan_sync_local_store.dart';
 import '../services/tag_service.dart';
 import '../spawn_point_data.dart';
 import '../theme/app_design_system.dart';
@@ -695,8 +697,12 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     memory.hasLocalEdits = true;
   }
 
-  ({List<ImpactGroup> groupsToUpdate, List<Grenade> detachedGrenades})
-      _resolveMovedImpactGroups({
+  ({
+    List<ImpactGroup> groupsToUpdate,
+    List<Grenade> detachedGrenades,
+    List<({ImpactGroup group, double oldX, double oldY})> movedGroupSnapshots,
+    List<ImpactGroup> unmovedGroups,
+  }) _resolveMovedImpactGroups({
     required List<ImpactGroup> candidates,
     required List<Grenade> allLayerGrenades,
     required List<({Grenade memory, Grenade persisted})> updatedPairs,
@@ -753,10 +759,15 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       }
     }
     final groupsToUpdate = <ImpactGroup>[];
+    final movedGroupSnapshots =
+        <({ImpactGroup group, double oldX, double oldY})>[];
+    final unmovedGroups = <ImpactGroup>[];
     for (final group in candidates) {
-      if (unmovedReferencedGroupIds.contains(group.id)) continue;
-      var shouldMove = referencedGroupIds.contains(group.id);
-      if (!shouldMove &&
+      final isProtectedByUnmoved = unmovedReferencedGroupIds.contains(group.id);
+      var shouldMove =
+          !isProtectedByUnmoved && referencedGroupIds.contains(group.id);
+      if (!isProtectedByUnmoved &&
+          !shouldMove &&
           !hasUnmovedAtOld &&
           movedTypes.contains(group.type) &&
           oldX != null &&
@@ -766,16 +777,87 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         shouldMove = (dx * dx + dy * dy) < 0.02 * 0.02;
       }
       if (shouldMove) {
+        movedGroupSnapshots.add((
+          group: group,
+          oldX: group.impactXRatio,
+          oldY: group.impactYRatio,
+        ));
         group.impactXRatio = x;
         group.impactYRatio = y;
         group.updatedAt = now;
         groupsToUpdate.add(group);
+      } else {
+        unmovedGroups.add(group);
       }
     }
     return (
       groupsToUpdate: groupsToUpdate,
       detachedGrenades: detachedGrenades,
+      movedGroupSnapshots: movedGroupSnapshots,
+      unmovedGroups: unmovedGroups,
     );
+  }
+
+  Future<void> _recordMovedImpactGroupTombstones({
+    required String mapName,
+    required String layerName,
+    required List<({ImpactGroup group, double oldX, double oldY})> movedGroups,
+    required List<ImpactGroup> unmovedGroups,
+    required DateTime deletedAt,
+  }) async {
+    if (movedGroups.isEmpty) return;
+    final occupiedOldKeys = unmovedGroups
+        .map(
+          (other) => buildImpactGroupTombstoneKey(
+            mapName: mapName,
+            layerName: layerName,
+            type: other.type,
+            name: other.name,
+            impactXRatio: other.impactXRatio,
+            impactYRatio: other.impactYRatio,
+          ),
+        )
+        .toSet();
+    final deletedAtMs = deletedAt.millisecondsSinceEpoch;
+    final entries = <LanSyncEntityTombstoneEntry>[];
+    for (final moved in movedGroups) {
+      final group = moved.group;
+      final oldKey = buildImpactGroupTombstoneKey(
+        mapName: mapName,
+        layerName: layerName,
+        type: group.type,
+        name: group.name,
+        impactXRatio: moved.oldX,
+        impactYRatio: moved.oldY,
+      );
+      final newKey = buildImpactGroupTombstoneKey(
+        mapName: mapName,
+        layerName: layerName,
+        type: group.type,
+        name: group.name,
+        impactXRatio: group.impactXRatio,
+        impactYRatio: group.impactYRatio,
+      );
+      if (oldKey == newKey || occupiedOldKeys.contains(oldKey)) continue;
+      entries.add(
+        LanSyncEntityTombstoneEntry(
+          entityType: LanSyncEntityTombstoneType.impactGroup,
+          entityKey: oldKey,
+          mapName: mapName,
+          deletedAt: deletedAtMs,
+          payload: {
+            'name': group.name,
+            'layerName': layerName,
+            'type': group.type,
+            'impactXRatio': moved.oldX,
+            'impactYRatio': moved.oldY,
+          },
+        ),
+      );
+    }
+    if (entries.isNotEmpty) {
+      await LanSyncLocalStore().upsertEntityTombstones(entries);
+    }
   }
 
   void _persistGrenadesCoordsSync(
@@ -791,6 +873,11 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     final isar = ref.read(isarProvider);
     final now = DateTime.now();
     final updatedPairs = <({Grenade memory, Grenade persisted})>[];
+    var movedGroupSnapshots =
+        const <({ImpactGroup group, double oldX, double oldY})>[];
+    var unmovedLayerGroups = const <ImpactGroup>[];
+    String? movedLayerName;
+    String? movedMapName;
     isar.writeTxnSync(() {
       for (final g in grenades) {
         final target = isar.grenades.getSync(g.id);
@@ -848,6 +935,28 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         if (resolved.groupsToUpdate.isNotEmpty) {
           isar.impactGroups.putAllSync(resolved.groupsToUpdate);
         }
+        if (resolved.movedGroupSnapshots.isNotEmpty) {
+          movedGroupSnapshots = resolved.movedGroupSnapshots;
+          unmovedLayerGroups = resolved.unmovedGroups;
+          final effectiveLayerId =
+              targetLayerId ?? resolved.movedGroupSnapshots.first.group.layerId;
+          final layer = isar.mapLayers.getSync(effectiveLayerId);
+          if (layer != null) {
+            layer.map.loadSync();
+            movedLayerName = layer.name;
+            movedMapName = layer.map.value?.name ?? widget.gameMap.name;
+          }
+          if (targetLayerId == null) {
+            final movedIds =
+                resolved.movedGroupSnapshots.map((e) => e.group.id).toSet();
+            unmovedLayerGroups = isar.impactGroups
+                .filter()
+                .layerIdEqualTo(effectiveLayerId)
+                .findAllSync()
+                .where((g) => !movedIds.contains(g.id))
+                .toList();
+          }
+        }
       }
     });
     for (final pair in updatedPairs) {
@@ -859,6 +968,19 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     }
     _invalidateClusterCaches();
     sendOverlayCommand('reload_data');
+    if (movedGroupSnapshots.isNotEmpty &&
+        movedLayerName != null &&
+        movedMapName != null) {
+      unawaited(
+        _recordMovedImpactGroupTombstones(
+          mapName: movedMapName!,
+          layerName: movedLayerName!,
+          movedGroups: movedGroupSnapshots,
+          unmovedGroups: unmovedLayerGroups,
+          deletedAt: now,
+        ),
+      );
+    }
   }
 
   Future<void> _persistGrenadesCoordsAsync(
@@ -873,6 +995,11 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     final isar = ref.read(isarProvider);
     final now = DateTime.now();
     final updatedPairs = <({Grenade memory, Grenade persisted})>[];
+    var movedGroupSnapshots =
+        const <({ImpactGroup group, double oldX, double oldY})>[];
+    var unmovedLayerGroups = const <ImpactGroup>[];
+    String? movedLayerName;
+    String? movedMapName;
     await isar.writeTxn(() async {
       for (final g in grenades) {
         final freshG = await isar.grenades.get(g.id);
@@ -929,6 +1056,28 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         if (resolved.groupsToUpdate.isNotEmpty) {
           await isar.impactGroups.putAll(resolved.groupsToUpdate);
         }
+        if (resolved.movedGroupSnapshots.isNotEmpty) {
+          movedGroupSnapshots = resolved.movedGroupSnapshots;
+          unmovedLayerGroups = resolved.unmovedGroups;
+          final effectiveLayerId =
+              targetLayerId ?? resolved.movedGroupSnapshots.first.group.layerId;
+          final layer = await isar.mapLayers.get(effectiveLayerId);
+          if (layer != null) {
+            await layer.map.load();
+            movedLayerName = layer.name;
+            movedMapName = layer.map.value?.name ?? widget.gameMap.name;
+          }
+          if (targetLayerId == null) {
+            final movedIds =
+                resolved.movedGroupSnapshots.map((e) => e.group.id).toSet();
+            final sameLayerGroups = await isar.impactGroups
+                .filter()
+                .layerIdEqualTo(effectiveLayerId)
+                .findAll();
+            unmovedLayerGroups =
+                sameLayerGroups.where((g) => !movedIds.contains(g.id)).toList();
+          }
+        }
       }
     });
     for (final pair in updatedPairs) {
@@ -940,6 +1089,17 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     }
     _invalidateClusterCaches();
     sendOverlayCommand('reload_data');
+    if (movedGroupSnapshots.isNotEmpty &&
+        movedLayerName != null &&
+        movedMapName != null) {
+      await _recordMovedImpactGroupTombstones(
+        mapName: movedMapName!,
+        layerName: movedLayerName!,
+        movedGroups: movedGroupSnapshots,
+        unmovedGroups: unmovedLayerGroups,
+        deletedAt: now,
+      );
+    }
   }
 
   void _handleTap(TapUpDetails details, int layerId) async {

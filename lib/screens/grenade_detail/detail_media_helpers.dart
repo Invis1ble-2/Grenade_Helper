@@ -13,6 +13,7 @@ import 'package:pro_image_editor/pro_image_editor.dart';
 
 import '../../models.dart';
 import '../../services/data_service.dart';
+import '../../services/settings_service.dart';
 
 /// 媒体导入来源选项。
 enum DetailMediaSource { gallery, clipboard }
@@ -429,7 +430,7 @@ Future<String?> pickAndProcessDetailMedia(
   required bool isImage,
 }) async {
   // 仅桌面端提供来源选择，移动端直接打开系统图库
-  final isDesktop = Platform.isWindows || Platform.isLinux;
+  final isDesktop = SettingsService.isDesktop;
   if (isDesktop) {
     final source = await showDetailMediaSourcePicker(context, isImage);
     if (source == null || !context.mounted) return null;

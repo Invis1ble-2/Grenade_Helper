@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grenade_helper/models.dart';
 import 'package:grenade_helper/models/overlay_snapshot.dart';
@@ -551,6 +553,53 @@ void main() {
       state.triggerVideoTogglePlayPause();
       expect(videoToggled, 1);
     });
+
+    test('isFullscreenPreviewActive 为 true 时 setOverlaySize 仅更新索引不直接调整窗口尺寸',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const channel = MethodChannel('window_manager');
+      final setBoundsCalls = <Map<dynamic, dynamic>>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'setBounds') {
+          setBoundsCalls.add(Map<dynamic, dynamic>.from(call.arguments as Map));
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null);
+      });
+
+      final state = OverlayStateService();
+      addTearDown(state.dispose);
+      var notifications = 0;
+      state.addListener(() => notifications++);
+
+      // 未全屏时触发 setBounds
+      await state.setOverlaySize(0);
+      expect(state.overlaySizeIndex, 0);
+      expect(setBoundsCalls, hasLength(1));
+      expect(setBoundsCalls.single['width'], 500.0);
+      expect(setBoundsCalls.single['height'], 800.0);
+
+      // 全屏预览期间仅更新索引与通知监听者，不直接调用 windowManager.setSize
+      state.setFullscreenPreviewActive(true);
+      expect(state.isFullscreenPreviewActive, isTrue);
+      await state.setOverlaySize(2);
+      expect(state.overlaySizeIndex, 2);
+      expect(setBoundsCalls, hasLength(1));
+      expect(notifications, 2);
+
+      // 退出全屏状态重置后恢复调用 setBounds
+      state.setFullscreenPreviewActive(false);
+      expect(state.isFullscreenPreviewActive, isFalse);
+      await state.setOverlaySize(1);
+      expect(state.overlaySizeIndex, 1);
+      expect(setBoundsCalls, hasLength(2));
+      expect(setBoundsCalls.last['width'], 550.0);
+      expect(setBoundsCalls.last['height'], 850.0);
+    });
   });
 
   group('IPC client arg parsing & MediaHandleService contracts', () {
@@ -661,6 +710,73 @@ void main() {
       expect(received[0].$2, equals({'mapName': 'Mirage'}));
       expect(received[1].$1, 'show_overlay');
       expect(received[1].$2, isNull);
+    });
+
+    test('OverlayIpcClient 重放挂起指令队列时首条回调抛异常不阻塞后续指令投递', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final sockets = <WebSocket>[];
+      addTearDown(() async {
+        for (final ws in sockets) {
+          await ws.close();
+        }
+        await server.close(force: true);
+      });
+
+      server.listen((HttpRequest req) async {
+        expect(req.uri.queryParameters['token'], 'tok-err-isolation');
+        final ws = await WebSocketTransformer.upgrade(req);
+        sockets.add(ws);
+        ws.add(jsonEncode({
+          'cmd': 'init',
+          'args': {
+            'x': 100.0,
+            'y': 100.0,
+            'sizeIndex': 1,
+            'opacity': 0.9,
+            'navSpeedLevel': 3,
+            'useLegacyIcons': false,
+          },
+        }));
+        ws.add(jsonEncode({'cmd': 'fail_sync'}));
+        ws.add(jsonEncode({'cmd': 'fail_async'}));
+        ws.add(jsonEncode({
+          'cmd': 'delivered_after_errors',
+          'args': {'ok': true},
+        }));
+      });
+
+      final client =
+          OverlayIpcClient(port: server.port, token: 'tok-err-isolation');
+      addTearDown(client.close);
+
+      final initConfig = await client.connectAndAwaitInit();
+      expect(initConfig.x, 100.0);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      final handledOrder = <String>[];
+      Map<String, dynamic>? finalArgs;
+      final done = Completer<void>();
+      client.onCommand = (cmd, args) async {
+        handledOrder.add(cmd);
+        if (cmd == 'fail_sync') {
+          throw StateError('sync replay error');
+        }
+        if (cmd == 'fail_async') {
+          await Future<void>.microtask(() {});
+          throw StateError('async replay error');
+        }
+        finalArgs = args;
+        if (!done.isCompleted) {
+          done.complete();
+        }
+      };
+
+      await done.future.timeout(const Duration(seconds: 2));
+      expect(
+        handledOrder,
+        equals(['fail_sync', 'fail_async', 'delivered_after_errors']),
+      );
+      expect(finalArgs, equals({'ok': true}));
     });
   });
 }

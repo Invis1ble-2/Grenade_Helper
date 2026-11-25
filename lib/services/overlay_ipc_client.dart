@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show debugPrint;
+
 import '../models/overlay_snapshot.dart';
 
 typedef OverlayCommandHandler = FutureOr<void> Function(
@@ -128,7 +130,12 @@ class OverlayIpcClient {
       while (_pendingCommands.isNotEmpty && _onCommand != null) {
         final handler = _onCommand!;
         final (cmd, args) = _pendingCommands.removeAt(0);
-        await handler(cmd, args);
+        try {
+          await handler(cmd, args);
+        } catch (e, st) {
+          debugPrint(
+              '[OverlayIpcClient] Error replaying command $cmd: $e\n$st');
+        }
       }
     } finally {
       _isReplaying = false;

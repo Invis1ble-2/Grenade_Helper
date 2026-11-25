@@ -42,23 +42,53 @@ class PackageTombstoneAndMapImporter {
     }
 
     final toDelete = <Grenade>[];
+    final seenDeleteIds = <int>{};
+    final pendingByUniqueId = <String, LanSyncGrenadeTombstoneEntry>{};
     var skippedCount = 0;
     for (final tombstone in preview.grenadeTombstones) {
-      final grenade = grenadeByUniqueId[tombstone.uniqueId];
-      if (grenade == null) continue;
-      final deletedAt =
-          DateTime.fromMillisecondsSinceEpoch(tombstone.deletedAt);
-      if (grenade.updatedAt.isAfter(deletedAt)) {
-        skippedCount++;
-        continue;
+      final uniqueId = tombstone.uniqueId.trim();
+      final mapName = tombstone.mapName.trim();
+      final grenade = uniqueId.isEmpty ? null : grenadeByUniqueId[uniqueId];
+      if (grenade != null) {
+        final deletedAt =
+            DateTime.fromMillisecondsSinceEpoch(tombstone.deletedAt);
+        if (grenade.updatedAt.isAfter(deletedAt)) {
+          skippedCount++;
+          continue;
+        }
+        if (seenDeleteIds.add(grenade.id)) {
+          toDelete.add(grenade);
+        }
       }
-      toDelete.add(grenade);
+      if (uniqueId.isNotEmpty && mapName.isNotEmpty) {
+        final previous = pendingByUniqueId[uniqueId];
+        if (previous == null || tombstone.deletedAt > previous.deletedAt) {
+          pendingByUniqueId[uniqueId] = LanSyncGrenadeTombstoneEntry(
+            uniqueId: uniqueId,
+            mapName: mapName,
+            deletedAt: tombstone.deletedAt,
+          );
+        }
+      }
     }
 
     final deletedCount = await mediaCleanupDelegate.deleteGrenades(
       toDelete,
       recordSyncTombstones: false,
     );
+    if (pendingByUniqueId.isNotEmpty) {
+      final store = LanSyncLocalStore();
+      final existing = await store.loadGrenadeTombstones(
+        uniqueIds: pendingByUniqueId.keys,
+      );
+      final toPersist = pendingByUniqueId.values.where((entry) {
+        final local = existing[entry.uniqueId];
+        return local == null || entry.deletedAt > local.deletedAt;
+      }).toList(growable: false);
+      if (toPersist.isNotEmpty) {
+        await store.upsertGrenadeTombstones(toPersist);
+      }
+    }
     return (deletedCount: deletedCount, skippedCount: skippedCount);
   }
 
@@ -96,32 +126,36 @@ class PackageTombstoneAndMapImporter {
       return map;
     }
 
+    final pendingByCompositeKey = <String, LanSyncEntityTombstoneEntry>{};
     for (final tombstone in preview.entityTombstones) {
+      var skipped = false;
       switch (tombstone.entityType) {
         case LanSyncEntityTombstoneType.tag:
           final tagUuid =
               (tombstone.payload['tagUuid'] as String? ?? tombstone.entityKey)
                   .trim();
           final map = await resolveMap(tombstone.mapName);
-          if (tagUuid.isEmpty || map == null) continue;
+          if (tagUuid.isEmpty || map == null) break;
           final tag = await isar.tags
               .filter()
               .mapIdEqualTo(map.id)
               .and()
               .tagUuidEqualTo(tagUuid)
               .findFirst();
-          if (tag == null || tag.mapId != map.id) continue;
+          if (tag == null || tag.mapId != map.id) break;
           final deletedAt =
               DateTime.fromMillisecondsSinceEpoch(tombstone.deletedAt);
           if (tag.updatedAt.isAfter(deletedAt)) {
             markSkipped(tombstone.entityType);
-            continue;
+            skipped = true;
+            break;
           }
           final relatedAreas =
               await isar.mapAreas.filter().tagIdEqualTo(tag.id).findAll();
           if (relatedAreas.any((area) => area.updatedAt.isAfter(deletedAt))) {
             markSkipped(tombstone.entityType);
-            continue;
+            skipped = true;
+            break;
           }
           await isar.writeTxn(() async {
             await isar.grenadeTags.filter().tagIdEqualTo(tag.id).deleteAll();
@@ -140,14 +174,14 @@ class PackageTombstoneAndMapImporter {
           final layerName =
               (tombstone.payload['layerName'] as String? ?? '').trim();
           final map = await resolveMap(tombstone.mapName);
-          if (tagUuid.isEmpty || layerName.isEmpty || map == null) continue;
+          if (tagUuid.isEmpty || layerName.isEmpty || map == null) break;
           final tag = await isar.tags
               .filter()
               .mapIdEqualTo(map.id)
               .and()
               .tagUuidEqualTo(tagUuid)
               .findFirst();
-          if (tag == null || tag.mapId != map.id) continue;
+          if (tag == null || tag.mapId != map.id) break;
           await map.layers.load();
           final layer = map.layers
               .where((item) => item.name.trim() == layerName)
@@ -170,14 +204,15 @@ class PackageTombstoneAndMapImporter {
                 .layerIdIsNull()
                 .findAll();
           } else {
-            continue;
+            break;
           }
-          if (matchedAreas.isEmpty) continue;
+          if (matchedAreas.isEmpty) break;
           final deletedAt =
               DateTime.fromMillisecondsSinceEpoch(tombstone.deletedAt);
           if (matchedAreas.any((item) => item.updatedAt.isAfter(deletedAt))) {
             markSkipped(tombstone.entityType);
-            continue;
+            skipped = true;
+            break;
           }
           await isar.writeTxn(() async {
             await isar.mapAreas
@@ -189,7 +224,7 @@ class PackageTombstoneAndMapImporter {
           final map = await resolveMap(tombstone.mapName);
           final nameKey = normalizeFolderNameKey(
               tombstone.payload['nameKey'] as String? ?? '');
-          if (map == null || nameKey.isEmpty) continue;
+          if (map == null || nameKey.isEmpty) break;
           final folders = await isar.favoriteFolders
               .filter()
               .mapIdEqualTo(map.id)
@@ -200,12 +235,13 @@ class PackageTombstoneAndMapImporter {
                 : normalizeFolderNameKey(item.nameKey);
             return localKey == nameKey;
           }).firstOrNull;
-          if (folder == null) continue;
+          if (folder == null) break;
           final deletedAt =
               DateTime.fromMillisecondsSinceEpoch(tombstone.deletedAt);
           if (folder.updatedAt.isAfter(deletedAt)) {
             markSkipped(tombstone.entityType);
-            continue;
+            skipped = true;
+            break;
           }
           final folderService = FavoriteFolderService(isar);
           await folderService.deleteFolder(
@@ -232,13 +268,13 @@ class PackageTombstoneAndMapImporter {
               type == null ||
               impactXRatio == null ||
               impactYRatio == null) {
-            continue;
+            break;
           }
           await map.layers.load();
           final layer = map.layers
               .where((item) => item.name.trim() == layerName)
               .firstOrNull;
-          if (layer == null) continue;
+          if (layer == null) break;
           final groups = await isar.impactGroups
               .filter()
               .layerIdEqualTo(layer.id)
@@ -262,12 +298,13 @@ class PackageTombstoneAndMapImporter {
             );
             return currentKey == targetKey;
           }).firstOrNull;
-          if (group == null) continue;
+          if (group == null) break;
           final deletedAt =
               DateTime.fromMillisecondsSinceEpoch(tombstone.deletedAt);
           if (group.updatedAt.isAfter(deletedAt)) {
             markSkipped(tombstone.entityType);
-            continue;
+            skipped = true;
+            break;
           }
           // 远端墓碑仅解绑关联引用，保持道具原 updatedAt 避免同包更新被判定为较旧而跳过
           final grenades = await isar.grenades
@@ -283,6 +320,45 @@ class PackageTombstoneAndMapImporter {
           });
           markDeleted(tombstone.entityType);
           break;
+      }
+
+      if (!skipped) {
+        final entityType = tombstone.entityType.trim();
+        final entityKey = tombstone.entityKey.trim();
+        final mapName = tombstone.mapName.trim();
+        if (LanSyncEntityTombstoneType.values.contains(entityType) &&
+            entityKey.isNotEmpty &&
+            mapName.isNotEmpty) {
+          final compositeKey = '$entityType|$entityKey';
+          final previous = pendingByCompositeKey[compositeKey];
+          if (previous == null || tombstone.deletedAt > previous.deletedAt) {
+            pendingByCompositeKey[compositeKey] = LanSyncEntityTombstoneEntry(
+              entityType: entityType,
+              entityKey: entityKey,
+              mapName: mapName,
+              deletedAt: tombstone.deletedAt,
+              payload: Map<String, dynamic>.from(tombstone.payload),
+            );
+          }
+        }
+      }
+    }
+
+    if (pendingByCompositeKey.isNotEmpty) {
+      final store = LanSyncLocalStore();
+      final existing = await store.loadEntityTombstones(
+        entityTypes:
+            pendingByCompositeKey.values.map((e) => e.entityType).toSet(),
+      );
+      final toPersist = pendingByCompositeKey.entries
+          .where((entry) {
+            final local = existing[entry.key];
+            return local == null || entry.value.deletedAt > local.deletedAt;
+          })
+          .map((entry) => entry.value)
+          .toList(growable: false);
+      if (toPersist.isNotEmpty) {
+        await store.upsertEntityTombstones(toPersist);
       }
     }
 
