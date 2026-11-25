@@ -114,6 +114,9 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
                 if (HardwareKeyboard.instance.isShiftPressed) {
                   modifiers.add(LogicalKeyboardKey.shift);
                 }
+                if (HardwareKeyboard.instance.isMetaPressed) {
+                  modifiers.add(LogicalKeyboardKey.meta);
+                }
 
                 setState(() {
                   _newConfig = HotkeyConfig(

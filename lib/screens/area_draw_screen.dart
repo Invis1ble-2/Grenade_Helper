@@ -7,7 +7,9 @@ import 'package:isar_community/isar.dart';
 import 'package:photo_view/photo_view.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../main.dart' show sendOverlayCommand;
 import '../models.dart';
+import '../models/tag.dart';
 import '../providers.dart';
 import '../services/area_service.dart';
 import '../widgets/color_picker_widget.dart';
@@ -98,6 +100,8 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
   final Map<int, LayerDraft> _draftByLayerId = {};
   int? _lastUsedColor;
   bool _hasPickedColor = false;
+  bool _isLoadingLayer = false;
+  bool _isSaving = false;
 
   bool get _isTagBoundMultiLayerMode =>
       !widget.isImpactAreaMode && widget.existingTagId != null;
@@ -125,6 +129,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
       if (widget.layer != null) {
         _selectedLayer = widget.layer;
       } else if (widget.layerId != null) {
+        _isLoadingLayer = true;
         _loadImpactLayer(widget.layerId!);
       }
       return;
@@ -170,10 +175,17 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
   }
 
   Future<void> _loadImpactLayer(int layerId) async {
-    final isar = ref.read(isarProvider);
-    final layer = await isar.mapLayers.get(layerId);
-    if (mounted) {
-      setState(() => _selectedLayer = layer);
+    try {
+      final isar = ref.read(isarProvider);
+      final layer = await isar.mapLayers.get(layerId);
+      if (!mounted) return;
+      setState(() {
+        _selectedLayer = layer;
+        _isLoadingLayer = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _isLoadingLayer = false);
     }
   }
 
@@ -261,7 +273,25 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
     await _loadLayerAreaState(preferredLayerId ?? _selectedLayer!.id);
   }
 
-  Future<void> _loadLayerAreaState(int layerId) async {
+  void _syncSharedNameToDrafts(String sharedName) {
+    if (!_isTagBoundMultiLayerMode || widget.lockName || sharedName.isEmpty) {
+      return;
+    }
+    for (final entry in _draftByLayerId.entries.toList()) {
+      if (entry.value.name != sharedName) {
+        _draftByLayerId[entry.key] = LayerDraft(
+          name: sharedName,
+          colorValue: entry.value.colorValue,
+          strokes: entry.value.strokes,
+        );
+      }
+    }
+  }
+
+  Future<void> _loadLayerAreaState(
+    int layerId, {
+    bool preserveCurrentName = false,
+  }) async {
     if (!_isTagBoundMultiLayerMode || !mounted) return;
     final area = _tagAreasByLayerId[layerId];
     final draft = _draftByLayerId[layerId];
@@ -269,6 +299,9 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
       (l) => l.id == layerId,
       orElse: () => _selectedLayer!,
     );
+    final keepCurrentName = preserveCurrentName &&
+        !widget.lockName &&
+        _nameController.text.trim().isNotEmpty;
 
     setState(() {
       _selectedLayer = selected;
@@ -279,7 +312,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
       _redoStack.clear();
 
       if (draft != null) {
-        if (!widget.lockName) {
+        if (!widget.lockName && !keepCurrentName) {
           _nameController.text = draft.name;
         }
         if (!_hasPickedColor) {
@@ -287,7 +320,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
         }
         _strokes.addAll(AreaDrawCodec.cloneStrokes(draft.strokes));
       } else if (area != null) {
-        if (!widget.lockName) {
+        if (!widget.lockName && !keepCurrentName) {
           _nameController.text = area.name;
         }
         if (!_hasPickedColor) {
@@ -295,7 +328,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
         }
         _loadStrokes(area.strokes);
       } else {
-        if (!widget.lockName) {
+        if (!widget.lockName && !keepCurrentName) {
           final fallbackName =
               (widget.initialName ?? widget.area?.name ?? '').trim();
           if (fallbackName.isNotEmpty) {
@@ -732,173 +765,208 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
     }
     if (_isTagBoundMultiLayerMode) {
       _cacheCurrentLayerDraft();
-      await _loadLayerAreaState(selected.id);
+      _syncSharedNameToDrafts(_nameController.text.trim());
+      await _loadLayerAreaState(selected.id, preserveCurrentName: true);
       return;
     }
     setState(() => _selectedLayer = selected);
   }
 
   Future<void> _save() async {
-    if (_currentStroke.isNotEmpty) {
-      _finishFreehandStroke();
-    }
-    if (_penPoints.isNotEmpty) {
-      setState(() => _commitPenPolygon());
-    }
+    if (_isSaving) return;
+    setState(() => _isSaving = true);
+    try {
+      if (_currentStroke.isNotEmpty) {
+        _finishFreehandStroke();
+      }
+      if (_penPoints.isNotEmpty) {
+        setState(() => _commitPenPolygon());
+      }
 
-    if (widget.isImpactAreaMode) {
-      Navigator.pop(context, {
-        'strokes':
-            _strokes.isEmpty ? null : AreaDrawCodec.encodeStrokes(_strokes),
-      });
-      return;
-    }
+      if (widget.isImpactAreaMode) {
+        Navigator.pop(context, {
+          'strokes':
+              _strokes.isEmpty ? null : AreaDrawCodec.encodeStrokes(_strokes),
+        });
+        return;
+      }
 
-    final fallbackName = widget.area?.name ?? widget.initialName ?? '';
-    final typedName = _nameController.text.trim();
-    final name = typedName.isNotEmpty ? typedName : fallbackName.trim();
-    if (name.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('请输入区域名称'),
-          backgroundColor: Colors.orange,
-        ),
-      );
-      return;
-    }
-    final isar = ref.read(isarProvider);
-    final areaService = AreaService(isar);
-
-    if (_isTagBoundMultiLayerMode) {
-      _cacheCurrentLayerDraft();
-      final hasAnyStroke =
-          _draftByLayerId.values.any((e) => e.strokes.isNotEmpty);
-      if (!hasAnyStroke) {
+      final fallbackName = widget.area?.name ?? widget.initialName ?? '';
+      final typedName = _nameController.text.trim();
+      final name = typedName.isNotEmpty ? typedName : fallbackName.trim();
+      if (name.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('请至少绘制一个楼层的区域范围'),
+            content: Text('请输入区域名称'),
             backgroundColor: Colors.orange,
           ),
         );
         return;
       }
+      final isar = ref.read(isarProvider);
+      final areaService = AreaService(isar);
 
-      final tagId = widget.existingTagId!;
-      var savedCount = 0;
-      var deletedCount = 0;
-
-      for (final entry in _draftByLayerId.entries) {
-        final layerId = entry.key;
-        final draft = entry.value;
-        final existing = _tagAreasByLayerId[layerId];
-        if (draft.strokes.isEmpty) {
-          if (existing != null) {
-            await areaService.deleteArea(existing, deleteTag: false);
-            _tagAreasByLayerId.remove(layerId);
-            deletedCount++;
-          }
-          continue;
+      if (_isTagBoundMultiLayerMode) {
+        _cacheCurrentLayerDraft();
+        final hasAnyStroke =
+            _draftByLayerId.values.any((e) => e.strokes.isNotEmpty);
+        if (!hasAnyStroke) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('请至少绘制一个楼层的区域范围'),
+              backgroundColor: Colors.orange,
+            ),
+          );
+          return;
         }
 
-        final strokesJson = AreaDrawCodec.encodeStrokes(draft.strokes);
-        if (existing == null) {
-          final created = await areaService.createArea(
+        final tagId = widget.existingTagId!;
+        final existingTag = await isar.tags.get(tagId);
+        await areaService.ensureAreaTagNameUnique(
+          mapId: widget.gameMap!.id,
+          name: name,
+          dimension: existingTag?.dimension ?? TagDimension.area,
+          excludingTagId: tagId,
+        );
+        var savedCount = 0;
+        var deletedCount = 0;
+
+        for (final entry in _draftByLayerId.entries) {
+          final layerId = entry.key;
+          final draft = entry.value;
+          final existing = _tagAreasByLayerId[layerId];
+          if (draft.strokes.isEmpty) {
+            if (existing != null) {
+              await areaService.deleteArea(existing, deleteTag: false);
+              _tagAreasByLayerId.remove(layerId);
+              deletedCount++;
+            }
+            continue;
+          }
+
+          final strokesJson = AreaDrawCodec.encodeStrokes(draft.strokes);
+          if (existing == null) {
+            final created = await areaService.createArea(
+              name: name,
+              colorValue: _selectedColor,
+              strokes: strokesJson,
+              mapId: widget.gameMap!.id,
+              layerId: layerId,
+              existingTagId: tagId,
+            );
+            _tagAreasByLayerId[layerId] = created;
+            savedCount++;
+            continue;
+          }
+
+          final changed = existing.name != name ||
+              existing.colorValue != _selectedColor ||
+              existing.strokes != strokesJson ||
+              existing.layerId != layerId;
+          if (!changed) continue;
+
+          await areaService.updateArea(
+            area: existing,
             name: name,
             colorValue: _selectedColor,
             strokes: strokesJson,
-            mapId: widget.gameMap!.id,
             layerId: layerId,
-            existingTagId: tagId,
           );
-          _tagAreasByLayerId[layerId] = created;
           savedCount++;
-          continue;
         }
 
-        final changed = existing.name != name ||
-            existing.colorValue != _selectedColor ||
-            existing.strokes != strokesJson ||
-            existing.layerId != layerId;
-        if (!changed) continue;
-
+        sendOverlayCommand('reload_data');
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('区域 "$name" 已保存：更新/新建$savedCount层，清除$deletedCount层'),
+            backgroundColor: Colors.green,
+            duration: const Duration(seconds: 1),
+          ),
+        );
+      } else if (widget.area != null) {
+        if (_strokes.isEmpty) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('请绘制区域范围'),
+              backgroundColor: Colors.orange,
+            ),
+          );
+          return;
+        }
         await areaService.updateArea(
-          area: existing,
+          area: widget.area!,
           name: name,
           colorValue: _selectedColor,
-          strokes: strokesJson,
-          layerId: layerId,
+          strokes: AreaDrawCodec.encodeStrokes(_strokes),
+          layerId: _selectedLayer!.id,
         );
-        savedCount++;
+        sendOverlayCommand('reload_data');
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('区域 "$name" 更新成功'),
+            backgroundColor: Colors.green,
+          ),
+        );
+      } else {
+        if (_strokes.isEmpty) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('请绘制区域范围'),
+              backgroundColor: Colors.orange,
+            ),
+          );
+          return;
+        }
+        await areaService.createArea(
+          name: name,
+          colorValue: _selectedColor,
+          strokes: AreaDrawCodec.encodeStrokes(_strokes),
+          mapId: widget.gameMap!.id,
+          layerId: _selectedLayer!.id,
+          existingTagId: widget.existingTagId,
+        );
+        sendOverlayCommand('reload_data');
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('区域 "$name" 创建成功'),
+            backgroundColor: Colors.green,
+            duration: const Duration(seconds: 1),
+          ),
+        );
       }
 
+      Navigator.pop(context, true);
+    } catch (e) {
       if (!mounted) return;
+      final message = e is StateError ? e.message : '$e';
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('区域 "$name" 已保存：更新/新建$savedCount层，清除$deletedCount层'),
-          backgroundColor: Colors.green,
-          duration: const Duration(seconds: 1),
+          content: Text(message),
+          backgroundColor: Colors.red,
         ),
       );
-    } else if (widget.area != null) {
-      if (_strokes.isEmpty) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('请绘制区域范围'),
-            backgroundColor: Colors.orange,
-          ),
-        );
-        return;
+    } finally {
+      if (mounted) {
+        setState(() => _isSaving = false);
       }
-      await areaService.updateArea(
-        area: widget.area!,
-        name: name,
-        colorValue: _selectedColor,
-        strokes: AreaDrawCodec.encodeStrokes(_strokes),
-        layerId: _selectedLayer!.id,
-      );
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('区域 "$name" 更新成功'),
-          backgroundColor: Colors.green,
-        ),
-      );
-    } else {
-      if (_strokes.isEmpty) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('请绘制区域范围'),
-            backgroundColor: Colors.orange,
-          ),
-        );
-        return;
-      }
-      await areaService.createArea(
-        name: name,
-        colorValue: _selectedColor,
-        strokes: AreaDrawCodec.encodeStrokes(_strokes),
-        mapId: widget.gameMap!.id,
-        layerId: _selectedLayer!.id,
-        existingTagId: widget.existingTagId,
-      );
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('区域 "$name" 创建成功'),
-          backgroundColor: Colors.green,
-          duration: const Duration(seconds: 1),
-        ),
-      );
     }
-
-    Navigator.pop(context, true);
   }
 
   @override
   Widget build(BuildContext context) {
     if (_selectedLayer == null) {
-      return const Scaffold(
-        body: Center(child: CircularProgressIndicator()),
+      return Scaffold(
+        appBar: AppBar(
+          title: Text(widget.isImpactAreaMode ? '绘制爆点区域' : '绘制区域'),
+        ),
+        body: Center(
+          child: _isLoadingLayer
+              ? const CircularProgressIndicator()
+              : const Text('关联楼层不存在'),
+        ),
       );
     }
 

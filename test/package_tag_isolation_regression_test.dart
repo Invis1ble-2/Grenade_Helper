@@ -13,6 +13,7 @@ import 'package:grenade_helper/services/data/lan_sync_package_builder.dart';
 import 'package:grenade_helper/services/data/package_conflict_collector.dart';
 import 'package:grenade_helper/services/data/package_export_engine.dart';
 import 'package:grenade_helper/services/data/package_import_entity_upserter.dart';
+import 'package:grenade_helper/services/data/package_sync_helpers.dart';
 import 'package:grenade_helper/services/data_service.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
@@ -500,5 +501,261 @@ void main() {
     expect(reloadedNewOld!.name, '旧标签名');
     expect(reloadedNewOld.dimension, TagDimension.custom);
     expect(reloadedNewOld.tagUuid, 'uuid-new-old-semantic');
+  });
+
+  test('同包多地图同 tagUuid 导出、预览解析(tags)、语义匹配区域冲突(含|不错位)与导入全链路隔离', () async {
+    final rootDir =
+        await Directory.systemTemp.createTemp('gh_full_chain_cross_uuid_');
+    final srcDir = Directory(p.join(rootDir.path, 'src'))..createSync();
+    final dstDir = Directory(p.join(rootDir.path, 'dst'))..createSync();
+    final srcIsar = await _openTestIsar(srcDir, 'src_cross');
+    final dstIsar = await _openTestIsar(dstDir, 'dst_cross');
+    addTearDown(() async {
+      await srcIsar.close(deleteFromDisk: true);
+      await dstIsar.close(deleteFromDisk: true);
+      if (await rootDir.exists()) {
+        await rootDir.delete(recursive: true);
+      }
+    });
+
+    const sharedUuid = 'multi-map-identical-uuid';
+    final tBase = DateTime(2026, 11, 24, 12);
+    const sharedStrokesA =
+        '[{"isShape":true,"points":[{"x":0.1,"y":0.1},{"x":0.3,"y":0.1}]}]';
+    const localConflictStrokesA =
+        '[{"isShape":true,"points":[{"x":0.7,"y":0.7},{"x":0.9,"y":0.7}]}]';
+    const sharedStrokesB =
+        '[{"isShape":true,"points":[{"x":0.2,"y":0.2},{"x":0.4,"y":0.2}]}]';
+    const localConflictStrokesB =
+        '[{"isShape":true,"points":[{"x":0.8,"y":0.8},{"x":0.9,"y":0.8}]}]';
+
+    final (srcMapA, srcLayerA) =
+        await _createMapWithDefaultLayer(srcIsar, 'MapA');
+    final (srcMapB, srcLayerB) =
+        await _createMapWithDefaultLayer(srcIsar, 'MapB');
+    late Grenade srcGrenadeA;
+    late Grenade srcGrenadeB;
+    await srcIsar.writeTxn(() async {
+      final srcTagA = Tag(
+        tagUuid: sharedUuid,
+        name: 'A点|高台',
+        colorValue: 0xFF4CAF50,
+        dimension: TagDimension.area,
+        isSystem: false,
+        mapId: srcMapA.id,
+        updated: tBase,
+      );
+      final srcTagB = Tag(
+        tagUuid: sharedUuid,
+        name: 'B包点|斜坡',
+        colorValue: 0xFF2196F3,
+        dimension: TagDimension.area,
+        isSystem: false,
+        mapId: srcMapB.id,
+        updated: tBase,
+      );
+      await srcIsar.tags.putAll([srcTagA, srcTagB]);
+      await srcIsar.mapAreas.putAll([
+        MapArea(
+          name: 'A点|高台',
+          colorValue: 0xFF4CAF50,
+          strokes: sharedStrokesA,
+          mapId: srcMapA.id,
+          layerId: srcLayerA.id,
+          tagId: srcTagA.id,
+          createdAt: tBase,
+          updated: tBase,
+        ),
+        MapArea(
+          name: 'B包点|斜坡',
+          colorValue: 0xFF2196F3,
+          strokes: sharedStrokesB,
+          mapId: srcMapB.id,
+          layerId: srcLayerB.id,
+          tagId: srcTagB.id,
+          createdAt: tBase,
+          updated: tBase,
+        ),
+      ]);
+      srcGrenadeA = Grenade(
+        title: 'A图烟',
+        type: GrenadeType.smoke,
+        xRatio: 0.2,
+        yRatio: 0.2,
+        uniqueId: 'g-chain-a',
+        created: tBase,
+        updated: tBase,
+      );
+      srcGrenadeB = Grenade(
+        title: 'B图烟',
+        type: GrenadeType.smoke,
+        xRatio: 0.3,
+        yRatio: 0.3,
+        uniqueId: 'g-chain-b',
+        created: tBase,
+        updated: tBase,
+      );
+      await srcIsar.grenades.putAll([srcGrenadeA, srcGrenadeB]);
+      srcGrenadeA.layer.value = srcLayerA;
+      await srcGrenadeA.layer.save();
+      srcGrenadeB.layer.value = srcLayerB;
+      await srcGrenadeB.layer.save();
+      await srcIsar.grenadeTags.putAll([
+        GrenadeTag(grenadeId: srcGrenadeA.id, tagId: srcTagA.id),
+        GrenadeTag(grenadeId: srcGrenadeB.id, tagId: srcTagB.id),
+      ]);
+    });
+
+    // 1) 导出阶段按 (mapId, uuid) 去重，同时保留两张图同 UUID 标签
+    final exportEngine = PackageExportEngine(srcIsar);
+    final bundle =
+        await exportEngine.buildExportBundle([srcGrenadeA, srcGrenadeB]);
+    expect(bundle.tags, hasLength(2));
+    expect(
+      bundle.tags.map((e) => e['mapName']).toSet(),
+      equals({'MapA', 'MapB'}),
+    );
+
+    final pkgPath = p.join(rootDir.path, 'multi_map_same_uuid.cs2pkg');
+    final encoder = ZipFileEncoder();
+    encoder.create(pkgPath);
+    encoder.addArchiveFile(
+      ArchiveFile.string(
+        'data.json',
+        jsonEncode({
+          'schemaVersion': exportSchemaVersion,
+          'grenades': bundle.grenades,
+          'tags': bundle.tags,
+          'areas': bundle.areas,
+          'maps': bundle.maps,
+        }),
+      ),
+    );
+    await encoder.close();
+
+    // 目标端：MapA 用同语义不同 UUID 触发语义匹配冲突，MapB 用同 UUID 触发冲突
+    final (dstMapA, dstLayerA) =
+        await _createMapWithDefaultLayer(dstIsar, 'MapA');
+    final (dstMapB, dstLayerB) =
+        await _createMapWithDefaultLayer(dstIsar, 'MapB');
+    late Tag dstTagASemantic;
+    late Tag dstTagB;
+    late MapArea dstAreaA;
+    late MapArea dstAreaB;
+    await dstIsar.writeTxn(() async {
+      dstTagASemantic = Tag(
+        tagUuid: 'dst-a-different-uuid',
+        name: 'A点|高台',
+        colorValue: 0xFF4CAF50,
+        dimension: TagDimension.area,
+        isSystem: false,
+        mapId: dstMapA.id,
+        updated: tBase,
+      );
+      dstTagB = Tag(
+        tagUuid: sharedUuid,
+        name: 'B包点|斜坡',
+        colorValue: 0xFF2196F3,
+        dimension: TagDimension.area,
+        isSystem: false,
+        mapId: dstMapB.id,
+        updated: tBase,
+      );
+      await dstIsar.tags.putAll([dstTagASemantic, dstTagB]);
+      dstAreaA = MapArea(
+        name: 'A点|高台',
+        colorValue: 0xFF4CAF50,
+        strokes: localConflictStrokesA,
+        mapId: dstMapA.id,
+        layerId: dstLayerA.id,
+        tagId: dstTagASemantic.id,
+        createdAt: tBase,
+        updated: tBase,
+      );
+      dstAreaB = MapArea(
+        name: 'B包点|斜坡',
+        colorValue: 0xFF2196F3,
+        strokes: localConflictStrokesB,
+        mapId: dstMapB.id,
+        layerId: dstLayerB.id,
+        tagId: dstTagB.id,
+        createdAt: tBase,
+        updated: tBase,
+      );
+      await dstIsar.mapAreas.putAll([dstAreaA, dstAreaB]);
+    });
+
+    // 2) 预览解析完整存入 PackagePreviewResult.tags
+    final dstDataService = DataService(dstIsar);
+    final preview = await dstDataService.previewPackage(pkgPath);
+    expect(preview, isNotNull);
+    expect(preview!.tags, hasLength(2));
+    expect(
+      preview.tags.map((e) => scopedTagUuidKey(e.mapName, e.tagUuid)).toSet(),
+      equals({
+        scopedTagUuidKey('MapA', sharedUuid),
+        scopedTagUuidKey('MapB', sharedUuid),
+      }),
+    );
+
+    // 3) 无 tagResolutions 时语义匹配标签同样触发区域冲突，且名称含 | 不错位
+    final collector = PackageConflictCollector(
+      dstIsar,
+      LanSyncPackageBuilder(dstIsar, PackageExportEngine(dstIsar)),
+    );
+    final areaConflicts = await collector.collectAreaConflicts(
+      preview,
+      {'g-chain-a', 'g-chain-b'},
+      tagResolutions: const {},
+    );
+    expect(areaConflicts, hasLength(2));
+    final conflictA = areaConflicts.firstWhere((c) => c.mapName == 'MapA');
+    final conflictB = areaConflicts.firstWhere((c) => c.mapName == 'MapB');
+    expect(conflictA.tagUuid, sharedUuid);
+    expect(conflictA.tagName, 'A点|高台');
+    expect(conflictA.layers, equals(['Default']));
+    expect(conflictB.tagUuid, sharedUuid);
+    expect(conflictB.tagName, 'B包点|斜坡');
+    expect(conflictB.layers, equals(['Default']));
+
+    // 4) 全链路按 (mapName, tagUuid) 隔离导入与冲突决议，MapA 覆盖，MapB 保留本地
+    await dstDataService.importFromPreview(
+      preview,
+      {'g-chain-a', 'g-chain-b'},
+      areaResolutions: {
+        scopedTagUuidKey('MapA', sharedUuid):
+            ImportAreaConflictResolution.overwriteShared,
+        scopedTagUuidKey('MapB', sharedUuid):
+            ImportAreaConflictResolution.keepLocal,
+      },
+    );
+
+    final importedGA = await dstIsar.grenades
+        .filter()
+        .uniqueIdEqualTo('g-chain-a')
+        .findFirst();
+    final importedGB = await dstIsar.grenades
+        .filter()
+        .uniqueIdEqualTo('g-chain-b')
+        .findFirst();
+    expect(importedGA, isNotNull);
+    expect(importedGB, isNotNull);
+
+    final gATags = await dstIsar.grenadeTags
+        .filter()
+        .grenadeIdEqualTo(importedGA!.id)
+        .findAll();
+    final gBTags = await dstIsar.grenadeTags
+        .filter()
+        .grenadeIdEqualTo(importedGB!.id)
+        .findAll();
+    expect(gATags.single.tagId, dstTagASemantic.id);
+    expect(gBTags.single.tagId, dstTagB.id);
+
+    expect((await dstIsar.mapAreas.get(dstAreaA.id))!.strokes, sharedStrokesA);
+    expect(
+      (await dstIsar.mapAreas.get(dstAreaB.id))!.strokes,
+      localConflictStrokesB,
+    );
   });
 }

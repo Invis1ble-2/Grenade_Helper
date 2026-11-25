@@ -252,7 +252,7 @@ Future<Map<String, dynamic>?> showDeleteTagConfirmDialog(
   Tag tag,
   int relatedAreaCount,
 ) {
-  bool deleteRelatedAreas = false;
+  bool deleteRelatedAreas = relatedAreaCount > 0;
   return showDialog<Map<String, dynamic>>(
     context: context,
     builder: (ctx) => StatefulBuilder(
@@ -344,11 +344,16 @@ class _RenameTagGroupDialogState extends State<_RenameTagGroupDialog> {
         controller: _controller,
         decoration: const InputDecoration(
           labelText: '分组名称',
+          hintText: '留空保存可恢复默认名称',
           border: OutlineInputBorder(),
         ),
         autofocus: true,
       ),
       actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, ''),
+          child: const Text('恢复默认'),
+        ),
         TextButton(
           onPressed: () => Navigator.pop(context),
           child: const Text('取消'),

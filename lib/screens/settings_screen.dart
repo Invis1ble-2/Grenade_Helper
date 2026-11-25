@@ -78,6 +78,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   String _currentDataPath = '';
   String _defaultDataPath = '';
   int _mutationEpoch = 0;
+  bool _isSwitchingDataDirectory = false;
 
   bool get _isDesktop =>
       Platform.isWindows || Platform.isMacOS || Platform.isLinux;
@@ -435,22 +436,26 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             DesktopDataStorageSection(
               currentDataPath: _currentDataPath,
               defaultDataPath: _defaultDataPath,
-              onResetToDefaultPath: () =>
-                  SettingsDataActions.resetToDefaultPath(
-                context: context,
-                settingsService: widget.settingsService!,
-                currentDataPath: _currentDataPath,
-                defaultDataPath: _defaultDataPath,
-                onPathUpdated: (path) =>
-                    _updateStateSetting(() => _currentDataPath = path),
+              onResetToDefaultPath: () => _runDataDirectorySwitch(
+                () => SettingsDataActions.resetToDefaultPath(
+                  context: context,
+                  settingsService: widget.settingsService!,
+                  currentDataPath: _currentDataPath,
+                  defaultDataPath: _defaultDataPath,
+                  onPathUpdated: (path) =>
+                      _updateStateSetting(() => _currentDataPath = path),
+                  ref: ref,
+                ),
               ),
-              onChangeDataDirectory: () =>
-                  SettingsDataActions.changeDataDirectory(
-                context: context,
-                settingsService: widget.settingsService!,
-                currentDataPath: _currentDataPath,
-                onPathUpdated: (path) =>
-                    _updateStateSetting(() => _currentDataPath = path),
+              onChangeDataDirectory: () => _runDataDirectorySwitch(
+                () => SettingsDataActions.changeDataDirectory(
+                  context: context,
+                  settingsService: widget.settingsService!,
+                  currentDataPath: _currentDataPath,
+                  onPathUpdated: (path) =>
+                      _updateStateSetting(() => _currentDataPath = path),
+                  ref: ref,
+                ),
               ),
             ),
           DataManagementSection(
@@ -499,6 +504,16 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       result.add(sections[index]);
     }
     return result;
+  }
+
+  Future<void> _runDataDirectorySwitch(Future<void> Function() action) async {
+    if (_isSwitchingDataDirectory) return;
+    _isSwitchingDataDirectory = true;
+    try {
+      await action();
+    } finally {
+      _isSwitchingDataDirectory = false;
+    }
   }
 
   Future<void> _resetHotkeysToDefault() async {

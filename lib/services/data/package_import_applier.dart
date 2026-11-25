@@ -1,5 +1,6 @@
 import 'package:archive/archive_io.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/services.dart' show MissingPluginException;
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
@@ -7,7 +8,10 @@ import 'package:uuid/uuid.dart';
 import '../../main.dart' show sendOverlayCommand;
 import '../../models.dart';
 import '../../models/grenade_tag.dart';
+import '../../models/map_area.dart';
+import '../../models/tag.dart';
 import '../lan_sync/lan_sync_local_store.dart';
+import '../lan_sync/store/lan_sync_store_codec.dart';
 import 'data_package_models.dart';
 import 'data_sync_and_media_models.dart';
 import 'lan_sync_package_builder.dart';
@@ -101,6 +105,15 @@ class PackageImportApplier {
     final importFileName = p.basename(preview.filePath);
     final dataPath = isar.directory ?? '';
 
+    final isPartialNormalSelection = mode == ImportPackageMode.normal &&
+        selectedUniqueIds.isNotEmpty &&
+        selectedUniqueIds.length < preview.totalCount;
+    final allowedMapNames = isPartialNormalSelection
+        ? collectSelectedMapNames(preview, selectedUniqueIds)
+        : null;
+    final scopedSelectionIds =
+        isPartialNormalSelection ? selectedUniqueIds : null;
+
     final tombstoneResult = allowAppliedTombstones
         ? await tombstoneAndMapImporter.applyGrenadeTombstones(preview)
         : (deletedCount: 0, skippedCount: 0);
@@ -110,7 +123,11 @@ class PackageImportApplier {
             deletedCount: 0,
             skippedCount: 0,
           );
-    final selectedTagUuids = collectImportTagUuids(preview, selectedUniqueIds);
+    final selectedTagUuids = collectImportTagUuids(
+      preview,
+      selectedUniqueIds,
+      allowedMapNames: allowedMapNames,
+    );
     var tagIdByUuid = <String, int>{};
     var favoriteFolderIdByRef = <String, int>{};
     var impactGroupIdByRef = <String, int>{};
@@ -134,23 +151,34 @@ class PackageImportApplier {
         packageArchive: packageArchive,
         dataPath: dataPath,
         importedMediaPathCache: importedMediaPathCache,
+        allowedMapNames: allowedMapNames,
       );
 
       tagIdByUuid = await entityUpserter.upsertTagsForImport(
         preview,
         selectedTagUuids,
         tagResolutions: tagResolutions,
+        allowedMapNames: allowedMapNames,
+        selectedUniqueIds: scopedSelectionIds,
       );
       await entityUpserter.upsertAreasForImport(
         preview,
         selectedTagUuids,
         tagIdByUuid: tagIdByUuid,
         areaResolutions: areaResolutions,
+        allowedMapNames: allowedMapNames,
       );
       favoriteFolderIdByRef =
-          await entityUpserter.upsertFavoriteFoldersForImport(preview);
-      impactGroupIdByRef =
-          await entityUpserter.upsertImpactGroupsForImport(preview);
+          await entityUpserter.upsertFavoriteFoldersForImport(
+        preview,
+        allowedMapNames: allowedMapNames,
+        selectedUniqueIds: scopedSelectionIds,
+      );
+      impactGroupIdByRef = await entityUpserter.upsertImpactGroupsForImport(
+        preview,
+        allowedMapNames: allowedMapNames,
+        selectedUniqueIds: scopedSelectionIds,
+      );
 
       if (hasGrenadeSelection) {
         for (final mapGrenades in preview.grenadesByMap.values) {
@@ -195,15 +223,23 @@ class PackageImportApplier {
                   preview,
                   packageArchive,
                   dataPath,
+                  layer,
                   importedMediaPathCache,
                 );
-                await _replaceGrenadeTags(existing.id, tagUuids, tagIdByUuid);
+                await _replaceGrenadeTags(
+                  existing.id,
+                  mapName: map.name,
+                  tagUuids: tagUuids,
+                  tagIdByUuid: tagIdByUuid,
+                );
                 await _applyLanSyncRefsToGrenade(
                   existing,
                   item,
                   targetLayerId: layer.id,
                   favoriteFolderIdByRef: favoriteFolderIdByRef,
                   impactGroupIdByRef: impactGroupIdByRef,
+                  mode: mode,
+                  isExisting: true,
                 );
                 importedGrenades.add(existing);
                 updatedCount++;
@@ -220,13 +256,20 @@ class PackageImportApplier {
                 importedUniqueId,
                 importedMediaPathCache,
               );
-              await _replaceGrenadeTags(newGrenade.id, tagUuids, tagIdByUuid);
+              await _replaceGrenadeTags(
+                newGrenade.id,
+                mapName: map.name,
+                tagUuids: tagUuids,
+                tagIdByUuid: tagIdByUuid,
+              );
               await _applyLanSyncRefsToGrenade(
                 newGrenade,
                 item,
                 targetLayerId: layer.id,
                 favoriteFolderIdByRef: favoriteFolderIdByRef,
                 impactGroupIdByRef: impactGroupIdByRef,
+                mode: mode,
+                isExisting: false,
               );
               importedGrenades.add(newGrenade);
               newCount++;
@@ -265,6 +308,16 @@ class PackageImportApplier {
     if (earlyExitMessage.isNotEmpty) {
       return earlyExitMessage;
     }
+
+    await _cleanupStaleTombstonesAfterImport(
+      preview,
+      importedGrenades: importedGrenades,
+      allowedMapNames: allowedMapNames,
+      selectedTagUuids: selectedTagUuids,
+      tagIdByUuid: tagIdByUuid,
+      favoriteFolderIdByRef: favoriteFolderIdByRef,
+      impactGroupIdByRef: impactGroupIdByRef,
+    );
 
     final messages = <String>[];
     if (newCount > 0) messages.add('新增 $newCount 个');
@@ -374,11 +427,17 @@ class PackageImportApplier {
     required int targetLayerId,
     required Map<String, int> favoriteFolderIdByRef,
     required Map<String, int> impactGroupIdByRef,
+    required ImportPackageMode mode,
+    required bool isExisting,
   }) async {
     var changed = false;
 
-    if (item.containsKey('isFavorite') ||
-        item.containsKey('favoriteFolderRef')) {
+    final shouldPreserveLocalFavorite = mode == ImportPackageMode.normal &&
+        isExisting &&
+        item['isFavorite'] != true;
+    if (!shouldPreserveLocalFavorite &&
+        (item.containsKey('isFavorite') ||
+            item.containsKey('favoriteFolderRef'))) {
       final isFavorite = item['isFavorite'] == true;
       int? favoriteFolderId;
       if (isFavorite) {
@@ -458,13 +517,15 @@ class PackageImportApplier {
   }
 
   Future<void> _replaceGrenadeTags(
-    int grenadeId,
-    List<String> tagUuids,
-    Map<String, int> tagIdByUuid,
-  ) async {
+    int grenadeId, {
+    required String mapName,
+    required List<String> tagUuids,
+    required Map<String, int> tagIdByUuid,
+  }) async {
     final targetTagIds = <int>{};
     for (final uuid in tagUuids) {
-      final tagId = tagIdByUuid[uuid];
+      final tagId =
+          tagIdByUuid[scopedTagUuidKey(mapName, uuid)] ?? tagIdByUuid[uuid];
       if (tagId != null) {
         targetTagIds.add(tagId);
       }
@@ -479,55 +540,104 @@ class PackageImportApplier {
     });
   }
 
-  Future<void> _writeGrenadeStepsAndMedias(
-    Grenade targetGrenade,
+  Future<
+      ({
+        List<({GrenadeStep step, List<StepMedia> medias})> entries,
+        List<({String cacheKey, String savePath})> newlyCreatedMedias,
+      })> _prepareGrenadeStepsAndMedias(
     Map<String, dynamic> item,
     PackagePreviewResult preview,
     Archive? packageArchive,
     String dataPath,
     Map<String, String> importedMediaPathCache,
   ) async {
-    final stepsList = item['steps'] as List;
-    for (final sItem in stepsList) {
-      final step = GrenadeStep(
-        title: sItem['title'] ?? '',
-        description: sItem['description'],
-        stepIndex: sItem['index'],
-      );
-      final mediasList = sItem['medias'] as List;
-      final mediasToCreate = <StepMedia>[];
-      for (final mItem in mediasList) {
-        final fileName = mItem['path'];
-        final savePath =
-            await tombstoneAndMapImporter.materializePackageMediaFile(
-          preview: preview,
-          packageArchive: packageArchive,
-          packageMediaPath: fileName as String? ?? '',
-          dataPath: dataPath,
-          importedMediaPathCache: importedMediaPathCache,
+    final orderedSteps =
+        normalizeOrderedGrenadeSteps((item['steps'] as List?) ?? const []);
+    final entries = <({GrenadeStep step, List<StepMedia> medias})>[];
+    final newlyCreatedMedias = <({String cacheKey, String savePath})>[];
+
+    try {
+      for (var stepIdx = 0; stepIdx < orderedSteps.length; stepIdx++) {
+        final sItem = orderedSteps[stepIdx];
+        final step = GrenadeStep(
+          title: sItem['title'] as String? ?? '',
+          description: sItem['description'] as String? ?? '',
+          stepIndex: (sItem['index'] as num?)?.toInt() ?? stepIdx,
         );
-        if (savePath != null) {
-          mediasToCreate
-              .add(StepMedia(localPath: savePath, type: mItem['type']));
+        final mediasList = normalizeOrderedStepMedias(
+          (sItem['medias'] as List?) ?? const [],
+        );
+        final mediasToCreate = <StepMedia>[];
+        for (var mediaIdx = 0; mediaIdx < mediasList.length; mediaIdx++) {
+          final mItem = mediasList[mediaIdx];
+          final rawPath = mItem['path'] as String? ?? '';
+          final fileName = extractArchiveFileNameFromPackagePath(rawPath);
+          final cacheKey = fileName.toLowerCase();
+          final wasCached = cacheKey.isNotEmpty &&
+              importedMediaPathCache.containsKey(cacheKey);
+          final savePath =
+              await tombstoneAndMapImporter.materializePackageMediaFile(
+            preview: preview,
+            packageArchive: packageArchive,
+            packageMediaPath: rawPath,
+            dataPath: dataPath,
+            importedMediaPathCache: importedMediaPathCache,
+          );
+          if (savePath != null) {
+            if (!wasCached && cacheKey.isNotEmpty) {
+              newlyCreatedMedias.add((cacheKey: cacheKey, savePath: savePath));
+            }
+            final sortOrder = (mItem['sortOrder'] as num?)?.toInt() ?? mediaIdx;
+            mediasToCreate.add(StepMedia(
+              localPath: savePath,
+              type: mItem['type'] as int? ?? MediaType.image,
+              sortOrder: sortOrder,
+            ));
+          }
         }
+        entries.add((step: step, medias: mediasToCreate));
       }
-      await isar.writeTxn(() async {
-        await isar.grenadeSteps.put(step);
-        step.grenade.value = targetGrenade;
-        await step.grenade.save();
-        targetGrenade.steps.add(step);
-        for (final media in mediasToCreate) {
-          await isar.stepMedias.put(media);
-          media.step.value = step;
-          await media.step.save();
-          step.medias.add(media);
-        }
-        await step.medias.save();
-      });
+      return (entries: entries, newlyCreatedMedias: newlyCreatedMedias);
+    } catch (_) {
+      await _rollbackNewlyCreatedMedias(
+        newlyCreatedMedias,
+        importedMediaPathCache,
+      );
+      rethrow;
     }
-    await isar.writeTxn(() async {
-      await targetGrenade.steps.save();
-    });
+  }
+
+  Future<void> _rollbackNewlyCreatedMedias(
+    List<({String cacheKey, String savePath})> newlyCreatedMedias,
+    Map<String, String> importedMediaPathCache,
+  ) async {
+    for (final created in newlyCreatedMedias) {
+      if (importedMediaPathCache[created.cacheKey] == created.savePath) {
+        importedMediaPathCache.remove(created.cacheKey);
+      }
+      await MediaCleanupDelegate.deleteMediaFile(created.savePath);
+    }
+  }
+
+  Future<void> _writePreparedStepsAndMediasInTxn(
+    Grenade targetGrenade,
+    List<({GrenadeStep step, List<StepMedia> medias})> entries,
+  ) async {
+    for (final entry in entries) {
+      final step = entry.step;
+      await isar.grenadeSteps.put(step);
+      step.grenade.value = targetGrenade;
+      await step.grenade.save();
+      targetGrenade.steps.add(step);
+      for (final media in entry.medias) {
+        await isar.stepMedias.put(media);
+        media.step.value = step;
+        await media.step.save();
+        step.medias.add(media);
+      }
+      await step.medias.save();
+    }
+    await targetGrenade.steps.save();
   }
 
   Future<void> _updateExistingGrenade(
@@ -536,78 +646,101 @@ class PackageImportApplier {
     PackagePreviewResult preview,
     Archive? packageArchive,
     String dataPath,
+    MapLayer layer,
     Map<String, String> importedMediaPathCache,
   ) async {
-    existing.title = item['title'];
-    existing.type = item['type'];
-    existing.team = item['team'];
-    existing.author = item['author'] as String?;
-    existing.sourceUrl = item['sourceUrl'] as String?;
-    existing.sourceNote = item['sourceNote'] as String?;
-    if (item.containsKey('description')) {
-      existing.description = item['description'] as String?;
-    }
-    existing.hasLocalEdits = false;
-    existing.isImported = true;
-    existing.xRatio = (item['x'] as num).toDouble();
-    existing.yRatio = (item['y'] as num).toDouble();
-    existing.impactXRatio = (item['impactX'] as num?)?.toDouble();
-    existing.impactYRatio = (item['impactY'] as num?)?.toDouble();
-    existing.impactAreaStrokes = item['impactAreaStrokes'] as String?;
-    existing.updatedAt = DateTime.fromMillisecondsSinceEpoch(item['updatedAt']);
-    existing.isNewImport = true;
-    _sanitizeImportedGrenadeFields(existing);
-    if (!item.containsKey('impactGroupRef') && existing.impactGroupId != null) {
-      final group = await isar.impactGroups.get(existing.impactGroupId!);
-      final hasImpact =
-          existing.impactXRatio != null && existing.impactYRatio != null;
-      final isDistanceValid = hasImpact &&
-          group != null &&
-          _isWithinImpactGroupRadius(
-            group,
-            existing.impactXRatio!,
-            existing.impactYRatio!,
-          );
-      if (group == null ||
-          group.type != existing.type ||
-          !hasImpact ||
-          !isDistanceValid) {
-        existing.impactGroupId = null;
-      }
-    }
-    await isar.writeTxn(() async {
-      await isar.grenades.put(existing);
-    });
-
-    await existing.steps.load();
-    final oldMediaPaths = <String>{};
-    await isar.writeTxn(() async {
-      for (final step in existing.steps) {
-        await step.medias.load();
-        for (final media in step.medias) {
-          final path = media.localPath.trim();
-          if (path.isNotEmpty) {
-            oldMediaPaths.add(path);
-          }
-          await isar.stepMedias.delete(media.id);
-        }
-        await isar.grenadeSteps.delete(step.id);
-      }
-    });
-    existing.steps.clear();
-    await isar.writeTxn(() async {
-      await existing.steps.save();
-    });
-    await mediaCleanupDelegate.deleteMediaFilesIfUnused(oldMediaPaths);
-
-    await _writeGrenadeStepsAndMedias(
-      existing,
+    final prepared = await _prepareGrenadeStepsAndMedias(
       item,
       preview,
       packageArchive,
       dataPath,
       importedMediaPathCache,
     );
+
+    final oldMediaPaths = <String>{};
+    final oldStepIds = <int>[];
+    final oldMediaIds = <int>[];
+    try {
+      await existing.layer.load();
+      await existing.steps.load();
+      for (final step in existing.steps) {
+        oldStepIds.add(step.id);
+        await step.medias.load();
+        for (final media in step.medias) {
+          oldMediaIds.add(media.id);
+          final path = media.localPath.trim();
+          if (path.isNotEmpty) {
+            oldMediaPaths.add(path);
+          }
+        }
+      }
+
+      existing.title = item['title'];
+      existing.type = item['type'];
+      existing.team = item['team'];
+      existing.author = item['author'] as String?;
+      existing.sourceUrl = item['sourceUrl'] as String?;
+      existing.sourceNote = item['sourceNote'] as String?;
+      if (item.containsKey('description')) {
+        existing.description = item['description'] as String?;
+      }
+      existing.hasLocalEdits = false;
+      existing.isImported = true;
+      existing.xRatio = (item['x'] as num).toDouble();
+      existing.yRatio = (item['y'] as num).toDouble();
+      existing.impactXRatio = (item['impactX'] as num?)?.toDouble();
+      existing.impactYRatio = (item['impactY'] as num?)?.toDouble();
+      existing.impactAreaStrokes = item['impactAreaStrokes'] as String?;
+      existing.updatedAt = item['updatedAt'] != null
+          ? DateTime.fromMillisecondsSinceEpoch(item['updatedAt'] as int)
+          : DateTime.now();
+      existing.isNewImport = true;
+      _sanitizeImportedGrenadeFields(existing);
+      if (!item.containsKey('impactGroupRef') &&
+          existing.impactGroupId != null) {
+        final group = await isar.impactGroups.get(existing.impactGroupId!);
+        final hasImpact =
+            existing.impactXRatio != null && existing.impactYRatio != null;
+        final isDistanceValid = hasImpact &&
+            group != null &&
+            _isWithinImpactGroupRadius(
+              group,
+              existing.impactXRatio!,
+              existing.impactYRatio!,
+            );
+        if (group == null ||
+            group.type != existing.type ||
+            !hasImpact ||
+            !isDistanceValid) {
+          existing.impactGroupId = null;
+        }
+      }
+
+      final layerChanged = existing.layer.value?.id != layer.id;
+      await isar.writeTxn(() async {
+        await isar.grenades.put(existing);
+        if (layerChanged) {
+          existing.layer.value = layer;
+          await existing.layer.save();
+        }
+        if (oldMediaIds.isNotEmpty) {
+          await isar.stepMedias.deleteAll(oldMediaIds);
+        }
+        if (oldStepIds.isNotEmpty) {
+          await isar.grenadeSteps.deleteAll(oldStepIds);
+        }
+        existing.steps.clear();
+        await _writePreparedStepsAndMediasInTxn(existing, prepared.entries);
+      });
+    } catch (_) {
+      await _rollbackNewlyCreatedMedias(
+        prepared.newlyCreatedMedias,
+        importedMediaPathCache,
+      );
+      rethrow;
+    }
+
+    await mediaCleanupDelegate.deleteMediaFilesIfUnused(oldMediaPaths);
   }
 
   Future<Grenade> _createNewGrenade(
@@ -619,6 +752,14 @@ class PackageImportApplier {
     String? uniqueId,
     Map<String, String> importedMediaPathCache,
   ) async {
+    final prepared = await _prepareGrenadeStepsAndMedias(
+      item,
+      preview,
+      packageArchive,
+      dataPath,
+      importedMediaPathCache,
+    );
+
     final g = Grenade(
       title: item['title'],
       type: item['type'],
@@ -646,24 +787,244 @@ class PackageImportApplier {
     g.impactYRatio = (item['impactY'] as num?)?.toDouble();
     g.impactAreaStrokes = item['impactAreaStrokes'] as String?;
     _sanitizeImportedGrenadeFields(g);
-    await isar.writeTxn(() async {
-      await isar.grenades.put(g);
-    });
-
-    g.layer.value = layer;
-    await isar.writeTxn(() async {
-      await g.layer.save();
-    });
-
-    await _writeGrenadeStepsAndMedias(
-      g,
-      item,
-      preview,
-      packageArchive,
-      dataPath,
-      importedMediaPathCache,
-    );
+    try {
+      await isar.writeTxn(() async {
+        await isar.grenades.put(g);
+        g.layer.value = layer;
+        await g.layer.save();
+        await _writePreparedStepsAndMediasInTxn(g, prepared.entries);
+      });
+    } catch (_) {
+      await _rollbackNewlyCreatedMedias(
+        prepared.newlyCreatedMedias,
+        importedMediaPathCache,
+      );
+      rethrow;
+    }
 
     return g;
+  }
+
+  Future<void> _cleanupStaleTombstonesAfterImport(
+    PackagePreviewResult preview, {
+    required List<Grenade> importedGrenades,
+    required Set<String>? allowedMapNames,
+    required Set<String> selectedTagUuids,
+    required Map<String, int> tagIdByUuid,
+    required Map<String, int> favoriteFolderIdByRef,
+    required Map<String, int> impactGroupIdByRef,
+  }) async {
+    final store = LanSyncLocalStore();
+    if (importedGrenades.isNotEmpty) {
+      final grenadeUpdatedAtById = <String, int>{};
+      for (final grenade in importedGrenades) {
+        final uid = (grenade.uniqueId ?? '').trim();
+        if (uid.isEmpty) continue;
+        grenadeUpdatedAtById[uid] = grenade.updatedAt.millisecondsSinceEpoch;
+      }
+      if (grenadeUpdatedAtById.isNotEmpty) {
+        try {
+          await store.removeGrenadeTombstones(
+            grenadeUpdatedAtById.keys,
+            entityUpdatedAtMsById: grenadeUpdatedAtById,
+          );
+        } on MissingPluginException {
+          // 忽略未挂载 SharedPreferences 插件的纯本地测试环境
+        }
+      }
+    }
+
+    final entityKeys =
+        <({String entityType, String entityKey, String mapName})>[];
+    final updatedAtByScopedKey = <String, int>{};
+
+    void addEntityCleanupKey({
+      required String entityType,
+      required String entityKey,
+      required String mapName,
+      required int updatedAtMs,
+    }) {
+      final normalizedKey = entityKey.trim();
+      final normalizedMap = mapName.trim();
+      if (normalizedKey.isEmpty || normalizedMap.isEmpty) return;
+      final scoped = LanSyncStoreCodec.disambiguatedEntityTombstoneKey(
+        entityType,
+        normalizedKey,
+        normalizedMap,
+      );
+      if (!updatedAtByScopedKey.containsKey(scoped)) {
+        entityKeys.add((
+          entityType: entityType,
+          entityKey: normalizedKey,
+          mapName: normalizedMap,
+        ));
+        updatedAtByScopedKey[scoped] = updatedAtMs;
+      } else if (updatedAtMs > updatedAtByScopedKey[scoped]!) {
+        updatedAtByScopedKey[scoped] = updatedAtMs;
+      }
+    }
+
+    final scopedTags = collectScopedImportTags(
+      preview,
+      selectedTagUuids,
+      allowedMapNames: allowedMapNames,
+    );
+    final localTagById = <int, Tag>{};
+    for (final shared in scopedTags) {
+      final mapName = shared.mapName.trim();
+      final tagUuid = shared.tagUuid.trim();
+      final tagId = tagIdByUuid[scopedTagUuidKey(mapName, tagUuid)] ??
+          tagIdByUuid[tagUuid];
+      if (tagId == null) continue;
+      final localTag = localTagById[tagId] ?? await isar.tags.get(tagId);
+      if (localTag == null) continue;
+      localTagById[tagId] = localTag;
+      final updatedAtMs = localTag.updatedAt.millisecondsSinceEpoch;
+      addEntityCleanupKey(
+        entityType: LanSyncEntityTombstoneType.tag,
+        entityKey: localTag.tagUuid,
+        mapName: mapName,
+        updatedAtMs: updatedAtMs,
+      );
+      if (localTag.tagUuid.trim() != tagUuid) {
+        addEntityCleanupKey(
+          entityType: LanSyncEntityTombstoneType.tag,
+          entityKey: tagUuid,
+          mapName: mapName,
+          updatedAtMs: updatedAtMs,
+        );
+      }
+    }
+
+    final mapByName = <String, GameMap>{};
+    final layerIdByMapAndName = <String, int>{};
+    Future<GameMap?> resolveMapWithLayers(String mapName) async {
+      final existing = mapByName[mapName];
+      if (existing != null) return existing;
+      final map = await isar.gameMaps.filter().nameEqualTo(mapName).findFirst();
+      if (map != null) {
+        mapByName[mapName] = map;
+        await map.layers.load();
+        for (final layer in map.layers) {
+          layerIdByMapAndName['$mapName|${layer.name}'] = layer.id;
+        }
+      }
+      return map;
+    }
+
+    for (final area in preview.areas) {
+      final mapName = area.mapName.trim();
+      if (allowedMapNames != null && !allowedMapNames.contains(mapName)) {
+        continue;
+      }
+      final tagUuid = area.tagUuid.trim();
+      if (mapName.isEmpty ||
+          tagUuid.isEmpty ||
+          !selectedTagUuids.contains(tagUuid)) {
+        continue;
+      }
+      final tagId = tagIdByUuid[scopedTagUuidKey(mapName, tagUuid)] ??
+          tagIdByUuid[tagUuid];
+      if (tagId == null) continue;
+      final localTag = localTagById[tagId] ?? await isar.tags.get(tagId);
+      final map = await resolveMapWithLayers(mapName);
+      final layerId = layerIdByMapAndName['$mapName|${area.layerName}'];
+      if (localTag == null || map == null || layerId == null) continue;
+      localTagById[tagId] = localTag;
+      final sameLayer = await isar.mapAreas
+          .filter()
+          .mapIdEqualTo(map.id)
+          .tagIdEqualTo(localTag.id)
+          .and()
+          .layerIdEqualTo(layerId)
+          .findAll();
+      if (sameLayer.isEmpty) continue;
+      var maxUpdatedAtMs = sameLayer.first.updatedAt.millisecondsSinceEpoch;
+      for (final item in sameLayer.skip(1)) {
+        final ms = item.updatedAt.millisecondsSinceEpoch;
+        if (ms > maxUpdatedAtMs) maxUpdatedAtMs = ms;
+      }
+      addEntityCleanupKey(
+        entityType: LanSyncEntityTombstoneType.area,
+        entityKey: buildAreaTombstoneKey(
+          tagUuid: localTag.tagUuid,
+          layerName: area.layerName,
+        ),
+        mapName: mapName,
+        updatedAtMs: maxUpdatedAtMs,
+      );
+      if (localTag.tagUuid.trim() != tagUuid) {
+        addEntityCleanupKey(
+          entityType: LanSyncEntityTombstoneType.area,
+          entityKey: buildAreaTombstoneKey(
+            tagUuid: tagUuid,
+            layerName: area.layerName,
+          ),
+          mapName: mapName,
+          updatedAtMs: maxUpdatedAtMs,
+        );
+      }
+    }
+
+    for (final folder in preview.favoriteFolders) {
+      final mapName = folder.mapName.trim();
+      if (allowedMapNames != null && !allowedMapNames.contains(mapName)) {
+        continue;
+      }
+      final nameKey = folder.nameKey.trim().isEmpty
+          ? normalizeFolderNameKey(folder.name)
+          : normalizeFolderNameKey(folder.nameKey);
+      if (mapName.isEmpty || nameKey.isEmpty) continue;
+      final refKey = favoriteFolderRefKey(mapName: mapName, nameKey: nameKey);
+      final folderId = favoriteFolderIdByRef[refKey];
+      if (folderId == null) continue;
+      final localFolder = await isar.favoriteFolders.get(folderId);
+      if (localFolder == null) continue;
+      addEntityCleanupKey(
+        entityType: LanSyncEntityTombstoneType.favoriteFolder,
+        entityKey: buildFavoriteFolderTombstoneKey(
+          mapName: mapName,
+          nameKey: nameKey,
+        ),
+        mapName: mapName,
+        updatedAtMs: localFolder.updatedAt.millisecondsSinceEpoch,
+      );
+    }
+
+    for (final group in preview.impactGroups) {
+      final mapName = group.mapName.trim();
+      if (allowedMapNames != null && !allowedMapNames.contains(mapName)) {
+        continue;
+      }
+      final semanticKey = buildImpactGroupTombstoneKey(
+        mapName: mapName,
+        layerName: group.layerName,
+        type: group.type,
+        name: group.name,
+        impactXRatio: group.impactXRatio,
+        impactYRatio: group.impactYRatio,
+      );
+      final groupId = impactGroupIdByRef[semanticKey];
+      if (groupId == null) continue;
+      final localGroup = await isar.impactGroups.get(groupId);
+      if (localGroup == null) continue;
+      addEntityCleanupKey(
+        entityType: LanSyncEntityTombstoneType.impactGroup,
+        entityKey: semanticKey,
+        mapName: mapName,
+        updatedAtMs: localGroup.updatedAt.millisecondsSinceEpoch,
+      );
+    }
+
+    if (entityKeys.isNotEmpty) {
+      try {
+        await store.removeEntityTombstones(
+          entityKeys,
+          entityUpdatedAtMsByScopedKey: updatedAtByScopedKey,
+        );
+      } on MissingPluginException {
+        // 忽略未挂载 SharedPreferences 插件的纯本地测试环境
+      }
+    }
   }
 }

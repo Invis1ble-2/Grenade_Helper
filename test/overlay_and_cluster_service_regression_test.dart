@@ -778,5 +778,33 @@ void main() {
       );
       expect(finalArgs, equals({'ok': true}));
     });
+
+    test('initOverlaySizeIndex 仅同步尺寸索引而不依赖窗口句柄或通知监听者', () {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const channel = MethodChannel('window_manager');
+      final methodCalls = <MethodCall>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        methodCalls.add(call);
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null);
+      });
+
+      final state = OverlayStateService();
+      addTearDown(state.dispose);
+      var notifyCount = 0;
+      state.addListener(() => notifyCount++);
+
+      expect(state.overlaySizeIndex, 1);
+      state.initOverlaySizeIndex(2);
+      expect(state.overlaySizeIndex, 2);
+      state.initOverlaySizeIndex(0);
+      expect(state.overlaySizeIndex, 0);
+      expect(notifyCount, 0);
+      expect(methodCalls, isEmpty);
+    });
   });
 }

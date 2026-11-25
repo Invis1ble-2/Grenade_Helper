@@ -67,6 +67,7 @@ Future<void> runOverlayProcess(List<String> args) async {
   });
 
   final overlayState = OverlayStateService();
+  overlayState.initOverlaySizeIndex(initConfig.sizeIndex);
   overlayState.setOpacity(initConfig.opacity);
   overlayState.setNavSpeedLevel(initConfig.navSpeedLevel);
   if (initConfig.mapSnapshot != null) {
@@ -152,6 +153,10 @@ Future<void> runOverlayProcess(List<String> args) async {
           isVisibleListenable: isOverlayVisibleNotifier,
           onClose: () => hideOverlay(notifyMain: true),
           onMinimize: () => hideOverlay(notifyMain: true),
+          onNavSpeedChanged: (speed) => client.sendEvent(
+            'nav_speed_changed',
+            {'speed': speed},
+          ),
         ),
       ),
     ),
@@ -346,6 +351,7 @@ class OverlayWindowApp extends StatefulWidget {
   final ValueListenable<bool> isVisibleListenable;
   final AsyncCallback onClose;
   final AsyncCallback onMinimize;
+  final ValueChanged<int>? onNavSpeedChanged;
 
   const OverlayWindowApp({
     super.key,
@@ -354,6 +360,7 @@ class OverlayWindowApp extends StatefulWidget {
     required this.isVisibleListenable,
     required this.onClose,
     required this.onMinimize,
+    this.onNavSpeedChanged,
   });
 
   @override
@@ -377,6 +384,7 @@ class OverlayWindowAppState extends State<OverlayWindowApp> {
             isVisible: isVisible,
             onClose: widget.onClose,
             onMinimize: widget.onMinimize,
+            onNavSpeedChanged: widget.onNavSpeedChanged,
             onStartDrag: () async {
               await windowManager.startDragging();
             },

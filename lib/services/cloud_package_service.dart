@@ -22,7 +22,9 @@ class CloudPackageService {
 
   static String kIndexBaseUrl = kGitHubIndexUrl;
   static bool _useCDN = false;
+  static int _downloadSeq = 0;
   static final Map<String, http.Client> _activeClients = {};
+  static final Map<String, Set<String>> _taskKeysByUrl = {};
 
   static bool get isUsingCDN => _useCDN;
 
@@ -46,31 +48,55 @@ class CloudPackageService {
     kIndexBaseUrl = useCDN ? kCDNIndexUrl : kGitHubIndexUrl;
   }
 
-  static void cancelDownload(String url) {
-    _activeClients.remove(url)?.close();
+  static void cancelDownload(String urlOrTaskKey) {
+    _activeClients.remove(urlOrTaskKey)?.close();
+    final linkedKeys = _taskKeysByUrl.remove(urlOrTaskKey);
+    if (linkedKeys != null) {
+      for (final key in linkedKeys) {
+        _activeClients.remove(key)?.close();
+      }
+    }
   }
 
   static Future<String?> downloadPackage(
     String url, {
     void Function(int received, int total)? onProgress,
+    String? taskKey,
   }) {
-    return _downloadFromUrl(url, onProgress: onProgress);
+    return _downloadFromUrl(
+      url,
+      onProgress: onProgress,
+      taskKey: taskKey,
+    );
   }
 
-  static Future<String?> downloadFromUrl(String url) => _downloadFromUrl(url);
+  static Future<String?> downloadFromUrl(
+    String url, {
+    String? taskKey,
+  }) =>
+      _downloadFromUrl(url, taskKey: taskKey);
 
   static Future<String?> _downloadFromUrl(
     String url, {
     void Function(int received, int total)? onProgress,
+    String? taskKey,
   }) async {
+    final activeKey =
+        (taskKey != null && taskKey.trim().isNotEmpty) ? taskKey.trim() : url;
     http.Client? client;
+    IOSink? sink;
+    File? tempPartFile;
+    var succeeded = false;
     try {
       debugPrint('正在下载: $url');
       final request = http.Request('GET', Uri.parse(url))
         ..headers['User-Agent'] = _userAgent;
 
       client = http.Client();
-      _activeClients[url] = client;
+      _activeClients[activeKey] = client;
+      if (activeKey != url) {
+        _taskKeysByUrl.putIfAbsent(url, () => <String>{}).add(activeKey);
+      }
 
       final response =
           await client.send(request).timeout(const Duration(seconds: 10));
@@ -97,16 +123,15 @@ class CloudPackageService {
       } else if (!fileName.toLowerCase().endsWith('.cs2pkg')) {
         fileName = '$fileName.cs2pkg';
       }
-      final file = File(p.join(tempDir.path, fileName));
-      final sink = file.openWrite();
+      final uniquePrefix =
+          '.dl_${DateTime.now().microsecondsSinceEpoch}_${++_downloadSeq}';
+      tempPartFile =
+          File(p.join(tempDir.path, '${uniquePrefix}_$fileName.part'));
+      sink = tempPartFile.openWrite();
       var received = 0;
 
       await for (final chunk in response.stream) {
         if (received + chunk.length > _maxRemotePackageSizeBytes) {
-          await sink.close();
-          try {
-            await file.delete();
-          } catch (_) {}
           debugPrint('下载失败，文件超过上限');
           return null;
         }
@@ -115,14 +140,46 @@ class CloudPackageService {
         onProgress?.call(received, contentLength);
       }
 
+      await sink.flush();
       await sink.close();
-      return file.path;
+      sink = null;
+
+      final targetFile = File(p.join(tempDir.path, fileName));
+      if (await targetFile.exists()) {
+        await targetFile.delete();
+      }
+      await tempPartFile.rename(targetFile.path);
+      succeeded = true;
+      return targetFile.path;
     } catch (e) {
       debugPrint('下载失败 ($url): $e');
       return null;
     } finally {
-      _activeClients.remove(url);
-      client?.close();
+      if (sink != null) {
+        try {
+          await sink.close();
+        } catch (_) {}
+      }
+      if (!succeeded && tempPartFile != null) {
+        try {
+          if (await tempPartFile.exists()) {
+            await tempPartFile.delete();
+          }
+        } catch (_) {}
+      }
+      if (client != null) {
+        if (identical(_activeClients[activeKey], client)) {
+          _activeClients.remove(activeKey);
+        }
+        final urlKeys = _taskKeysByUrl[url];
+        if (urlKeys != null) {
+          urlKeys.remove(activeKey);
+          if (urlKeys.isEmpty) {
+            _taskKeysByUrl.remove(url);
+          }
+        }
+        client.close();
+      }
     }
   }
 

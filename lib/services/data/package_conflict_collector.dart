@@ -15,39 +15,63 @@ class PackageConflictCollector {
 
   PackageConflictCollector(this.isar, this.lanSyncBuilder);
 
-  Future<ImportConflictBundle> collectTagConflicts(
+  Set<String>? _resolvePartialAllowedMaps(
     PackagePreviewResult preview,
     Set<String> selectedUniqueIds,
-  ) async {
-    if (preview.schemaVersion < 2 || preview.tagsByUuid.isEmpty) {
+    ImportPackageMode? mode,
+  ) {
+    final isNormal = mode == ImportPackageMode.normal ||
+        (mode == null && preview.packageType != packageTypeLanSync);
+    if (!isNormal ||
+        selectedUniqueIds.isEmpty ||
+        selectedUniqueIds.length >= preview.totalCount) {
+      return null;
+    }
+    return collectSelectedMapNames(preview, selectedUniqueIds);
+  }
+
+  Future<ImportConflictBundle> collectTagConflicts(
+    PackagePreviewResult preview,
+    Set<String> selectedUniqueIds, {
+    ImportPackageMode? mode,
+  }) async {
+    final effectiveTags = collectEffectivePreviewTags(preview);
+    if (preview.schemaVersion < 2 || effectiveTags.isEmpty) {
       return const ImportConflictBundle(tagConflicts: [], localTagByUuid: {});
     }
 
-    final usedUuids = collectImportTagUuids(preview, selectedUniqueIds);
-    if (usedUuids.isEmpty) {
+    final allowedMapNames =
+        _resolvePartialAllowedMaps(preview, selectedUniqueIds, mode);
+    final usedUuids = collectImportTagUuids(
+      preview,
+      selectedUniqueIds,
+      allowedMapNames: allowedMapNames,
+    );
+    final scopedTags = collectScopedImportTags(
+      preview,
+      usedUuids,
+      allowedMapNames: allowedMapNames,
+    );
+    if (scopedTags.isEmpty) {
       return const ImportConflictBundle(tagConflicts: [], localTagByUuid: {});
     }
 
-    final tagMapNames = <String>{};
-    for (final uuid in usedUuids) {
-      final shared = preview.tagsByUuid[uuid];
-      if (shared != null && shared.mapName.isNotEmpty) {
-        tagMapNames.add(shared.mapName);
-      }
-    }
-
+    final tagMapNames = scopedTags
+        .map((e) => e.mapName.trim())
+        .where((e) => e.isNotEmpty)
+        .toSet();
     final context = await buildLocalTagContext(isar, tagMapNames);
     final conflicts = <TagConflictItem>[];
     final localTagByUuid = <String, Tag>{};
 
-    for (final uuid in usedUuids) {
-      final shared = preview.tagsByUuid[uuid];
-      if (shared == null) continue;
+    for (final shared in scopedTags) {
+      final uuid = shared.tagUuid.trim();
       final map = context.mapByName[shared.mapName];
       if (map == null) continue;
       final localByUuid = context.findByMapAndUuid(map.id, uuid);
       if (localByUuid != null) {
-        localTagByUuid[uuid] = localByUuid;
+        localTagByUuid[scopedTagUuidKey(shared.mapName, uuid)] = localByUuid;
+        localTagByUuid.putIfAbsent(uuid, () => localByUuid);
         final contentDifferent = isTagDifferent(localByUuid, shared);
         if (requiresManualConflictResolution(
           sharedUpdatedAtMs: shared.updatedAt,
@@ -92,35 +116,47 @@ class PackageConflictCollector {
     PackagePreviewResult preview,
     Set<String> selectedUniqueIds, {
     required Map<String, ImportTagConflictResolution> tagResolutions,
+    ImportPackageMode? mode,
   }) async {
+    final effectiveTags = collectEffectivePreviewTags(preview);
     if (preview.schemaVersion < 2 ||
         preview.areas.isEmpty ||
-        preview.tagsByUuid.isEmpty) {
+        effectiveTags.isEmpty) {
       return const [];
     }
 
-    final usedUuids = collectImportTagUuids(preview, selectedUniqueIds)
-      ..removeWhere((uuid) {
-        final shared = preview.tagsByUuid[uuid];
-        return shared == null || shared.dimension != TagDimension.area;
-      });
-    if (usedUuids.isEmpty) return const [];
+    final allowedMapNames =
+        _resolvePartialAllowedMaps(preview, selectedUniqueIds, mode);
+    final usedUuids = collectImportTagUuids(
+      preview,
+      selectedUniqueIds,
+      allowedMapNames: allowedMapNames,
+    );
+    final scopedAreaTags = collectScopedImportTags(
+      preview,
+      usedUuids,
+      allowedMapNames: allowedMapNames,
+    )
+        .where((tag) => tag.dimension == TagDimension.area)
+        .toList(growable: false);
+    if (scopedAreaTags.isEmpty) return const [];
 
-    final tagMapNames = <String>{};
-    for (final uuid in usedUuids) {
-      final shared = preview.tagsByUuid[uuid];
-      if (shared != null && shared.mapName.isNotEmpty) {
-        tagMapNames.add(shared.mapName);
-      }
-    }
+    final tagMapNames = scopedAreaTags
+        .map((e) => e.mapName.trim())
+        .where((e) => e.isNotEmpty)
+        .toSet();
     final context = await buildLocalTagContext(isar, tagMapNames);
 
-    final groupLayers = <String, Set<String>>{};
+    final groupRecords = <String,
+        ({
+      String tagUuid,
+      String tagName,
+      String mapName,
+      Set<String> layers,
+    })>{};
 
-    for (final tagUuid in usedUuids) {
-      final sharedTag = preview.tagsByUuid[tagUuid];
-      if (sharedTag == null) continue;
-
+    for (final sharedTag in scopedAreaTags) {
+      final tagUuid = sharedTag.tagUuid.trim();
       final map = context.mapByName[sharedTag.mapName];
       if (map == null) continue;
       Tag? localTag = context.findByMapAndUuid(map.id, tagUuid);
@@ -130,11 +166,8 @@ class PackageConflictCollector {
             semanticTagKey(map.id, sharedTag.dimension, sharedTag.name);
         final semanticTag = context.localBySemantic[semanticKey];
         if (semanticTag != null) {
-          final resolution = tagResolutions[tagUuid];
-          if (resolution == ImportTagConflictResolution.local ||
-              resolution == ImportTagConflictResolution.shared) {
-            localTag = semanticTag;
-          }
+          // 无论是否存在标签冲突决议，语义匹配标签都会在导入时复用，需一并检查区域冲突
+          localTag = semanticTag;
         }
       }
       if (localTag == null) continue;
@@ -150,9 +183,10 @@ class PackageConflictCollector {
           .tagIdEqualTo(localTag.id)
           .findAll();
 
+      final normalizedMapName = sharedTag.mapName.trim().toLowerCase();
       final tagAreas = preview.areas.where((a) =>
-          a.tagUuid == tagUuid &&
-          a.mapName == sharedTag.mapName &&
+          a.tagUuid.trim() == tagUuid &&
+          a.mapName.trim().toLowerCase() == normalizedMapName &&
           a.layerName.isNotEmpty);
       for (final area in tagAreas) {
         final layerId = layerIdByName[area.layerName];
@@ -181,22 +215,33 @@ class PackageConflictCollector {
           continue;
         }
 
-        final key = '$tagUuid|${sharedTag.name}|${sharedTag.mapName}';
-        groupLayers.putIfAbsent(key, () => <String>{}).add(area.layerName);
+        final key = scopedTagUuidKey(sharedTag.mapName, tagUuid);
+        final group = groupRecords.putIfAbsent(
+          key,
+          () => (
+            tagUuid: tagUuid,
+            tagName: sharedTag.name,
+            mapName: sharedTag.mapName,
+            layers: <String>{},
+          ),
+        );
+        group.layers.add(area.layerName);
       }
     }
 
-    final groups = <AreaConflictGroup>[];
-    for (final entry in groupLayers.entries) {
-      final parts = entry.key.split('|');
-      groups.add(AreaConflictGroup(
-        tagUuid: parts[0],
-        tagName: parts[1],
-        mapName: parts[2],
-        layers: (entry.value.toList()..sort()),
-      ));
-    }
-    groups.sort((a, b) => a.tagName.compareTo(b.tagName));
+    final groups = <AreaConflictGroup>[
+      for (final record in groupRecords.values)
+        AreaConflictGroup(
+          tagUuid: record.tagUuid,
+          tagName: record.tagName,
+          mapName: record.mapName,
+          layers: (record.layers.toList()..sort()),
+        ),
+    ];
+    groups.sort((a, b) {
+      final mapCompare = a.mapName.compareTo(b.mapName);
+      return mapCompare != 0 ? mapCompare : a.tagName.compareTo(b.tagName);
+    });
     return groups;
   }
 

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' show Abi;
 import 'dart:io';
@@ -13,6 +14,7 @@ import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/overlay_snapshot.dart';
 import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/providers.dart';
+import 'package:grenade_helper/screens/grenade_detail/video_player_widget.dart';
 import 'package:grenade_helper/screens/grenade_preview_screen.dart';
 import 'package:grenade_helper/screens/import_preview/import_preview_items.dart';
 import 'package:grenade_helper/screens/import_preview_screen.dart';
@@ -20,6 +22,7 @@ import 'package:grenade_helper/screens/overlay/overlay_media_preview.dart';
 import 'package:grenade_helper/screens/overlay/overlay_window_shared.dart';
 import 'package:grenade_helper/screens/overlay_window.dart';
 import 'package:grenade_helper/services/data_service.dart';
+import 'package:grenade_helper/services/media_handle_service.dart';
 import 'package:grenade_helper/services/overlay_state_service.dart';
 import 'package:grenade_helper/services/settings_service.dart';
 import 'package:grenade_helper/widgets/grenade_type_icon.dart';
@@ -767,6 +770,191 @@ void main() {
     expect(state.navigationLocked, isFalse);
     expect(overlayWindowState.blocksDirectionalNavigation, isFalse);
     expect(find.byType(OverlayFullscreenPreview), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('OverlayWindowState.persistedWindowPosition 在全屏进入/退出过渡与全屏态返回备份坐标',
+      (tester) async {
+    tester.view.physicalSize = const Size(1200, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    const channel = MethodChannel('window_manager');
+    var getBoundsInFullscreen = false;
+    Completer<void>? enterGate;
+    Completer<void>? exitGate;
+    final methodCalls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      methodCalls.add(call);
+      if (call.method == 'getBounds') {
+        if (getBoundsInFullscreen) {
+          return <String, dynamic>{
+            'x': 0.0,
+            'y': 0.0,
+            'width': 1920.0,
+            'height': 1080.0,
+          };
+        }
+        return <String, dynamic>{
+          'x': 320.0,
+          'y': 180.0,
+          'width': 550.0,
+          'height': 850.0,
+        };
+      }
+      if (call.method == 'setFullScreen') {
+        final full = call.arguments == true;
+        if (full) {
+          getBoundsInFullscreen = true;
+          await enterGate?.future;
+        } else {
+          await exitGate?.future;
+          getBoundsInFullscreen = false;
+        }
+      }
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    final overlayKey = GlobalKey<OverlayWindowState>();
+    final state = OverlayStateService();
+    addTearDown(state.dispose);
+    state.applyMapSnapshot(
+      const OverlayMapSnapshot(
+        mapId: 1,
+        mapName: 'Mirage',
+        layerId: 10,
+        layerAssetPath: '',
+        grenades: [
+          OverlayGrenadeItem(
+            id: 1,
+            title: 'A1烟',
+            type: GrenadeType.smoke,
+            xRatio: 0.4,
+            yRatio: 0.4,
+            steps: [
+              OverlayStepItem(
+                stepIndex: 0,
+                title: '瞄点',
+                description: '对准窗框',
+                medias: [
+                  OverlayMediaItem(
+                    localPath: 'missing_preview.png',
+                    type: MediaType.image,
+                    sortOrder: 0,
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+
+    await tester.pumpWidget(
+      _wrapOverlayApp(
+        overlayKey: overlayKey,
+        overlayState: state,
+        hotkeys: _createTestHotkeys(),
+      ),
+    );
+    await tester.pump();
+
+    final overlayWindowState = overlayKey.currentState!;
+    expect(overlayWindowState.persistedWindowPosition, isNull);
+
+    // 1) 进入全屏过渡期（setFullScreen 挂起，getBounds 已变更为 (0, 0)）仍应返回备份常规坐标
+    enterGate = Completer<void>();
+    final enterFuture = overlayWindowState.toggleMediaFullscreenPreview();
+    await tester.pump();
+    expect(overlayWindowState.persistedWindowPosition, const Offset(320, 180));
+
+    // 2) 进入全屏完成后在全屏态仍应返回备份常规坐标
+    enterGate.complete();
+    await enterFuture;
+    await tester.pump();
+    expect(state.isFullscreenPreviewActive, isTrue);
+    expect(overlayWindowState.persistedWindowPosition, const Offset(320, 180));
+
+    // 3) 退出全屏过渡期未完成时仍应保持返回备份坐标，防止竞态持久化 (0, 0)
+    exitGate = Completer<void>();
+    final exitFuture = overlayWindowState.toggleMediaFullscreenPreview();
+    await tester.pump();
+    expect(overlayWindowState.persistedWindowPosition, const Offset(320, 180));
+
+    // 4) 退出过渡彻底结束后清空备份坐标，恢复常规态空返回值并还原窗口位置
+    exitGate.complete();
+    await exitFuture;
+    await tester.pump();
+    expect(state.isFullscreenPreviewActive, isFalse);
+    expect(overlayWindowState.persistedWindowPosition, isNull);
+    final setBoundsCalls =
+        methodCalls.where((c) => c.method == 'setBounds').toList();
+    expect(setBoundsCalls, hasLength(1));
+    final args = Map<dynamic, dynamic>.from(
+      setBoundsCalls.single.arguments as Map,
+    );
+    expect(args['x'], 320.0);
+    expect(args['y'], 180.0);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('OverlaySingleMediaItem 传入 allowFullScreen: false 契约与视频兜底安全',
+      (tester) async {
+    late Directory tempDir;
+    late File videoFile;
+    await tester.runAsync(() async {
+      tempDir = await Directory.systemTemp.createTemp('gh_overlay_vid_');
+      videoFile = File(p.join(tempDir.path, 'sample.mp4'))
+        ..writeAsBytesSync(const [0, 0, 0, 24, 102, 116, 121, 112]);
+    });
+    addTearDown(() async {
+      await tester.runAsync(() async {
+        await MediaHandleService.releaseLocalPaths([videoFile.path]);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+    });
+
+    final videoKey = GlobalKey<VideoPlayerWidgetState>();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Column(
+            children: [
+              OverlaySingleMediaItem(
+                media: OverlayMediaItem(
+                  localPath: videoFile.path,
+                  type: MediaType.video,
+                  sortOrder: 0,
+                ),
+                isFullscreenPreview: false,
+                videoPlayerKey: videoKey,
+              ),
+              VideoPlayerWidget(file: videoFile),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    final players = tester
+        .widgetList<VideoPlayerWidget>(find.byType(VideoPlayerWidget))
+        .toList();
+    expect(players, hasLength(2));
+    // 悬浮窗内置视频禁用全屏按钮，常规详情默认开启全屏按钮
+    expect(players[0].allowFullScreen, isFalse);
+    expect(players[1].allowFullScreen, isTrue);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    await MediaHandleService.releaseLocalPaths([videoFile.path]);
     expect(tester.takeException(), isNull);
   });
 }

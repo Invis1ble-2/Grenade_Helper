@@ -95,6 +95,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   String _allMapListSearchQuery = '';
   late final FavoriteFolderService _favoriteFolderService;
   StreamSubscription<void>? _grenadeWatchSubscription;
+  StreamSubscription<void>? _impactGroupWatchSubscription;
+  Map<int, Set<int>> _cachedValidImpactGroupIdsByLayer = {};
   List<Grenade> _cachedAllMapGrenades = [];
   List<({Grenade grenade, MapLayer layer})> _cachedAllMapGrenadeEntries = [];
   List<Grenade>? _throwClusterCacheSource;
@@ -131,9 +133,14 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     final isar = ref.read(isarProvider);
     _favoriteFolderService = FavoriteFolderService(isar);
     _refreshAllMapGrenadeCache(notify: false);
+    _refreshImpactGroupCache(notify: false);
     _grenadeWatchSubscription = isar.grenades.watchLazy().listen((_) {
       if (!mounted) return;
       _refreshAllMapGrenadeCache();
+    });
+    _impactGroupWatchSubscription = isar.impactGroups.watchLazy().listen((_) {
+      if (!mounted) return;
+      _refreshImpactGroupCache();
     });
     widget.gameMap.layers.loadSync();
     final defaultIndex = widget.gameMap.layers.length > 1 ? 1 : 0;
@@ -142,6 +149,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       _updateOverlayState(defaultIndex);
     });
     Future.microtask(_initializeSystemTagsForCurrentMap);
+    Future.microtask(_pruneDeletedSelectedTagIds);
   }
 
   @override
@@ -199,6 +207,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   @override
   void dispose() {
     _grenadeWatchSubscription?.cancel();
+    _impactGroupWatchSubscription?.cancel();
     _allMapListPanelHeightNotifier.dispose();
     _allMapListSearchController.dispose();
     _batchedDragVisualTick.dispose();
@@ -270,6 +279,48 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       setState(applyCache);
     } else {
       applyCache();
+    }
+  }
+
+  void _refreshImpactGroupCache({bool notify = true}) {
+    final isar = ref.read(isarProvider);
+    widget.gameMap.layers.loadSync();
+    final layerIds = widget.gameMap.layers.map((l) => l.id).toSet();
+    final nextByLayer = <int, Set<int>>{
+      for (final layerId in layerIds) layerId: <int>{},
+    };
+    for (final group in isar.impactGroups.where().findAllSync()) {
+      if (layerIds.contains(group.layerId)) {
+        nextByLayer[group.layerId]!.add(group.id);
+      }
+    }
+    void applyCache() {
+      _cachedValidImpactGroupIdsByLayer = nextByLayer;
+    }
+
+    if (notify && mounted) {
+      setState(applyCache);
+    } else {
+      applyCache();
+    }
+  }
+
+  Future<void> _pruneDeletedSelectedTagIds() async {
+    final targetIds = ref.read(selectedTagIdsProvider);
+    if (targetIds.isEmpty) return;
+    final isar = ref.read(isarProvider);
+    final tags = await isar.tags.getAll(targetIds.toList());
+    if (!mounted) return;
+    final existingIds = <int>{
+      for (final tag in tags)
+        if (tag != null) tag.id,
+    };
+    final deletedIds = targetIds.difference(existingIds);
+    if (deletedIds.isEmpty) return;
+    final currentSelected = ref.read(selectedTagIdsProvider);
+    final pruned = currentSelected.difference(deletedIds);
+    if (pruned.length != currentSelected.length) {
+      ref.read(selectedTagIdsProvider.notifier).state = pruned;
     }
   }
 
@@ -800,28 +851,33 @@ class _MapScreenState extends ConsumerState<MapScreen> {
 
   Future<void> _recordMovedImpactGroupTombstones({
     required String mapName,
-    required String layerName,
+    required Map<int, String> layerNamesById,
     required List<({ImpactGroup group, double oldX, double oldY})> movedGroups,
     required List<ImpactGroup> unmovedGroups,
     required DateTime deletedAt,
   }) async {
     if (movedGroups.isEmpty) return;
-    final occupiedOldKeys = unmovedGroups
-        .map(
-          (other) => buildImpactGroupTombstoneKey(
-            mapName: mapName,
-            layerName: layerName,
-            type: other.type,
-            name: other.name,
-            impactXRatio: other.impactXRatio,
-            impactYRatio: other.impactYRatio,
-          ),
-        )
-        .toSet();
+    final occupiedOldKeys = <String>{};
+    for (final other in unmovedGroups) {
+      final otherLayerName = layerNamesById[other.layerId];
+      if (otherLayerName == null || otherLayerName.isEmpty) continue;
+      occupiedOldKeys.add(
+        buildImpactGroupTombstoneKey(
+          mapName: mapName,
+          layerName: otherLayerName,
+          type: other.type,
+          name: other.name,
+          impactXRatio: other.impactXRatio,
+          impactYRatio: other.impactYRatio,
+        ),
+      );
+    }
     final deletedAtMs = deletedAt.millisecondsSinceEpoch;
     final entries = <LanSyncEntityTombstoneEntry>[];
     for (final moved in movedGroups) {
       final group = moved.group;
+      final layerName = layerNamesById[group.layerId];
+      if (layerName == null || layerName.isEmpty) continue;
       final oldKey = buildImpactGroupTombstoneKey(
         mapName: mapName,
         layerName: layerName,
@@ -876,7 +932,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     var movedGroupSnapshots =
         const <({ImpactGroup group, double oldX, double oldY})>[];
     var unmovedLayerGroups = const <ImpactGroup>[];
-    String? movedLayerName;
+    final layerNamesById = <int, String>{};
     String? movedMapName;
     isar.writeTxnSync(() {
       for (final g in grenades) {
@@ -938,24 +994,36 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         if (resolved.movedGroupSnapshots.isNotEmpty) {
           movedGroupSnapshots = resolved.movedGroupSnapshots;
           unmovedLayerGroups = resolved.unmovedGroups;
-          final effectiveLayerId =
-              targetLayerId ?? resolved.movedGroupSnapshots.first.group.layerId;
-          final layer = isar.mapLayers.getSync(effectiveLayerId);
-          if (layer != null) {
-            layer.map.loadSync();
-            movedLayerName = layer.name;
-            movedMapName = layer.map.value?.name ?? widget.gameMap.name;
-          }
           if (targetLayerId == null) {
             final movedIds =
                 resolved.movedGroupSnapshots.map((e) => e.group.id).toSet();
-            unmovedLayerGroups = isar.impactGroups
-                .filter()
-                .layerIdEqualTo(effectiveLayerId)
-                .findAllSync()
-                .where((g) => !movedIds.contains(g.id))
-                .toList();
+            final movedLayerIds = resolved.movedGroupSnapshots
+                .map((e) => e.group.layerId)
+                .toSet();
+            unmovedLayerGroups = [
+              for (final lid in movedLayerIds)
+                ...isar.impactGroups
+                    .filter()
+                    .layerIdEqualTo(lid)
+                    .findAllSync()
+                    .where((g) => !movedIds.contains(g.id)),
+            ];
           }
+          final layerIdsToResolve = <int>{
+            for (final m in movedGroupSnapshots) m.group.layerId,
+            for (final u in unmovedLayerGroups) u.layerId,
+          };
+          for (final lid in layerIdsToResolve) {
+            if (layerNamesById.containsKey(lid)) continue;
+            final layer = isar.mapLayers.getSync(lid);
+            if (layer == null) continue;
+            layerNamesById[lid] = layer.name;
+            if (movedMapName == null) {
+              layer.map.loadSync();
+              movedMapName = layer.map.value?.name;
+            }
+          }
+          movedMapName ??= widget.gameMap.name;
         }
       }
     });
@@ -969,12 +1037,12 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     _invalidateClusterCaches();
     sendOverlayCommand('reload_data');
     if (movedGroupSnapshots.isNotEmpty &&
-        movedLayerName != null &&
+        layerNamesById.isNotEmpty &&
         movedMapName != null) {
       unawaited(
         _recordMovedImpactGroupTombstones(
           mapName: movedMapName!,
-          layerName: movedLayerName!,
+          layerNamesById: layerNamesById,
           movedGroups: movedGroupSnapshots,
           unmovedGroups: unmovedLayerGroups,
           deletedAt: now,
@@ -998,7 +1066,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     var movedGroupSnapshots =
         const <({ImpactGroup group, double oldX, double oldY})>[];
     var unmovedLayerGroups = const <ImpactGroup>[];
-    String? movedLayerName;
+    final layerNamesById = <int, String>{};
     String? movedMapName;
     await isar.writeTxn(() async {
       for (final g in grenades) {
@@ -1059,24 +1127,39 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         if (resolved.movedGroupSnapshots.isNotEmpty) {
           movedGroupSnapshots = resolved.movedGroupSnapshots;
           unmovedLayerGroups = resolved.unmovedGroups;
-          final effectiveLayerId =
-              targetLayerId ?? resolved.movedGroupSnapshots.first.group.layerId;
-          final layer = await isar.mapLayers.get(effectiveLayerId);
-          if (layer != null) {
-            await layer.map.load();
-            movedLayerName = layer.name;
-            movedMapName = layer.map.value?.name ?? widget.gameMap.name;
-          }
           if (targetLayerId == null) {
             final movedIds =
                 resolved.movedGroupSnapshots.map((e) => e.group.id).toSet();
-            final sameLayerGroups = await isar.impactGroups
-                .filter()
-                .layerIdEqualTo(effectiveLayerId)
-                .findAll();
-            unmovedLayerGroups =
-                sameLayerGroups.where((g) => !movedIds.contains(g.id)).toList();
+            final movedLayerIds = resolved.movedGroupSnapshots
+                .map((e) => e.group.layerId)
+                .toSet();
+            final nextUnmoved = <ImpactGroup>[];
+            for (final lid in movedLayerIds) {
+              final sameLayerGroups = await isar.impactGroups
+                  .filter()
+                  .layerIdEqualTo(lid)
+                  .findAll();
+              nextUnmoved.addAll(
+                sameLayerGroups.where((g) => !movedIds.contains(g.id)),
+              );
+            }
+            unmovedLayerGroups = nextUnmoved;
           }
+          final layerIdsToResolve = <int>{
+            for (final m in movedGroupSnapshots) m.group.layerId,
+            for (final u in unmovedLayerGroups) u.layerId,
+          };
+          for (final lid in layerIdsToResolve) {
+            if (layerNamesById.containsKey(lid)) continue;
+            final layer = await isar.mapLayers.get(lid);
+            if (layer == null) continue;
+            layerNamesById[lid] = layer.name;
+            if (movedMapName == null) {
+              await layer.map.load();
+              movedMapName = layer.map.value?.name;
+            }
+          }
+          movedMapName ??= widget.gameMap.name;
         }
       }
     });
@@ -1090,11 +1173,11 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     _invalidateClusterCaches();
     sendOverlayCommand('reload_data');
     if (movedGroupSnapshots.isNotEmpty &&
-        movedLayerName != null &&
+        layerNamesById.isNotEmpty &&
         movedMapName != null) {
       await _recordMovedImpactGroupTombstones(
         mapName: movedMapName!,
-        layerName: movedLayerName!,
+        layerNamesById: layerNamesById,
         movedGroups: movedGroupSnapshots,
         unmovedGroups: unmovedLayerGroups,
         deletedAt: now,
@@ -1289,7 +1372,11 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     if (g.isNewImport) {
       g.isNewImport = false;
       await isar.writeTxn(() async {
-        await isar.grenades.put(g);
+        final fresh = await isar.grenades.get(g.id);
+        if (fresh != null && fresh.isNewImport) {
+          fresh.isNewImport = false;
+          await isar.grenades.put(fresh);
+        }
       });
     }
     if (!mounted) return;
@@ -1431,8 +1518,12 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       final isar = ref.read(isarProvider);
       await isar.writeTxn(() async {
         for (final g in newImportGrenades) {
+          final fresh = await isar.grenades.get(g.id);
+          if (fresh != null && fresh.isNewImport) {
+            fresh.isNewImport = false;
+            await isar.grenades.put(fresh);
+          }
           g.isNewImport = false;
-          await isar.grenades.put(g);
         }
       });
     }
@@ -2285,6 +2376,16 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         _updateOverlayState(next);
       }
     });
+    ref.listen<AsyncValue<int>>(grenadeTagRevisionProvider, (prev, next) {
+      if (ref.read(selectedTagIdsProvider).isNotEmpty) {
+        _pruneDeletedSelectedTagIds();
+      }
+    });
+    ref.listen<Set<int>>(selectedTagIdsProvider, (prev, next) {
+      if (next.isNotEmpty) {
+        _pruneDeletedSelectedTagIds();
+      }
+    });
 
     final isEditMode = ref.watch(isEditModeProvider);
     final layerIndex = ref.watch(selectedLayerIndexProvider);
@@ -2557,6 +2658,10 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                                 selectedImpactTypeFilter:
                                     _selectedImpactTypeFilter,
                                 selectedImpactGroupId: _selectedImpactGroupId,
+                                validImpactGroupIds:
+                                    _cachedValidImpactGroupIdsByLayer[
+                                            currentLayer.id] ??
+                                        const <int>{},
                                 draggingCluster: _draggingCluster,
                                 joystickCluster: _joystickCluster,
                                 draggingImpactCluster: _draggingImpactCluster,
@@ -2926,8 +3031,14 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                         child: MapFavoritesBar(
                           gameMap: widget.gameMap,
                           folderService: folderService,
-                          onGrenadeTap: (g) =>
-                              _handleGrenadeTap(g, isEditing: false),
+                          onGrenadeTap: (g) {
+                            g.layer.loadSync();
+                            _switchToLayerById(
+                              g.layer.value?.id,
+                              layerName: g.layer.value?.name,
+                            );
+                            _handleGrenadeTap(g, isEditing: false);
+                          },
                         ),
                       ),
                     ),
@@ -2993,7 +3104,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                           setPanelState,
                         ),
                         onDeleteGrenadesInBatch: _deleteGrenadesInBatch,
-                        onParentRefresh: () => setState(() {}),
+                        onParentRefresh: _refreshImpactGroupCache,
                       ),
                     )
                   : showMapGrenadeListPanel

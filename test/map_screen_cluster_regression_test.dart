@@ -2713,5 +2713,441 @@ void main() {
         await _closeTestIsarSafely(tester, isar, tempDir);
       }
     });
+
+    testWidgets('buildMapMarkerOverlayWidgets 在未分类筛选(-1)保留未归属与已删分组的投掷点、连线与烟火范围',
+        (tester) async {
+      final unassignedSmoke = Grenade(
+        title: '未归属烟',
+        type: GrenadeType.smoke,
+        xRatio: 0.15,
+        yRatio: 0.20,
+      )
+        ..id = 101
+        ..impactXRatio = 0.55
+        ..impactYRatio = 0.55
+        ..impactGroupId = null
+        ..impactAreaStrokes =
+            '[{"points":[{"x":0.53,"y":0.53},{"x":0.57,"y":0.57}],"widthRatio":0.04}]';
+      final orphanedGroupMolotov = Grenade(
+        title: '已删分组火',
+        type: GrenadeType.molotov,
+        xRatio: 0.25,
+        yRatio: 0.30,
+      )
+        ..id = 102
+        ..impactXRatio = 0.56
+        ..impactYRatio = 0.56
+        ..impactGroupId = 999
+        ..impactAreaStrokes =
+            '[{"points":[{"x":0.54,"y":0.54},{"x":0.58,"y":0.58}],"widthRatio":0.04}]';
+      final validGroupSmoke = Grenade(
+        title: '有效分组烟',
+        type: GrenadeType.smoke,
+        xRatio: 0.35,
+        yRatio: 0.40,
+      )
+        ..id = 103
+        ..impactXRatio = 0.55
+        ..impactYRatio = 0.55
+        ..impactGroupId = 50
+        ..impactAreaStrokes =
+            '[{"points":[{"x":0.60,"y":0.60},{"x":0.64,"y":0.64}],"widthRatio":0.04}]';
+
+      final grenades = [
+        unassignedSmoke,
+        orphanedGroupMolotov,
+        validGroupSmoke,
+      ];
+      final selectedImpactCluster = GrenadeCluster(
+        xRatio: 0.55,
+        yRatio: 0.55,
+        grenades: grenades,
+      );
+
+      late List<Widget> builtWithValidIds;
+      late List<Widget> builtWithoutValidIds;
+      final batchedTick = ValueNotifier<int>(0);
+      addTearDown(batchedTick.dispose);
+
+      List<Widget> buildForTest(BuildContext context, Set<int>? validIds) {
+        return buildMapMarkerOverlayWidgets(
+          context: context,
+          list: grenades,
+          constraints: const BoxConstraints(maxWidth: 600, maxHeight: 600),
+          scale: 1.0,
+          markerScale: 1.0,
+          imageBounds: (width: 600, height: 600, offsetX: 0, offsetY: 0),
+          visibleRatioRect: (left: 0, top: 0, right: 1, bottom: 1),
+          pointCullMarginX: 0.1,
+          pointCullMarginY: 0.1,
+          lineCullMarginX: 0.1,
+          lineCullMarginY: 0.1,
+          isEditMode: false,
+          isImpactMode: true,
+          useLegacyMarkers: false,
+          currentLayerId: 1,
+          spawnPartition: (
+            occupiedKeys: const <String>{},
+            regularGrenades: grenades,
+            spawnEntries: const [],
+          ),
+          selectedClusterForImpact: selectedImpactCluster,
+          selectedImpactTypeFilter: null,
+          selectedImpactGroupId: -1,
+          validImpactGroupIds: validIds,
+          draggingCluster: null,
+          joystickCluster: null,
+          draggingImpactCluster: null,
+          joystickImpactCluster: null,
+          isBatchedClusterLongPressDragActive: false,
+          frozenThrowBatchClusters: null,
+          frozenImpactBatchClusters: null,
+          batchedDragVisualTick: batchedTick,
+          grenadeTypePictures: const {},
+          adaptiveClusterThreshold: 0.02,
+          getThrowClusters: (items, {required threshold}) => const [],
+          getImpactClusters: (items, {required threshold}) =>
+              [selectedImpactCluster],
+          buildImpactClusterWidget: (cluster, _) => const SizedBox.shrink(),
+          buildThrowClusterWidget: (cluster, _) => const SizedBox.shrink(),
+          setBatchState: ({
+            required tapClusters,
+            required paintClusters,
+            required enableHitTest,
+            required clustersAreImpact,
+          }) {},
+        );
+      }
+
+      await tester.pumpWidget(
+        ProviderScope(
+          child: MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (ctx) {
+                  builtWithValidIds = buildForTest(ctx, {50});
+                  builtWithoutValidIds = buildForTest(ctx, null);
+                  return SizedBox(
+                    width: 600,
+                    height: 600,
+                    child: Stack(children: builtWithValidIds),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final renderedAreaIds = builtWithValidIds
+          .whereType<MapImpactAreaOverlay>()
+          .map((w) => w.grenade.id)
+          .toList();
+      final renderedLineIds = builtWithValidIds
+          .whereType<MapConnectionLine>()
+          .map((w) => w.grenade.id)
+          .toList();
+      final renderedThrowIds = builtWithValidIds
+          .whereType<MapThrowPointMarker>()
+          .map((w) => w.grenade.id)
+          .toList();
+
+      expect(renderedAreaIds, equals([101, 102]));
+      expect(renderedLineIds, equals([101, 102]));
+      expect(renderedThrowIds, equals([101, 102]));
+      expect(find.byType(MapImpactAreaOverlay), findsNWidgets(2));
+      expect(find.byType(MapConnectionLine), findsNWidgets(2));
+      expect(find.byType(MapThrowPointMarker), findsNWidgets(2));
+
+      // 未传 validImpactGroupIds 时仅保留 impactGroupId == null 的纯未归属道具
+      expect(
+        builtWithoutValidIds
+            .whereType<MapThrowPointMarker>()
+            .map((w) => w.grenade.id)
+            .toList(),
+        equals([101]),
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    test('isSameCluster 在乱序或隐去首道具后凭任一相同非零 ID 判定相等，并兼容临时 id==0 回退', () {
+      Grenade makeGrenade(int id, double x, double y) => Grenade(
+            title: 'G$id',
+            type: GrenadeType.smoke,
+            xRatio: x,
+            yRatio: y,
+          )..id = id;
+
+      final g10 = makeGrenade(10, 0.2, 0.2);
+      final g20 = makeGrenade(20, 0.21, 0.21);
+      final g30 = makeGrenade(30, 0.8, 0.8);
+
+      final origin = GrenadeCluster(
+        xRatio: 0.2,
+        yRatio: 0.2,
+        grenades: [g10, g20],
+      );
+      final reordered = GrenadeCluster(
+        xRatio: 0.205,
+        yRatio: 0.205,
+        grenades: [makeGrenade(20, 0.21, 0.21), makeGrenade(10, 0.2, 0.2)],
+      );
+      final droppedFirst = GrenadeCluster(
+        xRatio: 0.21,
+        yRatio: 0.21,
+        grenades: [makeGrenade(20, 0.21, 0.21)],
+      );
+      final disjoint = GrenadeCluster(
+        xRatio: 0.2,
+        yRatio: 0.2,
+        grenades: [g30],
+      );
+
+      expect(isSameCluster(origin, reordered), isTrue);
+      expect(isSameCluster(origin, droppedFirst), isTrue);
+      expect(isSameCluster(origin, disjoint), isFalse);
+      expect(isSameCluster(origin, null), isFalse);
+
+      // 临时 id==0 或 autoIncrement 场景下按实例相等或极近坐标回退判定
+      final tempSameRef = makeGrenade(0, 0.4, 0.4);
+      final tempA = GrenadeCluster(
+        xRatio: 0.4,
+        yRatio: 0.4,
+        grenades: [tempSameRef],
+      );
+      final tempB = GrenadeCluster(
+        xRatio: 0.45,
+        yRatio: 0.45,
+        grenades: [tempSameRef],
+      );
+      final tempNearCoord = GrenadeCluster(
+        xRatio: 0.4,
+        yRatio: 0.4,
+        grenades: [makeGrenade(Isar.autoIncrement, 0.4, 0.4)],
+      );
+      final tempFarCoord = GrenadeCluster(
+        xRatio: 0.6,
+        yRatio: 0.6,
+        grenades: [makeGrenade(0, 0.6, 0.6)],
+      );
+
+      expect(isSameCluster(tempA, tempB), isTrue);
+      expect(isSameCluster(tempA, tempNearCoord), isTrue);
+      expect(isSameCluster(tempA, tempFarCoord), isFalse);
+    });
+
+    testWidgets('showAddImpactGroupDialog 拦截同类型忽略大小写重名、允许不同类型同名并防双击连退',
+        (tester) async {
+      late Directory tempDir;
+      late Isar isar;
+      late MapLayer layer;
+      late GrenadeCluster cluster;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_add_impact_group_');
+        isar = await _openTestIsar(tempDir, 'add_impact_group_test');
+        final map = GameMap(name: 'Mirage', backgroundPath: '');
+        layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        final g = Grenade(
+          title: 'A1烟',
+          type: GrenadeType.smoke,
+          xRatio: 0.1,
+          yRatio: 0.1,
+        )
+          ..impactXRatio = 0.5
+          ..impactYRatio = 0.5;
+        final existingSmoke = ImpactGroup(
+          name: 'A1 Smoke',
+          type: GrenadeType.smoke,
+          impactXRatio: 0.5,
+          impactYRatio: 0.5,
+          layerId: 0,
+        );
+        isar.writeTxnSync(() {
+          isar.gameMaps.putSync(map);
+          isar.mapLayers.putSync(layer);
+          map.layers.add(layer);
+          map.layers.saveSync();
+          isar.grenades.putSync(g);
+          g.layer.value = layer;
+          g.layer.saveSync();
+          existingSmoke.layerId = layer.id;
+          isar.impactGroups.putSync(existingSmoke);
+        });
+        cluster = GrenadeCluster(xRatio: 0.5, yRatio: 0.5, grenades: [g]);
+      });
+
+      var onCreatedCount = 0;
+
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.dark(),
+            home: Scaffold(
+              body: Builder(
+                builder: (rootCtx) => ElevatedButton(
+                  onPressed: () {
+                    Navigator.of(rootCtx).push(
+                      MaterialPageRoute<void>(
+                        builder: (subCtx) => Scaffold(
+                          appBar: AppBar(title: const Text('子页面保留标识')),
+                          body: ElevatedButton(
+                            onPressed: () => showAddImpactGroupDialog(
+                              context: subCtx,
+                              isar: isar,
+                              cluster: cluster,
+                              layerId: layer.id,
+                              setPanelState: (_) {},
+                              onCreated: () => onCreatedCount++,
+                            ),
+                            child: const Text('打开创建弹窗'),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                  child: const Text('进入子页'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('进入子页'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('打开创建弹窗'));
+        await tester.pumpAndSettle();
+
+        // 同类型忽略大小写与前后空白拦截重名
+        await tester.enterText(find.byType(TextField), '  a1 smoke  ');
+        await tester.tap(find.text('创建'));
+        await _pumpUntil(
+          tester,
+          () => find.text('该爆点下分组名称已存在').evaluate().isNotEmpty,
+        );
+        expect(find.text('该爆点下分组名称已存在'), findsOneWidget);
+        expect(onCreatedCount, 0);
+
+        // 切换为闪光类型后允许同名，且快速连续双击创建只落库 1 条且不连退子页面
+        await tester.tap(find.text('闪光'));
+        await tester.pump();
+        expect(find.text('该爆点下分组名称已存在'), findsNothing);
+
+        final createButton = find.text('创建');
+        await tester.tap(createButton);
+        await tester.tap(createButton);
+        await _pumpUntil(tester, () => onCreatedCount == 1);
+        await tester.pumpAndSettle();
+
+        expect(onCreatedCount, 1);
+        expect(find.text('子页面保留标识'), findsOneWidget);
+        final allGroups = await tester.runAsync(
+          () => isar.impactGroups.where().findAll(),
+        );
+        expect(allGroups, hasLength(2));
+        expect(
+          allGroups!
+              .where((g) => g.type == GrenadeType.flash && g.name == 'a1 smoke')
+              .length,
+          1,
+        );
+        expect(tester.takeException(), isNull);
+      } finally {
+        await _closeTestIsarSafely(tester, isar, tempDir);
+      }
+    });
+
+    test(
+        '删除无关联道具的标签后 grenadeTagRevisionProvider 递增且 tagMatchedGrenadeIdsProvider 重算',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_tag_revision_prune_');
+      final isar = await _openTestIsar(tempDir, 'tag_revision_prune');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final g1 = Grenade(
+        title: '保留标签道具',
+        type: GrenadeType.smoke,
+        xRatio: 0.3,
+        yRatio: 0.3,
+      );
+      final tagKeep = Tag(
+        tagUuid: 'rev-keep',
+        name: '保留标签',
+        colorValue: 0xFF4CAF50,
+        dimension: TagDimension.purpose,
+        mapId: 1,
+      );
+      final tagEmpty = Tag(
+        tagUuid: 'rev-empty',
+        name: '无道具标签',
+        colorValue: 0xFFFF9800,
+        dimension: TagDimension.custom,
+        mapId: 1,
+      );
+      await isar.writeTxn(() async {
+        await isar.grenades.put(g1);
+        await isar.tags.putAll([tagKeep, tagEmpty]);
+        await isar.grenadeTags
+            .put(GrenadeTag(grenadeId: g1.id, tagId: tagKeep.id));
+      });
+
+      final container = ProviderContainer(
+        overrides: [isarProvider.overrideWithValue(isar)],
+      );
+      addTearDown(container.dispose);
+
+      final revisions = <int>[];
+      final revSub = container.listen<AsyncValue<int>>(
+        grenadeTagRevisionProvider,
+        (_, next) {
+          final val = next.value;
+          if (val != null) revisions.add(val);
+        },
+        fireImmediately: true,
+      );
+      addTearDown(revSub.close);
+      final matchSub =
+          container.listen(tagMatchedGrenadeIdsProvider, (_, __) {});
+      addTearDown(matchSub.close);
+
+      // 先仅选中关联道具已清空的标签 tagEmpty，匹配集合为空集
+      container.read(selectedTagIdsProvider.notifier).state = {tagEmpty.id};
+      final beforeDelete =
+          await container.read(tagMatchedGrenadeIdsProvider.future);
+      expect(beforeDelete, isEmpty);
+      final initialMaxRevision = revisions.isEmpty ? 0 : revisions.last;
+
+      // 删除已清空关联道具的标签后应触发修订版本号变化，且全部选中均已失效时回退为 null
+      await TagService(isar).deleteTag(tagEmpty.id);
+      Set<int>? afterDeleteEmptyOnly = const {-1};
+      for (var i = 0; i < 40; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        final state = container.read(tagMatchedGrenadeIdsProvider);
+        if (revisions.any((r) => r > initialMaxRevision) &&
+            state is AsyncData<Set<int>?> &&
+            state.value == null) {
+          afterDeleteEmptyOnly = state.value;
+          break;
+        }
+      }
+      expect(revisions.any((r) => r > initialMaxRevision), isTrue);
+      expect(afterDeleteEmptyOnly, isNull);
+
+      // 混合选中存在标签与已删标签时重算结果仅包含存活标签命中的道具
+      container.read(selectedTagIdsProvider.notifier).state = {
+        tagKeep.id,
+        tagEmpty.id,
+      };
+      final mixedResult =
+          await container.read(tagMatchedGrenadeIdsProvider.future);
+      expect(mixedResult, equals({g1.id}));
+    });
   });
 }

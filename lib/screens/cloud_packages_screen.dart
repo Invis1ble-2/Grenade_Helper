@@ -23,6 +23,10 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
   String? _error;
   String _selectedMap = 'all';
   final Set<String> _downloadingIds = {};
+  final Map<String, ({String url, String taskKey, int token})>
+      _activeDownloads = {};
+  final Map<String, int> _latestDownloadTokenById = {};
+  int _downloadTokenSeq = 0;
   final Map<String, String?> _lastImportedDates = {};
   final Map<String, double> _downloadProgress = {};
   final TextEditingController _searchController = TextEditingController();
@@ -37,6 +41,11 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
 
   @override
   void dispose() {
+    for (final active in _activeDownloads.values.toList(growable: false)) {
+      CloudPackageService.cancelDownload(active.taskKey);
+    }
+    _activeDownloads.clear();
+    _latestDownloadTokenById.clear();
     _searchController.dispose();
     super.dispose();
   }
@@ -74,39 +83,73 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
   }
 
   Future<void> _downloadAndImport(CloudPackage pkg) async {
+    if (_downloadingIds.contains(pkg.id)) return;
+    final downloadUrl = pkg.getDownloadUrl(CloudPackageService.isUsingCDN);
+    final token = ++_downloadTokenSeq;
+    final taskKey = '${pkg.id}#$token';
+    _latestDownloadTokenById[pkg.id] = token;
+    _activeDownloads[pkg.id] = (
+      url: downloadUrl,
+      taskKey: taskKey,
+      token: token,
+    );
     setState(() {
       _downloadingIds.add(pkg.id);
       _downloadProgress[pkg.id] = 0.0;
     });
 
     try {
-      final downloadUrl = pkg.getDownloadUrl(CloudPackageService.isUsingCDN);
       final filePath = await CloudPackageService.downloadPackage(
         downloadUrl,
+        taskKey: taskKey,
         onProgress: (received, total) {
-          if (total > 0 && mounted) {
+          if (total > 0 &&
+              mounted &&
+              _latestDownloadTokenById[pkg.id] == token) {
             setState(() {
               _downloadProgress[pkg.id] = received / total;
             });
           }
         },
       );
-      if (filePath == null) {
-        if (mounted) _showMessage('下载失败');
+      if (_activeDownloads[pkg.id]?.token == token) {
+        _activeDownloads.remove(pkg.id);
+      }
+
+      final isCancelledOrStale = _latestDownloadTokenById[pkg.id] != token;
+      if (isCancelledOrStale || !mounted) {
+        if (filePath != null) {
+          try {
+            final file = File(filePath);
+            if (await file.exists()) {
+              await file.delete();
+            }
+          } catch (_) {}
+        }
         return;
       }
 
-      if (!mounted) return;
-      final result = await Navigator.push<String>(
-        context,
-        MaterialPageRoute(
-          builder: (_) => ImportPreviewScreen(filePath: filePath),
-        ),
-      );
+      if (filePath == null) {
+        _showMessage('下载失败');
+        return;
+      }
 
+      String? result;
       try {
-        await File(filePath).delete();
-      } catch (_) {}
+        result = await Navigator.push<String>(
+          context,
+          MaterialPageRoute(
+            builder: (_) => ImportPreviewScreen(filePath: filePath),
+          ),
+        );
+      } finally {
+        try {
+          final file = File(filePath);
+          if (await file.exists()) {
+            await file.delete();
+          }
+        } catch (_) {}
+      }
 
       if (result != null) {
         final isImportSucceeded =
@@ -121,20 +164,32 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
         if (mounted) _showMessage(result);
       }
     } catch (e) {
-      if (mounted) _showMessage('导入失败: $e');
+      if (mounted && _latestDownloadTokenById[pkg.id] == token) {
+        _showMessage('导入失败: $e');
+      }
     } finally {
-      if (mounted) {
-        setState(() {
-          _downloadingIds.remove(pkg.id);
-          _downloadProgress.remove(pkg.id);
-        });
+      if (_activeDownloads[pkg.id]?.token == token) {
+        _activeDownloads.remove(pkg.id);
+      }
+      if (_latestDownloadTokenById[pkg.id] == token) {
+        _latestDownloadTokenById.remove(pkg.id);
+        if (mounted && _downloadingIds.contains(pkg.id)) {
+          setState(() {
+            _downloadingIds.remove(pkg.id);
+            _downloadProgress.remove(pkg.id);
+          });
+        }
       }
     }
   }
 
   void _cancelDownload(CloudPackage pkg) {
-    final downloadUrl = pkg.getDownloadUrl(CloudPackageService.isUsingCDN);
-    CloudPackageService.cancelDownload(downloadUrl);
+    ++_downloadTokenSeq;
+    _latestDownloadTokenById.remove(pkg.id);
+    final active = _activeDownloads.remove(pkg.id);
+    final cancelTarget =
+        active?.taskKey ?? pkg.getDownloadUrl(CloudPackageService.isUsingCDN);
+    CloudPackageService.cancelDownload(cancelTarget);
     setState(() {
       _downloadingIds.remove(pkg.id);
       _downloadProgress.remove(pkg.id);

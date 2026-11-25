@@ -15,7 +15,9 @@ export 'area/area_models.dart' show AutoTagSummary, AreaTagSyncSummary;
 /// 区域自动打标预览作用域评估结果。
 class AreaScopePreviewData {
   final MapLayer? previewLayer;
+  final List<MapLayer> availableLayers;
   final List<Grenade> grenades;
+  final Map<int, int> grenadeLayerIdById;
   final Set<int> inAreaThrowIds;
   final Set<int> inAreaImpactIds;
   final Set<int> existingTagGrenadeIds;
@@ -23,7 +25,9 @@ class AreaScopePreviewData {
 
   const AreaScopePreviewData({
     required this.previewLayer,
+    this.availableLayers = const <MapLayer>[],
     required this.grenades,
+    this.grenadeLayerIdById = const <int, int>{},
     required this.inAreaThrowIds,
     required this.inAreaImpactIds,
     required this.existingTagGrenadeIds,
@@ -33,6 +37,7 @@ class AreaScopePreviewData {
 
 class _ScopedAreaContext {
   final MapLayer? previewLayer;
+  final List<MapLayer> availableLayers;
   final List<Grenade> grenades;
   final Map<int, int> grenadeLayerIdById;
   final List<List<AreaStrokeData>> globalStrokes;
@@ -40,6 +45,7 @@ class _ScopedAreaContext {
 
   const _ScopedAreaContext({
     required this.previewLayer,
+    required this.availableLayers,
     required this.grenades,
     required this.grenadeLayerIdById,
     required this.globalStrokes,
@@ -70,6 +76,26 @@ class _ScopedAreaContext {
   }
 }
 
+class _AreaTagSyncTxnResult {
+  final int effectiveTagId;
+  final int? tagMapId;
+  final String? oldSystemUuid;
+  final String oldTagName;
+  final int oldDimension;
+  final int oldColorValue;
+  final Set<int?> affectedLayerIds;
+
+  const _AreaTagSyncTxnResult({
+    required this.effectiveTagId,
+    this.tagMapId,
+    this.oldSystemUuid,
+    this.oldTagName = '',
+    this.oldDimension = TagDimension.area,
+    this.oldColorValue = 0,
+    this.affectedLayerIds = const <int?>{},
+  });
+}
+
 class AreaService {
   final Isar isar;
 
@@ -95,13 +121,38 @@ class AreaService {
     });
   }
 
+  Future<void> ensureAreaTagNameUnique({
+    required int mapId,
+    required String name,
+    int dimension = TagDimension.area,
+    int? excludingTagId,
+  }) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) {
+      throw StateError('区域名称不能为空');
+    }
+    final targetKey = trimmed.toLowerCase();
+    final sameDimensionTags = await isar.tags
+        .filter()
+        .mapIdEqualTo(mapId)
+        .dimensionEqualTo(dimension)
+        .findAll();
+    final conflict = sameDimensionTags.any((tag) {
+      if (excludingTagId != null && tag.id == excludingTagId) return false;
+      return tag.name.trim().toLowerCase() == targetKey;
+    });
+    if (conflict) {
+      throw StateError('当前分组下已存在同名标签');
+    }
+  }
+
   Future<List<MapArea>> getAreas(int mapId) {
     return isar.mapAreas.filter().mapIdEqualTo(mapId).findAll();
   }
 
-  Future<({int? tagMapId, String? oldSystemUuid})>
-      _updateExistingTagAndSyncAreasInTxn({
+  Future<_AreaTagSyncTxnResult> _updateExistingTagAndSyncAreasInTxn({
     required int tagId,
+    required int mapId,
     required String name,
     required int colorValue,
     required DateTime now,
@@ -110,11 +161,37 @@ class AreaService {
     final trimmedName = name.trim();
     String? oldSystemUuid;
     int? tagMapId;
-    final tag = await isar.tags.get(tagId);
-    if (tag != null) {
+    var oldTagName = '';
+    var oldDimension = TagDimension.area;
+    var oldColorValue = colorValue;
+
+    final sameTagAreas =
+        await isar.mapAreas.filter().tagIdEqualTo(tagId).findAll();
+    final affectedLayerIds = sameTagAreas.map((a) => a.layerId).toSet();
+
+    var tag = await isar.tags.get(tagId);
+    var createdFallbackTag = false;
+    if (tag == null) {
+      // 悬空外键双保险：原标签不存在时自动补建区域标签。
+      tag = Tag(
+        tagUuid: TagUuidService.newRandomUuid(),
+        name: name,
+        colorValue: colorValue,
+        dimension: TagDimension.area,
+        isSystem: false,
+        sortOrder: 0,
+        mapId: mapId,
+        updated: now,
+      );
+      await isar.tags.put(tag);
+      createdFallbackTag = true;
+    } else {
       if (tag.isSystem && tag.name.trim() != trimmedName) {
         oldSystemUuid = tag.tagUuid;
         tagMapId = tag.mapId;
+        oldTagName = tag.name;
+        oldDimension = tag.dimension;
+        oldColorValue = tag.colorValue;
         tag.isSystem = false;
         tag.tagUuid = TagUuidService.newRandomUuid();
       } else if (tag.tagUuid.trim().isEmpty) {
@@ -126,12 +203,16 @@ class AreaService {
       await isar.tags.put(tag);
     }
 
-    final sameTagAreas =
-        await isar.mapAreas.filter().tagIdEqualTo(tagId).findAll();
+    final effectiveTagId = tag.id;
     final siblingsToUpdate = <MapArea>[];
     for (final sibling in sameTagAreas) {
       if (excludingAreaId != null && sibling.id == excludingAreaId) continue;
-      if (sibling.name != name || sibling.colorValue != colorValue) {
+      final needSyncTagId =
+          createdFallbackTag && sibling.tagId != effectiveTagId;
+      if (needSyncTagId ||
+          sibling.name != name ||
+          sibling.colorValue != colorValue) {
+        sibling.tagId = effectiveTagId;
         sibling.name = name;
         sibling.colorValue = colorValue;
         sibling.updatedAt = now;
@@ -141,19 +222,72 @@ class AreaService {
     if (siblingsToUpdate.isNotEmpty) {
       await isar.mapAreas.putAll(siblingsToUpdate);
     }
-    return (tagMapId: tagMapId, oldSystemUuid: oldSystemUuid);
+    return _AreaTagSyncTxnResult(
+      effectiveTagId: effectiveTagId,
+      tagMapId: tagMapId,
+      oldSystemUuid: oldSystemUuid,
+      oldTagName: oldTagName,
+      oldDimension: oldDimension,
+      oldColorValue: oldColorValue,
+      affectedLayerIds: affectedLayerIds,
+    );
   }
 
-  Future<void> _markDemotedSystemTagIfNeeded(
-    ({int? tagMapId, String? oldSystemUuid}) demotion,
+  Future<Set<String>> _handleDemotedSystemTagIfNeeded(
+    _AreaTagSyncTxnResult demotion,
   ) async {
-    final oldSystemUuid = demotion.oldSystemUuid;
+    final oldSystemUuid = demotion.oldSystemUuid?.trim();
     final tagMapId = demotion.tagMapId;
-    if (oldSystemUuid == null || tagMapId == null) return;
+    if (oldSystemUuid == null || oldSystemUuid.isEmpty || tagMapId == null) {
+      return const <String>{};
+    }
+
     await SystemTagEnsurer(isar).markDeletedSystemTagUuid(
       tagMapId,
       oldSystemUuid,
     );
+    final links = await isar.grenadeTags
+        .filter()
+        .tagIdEqualTo(demotion.effectiveTagId)
+        .findAll();
+    await _touchGrenadesForTagRelationChanges(links.map((e) => e.grenadeId));
+
+    final coveredAreaKeys = <String>{};
+    final map = await isar.gameMaps.get(tagMapId);
+    final mapName = map?.name.trim() ?? '';
+    if (mapName.isEmpty) return coveredAreaKeys;
+
+    final deletedAt = DateTime.now().millisecondsSinceEpoch;
+    final tombstones = <LanSyncEntityTombstoneEntry>[
+      LanSyncEntityTombstoneEntry(
+        entityType: LanSyncEntityTombstoneType.tag,
+        entityKey: oldSystemUuid,
+        mapName: mapName,
+        deletedAt: deletedAt,
+        payload: {
+          'tagUuid': oldSystemUuid,
+          'tagName': demotion.oldTagName,
+          'dimension': demotion.oldDimension,
+          'colorValue': demotion.oldColorValue,
+          'deleteRelatedAreas': demotion.affectedLayerIds.isNotEmpty,
+        },
+      ),
+    ];
+    for (final affectedLayerId in demotion.affectedLayerIds) {
+      final layerName = await _resolveAreaLayerName(affectedLayerId);
+      final areaEntry = _buildAreaTombstoneEntry(
+        tagUuid: oldSystemUuid,
+        tagName: demotion.oldTagName,
+        mapName: mapName,
+        layerName: layerName,
+        deletedAt: deletedAt,
+      );
+      if (coveredAreaKeys.add(areaEntry.entityKey)) {
+        tombstones.add(areaEntry);
+      }
+    }
+    await LanSyncLocalStore().upsertEntityTombstones(tombstones);
+    return coveredAreaKeys;
   }
 
   Future<String> _resolveAreaLayerName(int? layerId) async {
@@ -185,6 +319,31 @@ class AreaService {
     );
   }
 
+  Future<void> _removeLayerGrenadeTagLinksInTxn({
+    required int tagId,
+    required int layerId,
+    required Set<int> removedGrenadeIds,
+  }) async {
+    final layerGrenades = await isar.grenades
+        .filter()
+        .layer((q) => q.idEqualTo(layerId))
+        .findAll();
+    if (layerGrenades.isEmpty) return;
+
+    final layerGrenadeIds = layerGrenades.map((g) => g.id).toSet();
+    final links = await isar.grenadeTags.filter().tagIdEqualTo(tagId).findAll();
+    final deleteLinkIds = <int>[];
+    for (final link in links) {
+      if (layerGrenadeIds.contains(link.grenadeId)) {
+        deleteLinkIds.add(link.id);
+        removedGrenadeIds.add(link.grenadeId);
+      }
+    }
+    if (deleteLinkIds.isNotEmpty) {
+      await isar.grenadeTags.deleteAll(deleteLinkIds);
+    }
+  }
+
   Future<MapArea> createArea({
     required String name,
     required int colorValue,
@@ -193,50 +352,58 @@ class AreaService {
     int? layerId,
     int? existingTagId,
   }) async {
-    final now = DateTime.now();
-    final int tagId;
-    if (existingTagId != null) {
-      tagId = existingTagId;
-    } else {
-      final tag = Tag(
-        tagUuid: TagUuidService.newRandomUuid(),
-        name: name,
-        colorValue: colorValue,
-        dimension: TagDimension.area,
-        isSystem: false,
-        sortOrder: 0,
-        mapId: mapId,
-      );
-      await isar.writeTxn(() async {
-        await isar.tags.put(tag);
-      });
-      tagId = tag.id;
-    }
-
-    final area = MapArea(
-      name: name,
-      colorValue: colorValue,
-      strokes: strokes,
+    final existingTag =
+        existingTagId != null ? await isar.tags.get(existingTagId) : null;
+    await ensureAreaTagNameUnique(
       mapId: mapId,
-      layerId: layerId,
-      tagId: tagId,
-      createdAt: now,
-      updated: now,
+      name: name,
+      dimension: existingTag?.dimension ?? TagDimension.area,
+      excludingTagId: existingTagId,
     );
-    ({int? tagMapId, String? oldSystemUuid})? demotion;
+
+    final now = DateTime.now();
+    late final MapArea area;
+    _AreaTagSyncTxnResult? demotion;
+
     await isar.writeTxn(() async {
+      final int resolvedTagId;
       if (existingTagId != null) {
         demotion = await _updateExistingTagAndSyncAreasInTxn(
           tagId: existingTagId,
+          mapId: mapId,
           name: name,
           colorValue: colorValue,
           now: now,
         );
+        resolvedTagId = demotion!.effectiveTagId;
+      } else {
+        final tag = Tag(
+          tagUuid: TagUuidService.newRandomUuid(),
+          name: name,
+          colorValue: colorValue,
+          dimension: TagDimension.area,
+          isSystem: false,
+          sortOrder: 0,
+          mapId: mapId,
+          updated: now,
+        );
+        await isar.tags.put(tag);
+        resolvedTagId = tag.id;
       }
+      area = MapArea(
+        name: name,
+        colorValue: colorValue,
+        strokes: strokes,
+        mapId: mapId,
+        layerId: layerId,
+        tagId: resolvedTagId,
+        createdAt: now,
+        updated: now,
+      );
       await isar.mapAreas.put(area);
     });
     if (demotion != null) {
-      await _markDemotedSystemTagIfNeeded(demotion!);
+      await _handleDemotedSystemTagIfNeeded(demotion!);
     }
     return area;
   }
@@ -255,38 +422,52 @@ class AreaService {
     var deletedTag = false;
     final removedLayerGrenadeIds = <int>{};
     await isar.writeTxn(() async {
-      if (deleteTag) {
-        final sameTagAreas =
-            await isar.mapAreas.filter().tagIdEqualTo(area.tagId).findAll();
-        final otherAreas =
-            sameTagAreas.where((other) => other.id != area.id).toList();
-        if (otherAreas.isEmpty) {
-          await isar.grenadeTags.filter().tagIdEqualTo(area.tagId).deleteAll();
-          await isar.tags.delete(area.tagId);
-          deletedTag = true;
-        } else if (area.layerId != null &&
-            !otherAreas.any((other) => other.layerId == area.layerId)) {
-          // 同层已无同标签区域时清理该层道具绑定，保留其他楼层的关联。
-          final layerGrenades = await isar.grenades
+      final sameTagAreas =
+          await isar.mapAreas.filter().tagIdEqualTo(area.tagId).findAll();
+      final otherAreas =
+          sameTagAreas.where((other) => other.id != area.id).toList();
+      if (deleteTag && otherAreas.isEmpty) {
+        final links =
+            await isar.grenadeTags.filter().tagIdEqualTo(area.tagId).findAll();
+        for (final link in links) {
+          removedLayerGrenadeIds.add(link.grenadeId);
+        }
+        await isar.grenadeTags.filter().tagIdEqualTo(area.tagId).deleteAll();
+        await isar.tags.delete(area.tagId);
+        deletedTag = true;
+      } else if (!otherAreas.any((other) => other.layerId == null)) {
+        if (area.layerId != null) {
+          if (!otherAreas.any((other) => other.layerId == area.layerId)) {
+            await _removeLayerGrenadeTagLinksInTxn(
+              tagId: area.tagId,
+              layerId: area.layerId!,
+              removedGrenadeIds: removedLayerGrenadeIds,
+            );
+          }
+        } else {
+          // 删除全局区域且无其余全局区域时，清理已无区域覆盖楼层的绑定。
+          final remainingLayerIds =
+              otherAreas.map((e) => e.layerId).whereType<int>().toSet();
+          final links = await isar.grenadeTags
               .filter()
-              .layer((q) => q.idEqualTo(area.layerId!))
+              .tagIdEqualTo(area.tagId)
               .findAll();
-          if (layerGrenades.isNotEmpty) {
-            final layerGrenadeIds = layerGrenades.map((g) => g.id).toSet();
-            final links = await isar.grenadeTags
-                .filter()
-                .tagIdEqualTo(area.tagId)
-                .findAll();
-            final deleteLinkIds = <int>[];
-            for (final link in links) {
-              if (layerGrenadeIds.contains(link.grenadeId)) {
-                deleteLinkIds.add(link.id);
-                removedLayerGrenadeIds.add(link.grenadeId);
-              }
+          final deleteLinkIds = <int>[];
+          for (final link in links) {
+            final grenade = await isar.grenades.get(link.grenadeId);
+            if (grenade == null) {
+              deleteLinkIds.add(link.id);
+              continue;
             }
-            if (deleteLinkIds.isNotEmpty) {
-              await isar.grenadeTags.deleteAll(deleteLinkIds);
+            await grenade.layer.load();
+            final gLayerId = grenade.layer.value?.id;
+            if (gLayerId == null || !remainingLayerIds.contains(gLayerId)) {
+              deleteLinkIds.add(link.id);
+              removedLayerGrenadeIds.add(link.grenadeId);
             }
+          }
+          if (deleteLinkIds.isNotEmpty) {
+            await isar.grenadeTags.deleteAll(deleteLinkIds);
           }
         }
       }
@@ -294,11 +475,12 @@ class AreaService {
     });
 
     await _touchGrenadesForTagRelationChanges(removedLayerGrenadeIds);
-    if (deletedTag && tag?.isSystem == true) {
-      await SystemTagEnsurer(isar).markDeletedSystemTagUuid(
-        area.mapId,
-        tagUuid,
-      );
+    if (tag?.isSystem == true && tagUuid.isNotEmpty) {
+      final ensurer = SystemTagEnsurer(isar);
+      if (deletedTag) {
+        await ensurer.markDeletedSystemTagUuid(area.mapId, tagUuid);
+      }
+      await ensurer.markDeletedBuiltinAreaKey(area.mapId, tagUuid, layerName);
     }
 
     if (tagUuid.isNotEmpty && mapName.isNotEmpty) {
@@ -342,18 +524,28 @@ class AreaService {
     required String strokes,
     int? layerId,
   }) async {
+    final existingTag = await isar.tags.get(area.tagId);
+    await ensureAreaTagNameUnique(
+      mapId: area.mapId,
+      name: name,
+      dimension: existingTag?.dimension ?? TagDimension.area,
+      excludingTagId: existingTag?.id ?? area.tagId,
+    );
+
     final now = DateTime.now();
     final oldLayerId = area.layerId;
-    late ({int? tagMapId, String? oldSystemUuid}) demotion;
+    late _AreaTagSyncTxnResult demotion;
     await isar.writeTxn(() async {
       demotion = await _updateExistingTagAndSyncAreasInTxn(
         tagId: area.tagId,
+        mapId: area.mapId,
         name: name,
         colorValue: colorValue,
         now: now,
         excludingAreaId: area.id,
       );
 
+      area.tagId = demotion.effectiveTagId;
       area.updatedAt = now;
       area.name = name;
       area.colorValue = colorValue;
@@ -362,7 +554,7 @@ class AreaService {
       await isar.mapAreas.put(area);
     });
 
-    await _markDemotedSystemTagIfNeeded(demotion);
+    final coveredAreaKeys = await _handleDemotedSystemTagIfNeeded(demotion);
 
     if (oldLayerId != layerId) {
       final tag = await isar.tags.get(area.tagId);
@@ -376,20 +568,24 @@ class AreaService {
         final hasRemainingInOldLayer =
             sameMapTagAreas.any((item) => item.layerId == oldLayerId);
         if (!hasRemainingInOldLayer) {
-          final tagUuid = tag.tagUuid.trim();
+          final effectiveOldLayerUuid =
+              (demotion.oldSystemUuid ?? tag.tagUuid).trim();
           final map = await isar.gameMaps.get(area.mapId);
           final mapName = map?.name.trim() ?? '';
-          if (tagUuid.isNotEmpty && mapName.isNotEmpty) {
+          if (effectiveOldLayerUuid.isNotEmpty && mapName.isNotEmpty) {
             final oldLayerName = await _resolveAreaLayerName(oldLayerId);
-            await LanSyncLocalStore().upsertEntityTombstones([
-              _buildAreaTombstoneEntry(
-                tagUuid: tagUuid,
-                tagName: tag.name,
-                mapName: mapName,
-                layerName: oldLayerName,
-                deletedAt: DateTime.now().millisecondsSinceEpoch,
-              ),
-            ]);
+            final oldLayerEntry = _buildAreaTombstoneEntry(
+              tagUuid: effectiveOldLayerUuid,
+              tagName: demotion.oldSystemUuid != null
+                  ? demotion.oldTagName
+                  : tag.name,
+              mapName: mapName,
+              layerName: oldLayerName,
+              deletedAt: DateTime.now().millisecondsSinceEpoch,
+            );
+            if (!coveredAreaKeys.contains(oldLayerEntry.entityKey)) {
+              await LanSyncLocalStore().upsertEntityTombstones([oldLayerEntry]);
+            }
           }
         }
       }
@@ -578,14 +774,19 @@ class AreaService {
     );
   }
 
-  Future<_ScopedAreaContext?> _buildScopedAreaContext(MapArea area) async {
+  Future<_ScopedAreaContext?> _buildScopedAreaContext(
+    MapArea area, {
+    int? previewLayerId,
+  }) async {
     final MapLayer? previewLayer;
+    final List<MapLayer> availableLayers;
     final grenades = <Grenade>[];
     final grenadeLayerIdById = <int, int>{};
 
     if (area.layerId != null) {
       previewLayer = await isar.mapLayers.get(area.layerId!);
       if (previewLayer == null) return null;
+      availableLayers = <MapLayer>[previewLayer];
       final layerGrenades = await isar.grenades
           .filter()
           .layer((q) => q.idEqualTo(area.layerId!))
@@ -601,7 +802,11 @@ class AreaService {
       final layers = map.layers.toList()
         ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
       if (layers.isEmpty) return null;
-      previewLayer = layers.first;
+      availableLayers = layers;
+      previewLayer = previewLayerId == null
+          ? layers.first
+          : (layers.where((l) => l.id == previewLayerId).firstOrNull ??
+              layers.first);
       for (final layer in layers) {
         final layerGrenades = await isar.grenades
             .filter()
@@ -644,6 +849,7 @@ class AreaService {
 
     return _ScopedAreaContext(
       previewLayer: previewLayer,
+      availableLayers: availableLayers,
       grenades: grenades,
       grenadeLayerIdById: grenadeLayerIdById,
       globalStrokes: globalStrokes,
@@ -652,8 +858,14 @@ class AreaService {
   }
 
   /// 评估区域在当前作用域（含兄弟区域）内的命中和已打标状态。
-  Future<AreaScopePreviewData> evaluateAreaScope(MapArea area) async {
-    final scoped = await _buildScopedAreaContext(area);
+  Future<AreaScopePreviewData> evaluateAreaScope(
+    MapArea area, {
+    int? previewLayerId,
+  }) async {
+    final scoped = await _buildScopedAreaContext(
+      area,
+      previewLayerId: previewLayerId,
+    );
     if (scoped == null) {
       return const AreaScopePreviewData(
         previewLayer: null,
@@ -685,7 +897,9 @@ class AreaService {
 
     return AreaScopePreviewData(
       previewLayer: scoped.previewLayer,
+      availableLayers: scoped.availableLayers,
       grenades: scoped.grenades,
+      grenadeLayerIdById: scoped.grenadeLayerIdById,
       inAreaThrowIds: inAreaThrowIds,
       inAreaImpactIds: inAreaImpactIds,
       existingTagGrenadeIds: existingTagGrenadeIds,

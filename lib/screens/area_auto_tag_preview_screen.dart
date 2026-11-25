@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:photo_view/photo_view.dart';
 
+import '../main.dart' show sendOverlayCommand;
 import '../models.dart';
 import '../models/map_area.dart';
 import '../providers.dart';
@@ -39,6 +40,9 @@ class _AreaAutoTagPreviewScreenState
   bool _showOnlyMatched = false;
 
   MapLayer? _layer;
+  List<MapLayer> _availableLayers = [];
+  int? _selectedPreviewLayerId;
+  Map<int, int> _grenadeLayerIdById = {};
   List<Grenade> _grenades = [];
   Set<int> _inAreaThrowIds = {};
   Set<int> _inAreaImpactIds = {};
@@ -67,10 +71,16 @@ class _AreaAutoTagPreviewScreenState
       setState(() => _isLoading = true);
     }
     try {
-      final evaluation = await _areaService.evaluateAreaScope(widget.area);
+      final evaluation = await _areaService.evaluateAreaScope(
+        widget.area,
+        previewLayerId: _selectedPreviewLayerId,
+      );
       if (!mounted) return;
       setState(() {
         _layer = evaluation.previewLayer;
+        _availableLayers = evaluation.availableLayers;
+        _selectedPreviewLayerId = evaluation.previewLayer?.id;
+        _grenadeLayerIdById = evaluation.grenadeLayerIdById;
         _grenades = evaluation.grenades;
         _inAreaThrowIds = evaluation.inAreaThrowIds;
         _inAreaImpactIds = evaluation.inAreaImpactIds;
@@ -90,6 +100,7 @@ class _AreaAutoTagPreviewScreenState
 
     final result = await _areaService.syncAreaTag(widget.area,
         useImpactPoint: _tagByImpact);
+    sendOverlayCommand('reload_data');
 
     if (!mounted) return;
     setState(() => _isSyncing = false);
@@ -130,6 +141,11 @@ class _AreaAutoTagPreviewScreenState
     if (!matchedSet.contains(anchor.id)) return;
 
     final group = _grenades.where((g) {
+      if (widget.area.layerId == null &&
+          _layer != null &&
+          _grenadeLayerIdById[g.id] != _layer!.id) {
+        return false;
+      }
       if (!matchedSet.contains(g.id)) return false;
       if (_showImpact) {
         if (!hasValidImpactPoint(anchor) || !hasValidImpactPoint(g)) {
@@ -180,6 +196,9 @@ class _AreaAutoTagPreviewScreenState
                           setState(() => _showOnlyMatched = v),
                     ),
                     _buildSyncDiffBanner(context),
+                    if (widget.area.layerId == null &&
+                        _availableLayers.length > 1)
+                      _buildLayerSwitcherBar(context),
                     Expanded(child: _buildMapPreview()),
                     AreaPreviewBottomBar(
                       isLoading: _isLoading,
@@ -189,6 +208,45 @@ class _AreaAutoTagPreviewScreenState
                     ),
                   ],
                 ),
+    );
+  }
+
+  Widget _buildLayerSwitcherBar(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      color: Theme.of(context).colorScheme.surfaceContainerHighest,
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
+            Text(
+              '预览楼层：',
+              style: TextStyle(
+                fontSize: 12,
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(width: 8),
+            ..._availableLayers.map(
+              (layer) => Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: ChoiceChip(
+                  label: Text(layer.name),
+                  selected: layer.id == _layer?.id,
+                  onSelected: (selected) {
+                    if (!selected || layer.id == _selectedPreviewLayerId) {
+                      return;
+                    }
+                    setState(() => _selectedPreviewLayerId = layer.id);
+                    _loadData(showLoading: false);
+                  },
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -268,6 +326,11 @@ class _AreaAutoTagPreviewScreenState
     final widgets = <Widget>[];
 
     for (final g in _grenades) {
+      if (widget.area.layerId == null &&
+          _layer != null &&
+          _grenadeLayerIdById[g.id] != _layer!.id) {
+        continue;
+      }
       double? x;
       double? y;
       bool matched;

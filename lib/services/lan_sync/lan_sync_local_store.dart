@@ -118,6 +118,17 @@ class LanSyncLocalStore {
         mapKeys: mapKeys,
       );
 
+  Future<void> removeGrenadeTombstones(
+    Iterable<String> uniqueIds, {
+    Map<String, int>? entityUpdatedAtMsById,
+    int? maxDeletedAtMs,
+  }) =>
+      _tombstoneBaselineStore.removeGrenadeTombstones(
+        uniqueIds,
+        entityUpdatedAtMsById: entityUpdatedAtMsById,
+        maxDeletedAtMs: maxDeletedAtMs,
+      );
+
   Future<void> upsertEntityTombstones(
     Iterable<LanSyncEntityTombstoneEntry> tombstones,
   ) =>
@@ -132,6 +143,17 @@ class LanSyncLocalStore {
         entityTypes: entityTypes,
         entityKeys: entityKeys,
         mapKeys: mapKeys,
+      );
+
+  Future<void> removeEntityTombstones(
+    Iterable<({String entityType, String entityKey, String mapName})> keys, {
+    Map<String, int>? entityUpdatedAtMsByScopedKey,
+    int? maxDeletedAtMs,
+  }) =>
+      _tombstoneBaselineStore.removeEntityTombstones(
+        keys,
+        entityUpdatedAtMsByScopedKey: entityUpdatedAtMsByScopedKey,
+        maxDeletedAtMs: maxDeletedAtMs,
       );
 
   Future<void> cleanupSyncTombstones() =>

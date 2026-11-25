@@ -12,8 +12,13 @@ import '../../widgets/instant_hide_desktop_video_controls.dart';
 /// 道具与悬浮窗共用的视频播放组件。
 class VideoPlayerWidget extends StatefulWidget {
   final File file;
+  final bool allowFullScreen;
 
-  const VideoPlayerWidget({super.key, required this.file});
+  const VideoPlayerWidget({
+    super.key,
+    required this.file,
+    this.allowFullScreen = true,
+  });
 
   @override
   State<VideoPlayerWidget> createState() => VideoPlayerWidgetState();
@@ -103,6 +108,7 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget> {
         autoPlay: false,
         looping: true,
         allowMuting: true,
+        allowFullScreen: widget.allowFullScreen,
         aspectRatio: controller.value.aspectRatio,
         customControls: SettingsService.isDesktop
             ? const InstantHideDesktopVideoControls()

@@ -141,6 +141,10 @@ class OverlayStateService extends ChangeNotifier {
     notifyListeners();
   }
 
+  void initOverlaySizeIndex(int sizeIndex) {
+    _overlaySizeIndex = sizeIndex;
+  }
+
   Future<void> setOverlaySize(int index) async {
     _overlaySizeIndex = index;
     if (_isFullscreenPreviewActive) {

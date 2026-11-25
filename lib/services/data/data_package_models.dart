@@ -164,6 +164,7 @@ class PackagePreviewResult {
   final Map<String, int> packageFileSizes;
   final Set<String> availablePackageFiles;
   final Map<String, PackageTagData> tagsByUuid;
+  final List<PackageTagData> tags;
   final List<PackageAreaData> areas;
   final List<PackageFavoriteFolderData> favoriteFolders;
   final List<PackageImpactGroupData> impactGroups;
@@ -188,6 +189,7 @@ class PackagePreviewResult {
     this.packageFileSizes = const {},
     this.availablePackageFiles = const <String>{},
     this.tagsByUuid = const {},
+    List<PackageTagData>? tags,
     this.areas = const [],
     this.favoriteFolders = const [],
     this.impactGroups = const [],
@@ -199,7 +201,9 @@ class PackagePreviewResult {
     this.changedFavoriteFolderCount = 0,
     this.changedImpactGroupCount = 0,
     this.changedMapCount = 0,
-  });
+  }) : tags = (tags != null && tags.isNotEmpty)
+            ? List<PackageTagData>.unmodifiable(tags)
+            : List<PackageTagData>.unmodifiable(tagsByUuid.values);
 
   bool get isMultiMap => mapNames.length > 1;
   bool get canApplyTombstones =>
@@ -230,6 +234,7 @@ class PackagePreviewResult {
     collectNames(grenadeTombstones.map((e) => e.mapName));
     collectNames(entityTombstones.map((e) => e.mapName));
     collectNames(tagsByUuid.values.map((e) => e.mapName));
+    collectNames(tags.map((e) => e.mapName));
     collectNames(areas.map((e) => e.mapName));
     collectNames(favoriteFolders.map((e) => e.mapName));
     collectNames(impactGroups.map((e) => e.mapName));

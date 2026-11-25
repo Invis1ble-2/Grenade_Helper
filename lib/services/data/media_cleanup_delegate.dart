@@ -246,7 +246,7 @@ class MediaCleanupDelegate {
 
     final orphanFiles = <OrphanMediaFileEntry>[];
     await for (final entity
-        in dataDir.list(recursive: true, followLinks: false)) {
+        in dataDir.list(recursive: false, followLinks: false)) {
       if (entity is! File) continue;
       final extension = p.extension(entity.path).toLowerCase();
       if (!trackedMediaExtensions.contains(extension)) continue;

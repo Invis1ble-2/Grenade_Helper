@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 
+import '../bootstrap/app_globals.dart' show sendOverlayCommand;
 import 'settings_service.dart';
 import 'windows_navigation_polling_service.dart';
 
@@ -51,12 +52,14 @@ class HotkeyService {
 
   Future<void> reloadFromSettings() async {
     await _windowsHotkeyPollingService?.reloadBindings();
+    sendOverlayCommand('stop_all_navigation');
     debugPrint('[HotkeyService] Hotkeys reloaded from settings');
   }
 
   Future<void> updateHotkey(HotkeyAction action, HotkeyConfig config) async {
     await _settings.saveHotkey(action, config);
     await _windowsHotkeyPollingService?.reloadBindings();
+    sendOverlayCommand('stop_all_navigation');
   }
 
   Future<void> dispose() async {

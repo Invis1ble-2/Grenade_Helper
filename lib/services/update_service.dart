@@ -78,26 +78,46 @@ class UpdateService {
     }
   }
 
+  @visibleForTesting
+  bool isNewerVersion(String latest, String current) =>
+      _isNewerVersion(latest, current);
+
   List<int> _parseVersionParts(String version) {
-    final parts = version.split('.').map(int.parse).toList();
-    while (parts.length < 3) {
-      parts.add(0);
+    var normalized = version.trim();
+    if (normalized.isEmpty) return const [];
+    normalized = normalized.replaceFirst(RegExp(r'^[vV]+'), '').trim();
+    final suffixIndex = normalized.indexOf(RegExp(r'[-+]'));
+    if (suffixIndex != -1) {
+      normalized = normalized.substring(0, suffixIndex).trim();
+    }
+    if (normalized.isEmpty) return const [];
+    final parts = <int>[];
+    for (final rawPart in normalized.split('.')) {
+      final part = rawPart.trim();
+      if (part.isEmpty) return const [];
+      final digitsMatch = RegExp(r'^\d+').firstMatch(part);
+      if (digitsMatch == null) return const [];
+      final parsed = int.tryParse(digitsMatch.group(0)!);
+      if (parsed == null) return const [];
+      parts.add(parsed);
     }
     return parts;
   }
 
   bool _isNewerVersion(String latest, String current) {
-    try {
-      final latestParts = _parseVersionParts(latest);
-      final currentParts = _parseVersionParts(current);
-      for (var i = 0; i < 3; i++) {
-        if (latestParts[i] != currentParts[i]) {
-          return latestParts[i] > currentParts[i];
-        }
+    final latestParts = _parseVersionParts(latest);
+    final currentParts = _parseVersionParts(current);
+    if (latestParts.isEmpty || currentParts.isEmpty) return false;
+    final maxLen = latestParts.length > currentParts.length
+        ? latestParts.length
+        : currentParts.length;
+    for (var i = 0; i < maxLen; i++) {
+      final latestVal = i < latestParts.length ? latestParts[i] : 0;
+      final currentVal = i < currentParts.length ? currentParts[i] : 0;
+      if (latestVal != currentVal) {
+        return latestVal > currentVal;
       }
-      return false;
-    } catch (_) {
-      return false;
     }
+    return false;
   }
 }

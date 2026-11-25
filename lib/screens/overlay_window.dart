@@ -25,6 +25,7 @@ class OverlayWindow extends StatefulWidget {
   final AsyncCallback onClose;
   final AsyncCallback onMinimize;
   final VoidCallback onStartDrag;
+  final ValueChanged<int>? onNavSpeedChanged;
 
   const OverlayWindow({
     super.key,
@@ -34,6 +35,7 @@ class OverlayWindow extends StatefulWidget {
     required this.onClose,
     required this.onMinimize,
     required this.onStartDrag,
+    this.onNavSpeedChanged,
   });
 
   @override
@@ -46,7 +48,7 @@ class OverlayWindowState extends State<OverlayWindow> {
   final GlobalKey<VideoPlayerWidgetState> _videoPlayerKey = GlobalKey();
   final ScrollController _scrollController = ScrollController();
   bool _isMediaFullscreenPreview = false;
-  bool _isTogglingMediaFullscreenPreview = false;
+  Future<void>? _fullscreenTransitionFuture;
   Rect? _normalWindowBoundsBeforePreview;
   int? _sizeIndexBeforePreview;
 
@@ -64,7 +66,7 @@ class OverlayWindowState extends State<OverlayWindow> {
 
   void _onStateChanged() {
     if (_isMediaFullscreenPreview &&
-        !_isTogglingMediaFullscreenPreview &&
+        _fullscreenTransitionFuture == null &&
         !_canShowFullscreenPreview) {
       unawaited(exitFullscreenPreviewIfNeeded());
     }
@@ -72,6 +74,7 @@ class OverlayWindowState extends State<OverlayWindow> {
   }
 
   void reloadHotkeys(Map<HotkeyAction, HotkeyConfig> newHotkeys) {
+    widget.overlayState.stopAllNavigation();
     setState(() {
       _hotkeys = Map<HotkeyAction, HotkeyConfig>.from(newHotkeys);
     });
@@ -89,7 +92,8 @@ class OverlayWindowState extends State<OverlayWindow> {
   }
 
   Offset? get persistedWindowPosition {
-    if (_isMediaFullscreenPreview && _normalWindowBoundsBeforePreview != null) {
+    if ((_isMediaFullscreenPreview || _fullscreenTransitionFuture != null) &&
+        _normalWindowBoundsBeforePreview != null) {
       return _normalWindowBoundsBeforePreview!.topLeft;
     }
     return null;
@@ -102,6 +106,12 @@ class OverlayWindowState extends State<OverlayWindow> {
   }
 
   Future<void> exitFullscreenPreviewIfNeeded() async {
+    while (_fullscreenTransitionFuture != null) {
+      try {
+        await _fullscreenTransitionFuture;
+      } catch (_) {}
+    }
+    if (!mounted) return;
     if (_isMediaFullscreenPreview) {
       await toggleMediaFullscreenPreview();
     }
@@ -309,8 +319,10 @@ class OverlayWindowState extends State<OverlayWindow> {
         unawaited(toggleMediaFullscreenPreview());
       case HotkeyAction.increaseNavSpeed:
         state.increaseNavSpeed();
+        widget.onNavSpeedChanged?.call(state.navSpeedLevel);
       case HotkeyAction.decreaseNavSpeed:
         state.decreaseNavSpeed();
+        widget.onNavSpeedChanged?.call(state.navSpeedLevel);
       case HotkeyAction.scrollUp:
         scrollContent(-300);
       case HotkeyAction.scrollDown:
@@ -355,59 +367,98 @@ class OverlayWindowState extends State<OverlayWindow> {
   }
 
   Future<void> toggleMediaFullscreenPreview() async {
-    if (_isTogglingMediaFullscreenPreview) return;
-
+    while (_fullscreenTransitionFuture != null) {
+      try {
+        await _fullscreenTransitionFuture;
+      } catch (_) {}
+    }
+    if (!mounted) return;
     if (!_isMediaFullscreenPreview && !_canShowFullscreenPreview) {
       return;
     }
 
-    _isTogglingMediaFullscreenPreview = true;
+    final transition = _performToggleMediaFullscreenPreview();
+    _fullscreenTransitionFuture = transition;
     try {
-      if (_isMediaFullscreenPreview) {
-        final prevBounds = _normalWindowBoundsBeforePreview;
-        final prevSizeIndex = _sizeIndexBeforePreview;
-        final currentSizeIndex = widget.overlayState.overlaySizeIndex;
-        var restoreBounds = prevBounds;
-        if (prevBounds != null &&
-            prevSizeIndex != null &&
-            prevSizeIndex != currentSizeIndex) {
-          final nextSize =
-              SettingsService.calculateSizePixels(currentSizeIndex);
-          restoreBounds = Rect.fromLTWH(
-            prevBounds.left,
-            prevBounds.top,
-            nextSize.$1,
-            nextSize.$2,
-          );
-        }
-        widget.overlayState.setFullscreenPreviewActive(false);
-        widget.overlayState.setNavigationLocked(false);
+      await transition;
+    } finally {
+      if (identical(_fullscreenTransitionFuture, transition)) {
+        _fullscreenTransitionFuture = null;
+      }
+    }
+    if (mounted && _isMediaFullscreenPreview && !_canShowFullscreenPreview) {
+      unawaited(exitFullscreenPreviewIfNeeded());
+    }
+  }
+
+  Future<void> _performToggleMediaFullscreenPreview() async {
+    if (_isMediaFullscreenPreview) {
+      try {
         await windowManager.setFullScreen(false);
-        if (restoreBounds != null) {
-          await windowManager.setBounds(restoreBounds);
-        }
-        if (!mounted) return;
-        setState(() {
-          _isMediaFullscreenPreview = false;
-          _normalWindowBoundsBeforePreview = null;
-          _sizeIndexBeforePreview = null;
-        });
+      } catch (e) {
+        // 退出全屏失败时保留全屏状态与备份坐标，避免丢坐标或解错锁
+        debugPrint(
+          '[OverlayWindow] Failed to exit media fullscreen preview: $e',
+        );
         return;
       }
 
+      final prevBounds = _normalWindowBoundsBeforePreview;
+      final prevSizeIndex = _sizeIndexBeforePreview;
+      final currentSizeIndex = widget.overlayState.overlaySizeIndex;
+      var restoreBounds = prevBounds;
+      if (prevBounds != null &&
+          prevSizeIndex != null &&
+          prevSizeIndex != currentSizeIndex) {
+        final nextSize = SettingsService.calculateSizePixels(currentSizeIndex);
+        restoreBounds = Rect.fromLTWH(
+          prevBounds.left,
+          prevBounds.top,
+          nextSize.$1,
+          nextSize.$2,
+        );
+      }
+      if (restoreBounds != null) {
+        try {
+          await windowManager.setBounds(restoreBounds);
+        } catch (e) {
+          debugPrint('[OverlayWindow] Failed to restore window bounds: $e');
+        }
+      }
+      widget.overlayState.setFullscreenPreviewActive(false);
+      widget.overlayState.setNavigationLocked(false);
+      _normalWindowBoundsBeforePreview = null;
+      _sizeIndexBeforePreview = null;
+      if (mounted) {
+        setState(() {
+          _isMediaFullscreenPreview = false;
+        });
+      } else {
+        _isMediaFullscreenPreview = false;
+      }
+      return;
+    }
+
+    try {
       _sizeIndexBeforePreview = widget.overlayState.overlaySizeIndex;
       widget.overlayState.setFullscreenPreviewActive(true);
       _normalWindowBoundsBeforePreview ??= await windowManager.getBounds();
       widget.overlayState.setNavigationLocked(true);
       await windowManager.setFullScreen(true);
 
-      if (!mounted) return;
+      if (!mounted) {
+        widget.overlayState.setFullscreenPreviewActive(false);
+        widget.overlayState.setNavigationLocked(false);
+        _normalWindowBoundsBeforePreview = null;
+        _sizeIndexBeforePreview = null;
+        return;
+      }
       setState(() {
         _isMediaFullscreenPreview = true;
       });
     } catch (e) {
       debugPrint(
-        '[OverlayWindow] Failed to toggle media fullscreen preview: $e',
+        '[OverlayWindow] Failed to enter media fullscreen preview: $e',
       );
       widget.overlayState.setFullscreenPreviewActive(false);
       widget.overlayState.setNavigationLocked(false);
@@ -420,11 +471,6 @@ class OverlayWindowState extends State<OverlayWindow> {
       } else {
         _isMediaFullscreenPreview = false;
       }
-    } finally {
-      _isTogglingMediaFullscreenPreview = false;
-    }
-    if (mounted && _isMediaFullscreenPreview && !_canShowFullscreenPreview) {
-      unawaited(exitFullscreenPreviewIfNeeded());
     }
   }
 }

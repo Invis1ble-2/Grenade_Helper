@@ -3,6 +3,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../models.dart';
 import 'map_clustering.dart';
+import 'map_impact_dialogs.dart';
 import 'map_markers_and_lines.dart';
 import 'map_painters.dart';
 
@@ -26,6 +27,7 @@ List<Widget> buildMapMarkerOverlayWidgets({
   required GrenadeCluster? selectedClusterForImpact,
   required int? selectedImpactTypeFilter,
   required int? selectedImpactGroupId,
+  Set<int>? validImpactGroupIds,
   required GrenadeCluster? draggingCluster,
   required GrenadeCluster? joystickCluster,
   required GrenadeCluster? draggingImpactCluster,
@@ -88,6 +90,11 @@ List<Widget> buildMapMarkerOverlayWidgets({
     if (selectedImpactTypeFilter != null &&
         g.type != selectedImpactTypeFilter) {
       return false;
+    }
+    if (selectedImpactGroupId == -1) {
+      return validImpactGroupIds == null
+          ? g.impactGroupId == null
+          : isGrenadeUnassignedToGroup(g, validImpactGroupIds);
     }
     if (selectedImpactGroupId != null &&
         g.impactGroupId != selectedImpactGroupId) {

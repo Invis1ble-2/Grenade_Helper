@@ -25,9 +25,38 @@ class GrenadePreviewScreen extends StatelessWidget {
     this.packageFileSizes,
   });
 
+  List<dynamic> _sortSteps(List<dynamic> rawSteps) {
+    final indexed = <({int originalIndex, int sortKey, dynamic step})>[];
+    for (var i = 0; i < rawSteps.length; i++) {
+      final item = rawSteps[i];
+      final sortKey = item is Map ? ((item['index'] as num?)?.toInt() ?? i) : i;
+      indexed.add((originalIndex: i, sortKey: sortKey, step: item));
+    }
+    indexed.sort((a, b) {
+      final c = a.sortKey.compareTo(b.sortKey);
+      return c != 0 ? c : a.originalIndex.compareTo(b.originalIndex);
+    });
+    return indexed.map((e) => e.step).toList(growable: false);
+  }
+
+  List<dynamic> _sortMedias(List<dynamic> rawMedias) {
+    final indexed = <({int originalIndex, int sortKey, dynamic media})>[];
+    for (var i = 0; i < rawMedias.length; i++) {
+      final item = rawMedias[i];
+      final sortKey =
+          item is Map ? ((item['sortOrder'] as num?)?.toInt() ?? i) : i;
+      indexed.add((originalIndex: i, sortKey: sortKey, media: item));
+    }
+    indexed.sort((a, b) {
+      final c = a.sortKey.compareTo(b.sortKey);
+      return c != 0 ? c : a.originalIndex.compareTo(b.originalIndex);
+    });
+    return indexed.map((e) => e.media).toList(growable: false);
+  }
+
   @override
   Widget build(BuildContext context) {
-    final steps = (grenade.rawData['steps'] as List?) ?? [];
+    final steps = _sortSteps((grenade.rawData['steps'] as List?) ?? const []);
 
     return Scaffold(
       appBar: AppBar(
@@ -85,7 +114,7 @@ class GrenadePreviewScreen extends StatelessWidget {
   Widget _buildStepCard(BuildContext context, dynamic stepData, int index) {
     final title = stepData['title'] as String? ?? '';
     final description = stepData['description'] as String? ?? '';
-    final medias = (stepData['medias'] as List?) ?? [];
+    final medias = _sortMedias((stepData['medias'] as List?) ?? const []);
 
     return Card(
       margin: const EdgeInsets.only(bottom: 16),

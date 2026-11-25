@@ -115,7 +115,51 @@ Map<String, dynamic> normalizePayloadForSyncDigest(
   if (removeHasLocalEdits) {
     normalized.remove('hasLocalEdits');
   }
+  if (normalized['steps'] is List) {
+    normalized['steps'] = normalizeOrderedGrenadeSteps(
+      normalized['steps'] as List,
+    );
+  }
   return normalized;
+}
+
+List<Map<String, dynamic>> normalizeOrderedGrenadeSteps(
+    List<dynamic> rawSteps) {
+  final indexedSteps =
+      <({int originalIndex, int sortKey, Map<String, dynamic> step})>[];
+  for (var i = 0; i < rawSteps.length; i++) {
+    final raw = rawSteps[i];
+    if (raw is! Map) continue;
+    final step = Map<String, dynamic>.from(raw);
+    final rawMedias = step['medias'];
+    if (rawMedias is List) {
+      step['medias'] = normalizeOrderedStepMedias(rawMedias);
+    }
+    final sortKey = (step['index'] as num?)?.toInt() ?? i;
+    indexedSteps.add((originalIndex: i, sortKey: sortKey, step: step));
+  }
+  indexedSteps.sort((a, b) {
+    final c = a.sortKey.compareTo(b.sortKey);
+    return c != 0 ? c : a.originalIndex.compareTo(b.originalIndex);
+  });
+  return indexedSteps.map((e) => e.step).toList(growable: false);
+}
+
+List<Map<String, dynamic>> normalizeOrderedStepMedias(List<dynamic> rawMedias) {
+  final indexedMedias =
+      <({int originalIndex, int sortKey, Map<String, dynamic> media})>[];
+  for (var i = 0; i < rawMedias.length; i++) {
+    final raw = rawMedias[i];
+    if (raw is! Map) continue;
+    final media = Map<String, dynamic>.from(raw);
+    final sortKey = (media['sortOrder'] as num?)?.toInt() ?? i;
+    indexedMedias.add((originalIndex: i, sortKey: sortKey, media: media));
+  }
+  indexedMedias.sort((a, b) {
+    final c = a.sortKey.compareTo(b.sortKey);
+    return c != 0 ? c : a.originalIndex.compareTo(b.originalIndex);
+  });
+  return indexedMedias.map((e) => e.media).toList(growable: false);
 }
 
 Map<String, dynamic> normalizeGrenadePayloadForSync(
@@ -287,6 +331,66 @@ PackageImpactGroupRef? readImpactGroupRef(Map<String, dynamic> item) {
   );
 }
 
+String scopedTagUuidKey(String mapName, String tagUuid) {
+  return '${mapName.trim().toLowerCase()}|${tagUuid.trim()}';
+}
+
+List<PackageTagData> collectEffectivePreviewTags(PackagePreviewResult preview) {
+  final source =
+      preview.tags.isNotEmpty ? preview.tags : preview.tagsByUuid.values;
+  final deduped = <String, PackageTagData>{};
+  for (final tag in source) {
+    final uuid = tag.tagUuid.trim();
+    if (uuid.isEmpty) continue;
+    final key = scopedTagUuidKey(tag.mapName, uuid);
+    final previous = deduped[key];
+    if (previous == null || tag.updatedAt >= previous.updatedAt) {
+      deduped[key] = tag;
+    }
+  }
+  return deduped.values.toList(growable: false);
+}
+
+PackageTagData? findSharedTagByMapAndUuid(
+  PackagePreviewResult preview, {
+  required String mapName,
+  required String tagUuid,
+}) {
+  final normalizedUuid = tagUuid.trim();
+  if (normalizedUuid.isEmpty) return null;
+  final normalizedMap = mapName.trim().toLowerCase();
+  final source =
+      preview.tags.isNotEmpty ? preview.tags : preview.tagsByUuid.values;
+  if (normalizedMap.isNotEmpty) {
+    for (final tag in source) {
+      if (tag.tagUuid.trim() == normalizedUuid &&
+          tag.mapName.trim().toLowerCase() == normalizedMap) {
+        return tag;
+      }
+    }
+    return null;
+  }
+  return preview.tagsByUuid[normalizedUuid];
+}
+
+Set<String> collectSelectedMapNames(
+  PackagePreviewResult preview,
+  Set<String> selectedUniqueIds,
+) {
+  if (selectedUniqueIds.isEmpty) return const {};
+  final mapNames = <String>{};
+  for (final entry in preview.grenadesByMap.entries) {
+    for (final item in entry.value) {
+      if (!selectedUniqueIds.contains(item.uniqueId)) continue;
+      final mapName = (item.rawData['mapName'] as String? ?? entry.key).trim();
+      if (mapName.isNotEmpty) {
+        mapNames.add(mapName);
+      }
+    }
+  }
+  return mapNames;
+}
+
 Set<String> collectSelectedTagUuids(
   PackagePreviewResult preview,
   Set<String> selectedUniqueIds,
@@ -309,15 +413,46 @@ Set<String> collectSelectedTagUuids(
 
 Set<String> collectImportTagUuids(
   PackagePreviewResult preview,
-  Set<String> selectedUniqueIds,
-) {
+  Set<String> selectedUniqueIds, {
+  Set<String>? allowedMapNames,
+}) {
   final selected = collectSelectedTagUuids(preview, selectedUniqueIds);
+  final effectiveTags = collectEffectivePreviewTags(preview);
   final uuids = <String>{
     ...selected,
-    ...preview.tagsByUuid.keys.map((e) => e.trim()).where((e) => e.isNotEmpty),
-    ...preview.areas.map((e) => e.tagUuid.trim()).where((e) => e.isNotEmpty),
+    for (final tag in effectiveTags)
+      if (allowedMapNames == null ||
+          allowedMapNames.contains(tag.mapName.trim()))
+        tag.tagUuid.trim(),
+    if (allowedMapNames == null)
+      ...preview.tagsByUuid.keys.map((e) => e.trim()),
+    for (final area in preview.areas)
+      if (allowedMapNames == null ||
+          allowedMapNames.contains(area.mapName.trim()))
+        area.tagUuid.trim(),
   };
   return uuids.map((e) => e.trim()).where((e) => e.isNotEmpty).toSet();
+}
+
+List<PackageTagData> collectScopedImportTags(
+  PackagePreviewResult preview,
+  Set<String> selectedTagUuids, {
+  Set<String>? allowedMapNames,
+}) {
+  if (selectedTagUuids.isEmpty) return const [];
+  final effectiveTags = collectEffectivePreviewTags(preview);
+  final result = <PackageTagData>[];
+  for (final tag in effectiveTags) {
+    final uuid = tag.tagUuid.trim();
+    final mapName = tag.mapName.trim();
+    if (uuid.isEmpty || mapName.isEmpty) continue;
+    if (!selectedTagUuids.contains(uuid)) continue;
+    if (allowedMapNames != null && !allowedMapNames.contains(mapName)) {
+      continue;
+    }
+    result.add(tag);
+  }
+  return result;
 }
 
 Future<LocalTagContext> buildLocalTagContext(
@@ -367,8 +502,8 @@ String buildSharedGrenadeDigest(
     final medias =
         ((sharedSteps[i]['medias'] as List?) ?? const []).cast<dynamic>();
     final normalizedMedias = <Map<String, dynamic>>[];
-    for (final media in medias) {
-      final mediaMap = Map<String, dynamic>.from(media as Map);
+    for (var j = 0; j < medias.length; j++) {
+      final mediaMap = Map<String, dynamic>.from(medias[j] as Map);
       final fileName = (mediaMap['path'] as String? ?? '').trim();
       final mediaHash =
           fileName.isNotEmpty && packageFileHashes.containsKey(fileName)
@@ -376,6 +511,7 @@ String buildSharedGrenadeDigest(
               : '';
       normalizedMedias.add({
         'type': mediaMap['type'],
+        'sortOrder': (mediaMap['sortOrder'] as num?)?.toInt() ?? j,
         'contentHash': mediaHash,
       });
     }

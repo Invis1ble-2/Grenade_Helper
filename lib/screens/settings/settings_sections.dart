@@ -4,6 +4,10 @@ import 'package:flutter_svg/flutter_svg.dart';
 import '../../services/settings_service.dart';
 import '../../theme/app_design_system.dart';
 
+double _safeClampDouble(
+        double value, double min, double max, double fallback) =>
+    value.isFinite ? value.clamp(min, max).toDouble() : fallback;
+
 /// 通用设置分区卡片容器
 class SettingsSectionCard extends StatelessWidget {
   final String iconAsset;
@@ -230,17 +234,21 @@ class DesktopOverlaySection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final safeOverlayOpacity = _safeClampDouble(overlayOpacity, 0.3, 1.0, 0.9);
+    final safeOverlaySize = overlaySize.clamp(0, 2);
+    final safeOverlayNavSpeed = overlayNavSpeed.clamp(1, 5);
+
     return SettingsSectionCard(
       iconAsset: 'assets/icons/settings_overlay.svg',
       title: '悬浮窗设置',
       children: [
         ListTile(
           title: const Text('透明度'),
-          subtitle: Text('${(overlayOpacity * 100).toInt()}%'),
+          subtitle: Text('${(safeOverlayOpacity * 100).toInt()}%'),
           trailing: SizedBox(
             width: 200,
             child: Slider(
-              value: overlayOpacity,
+              value: safeOverlayOpacity,
               min: 0.3,
               max: 1.0,
               divisions: 14,
@@ -250,29 +258,30 @@ class DesktopOverlaySection extends StatelessWidget {
         ),
         ListTile(
           title: const Text('窗口尺寸'),
-          subtitle:
-              Text(['小 (500×800)', '中 (550×850)', '大 (600×950)'][overlaySize]),
+          subtitle: Text(
+            ['小 (500×800)', '中 (550×850)', '大 (600×950)'][safeOverlaySize],
+          ),
           trailing: SegmentedButton<int>(
             segments: const [
               ButtonSegment(value: 0, label: Text('小')),
               ButtonSegment(value: 1, label: Text('中')),
               ButtonSegment(value: 2, label: Text('大')),
             ],
-            selected: {overlaySize},
+            selected: {safeOverlaySize},
             onSelectionChanged: (value) => onOverlaySizeChanged(value.first),
           ),
         ),
         ListTile(
           title: const Text('导航速度'),
-          subtitle: Text('$overlayNavSpeed 档'),
+          subtitle: Text('$safeOverlayNavSpeed 档'),
           trailing: SizedBox(
             width: 200,
             child: Slider(
-              value: overlayNavSpeed.toDouble(),
+              value: safeOverlayNavSpeed.toDouble(),
               min: 1,
               max: 5,
               divisions: 4,
-              label: '$overlayNavSpeed 档',
+              label: '$safeOverlayNavSpeed 档',
               onChanged: (value) => onOverlayNavSpeedChanged(value.round()),
             ),
           ),
@@ -301,6 +310,7 @@ class GeneralAppearanceSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final safeThemeMode = themeMode.clamp(0, 2);
     return SettingsSectionCard(
       iconAsset: 'assets/icons/settings_general.svg',
       title: isDesktop ? '通用设置' : '外观设置',
@@ -325,7 +335,7 @@ class GeneralAppearanceSection extends StatelessWidget {
                 label: Text('深色'),
               ),
             ],
-            selected: {themeMode},
+            selected: {safeThemeMode},
             onSelectionChanged: (value) => onThemeModeChanged(value.first),
           ),
         ),
@@ -378,6 +388,9 @@ class MapDisplaySection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final safeMapLineOpacity = _safeClampDouble(mapLineOpacity, 0.1, 1.0, 0.6);
+    final safeImpactAreaOpacity =
+        _safeClampDouble(impactAreaOpacity, 0.1, 1.0, 0.4);
     final colorPicker = Row(
       mainAxisSize: MainAxisSize.min,
       children: _presetLineColors.map((colorValue) {
@@ -428,11 +441,11 @@ class MapDisplaySection extends StatelessWidget {
         ),
         ListTile(
           title: const Text('连接线透明度'),
-          subtitle: Text('${(mapLineOpacity * 100).toInt()}%'),
+          subtitle: Text('${(safeMapLineOpacity * 100).toInt()}%'),
           trailing: SizedBox(
             width: isDesktop ? 200 : 150,
             child: Slider(
-              value: mapLineOpacity,
+              value: safeMapLineOpacity,
               min: 0.1,
               max: 1.0,
               divisions: 9,
@@ -443,11 +456,11 @@ class MapDisplaySection extends StatelessWidget {
         if (isDesktop)
           ListTile(
             title: const Text('爆点区域透明度'),
-            subtitle: Text('${(impactAreaOpacity * 100).toInt()}%'),
+            subtitle: Text('${(safeImpactAreaOpacity * 100).toInt()}%'),
             trailing: SizedBox(
               width: 200,
               child: Slider(
-                value: impactAreaOpacity,
+                value: safeImpactAreaOpacity,
                 min: 0.1,
                 max: 1.0,
                 divisions: 9,
@@ -501,6 +514,12 @@ class MarkerOperationSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final safeGrenadeCreateMode = grenadeCreateMode.clamp(0, 1);
+    final safeMarkerMoveMode = markerMoveMode.clamp(0, 1);
+    final safeJoystickOpacity =
+        _safeClampDouble(joystickOpacity, 0.1, 1.0, 0.8);
+    final safeJoystickSpeed = joystickSpeed.clamp(1, 5);
+
     return SettingsSectionCard(
       iconAsset: 'assets/icons/settings_marker.svg',
       title: '标点操作',
@@ -508,7 +527,7 @@ class MarkerOperationSection extends StatelessWidget {
         ListTile(
           title: const Text('新增方式'),
           subtitle: Text(
-            grenadeCreateMode == 0
+            safeGrenadeCreateMode == 0
                 ? '单点地图立即新增道具'
                 : (isDesktop ? '长按地图新增道具（鼠标左键按住）' : '长按地图新增道具'),
           ),
@@ -517,7 +536,7 @@ class MarkerOperationSection extends StatelessWidget {
               ButtonSegment(value: 0, label: Text('单点新增')),
               ButtonSegment(value: 1, label: Text('长按新增')),
             ],
-            selected: {grenadeCreateMode},
+            selected: {safeGrenadeCreateMode},
             onSelectionChanged: (value) =>
                 onGrenadeCreateModeChanged(value.first),
           ),
@@ -537,25 +556,26 @@ class MarkerOperationSection extends StatelessWidget {
         if (!isDesktop) ...[
           ListTile(
             title: const Text('移动模式'),
-            subtitle: Text(markerMoveMode == 0 ? '长按选定后点击目标位置' : '长按选定后使用摇杆'),
+            subtitle:
+                Text(safeMarkerMoveMode == 0 ? '长按选定后点击目标位置' : '长按选定后使用摇杆'),
             trailing: SegmentedButton<int>(
               segments: const [
                 ButtonSegment(value: 0, label: Text('长按选定')),
                 ButtonSegment(value: 1, label: Text('摇杆移动')),
               ],
-              selected: {markerMoveMode},
+              selected: {safeMarkerMoveMode},
               onSelectionChanged: (value) =>
                   onMarkerMoveModeChanged(value.first),
             ),
           ),
-          if (markerMoveMode == 1) ...[
+          if (safeMarkerMoveMode == 1) ...[
             ListTile(
               title: const Text('摇杆透明度'),
-              subtitle: Text('${(joystickOpacity * 100).toInt()}%'),
+              subtitle: Text('${(safeJoystickOpacity * 100).toInt()}%'),
               trailing: SizedBox(
                 width: 150,
                 child: Slider(
-                  value: joystickOpacity,
+                  value: safeJoystickOpacity,
                   min: 0.1,
                   max: 1.0,
                   divisions: 9,
@@ -565,11 +585,11 @@ class MarkerOperationSection extends StatelessWidget {
             ),
             ListTile(
               title: const Text('移动速度'),
-              subtitle: Text('$joystickSpeed 档'),
+              subtitle: Text('$safeJoystickSpeed 档'),
               trailing: SizedBox(
                 width: 150,
                 child: Slider(
-                  value: joystickSpeed.toDouble(),
+                  value: safeJoystickSpeed.toDouble(),
                   min: 1,
                   max: 5,
                   divisions: 4,

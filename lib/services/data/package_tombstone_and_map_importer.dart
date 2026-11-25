@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:archive/archive_io.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../data/builtin_maps.dart';
@@ -12,6 +13,7 @@ import '../../models/map_area.dart';
 import '../../models/tag.dart';
 import '../favorite_folder_service.dart';
 import '../lan_sync/lan_sync_local_store.dart';
+import '../lan_sync/store/lan_sync_store_codec.dart';
 import '../tag/system_tag_ensurer.dart';
 import 'data_package_models.dart';
 import 'data_sync_and_media_models.dart';
@@ -126,16 +128,25 @@ class PackageTombstoneAndMapImporter {
       return map;
     }
 
-    final pendingByCompositeKey = <String, LanSyncEntityTombstoneEntry>{};
+    final pendingByScopedKey = <String, LanSyncEntityTombstoneEntry>{};
     for (final tombstone in preview.entityTombstones) {
+      final entityType = tombstone.entityType.trim();
+      final entityKey = tombstone.entityKey.trim();
+      final mapName = tombstone.mapName.trim();
+      if (!LanSyncEntityTombstoneType.values.contains(entityType) ||
+          entityKey.isEmpty ||
+          mapName.isEmpty) {
+        continue;
+      }
+
       var skipped = false;
-      switch (tombstone.entityType) {
+      switch (entityType) {
         case LanSyncEntityTombstoneType.tag:
           final tagUuid =
-              (tombstone.payload['tagUuid'] as String? ?? tombstone.entityKey)
-                  .trim();
-          final map = await resolveMap(tombstone.mapName);
-          if (tagUuid.isEmpty || map == null) break;
+              (tombstone.payload['tagUuid'] as String? ?? '').trim();
+          if (tagUuid.isEmpty) continue;
+          final map = await resolveMap(mapName);
+          if (map == null) break;
           final tag = await isar.tags
               .filter()
               .mapIdEqualTo(map.id)
@@ -146,14 +157,14 @@ class PackageTombstoneAndMapImporter {
           final deletedAt =
               DateTime.fromMillisecondsSinceEpoch(tombstone.deletedAt);
           if (tag.updatedAt.isAfter(deletedAt)) {
-            markSkipped(tombstone.entityType);
+            markSkipped(entityType);
             skipped = true;
             break;
           }
           final relatedAreas =
               await isar.mapAreas.filter().tagIdEqualTo(tag.id).findAll();
           if (relatedAreas.any((area) => area.updatedAt.isAfter(deletedAt))) {
-            markSkipped(tombstone.entityType);
+            markSkipped(entityType);
             skipped = true;
             break;
           }
@@ -166,15 +177,16 @@ class PackageTombstoneAndMapImporter {
             await SystemTagEnsurer(isar)
                 .markDeletedSystemTagUuid(tag.mapId, tag.tagUuid);
           }
-          markDeleted(tombstone.entityType);
+          markDeleted(entityType);
           break;
         case LanSyncEntityTombstoneType.area:
           final tagUuid =
               (tombstone.payload['tagUuid'] as String? ?? '').trim();
           final layerName =
               (tombstone.payload['layerName'] as String? ?? '').trim();
-          final map = await resolveMap(tombstone.mapName);
-          if (tagUuid.isEmpty || layerName.isEmpty || map == null) break;
+          if (tagUuid.isEmpty || layerName.isEmpty) continue;
+          final map = await resolveMap(mapName);
+          if (map == null) break;
           final tag = await isar.tags
               .filter()
               .mapIdEqualTo(map.id)
@@ -206,25 +218,42 @@ class PackageTombstoneAndMapImporter {
           } else {
             break;
           }
-          if (matchedAreas.isEmpty) break;
           final deletedAt =
               DateTime.fromMillisecondsSinceEpoch(tombstone.deletedAt);
           if (matchedAreas.any((item) => item.updatedAt.isAfter(deletedAt))) {
-            markSkipped(tombstone.entityType);
+            markSkipped(entityType);
             skipped = true;
             break;
           }
-          await isar.writeTxn(() async {
-            await isar.mapAreas
-                .deleteAll(matchedAreas.map((item) => item.id).toList());
-          });
-          markDeleted(tombstone.entityType);
+          if (matchedAreas.isNotEmpty) {
+            await isar.writeTxn(() async {
+              await isar.mapAreas
+                  .deleteAll(matchedAreas.map((item) => item.id).toList());
+            });
+            markDeleted(entityType);
+          }
+          if (tag.isSystem) {
+            // 与默认区域导入器约定固定键协议，防止已删默认区域在重启后复活
+            final prefs = await SharedPreferences.getInstance();
+            final prefsKey =
+                'tag_service.deleted_builtin_area_keys.v1.${map.id}';
+            final areaDeleteKey =
+                '${tagUuid.trim().toLowerCase()}|${layerName.trim().toLowerCase()}';
+            final current = (prefs.getStringList(prefsKey) ?? const <String>[])
+                .map((e) => e.trim().toLowerCase())
+                .where((e) => e.isNotEmpty)
+                .toSet();
+            if (current.add(areaDeleteKey)) {
+              await prefs.setStringList(prefsKey, current.toList()..sort());
+            }
+          }
           break;
         case LanSyncEntityTombstoneType.favoriteFolder:
-          final map = await resolveMap(tombstone.mapName);
           final nameKey = normalizeFolderNameKey(
               tombstone.payload['nameKey'] as String? ?? '');
-          if (map == null || nameKey.isEmpty) break;
+          if (nameKey.isEmpty) continue;
+          final map = await resolveMap(mapName);
+          if (map == null) break;
           final folders = await isar.favoriteFolders
               .filter()
               .mapIdEqualTo(map.id)
@@ -239,21 +268,98 @@ class PackageTombstoneAndMapImporter {
           final deletedAt =
               DateTime.fromMillisecondsSinceEpoch(tombstone.deletedAt);
           if (folder.updatedAt.isAfter(deletedAt)) {
-            markSkipped(tombstone.entityType);
+            markSkipped(entityType);
             skipped = true;
             break;
           }
           final folderService = FavoriteFolderService(isar);
+          final renamedToNameKey = normalizeFolderNameKey(
+              tombstone.payload['renamedToNameKey'] as String? ?? '');
+          if (renamedToNameKey.isNotEmpty && renamedToNameKey != nameKey) {
+            final rawRenamedName =
+                (tombstone.payload['renamedToName'] as String? ?? '').trim();
+            final renamedName =
+                rawRenamedName.isEmpty ? renamedToNameKey : rawRenamedName;
+            var targetFolder = folders.where((item) {
+              final localKey = item.nameKey.trim().isEmpty
+                  ? normalizeFolderNameKey(item.name)
+                  : normalizeFolderNameKey(item.nameKey);
+              return localKey == renamedToNameKey;
+            }).firstOrNull;
+            final folderGrenades = await isar.grenades
+                .filter()
+                .favoriteFolderIdEqualTo(folder.id)
+                .findAll();
+            await isar.writeTxn(() async {
+              if (targetFolder == null) {
+                targetFolder = FavoriteFolder(
+                  mapId: map.id,
+                  name: renamedName,
+                  nameKey: renamedToNameKey,
+                  sortOrder: folder.sortOrder,
+                  created: deletedAt,
+                  updated: deletedAt,
+                );
+                await isar.favoriteFolders.put(targetFolder!);
+              }
+              for (final grenade in folderGrenades) {
+                grenade.isFavorite = true;
+                grenade.favoriteFolderId = targetFolder!.id;
+              }
+              if (folderGrenades.isNotEmpty) {
+                await isar.grenades.putAll(folderGrenades);
+              }
+              if (targetFolder!.id != folder.id) {
+                await isar.favoriteFolders.delete(folder.id);
+              }
+            });
+            markDeleted(entityType);
+            break;
+          }
+
+          final deleteStrategy =
+              (tombstone.payload['deleteStrategy'] as String? ?? '').trim();
+          if (deleteStrategy ==
+                  FavoriteFolderDeleteStrategy.moveToDefault.name &&
+              !folderService.isDefaultFolder(folder)) {
+            await folderService.deleteFolder(
+              folder.id,
+              FavoriteFolderDeleteStrategy.moveToDefault,
+              recordSyncTombstone: false,
+              touchUpdatedAt: false,
+            );
+            markDeleted(entityType);
+            break;
+          }
+
+          final folderGrenades = await isar.grenades
+              .filter()
+              .favoriteFolderIdEqualTo(folder.id)
+              .findAll();
+          final newerFavorites = folderGrenades
+              .where((g) => g.isFavorite && g.updatedAt.isAfter(deletedAt))
+              .toList(growable: false);
+          if (newerFavorites.isNotEmpty &&
+              !folderService.isDefaultFolder(folder)) {
+            final defaultFolder =
+                await folderService.getOrCreateDefaultFolder(map.id);
+            await isar.writeTxn(() async {
+              for (final grenade in newerFavorites) {
+                grenade.isFavorite = true;
+                grenade.favoriteFolderId = defaultFolder.id;
+              }
+              await isar.grenades.putAll(newerFavorites);
+            });
+          }
           await folderService.deleteFolder(
             folder.id,
             FavoriteFolderDeleteStrategy.unfavorite,
             recordSyncTombstone: false,
             touchUpdatedAt: false,
           );
-          markDeleted(tombstone.entityType);
+          markDeleted(entityType);
           break;
         case LanSyncEntityTombstoneType.impactGroup:
-          final map = await resolveMap(tombstone.mapName);
           final layerName =
               (tombstone.payload['layerName'] as String? ?? '').trim();
           final name = (tombstone.payload['name'] as String? ?? '').trim();
@@ -262,14 +368,17 @@ class PackageTombstoneAndMapImporter {
               (tombstone.payload['impactXRatio'] as num?)?.toDouble();
           final impactYRatio =
               (tombstone.payload['impactYRatio'] as num?)?.toDouble();
-          if (map == null ||
-              layerName.isEmpty ||
+          if (layerName.isEmpty ||
               name.isEmpty ||
               type == null ||
               impactXRatio == null ||
-              impactYRatio == null) {
-            break;
+              impactYRatio == null ||
+              !impactXRatio.isFinite ||
+              !impactYRatio.isFinite) {
+            continue;
           }
+          final map = await resolveMap(mapName);
+          if (map == null) break;
           await map.layers.load();
           final layer = map.layers
               .where((item) => item.name.trim() == layerName)
@@ -302,7 +411,7 @@ class PackageTombstoneAndMapImporter {
           final deletedAt =
               DateTime.fromMillisecondsSinceEpoch(tombstone.deletedAt);
           if (group.updatedAt.isAfter(deletedAt)) {
-            markSkipped(tombstone.entityType);
+            markSkipped(entityType);
             skipped = true;
             break;
           }
@@ -318,41 +427,45 @@ class PackageTombstoneAndMapImporter {
             }
             await isar.impactGroups.delete(group.id);
           });
-          markDeleted(tombstone.entityType);
+          markDeleted(entityType);
           break;
       }
 
       if (!skipped) {
-        final entityType = tombstone.entityType.trim();
-        final entityKey = tombstone.entityKey.trim();
-        final mapName = tombstone.mapName.trim();
-        if (LanSyncEntityTombstoneType.values.contains(entityType) &&
-            entityKey.isNotEmpty &&
-            mapName.isNotEmpty) {
-          final compositeKey = '$entityType|$entityKey';
-          final previous = pendingByCompositeKey[compositeKey];
-          if (previous == null || tombstone.deletedAt > previous.deletedAt) {
-            pendingByCompositeKey[compositeKey] = LanSyncEntityTombstoneEntry(
-              entityType: entityType,
-              entityKey: entityKey,
-              mapName: mapName,
-              deletedAt: tombstone.deletedAt,
-              payload: Map<String, dynamic>.from(tombstone.payload),
-            );
-          }
+        final scopedKey = LanSyncStoreCodec.disambiguatedEntityTombstoneKey(
+          entityType,
+          entityKey,
+          mapName,
+        );
+        final previous = pendingByScopedKey[scopedKey];
+        if (previous == null || tombstone.deletedAt > previous.deletedAt) {
+          pendingByScopedKey[scopedKey] = LanSyncEntityTombstoneEntry(
+            entityType: entityType,
+            entityKey: entityKey,
+            mapName: mapName,
+            deletedAt: tombstone.deletedAt,
+            payload: Map<String, dynamic>.from(tombstone.payload),
+          );
         }
       }
     }
 
-    if (pendingByCompositeKey.isNotEmpty) {
+    if (pendingByScopedKey.isNotEmpty) {
       final store = LanSyncLocalStore();
       final existing = await store.loadEntityTombstones(
-        entityTypes:
-            pendingByCompositeKey.values.map((e) => e.entityType).toSet(),
+        entityTypes: pendingByScopedKey.values.map((e) => e.entityType).toSet(),
       );
-      final toPersist = pendingByCompositeKey.entries
+      final existingByScopedKey = <String, LanSyncEntityTombstoneEntry>{
+        for (final item in existing.values)
+          LanSyncStoreCodec.disambiguatedEntityTombstoneKey(
+            item.entityType,
+            item.entityKey,
+            item.mapName,
+          ): item,
+      };
+      final toPersist = pendingByScopedKey.entries
           .where((entry) {
-            final local = existing[entry.key];
+            final local = existingByScopedKey[entry.key];
             return local == null || entry.value.deletedAt > local.deletedAt;
           })
           .map((entry) => entry.value)
@@ -381,9 +494,9 @@ class PackageTombstoneAndMapImporter {
     required String dataPath,
     required Map<String, String> importedMediaPathCache,
   }) async {
-    final cacheKey = normalizePackageMediaCacheKey(packageMediaPath);
     final fileName = extractArchiveFileNameFromPackagePath(packageMediaPath);
     if (fileName.isEmpty) return null;
+    final cacheKey = fileName.toLowerCase();
     final extension = p.extension(fileName).toLowerCase();
     if (!trackedMediaExtensions.contains(extension)) {
       return null;
@@ -463,6 +576,7 @@ class PackageTombstoneAndMapImporter {
     required Archive? packageArchive,
     required String dataPath,
     required Map<String, String> importedMediaPathCache,
+    Set<String>? allowedMapNames,
   }) async {
     if (preview.maps.isEmpty) return 0;
     var changedCount = 0;
@@ -471,6 +585,9 @@ class PackageTombstoneAndMapImporter {
     for (final shared in preview.maps) {
       final mapName = shared.mapName.trim();
       if (mapName.isEmpty) continue;
+      if (allowedMapNames != null && !allowedMapNames.contains(mapName)) {
+        continue;
+      }
       final existing = localByName[mapName] ??
           await isar.gameMaps.filter().nameEqualTo(mapName).findFirst();
       if (existing != null && isBuiltinAssetMap(existing)) {

@@ -16,7 +16,7 @@ import 'map_markers_and_lines.dart';
 import 'map_providers.dart';
 import 'map_toolbars.dart';
 
-class MapFavoritesBar extends StatelessWidget {
+class MapFavoritesBar extends ConsumerStatefulWidget {
   final GameMap gameMap;
   final FavoriteFolderService folderService;
   final ValueChanged<Grenade> onGrenadeTap;
@@ -29,9 +29,33 @@ class MapFavoritesBar extends StatelessWidget {
   });
 
   @override
+  ConsumerState<MapFavoritesBar> createState() => _MapFavoritesBarState();
+}
+
+class _MapFavoritesBarState extends ConsumerState<MapFavoritesBar> {
+  late Stream<List<FolderWithGrenades>> _favoritesStream;
+
+  @override
+  void initState() {
+    super.initState();
+    _favoritesStream =
+        widget.folderService.watchMapFavorites(widget.gameMap.id);
+  }
+
+  @override
+  void didUpdateWidget(covariant MapFavoritesBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.gameMap.id != widget.gameMap.id ||
+        !identical(oldWidget.folderService.isar, widget.folderService.isar)) {
+      _favoritesStream =
+          widget.folderService.watchMapFavorites(widget.gameMap.id);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     return StreamBuilder<List<FolderWithGrenades>>(
-      stream: folderService.watchMapFavorites(gameMap.id),
+      stream: _favoritesStream,
       builder: (context, snapshot) {
         final allFolders = snapshot.data ?? const <FolderWithGrenades>[];
         final visibleFolders =
@@ -58,9 +82,9 @@ class MapFavoritesBar extends StatelessWidget {
                     borderRadius: BorderRadius.circular(10),
                     onTap: () => showFavoriteFolderManager(
                       hostContext: context,
-                      gameMap: gameMap,
-                      folderService: folderService,
-                      onGrenadeTap: onGrenadeTap,
+                      gameMap: widget.gameMap,
+                      folderService: widget.folderService,
+                      onGrenadeTap: widget.onGrenadeTap,
                     ),
                     child: const Padding(
                       padding: EdgeInsets.symmetric(horizontal: 8, vertical: 6),
@@ -96,9 +120,9 @@ class MapFavoritesBar extends StatelessWidget {
                             const BoxConstraints(minWidth: 30, minHeight: 30),
                         onPressed: () => showFavoriteFolderManager(
                           hostContext: context,
-                          gameMap: gameMap,
-                          folderService: folderService,
-                          onGrenadeTap: onGrenadeTap,
+                          gameMap: widget.gameMap,
+                          folderService: widget.folderService,
+                          onGrenadeTap: widget.onGrenadeTap,
                         ),
                         icon: const Icon(
                           Icons.folder_open_rounded,
@@ -126,10 +150,10 @@ class MapFavoritesBar extends StatelessWidget {
                               behavior: HitTestBehavior.opaque,
                               onTap: () => showFavoriteFolderItemsSheet(
                                 hostContext: context,
-                                gameMap: gameMap,
-                                folderService: folderService,
+                                gameMap: widget.gameMap,
+                                folderService: widget.folderService,
                                 folderId: folderData.folder.id,
-                                onGrenadeTap: onGrenadeTap,
+                                onGrenadeTap: widget.onGrenadeTap,
                               ),
                               child: Container(
                                 padding: const EdgeInsets.symmetric(
@@ -525,41 +549,87 @@ Future<void> showRenameFavoriteFolderDialog({
 }) async {
   final ctx = dialogContext ?? hostContext;
   final controller = TextEditingController(text: folder.name);
-  final confirmed = await showDialog<bool>(
+  String? errorText;
+  var isSubmitting = false;
+
+  final renamed = await showDialog<bool>(
     context: ctx,
-    builder: (dialogCtx) => AlertDialog(
-      title: const Text('重命名收藏夹'),
-      content: TextField(
-        controller: controller,
-        autofocus: true,
-        decoration: const InputDecoration(
-          hintText: '输入新名称',
-        ),
-        onSubmitted: (_) => Navigator.pop(dialogCtx, true),
-      ),
-      actions: [
-        TextButton(
-            onPressed: () => Navigator.pop(dialogCtx, false),
-            child: const Text('取消')),
-        ElevatedButton(
-            onPressed: () => Navigator.pop(dialogCtx, true),
-            child: const Text('保存')),
-      ],
+    builder: (dialogCtx) => StatefulBuilder(
+      builder: (dialogCtx, setDialogState) {
+        Future<void> submit() async {
+          if (isSubmitting) return;
+          final trimmed = controller.text.trim();
+          if (trimmed.isEmpty) {
+            setDialogState(() => errorText = '收藏夹名称不能为空');
+            return;
+          }
+          // 允许仅大小写变化通过校验，仅完全未改变时跳过写库
+          if (trimmed == folder.name.trim()) {
+            Navigator.pop(dialogCtx, false);
+            return;
+          }
+          setDialogState(() => isSubmitting = true);
+          try {
+            final folders = await folderService.getFoldersByMap(folder.mapId);
+            final targetKey = folderService.normalizeFolderName(trimmed);
+            final hasDuplicate = folders.any(
+              (other) =>
+                  other.id != folder.id &&
+                  folderService.normalizeFolderName(other.name) == targetKey,
+            );
+            if (hasDuplicate) {
+              if (!dialogCtx.mounted) return;
+              setDialogState(() {
+                errorText = '收藏夹名称已存在';
+                isSubmitting = false;
+              });
+              return;
+            }
+            await folderService.renameFolder(folder.id, trimmed);
+            if (dialogCtx.mounted) Navigator.pop(dialogCtx, true);
+          } catch (e) {
+            if (!dialogCtx.mounted) return;
+            setDialogState(() {
+              errorText = '重命名失败：$e';
+              isSubmitting = false;
+            });
+          }
+        }
+
+        return AlertDialog(
+          title: const Text('重命名收藏夹'),
+          content: TextField(
+            controller: controller,
+            enabled: !isSubmitting,
+            autofocus: true,
+            decoration: InputDecoration(
+              hintText: '输入新名称',
+              errorText: errorText,
+            ),
+            onChanged: (_) {
+              if (errorText != null) {
+                setDialogState(() => errorText = null);
+              }
+            },
+            onSubmitted: (_) => submit(),
+          ),
+          actions: [
+            TextButton(
+                onPressed:
+                    isSubmitting ? null : () => Navigator.pop(dialogCtx, false),
+                child: const Text('取消')),
+            ElevatedButton(
+                onPressed: isSubmitting ? null : submit,
+                child: const Text('保存')),
+          ],
+        );
+      },
     ),
   );
 
-  if (confirmed != true) return;
-
-  try {
-    await folderService.renameFolder(folder.id, controller.text);
-    if (!hostContext.mounted) return;
-    ScaffoldMessenger.of(hostContext).showSnackBar(const SnackBar(
-        content: Text('收藏夹已重命名'), duration: Duration(seconds: 1)));
-  } catch (e) {
-    if (!hostContext.mounted) return;
-    ScaffoldMessenger.of(hostContext).showSnackBar(
-        SnackBar(content: Text('重命名失败：$e'), duration: Duration(seconds: 1)));
-  }
+  if (renamed != true || !hostContext.mounted) return;
+  ScaffoldMessenger.of(hostContext).showSnackBar(
+      const SnackBar(content: Text('收藏夹已重命名'), duration: Duration(seconds: 1)));
 }
 
 Future<void> showDeleteFavoriteFolderDialog({

@@ -143,13 +143,14 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
           Text(subline, style: TextStyle(color: Colors.grey[600])),
           const SizedBox(height: 40),
           ElevatedButton.icon(
-            onPressed: () {
-              Navigator.push(
+            onPressed: () async {
+              await Navigator.push(
                 context,
                 MaterialPageRoute(
                   builder: (_) => ExportSelectScreen(mode: exportMode),
                 ),
               );
+              if (mounted) _loadData();
             },
             icon: const Icon(Icons.check_box),
             label: Text(buttonLabel, style: const TextStyle(fontSize: 16)),

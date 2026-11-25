@@ -28,10 +28,11 @@ class AppShell extends StatefulWidget {
 }
 
 class _AppShellState extends State<AppShell> {
+  final GlobalKey _stackKey = GlobalKey();
   int _index = 0;
 
   List<Widget> get _pages => [
-        const HomeScreen(embedded: true),
+        HomeScreen(embedded: true, isActiveTab: _index == 0),
         const DataTransferHubScreen(),
         SettingsScreen(
           settingsService: widget.settingsService,
@@ -44,7 +45,8 @@ class _AppShellState extends State<AppShell> {
   Widget build(BuildContext context) {
     final mobile = AppBreakpoints.isMobile(context);
     final expanded = AppBreakpoints.isExpandedNavigation(context);
-    final content = IndexedStack(index: _index, children: _pages);
+    final content =
+        IndexedStack(key: _stackKey, index: _index, children: _pages);
 
     if (mobile) {
       return Scaffold(

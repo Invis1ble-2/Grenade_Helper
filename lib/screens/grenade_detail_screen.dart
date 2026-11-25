@@ -47,6 +47,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
 
   Grenade? grenade;
   bool _isLoading = true;
+  bool _isHandlingPop = false;
   final _titleController = TextEditingController();
   final _stepScrollController = ScrollController();
   final Map<int, GlobalKey> _stepKeys = <int, GlobalKey>{};
@@ -774,6 +775,12 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _deleteStep(GrenadeStep step) async {
+    final confirm = await showDetailDeleteConfirmDialog(
+      context,
+      title: '删除步骤',
+      content: '确定要删除这个步骤及其关联媒体文件吗？',
+    );
+    if (confirm != true || !mounted) return;
     final isar = ref.read(isarProvider);
     await DataService(isar).deleteStep(step);
     await _markAsLocallyEdited();
@@ -886,10 +893,19 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _handlePopInvoked(bool didPop) async {
-    if (didPop) return;
-    final shouldPop = await _onWillPop();
-    if (shouldPop && mounted) {
-      Navigator.of(context).pop();
+    if (didPop || _isHandlingPop) return;
+    _isHandlingPop = true;
+    var popped = false;
+    try {
+      final shouldPop = await _onWillPop();
+      if (shouldPop && mounted) {
+        popped = true;
+        Navigator.of(context).pop();
+      }
+    } finally {
+      if (!popped) {
+        _isHandlingPop = false;
+      }
     }
   }
 

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:isar_community/isar.dart';
 
+import '../main.dart' show sendOverlayCommand;
 import '../models.dart';
 import '../models/map_area.dart';
 import '../models/tag.dart';
@@ -175,6 +176,7 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
 
     await AreaService(ref.read(isarProvider))
         .deleteArea(area, deleteTag: !isDefault);
+    sendOverlayCommand('reload_data');
     _loadAreas();
   }
 
@@ -202,10 +204,12 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
   }
 
   Future<void> _openAreaAutoTag(MapArea area) async {
-    if (area.layerId == null) {
-      _showMessage('该区域未关联楼层，无法可视化标注', backgroundColor: Colors.red);
+    await widget.gameMap.layers.load();
+    if (widget.gameMap.layers.isEmpty) {
+      _showMessage('当前地图没有楼层，无法可视化标注', backgroundColor: Colors.red);
       return;
     }
+    if (!mounted) return;
     await Navigator.push<bool>(
       context,
       MaterialPageRoute(
@@ -278,6 +282,7 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
         widget.gameMap.id,
         useImpactPoint: useImpactPoint,
       );
+      sendOverlayCommand('reload_data');
       _showMessage(
         '${useImpactPoint ? "按爆点" : "按站位"}全图同步完成：处理${result.processedGrenades}个，命中${result.matchedGrenades}个，新增${result.addedLinks}条，移除${result.removedLinks}条',
         backgroundColor: Colors.green,

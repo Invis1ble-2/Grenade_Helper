@@ -49,8 +49,8 @@ class GlobalSearchDelegate extends SearchDelegate {
           leading: GrenadeTypeIcon(type: grenade.type),
           title: Text(grenade.title),
           subtitle: Text(mapName, style: const TextStyle(color: Colors.orange)),
-          onTap: () {
-            Navigator.push(
+          onTap: () async {
+            await Navigator.push(
               context,
               MaterialPageRoute(
                 builder: (_) => GrenadeDetailScreen(
@@ -59,6 +59,8 @@ class GlobalSearchDelegate extends SearchDelegate {
                 ),
               ),
             );
+            if (!context.mounted) return;
+            showResults(context);
           },
         );
       },

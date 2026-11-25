@@ -13,6 +13,22 @@ abstract final class LanSyncStoreCodec {
     return '${entityType.trim()}|${entityKey.trim()}';
   }
 
+  static String disambiguatedEntityTombstoneKey(
+    String entityType,
+    String entityKey,
+    String mapName,
+  ) {
+    return '${entityType.trim()}|${mapName.trim().toLowerCase()}|${entityKey.trim()}';
+  }
+
+  static String scopedEntityTombstoneStorageKey(
+    String entityType,
+    String entityKey,
+    String mapName,
+  ) {
+    return 'scoped:${disambiguatedEntityTombstoneKey(entityType, entityKey, mapName)}';
+  }
+
   static int tombstoneCutoffMs() {
     return DateTime.now()
         .subtract(const Duration(days: syncTombstoneRetentionDays))

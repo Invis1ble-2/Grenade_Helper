@@ -22,6 +22,7 @@ abstract interface class LanReceiveRouterDelegate {
   bool get requireAuthForUpload;
   Map<String, String> get trustedPeerSecrets;
   bool verifyPairCode(String code);
+  void clearPairCode();
   void saveTrustedPeerSecret(String peerId, String secret);
   LanIncomingTransferRequest? findIncomingRequest(String id);
   void prependIncomingRequest(LanIncomingTransferRequest incoming);
@@ -153,6 +154,7 @@ class LanReceiveRequestRouter {
 
     final secret = LanSyncAuth.generateSecret(bytes: 24);
     _delegate.saveTrustedPeerSecret(peerId, secret);
+    _delegate.clearPairCode();
 
     writeJson(request.response, HttpStatus.ok, {
       'ok': true,
@@ -447,6 +449,19 @@ class LanReceiveRequestRouter {
         statusCode: HttpStatus.badRequest,
         errorCode: 'empty_file',
         taskMessage: '空文件',
+      );
+      return;
+    }
+    if (expectedBytes != null && expectedBytes > 0 && size != expectedBytes) {
+      await _deleteFileQuietly(file);
+      _failUpload(
+        response: request.response,
+        taskId: taskId,
+        incomingId: incoming.id,
+        statusCode: HttpStatus.badRequest,
+        errorCode: 'incomplete_upload',
+        taskMessage: '文件接收不完整（$size/$expectedBytes 字节）',
+        receivedBytes: size,
       );
       return;
     }

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:isar_community/isar.dart';
 
+import '../main.dart' show sendOverlayCommand;
 import '../models.dart';
 import '../providers.dart';
 import '../services/data_service.dart';
@@ -25,6 +26,7 @@ class _GrenadeSelectDeleteScreenState
   List<Grenade> _grenades = [];
   final Set<int> _selectedIds = {};
   bool _isLoading = false;
+  int _loadGen = 0;
 
   @override
   void initState() {
@@ -39,24 +41,25 @@ class _GrenadeSelectDeleteScreenState
   }
 
   Future<void> _loadGrenades() async {
-    if (_selectedMap == null) return;
+    final targetMap = _selectedMap;
+    if (targetMap == null) return;
+    final gen = ++_loadGen;
     setState(() => _isLoading = true);
 
-    await _selectedMap!.layers.load();
+    await targetMap.layers.load();
     final grenades = <Grenade>[];
-    for (final layer in _selectedMap!.layers) {
+    for (final layer in targetMap.layers) {
       await layer.grenades.load();
       grenades.addAll(layer.grenades);
     }
     grenades.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
 
-    if (mounted) {
-      setState(() {
-        _grenades = grenades;
-        _selectedIds.clear();
-        _isLoading = false;
-      });
-    }
+    if (!mounted || gen != _loadGen) return;
+    setState(() {
+      _grenades = grenades;
+      _selectedIds.clear();
+      _isLoading = false;
+    });
   }
 
   void _toggleSelection(int id) {
@@ -127,6 +130,7 @@ class _GrenadeSelectDeleteScreenState
           .where((grenade) => _selectedIds.contains(grenade.id))
           .toList(growable: false);
       final deletedCount = await dataService.deleteGrenades(grenades);
+      sendOverlayCommand('reload_data');
 
       if (mounted) {
         Navigator.pop(context);
@@ -148,14 +152,17 @@ class _GrenadeSelectDeleteScreenState
     }
   }
 
-  void _previewGrenade(Grenade grenade) {
-    Navigator.push(
+  Future<void> _previewGrenade(Grenade grenade) async {
+    await Navigator.push(
       context,
       MaterialPageRoute(
         builder: (_) =>
             GrenadeDetailScreen(grenadeId: grenade.id, isEditing: false),
       ),
     );
+    if (mounted) {
+      await _loadGrenades();
+    }
   }
 
   @override

@@ -52,6 +52,8 @@ class LanSyncReceiveSection extends StatelessWidget {
   final ValueChanged<bool> onSetSilentImportEnabled;
   final ValueChanged<String> onRejectIncomingRequest;
   final ValueChanged<String> onApproveIncomingRequest;
+  final ValueChanged<LanReceivedPackageTask>? onImportPendingTask;
+  final ValueChanged<String>? onRemovePendingTask;
 
   const LanSyncReceiveSection({
     super.key,
@@ -62,12 +64,17 @@ class LanSyncReceiveSection extends StatelessWidget {
     required this.onSetSilentImportEnabled,
     required this.onRejectIncomingRequest,
     required this.onApproveIncomingRequest,
+    this.onImportPendingTask,
+    this.onRemovePendingTask,
   });
 
   @override
   Widget build(BuildContext context) {
     final pendingIncomingRequests = receiveController.incomingRequests
         .where((e) => e.status == LanIncomingTransferRequestStatus.pending)
+        .toList(growable: false);
+    final pendingTasks = receiveController.tasks
+        .where((e) => e.status == LanReceiveTaskStatus.pending)
         .toList(growable: false);
 
     return LanSectionCard(
@@ -108,6 +115,25 @@ class LanSyncReceiveSection extends StatelessWidget {
                     request: req,
                     onReject: () => onRejectIncomingRequest(req.id),
                     onApprove: () => onApproveIncomingRequest(req.id),
+                  ),
+                ),
+            const SizedBox(height: 8),
+          ],
+          if (pendingTasks.isNotEmpty) ...[
+            Text(
+              '待导入同步包（${pendingTasks.length}）',
+              style: Theme.of(context).textTheme.titleSmall,
+            ),
+            const SizedBox(height: 6),
+            ...pendingTasks.take(4).map(
+                  (task) => _PendingReceivedTaskCard(
+                    task: task,
+                    onRemove: onRemovePendingTask == null
+                        ? null
+                        : () => onRemovePendingTask!(task.id),
+                    onImport: onImportPendingTask == null
+                        ? null
+                        : () => onImportPendingTask!(task),
                   ),
                 ),
             const SizedBox(height: 8),
@@ -243,6 +269,61 @@ class _PendingIncomingRequestCard extends StatelessWidget {
                 FilledButton.tonal(
                   onPressed: onApprove,
                   child: const Text('同意'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _PendingReceivedTaskCard extends StatelessWidget {
+  final LanReceivedPackageTask task;
+  final VoidCallback? onRemove;
+  final VoidCallback? onImport;
+
+  const _PendingReceivedTaskCard({
+    required this.task,
+    this.onRemove,
+    this.onImport,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return Card(
+      margin: const EdgeInsets.only(bottom: 6),
+      child: Padding(
+        padding: const EdgeInsets.all(10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              task.fileName,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              '${formatLanBytes(task.sizeBytes)}'
+              '${task.remoteAddress == null ? '' : ' · ${task.remoteAddress}'}'
+              '${(task.message ?? '').isEmpty ? '' : ' · ${task.message}'}',
+              style: Theme.of(context)
+                  .textTheme
+                  .bodySmall
+                  ?.copyWith(color: colorScheme.onSurfaceVariant),
+            ),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                TextButton(onPressed: onRemove, child: const Text('移除')),
+                const SizedBox(width: 8),
+                FilledButton.tonal(
+                  onPressed: onImport,
+                  child: const Text('立即导入'),
                 ),
               ],
             ),

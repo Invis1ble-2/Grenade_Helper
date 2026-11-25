@@ -321,6 +321,7 @@ void showAddImpactGroupDialog({
   final nameController = TextEditingController();
   int selectedType = GrenadeType.smoke;
   String? errorText;
+  bool isSubmitting = false;
 
   showDialog(
     context: context,
@@ -352,7 +353,11 @@ void showAddImpactGroupDialog({
                         type: GrenadeType.smoke,
                         selectedType: selectedType,
                         onTap: (type) {
-                          setDialogState(() => selectedType = type);
+                          if (isSubmitting) return;
+                          setDialogState(() {
+                            selectedType = type;
+                            errorText = null;
+                          });
                         })),
                 const SizedBox(width: 8),
                 Expanded(
@@ -360,7 +365,11 @@ void showAddImpactGroupDialog({
                         type: GrenadeType.flash,
                         selectedType: selectedType,
                         onTap: (type) {
-                          setDialogState(() => selectedType = type);
+                          if (isSubmitting) return;
+                          setDialogState(() {
+                            selectedType = type;
+                            errorText = null;
+                          });
                         })),
               ],
             ),
@@ -372,7 +381,11 @@ void showAddImpactGroupDialog({
                         type: GrenadeType.molotov,
                         selectedType: selectedType,
                         onTap: (type) {
-                          setDialogState(() => selectedType = type);
+                          if (isSubmitting) return;
+                          setDialogState(() {
+                            selectedType = type;
+                            errorText = null;
+                          });
                         })),
                 const SizedBox(width: 8),
                 Expanded(
@@ -380,7 +393,11 @@ void showAddImpactGroupDialog({
                         type: GrenadeType.he,
                         selectedType: selectedType,
                         onTap: (type) {
-                          setDialogState(() => selectedType = type);
+                          if (isSubmitting) return;
+                          setDialogState(() {
+                            selectedType = type;
+                            errorText = null;
+                          });
                         })),
               ],
             ),
@@ -392,6 +409,7 @@ void showAddImpactGroupDialog({
             const SizedBox(height: 8),
             TextField(
               controller: nameController,
+              enabled: !isSubmitting,
               decoration: InputDecoration(
                 hintText: "例如: 烟雾1、A点闪等",
                 errorText: errorText,
@@ -399,43 +417,67 @@ void showAddImpactGroupDialog({
                 isDense: true,
               ),
               autofocus: true,
+              onChanged: (_) {
+                if (errorText != null) {
+                  setDialogState(() => errorText = null);
+                }
+              },
             ),
           ],
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx),
+            onPressed: isSubmitting ? null : () => Navigator.pop(ctx),
             child: const Text("取消"),
           ),
           ElevatedButton(
-            onPressed: () async {
-              final name = nameController.text.trim();
-              if (name.isEmpty) {
-                setDialogState(() => errorText = "请输入分组名称");
-                return;
-              }
-              final currentGroups =
-                  await loadImpactGroups(isar, cluster, layerId);
-              if (currentGroups.any((g) => g.name == name)) {
-                setDialogState(() => errorText = "该爆点下分组名称已存在");
-                return;
-              }
-              final group = ImpactGroup(
-                name: name,
-                type: selectedType,
-                impactXRatio: cluster.xRatio,
-                impactYRatio: cluster.yRatio,
-                layerId: layerId,
-                updated: DateTime.now(),
-              );
-              await isar.writeTxn(() async {
-                await isar.impactGroups.put(group);
-              });
-              sendOverlayCommand('reload_data');
-              if (ctx.mounted) Navigator.pop(ctx);
-              setPanelState(() {});
-              onCreated();
-            },
+            onPressed: isSubmitting
+                ? null
+                : () async {
+                    if (isSubmitting) return;
+                    final name = nameController.text.trim();
+                    if (name.isEmpty) {
+                      setDialogState(() => errorText = "请输入分组名称");
+                      return;
+                    }
+                    setDialogState(() => isSubmitting = true);
+                    try {
+                      final normalizedName = name.toLowerCase();
+                      final currentGroups =
+                          await loadImpactGroups(isar, cluster, layerId);
+                      if (currentGroups.any((g) =>
+                          g.type == selectedType &&
+                          g.name.trim().toLowerCase() == normalizedName)) {
+                        if (ctx.mounted) {
+                          setDialogState(() {
+                            errorText = "该爆点下分组名称已存在";
+                            isSubmitting = false;
+                          });
+                        }
+                        return;
+                      }
+                      final group = ImpactGroup(
+                        name: name,
+                        type: selectedType,
+                        impactXRatio: cluster.xRatio,
+                        impactYRatio: cluster.yRatio,
+                        layerId: layerId,
+                        updated: DateTime.now(),
+                      );
+                      await isar.writeTxn(() async {
+                        await isar.impactGroups.put(group);
+                      });
+                      sendOverlayCommand('reload_data');
+                      if (ctx.mounted) Navigator.pop(ctx);
+                      setPanelState(() {});
+                      onCreated();
+                    } catch (_) {
+                      if (ctx.mounted) {
+                        setDialogState(() => isSubmitting = false);
+                      }
+                      rethrow;
+                    }
+                  },
             style: ElevatedButton.styleFrom(
               backgroundColor: Colors.purpleAccent,
               foregroundColor: Colors.white,
@@ -464,6 +506,7 @@ void showAssignGrenadesToGroupDialog({
       .map((g) => g.id)
       .toSet();
   Set<int> selectedIds = Set.from(assignedIds);
+  bool isSubmitting = false;
 
   showDialog(
     context: context,
@@ -540,41 +583,52 @@ void showAssignGrenadesToGroupDialog({
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx),
+            onPressed: isSubmitting ? null : () => Navigator.pop(ctx),
             child: const Text("取消"),
           ),
           ElevatedButton(
-            onPressed: () async {
-              var hasChanges = false;
-              await isar.writeTxn(() async {
-                final now = DateTime.now();
-                for (final g in eligibleGrenades) {
-                  final fresh = await isar.grenades.get(g.id);
-                  if (fresh == null) continue;
-                  final targetGroupId = selectedIds.contains(g.id)
-                      ? group.id
-                      : (fresh.impactGroupId == group.id
-                          ? null
-                          : fresh.impactGroupId);
-                  if (fresh.impactGroupId != targetGroupId) {
-                    fresh.impactGroupId = targetGroupId;
-                    fresh.updatedAt = now;
-                    fresh.hasLocalEdits = true;
-                    await isar.grenades.put(fresh);
-                    g.impactGroupId = targetGroupId;
-                    g.updatedAt = now;
-                    g.hasLocalEdits = true;
-                    hasChanges = true;
-                  }
-                }
-              });
-              if (hasChanges) {
-                sendOverlayCommand('reload_data');
-              }
-              if (ctx.mounted) Navigator.pop(ctx);
-              setPanelState?.call(() {});
-              onSaved();
-            },
+            onPressed: isSubmitting
+                ? null
+                : () async {
+                    if (isSubmitting) return;
+                    setDialogState(() => isSubmitting = true);
+                    try {
+                      var hasChanges = false;
+                      await isar.writeTxn(() async {
+                        final now = DateTime.now();
+                        for (final g in eligibleGrenades) {
+                          final fresh = await isar.grenades.get(g.id);
+                          if (fresh == null) continue;
+                          final targetGroupId = selectedIds.contains(g.id)
+                              ? group.id
+                              : (fresh.impactGroupId == group.id
+                                  ? null
+                                  : fresh.impactGroupId);
+                          if (fresh.impactGroupId != targetGroupId) {
+                            fresh.impactGroupId = targetGroupId;
+                            fresh.updatedAt = now;
+                            fresh.hasLocalEdits = true;
+                            await isar.grenades.put(fresh);
+                            g.impactGroupId = targetGroupId;
+                            g.updatedAt = now;
+                            g.hasLocalEdits = true;
+                            hasChanges = true;
+                          }
+                        }
+                      });
+                      if (hasChanges) {
+                        sendOverlayCommand('reload_data');
+                      }
+                      if (ctx.mounted) Navigator.pop(ctx);
+                      setPanelState?.call(() {});
+                      onSaved();
+                    } catch (_) {
+                      if (ctx.mounted) {
+                        setDialogState(() => isSubmitting = false);
+                      }
+                      rethrow;
+                    }
+                  },
             style: ElevatedButton.styleFrom(
               backgroundColor: Colors.purpleAccent,
               foregroundColor: Colors.white,
@@ -632,6 +686,7 @@ Future<void> showRenameImpactPointDialog({
   final TextEditingController controller = TextEditingController(
       text: isGroup ? group.name : (grenade?.description ?? ""));
   String? errorText;
+  bool isSubmitting = false;
 
   await showDialog(
     context: context,
@@ -640,6 +695,7 @@ Future<void> showRenameImpactPointDialog({
         title: Text(isGroup ? "重命名分组" : "重命名爆点"),
         content: TextField(
           controller: controller,
+          enabled: !isSubmitting,
           decoration: InputDecoration(
             labelText: "名称",
             errorText: errorText,
@@ -653,143 +709,164 @@ Future<void> showRenameImpactPointDialog({
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
+              onPressed:
+                  isSubmitting ? null : () => Navigator.pop(dialogContext),
               child: const Text("取消")),
           TextButton(
-            onPressed: () async {
-              final trimmed = controller.text.trim();
-              if (isGroup) {
-                if (trimmed.isEmpty) {
-                  setDialogState(() => errorText = '分组名称不能为空');
-                  return;
-                }
-                final sameLayerTypeGroups = await isar.impactGroups
-                    .filter()
-                    .layerIdEqualTo(group.layerId)
-                    .typeEqualTo(group.type)
-                    .findAll();
-                final normalizedTarget = trimmed.toLowerCase();
-                final hasDuplicate = sameLayerTypeGroups.any((other) {
-                  if (other.id == group.id) return false;
-                  final dx = other.impactXRatio - group.impactXRatio;
-                  final dy = other.impactYRatio - group.impactYRatio;
-                  if (dx * dx + dy * dy >= 0.02 * 0.02) return false;
-                  return other.name.trim().toLowerCase() == normalizedTarget;
-                });
-                if (hasDuplicate) {
-                  if (!dialogContext.mounted) return;
-                  setDialogState(() => errorText = '同一爆点下已存在同名分组');
-                  return;
-                }
-                if (group.name.trim() == trimmed) {
-                  if (dialogContext.mounted) Navigator.pop(dialogContext);
-                  return;
-                }
-
-                final oldName = group.name;
-                final now = DateTime.now();
-                final linkedGrenades = await isar.grenades
-                    .filter()
-                    .impactGroupIdEqualTo(group.id)
-                    .findAll();
-                await isar.writeTxn(() async {
-                  final targetGroup =
-                      await isar.impactGroups.get(group.id) ?? group;
-                  targetGroup.name = trimmed;
-                  targetGroup.updatedAt = now;
-                  await isar.impactGroups.put(targetGroup);
-                  group.name = trimmed;
-                  group.updatedAt = now;
-                  for (final g in linkedGrenades) {
-                    g.updatedAt = now;
-                    g.hasLocalEdits = true;
-                    await isar.grenades.put(g);
-                  }
-                });
-
-                // 仅当旧语义键已不再被同层同类型其他分组占用时写入旧名称墓碑
-                if (oldName.trim().toLowerCase() != normalizedTarget) {
-                  final layer = await isar.mapLayers.get(group.layerId);
-                  if (layer != null) {
-                    await layer.map.load();
-                    final map = layer.map.value;
-                    if (map != null) {
-                      final oldEntityKey = buildImpactGroupTombstoneKey(
-                        mapName: map.name,
-                        layerName: layer.name,
-                        type: group.type,
-                        name: oldName,
-                        impactXRatio: group.impactXRatio,
-                        impactYRatio: group.impactYRatio,
-                      );
-                      final remainingGroups = await isar.impactGroups
-                          .filter()
-                          .layerIdEqualTo(group.layerId)
-                          .typeEqualTo(group.type)
-                          .findAll();
-                      final isOldKeyOccupied = remainingGroups.any((other) {
-                        final otherKey = buildImpactGroupTombstoneKey(
-                          mapName: map.name,
-                          layerName: layer.name,
-                          type: other.type,
-                          name: other.name,
-                          impactXRatio: other.impactXRatio,
-                          impactYRatio: other.impactYRatio,
-                        );
-                        return otherKey == oldEntityKey;
-                      });
-                      if (!isOldKeyOccupied) {
-                        await LanSyncLocalStore().upsertEntityTombstones([
-                          LanSyncEntityTombstoneEntry(
-                            entityType: LanSyncEntityTombstoneType.impactGroup,
-                            entityKey: oldEntityKey,
-                            mapName: map.name,
-                            deletedAt: now.millisecondsSinceEpoch,
-                            payload: {
-                              'name': oldName,
-                              'layerName': layer.name,
-                              'type': group.type,
-                              'impactXRatio': group.impactXRatio,
-                              'impactYRatio': group.impactYRatio,
-                            },
-                          ),
-                        ]);
-                      }
+            onPressed: isSubmitting
+                ? null
+                : () async {
+                    if (isSubmitting) return;
+                    final trimmed = controller.text.trim();
+                    if (isGroup && trimmed.isEmpty) {
+                      setDialogState(() => errorText = '分组名称不能为空');
+                      return;
                     }
-                  }
-                }
+                    setDialogState(() => isSubmitting = true);
+                    try {
+                      if (isGroup) {
+                        final sameLayerTypeGroups = await isar.impactGroups
+                            .filter()
+                            .layerIdEqualTo(group.layerId)
+                            .typeEqualTo(group.type)
+                            .findAll();
+                        final normalizedTarget = trimmed.toLowerCase();
+                        final hasDuplicate = sameLayerTypeGroups.any((other) {
+                          if (other.id == group.id) return false;
+                          final dx = other.impactXRatio - group.impactXRatio;
+                          final dy = other.impactYRatio - group.impactYRatio;
+                          if (dx * dx + dy * dy >= 0.02 * 0.02) return false;
+                          return other.name.trim().toLowerCase() ==
+                              normalizedTarget;
+                        });
+                        if (hasDuplicate) {
+                          if (!dialogContext.mounted) return;
+                          setDialogState(() {
+                            errorText = '同一爆点下已存在同名分组';
+                            isSubmitting = false;
+                          });
+                          return;
+                        }
+                        if (group.name.trim() == trimmed) {
+                          if (dialogContext.mounted) {
+                            Navigator.pop(dialogContext);
+                          }
+                          return;
+                        }
 
-                sendOverlayCommand('reload_data');
-                onSuccess();
-                if (!dialogContext.mounted) return;
-                Navigator.pop(dialogContext);
-                return;
-              }
+                        final oldName = group.name;
+                        final now = DateTime.now();
+                        final linkedGrenades = await isar.grenades
+                            .filter()
+                            .impactGroupIdEqualTo(group.id)
+                            .findAll();
+                        await isar.writeTxn(() async {
+                          final targetGroup =
+                              await isar.impactGroups.get(group.id) ?? group;
+                          targetGroup.name = trimmed;
+                          targetGroup.updatedAt = now;
+                          await isar.impactGroups.put(targetGroup);
+                          group.name = trimmed;
+                          group.updatedAt = now;
+                          for (final g in linkedGrenades) {
+                            g.updatedAt = now;
+                            g.hasLocalEdits = true;
+                            await isar.grenades.put(g);
+                          }
+                        });
 
-              var updated = false;
-              await isar.writeTxn(() async {
-                if (grenade != null) {
-                  final fresh = await isar.grenades.get(grenade.id);
-                  if (fresh != null) {
-                    final now = DateTime.now();
-                    fresh.description = trimmed;
-                    fresh.updatedAt = now;
-                    fresh.hasLocalEdits = true;
-                    await isar.grenades.put(fresh);
-                    grenade.description = trimmed;
-                    grenade.updatedAt = now;
-                    grenade.hasLocalEdits = true;
-                    updated = true;
-                  }
-                }
-              });
-              if (updated) {
-                sendOverlayCommand('reload_data');
-              }
-              onSuccess();
-              if (!dialogContext.mounted) return;
-              Navigator.pop(dialogContext);
-            },
+                        // 仅当旧语义键已不再被同层同类型其他分组占用时写入旧名称墓碑
+                        if (oldName.trim().toLowerCase() != normalizedTarget) {
+                          final layer = await isar.mapLayers.get(group.layerId);
+                          if (layer != null) {
+                            await layer.map.load();
+                            final map = layer.map.value;
+                            if (map != null) {
+                              final oldEntityKey = buildImpactGroupTombstoneKey(
+                                mapName: map.name,
+                                layerName: layer.name,
+                                type: group.type,
+                                name: oldName,
+                                impactXRatio: group.impactXRatio,
+                                impactYRatio: group.impactYRatio,
+                              );
+                              final remainingGroups = await isar.impactGroups
+                                  .filter()
+                                  .layerIdEqualTo(group.layerId)
+                                  .typeEqualTo(group.type)
+                                  .findAll();
+                              final isOldKeyOccupied =
+                                  remainingGroups.any((other) {
+                                final otherKey = buildImpactGroupTombstoneKey(
+                                  mapName: map.name,
+                                  layerName: layer.name,
+                                  type: other.type,
+                                  name: other.name,
+                                  impactXRatio: other.impactXRatio,
+                                  impactYRatio: other.impactYRatio,
+                                );
+                                return otherKey == oldEntityKey;
+                              });
+                              if (!isOldKeyOccupied) {
+                                await LanSyncLocalStore()
+                                    .upsertEntityTombstones([
+                                  LanSyncEntityTombstoneEntry(
+                                    entityType:
+                                        LanSyncEntityTombstoneType.impactGroup,
+                                    entityKey: oldEntityKey,
+                                    mapName: map.name,
+                                    deletedAt: now.millisecondsSinceEpoch,
+                                    payload: {
+                                      'name': oldName,
+                                      'layerName': layer.name,
+                                      'type': group.type,
+                                      'impactXRatio': group.impactXRatio,
+                                      'impactYRatio': group.impactYRatio,
+                                    },
+                                  ),
+                                ]);
+                              }
+                            }
+                          }
+                        }
+
+                        sendOverlayCommand('reload_data');
+                        onSuccess();
+                        if (!dialogContext.mounted) return;
+                        Navigator.pop(dialogContext);
+                        return;
+                      }
+
+                      var updated = false;
+                      await isar.writeTxn(() async {
+                        if (grenade != null) {
+                          final fresh = await isar.grenades.get(grenade.id);
+                          if (fresh != null) {
+                            final now = DateTime.now();
+                            fresh.description = trimmed;
+                            fresh.updatedAt = now;
+                            fresh.hasLocalEdits = true;
+                            await isar.grenades.put(fresh);
+                            grenade.description = trimmed;
+                            grenade.updatedAt = now;
+                            grenade.hasLocalEdits = true;
+                            updated = true;
+                          }
+                        }
+                      });
+                      if (updated) {
+                        sendOverlayCommand('reload_data');
+                      }
+                      onSuccess();
+                      if (!dialogContext.mounted) return;
+                      Navigator.pop(dialogContext);
+                    } catch (_) {
+                      if (dialogContext.mounted) {
+                        setDialogState(() => isSubmitting = false);
+                      }
+                      rethrow;
+                    }
+                  },
             child: const Text("保存"),
           ),
         ],

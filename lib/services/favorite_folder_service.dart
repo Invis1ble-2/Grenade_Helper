@@ -44,10 +44,14 @@ class FavoriteFolderService {
   }
 
   Future<FavoriteFolder?> _findByNameKey(int mapId, String nameKey) async {
+    final normalizedTarget = normalizeFolderName(nameKey);
     final folders =
         await isar.favoriteFolders.filter().mapIdEqualTo(mapId).findAll();
     for (final folder in folders) {
-      if (folder.nameKey == nameKey) return folder;
+      final effectiveKey = folder.nameKey.trim().isEmpty
+          ? normalizeFolderName(folder.name)
+          : normalizeFolderName(folder.nameKey);
+      if (effectiveKey == normalizedTarget) return folder;
     }
     return null;
   }
@@ -112,7 +116,9 @@ class FavoriteFolderService {
     if (folder == null) return;
 
     final parsed = _validateFolderName(newName);
-    if (parsed.nameKey == folder.nameKey) return;
+    if (folder.name == parsed.displayName && folder.nameKey == parsed.nameKey) {
+      return;
+    }
     await _ensureUniqueNameKey(
       folder.mapId,
       parsed.nameKey,
@@ -154,6 +160,8 @@ class FavoriteFolderService {
           payload: {
             'name': oldName,
             'nameKey': oldNameKey,
+            'renamedToName': parsed.displayName,
+            'renamedToNameKey': parsed.nameKey,
           },
         ),
       ]);
@@ -381,6 +389,7 @@ class FavoriteFolderService {
           payload: {
             'name': folder.name,
             'nameKey': nameKey,
+            'deleteStrategy': strategy.name,
           },
         ),
       ]);

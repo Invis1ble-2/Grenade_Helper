@@ -318,19 +318,26 @@ class DataService {
 
   Future<ImportConflictBundle> collectTagConflicts(
     PackagePreviewResult preview,
-    Set<String> selectedUniqueIds,
-  ) =>
-      _conflictCollector.collectTagConflicts(preview, selectedUniqueIds);
+    Set<String> selectedUniqueIds, {
+    ImportPackageMode? mode,
+  }) =>
+      _conflictCollector.collectTagConflicts(
+        preview,
+        selectedUniqueIds,
+        mode: mode,
+      );
 
   Future<List<AreaConflictGroup>> collectAreaConflicts(
     PackagePreviewResult preview,
     Set<String> selectedUniqueIds, {
     required Map<String, ImportTagConflictResolution> tagResolutions,
+    ImportPackageMode? mode,
   }) =>
       _conflictCollector.collectAreaConflicts(
         preview,
         selectedUniqueIds,
         tagResolutions: tagResolutions,
+        mode: mode,
       );
 
   Future<ImportConflictNotice> collectImportConflictNotice(

@@ -160,6 +160,9 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
     });
   }
 
+  String _scopedResolutionKey(String mapName, String tagUuid) =>
+      '${mapName.trim().toLowerCase()}|${tagUuid.trim()}';
+
   Future<void> _doImport() async {
     final preview = _preview;
     if (preview == null) return;
@@ -215,7 +218,11 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
         if (dialogResult == null) {
           return;
         }
-        tagResolutions[conflict.sharedTag.tagUuid] = dialogResult.resolution;
+        final tagUuid = conflict.sharedTag.tagUuid;
+        tagResolutions[
+                _scopedResolutionKey(conflict.sharedTag.mapName, tagUuid)] =
+            dialogResult.resolution;
+        tagResolutions[tagUuid] = dialogResult.resolution;
         if (dialogResult.applyToRemaining) {
           tagResolutionForRemaining = dialogResult.resolution;
         }
@@ -243,6 +250,9 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
         if (dialogResult == null) {
           return;
         }
+        areaResolutions[
+                _scopedResolutionKey(conflict.mapName, conflict.tagUuid)] =
+            dialogResult.resolution;
         areaResolutions[conflict.tagUuid] = dialogResult.resolution;
         if (dialogResult.applyToRemaining) {
           areaResolutionForRemaining = dialogResult.resolution;

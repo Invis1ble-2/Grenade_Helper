@@ -221,12 +221,31 @@ class OverlayIpcServer {
       }
     }));
 
-    await ready.future.timeout(_processReadyTimeout);
+    try {
+      await ready.future.timeout(_processReadyTimeout);
+    } catch (_) {
+      if (identical(_readyCompleter, ready)) {
+        _readyCompleter = null;
+      }
+      if (identical(_process, process)) {
+        _process = null;
+      }
+      try {
+        process.kill();
+      } catch (_) {}
+      await _closeSocketQuietly();
+      _token = _generateToken();
+      rethrow;
+    }
     _rebindGrenadeWatcher();
   }
 
   void _attachDebugLogPipes(Process process) {
-    if (kReleaseMode) return;
+    if (kReleaseMode) {
+      unawaited(process.stdout.drain<void>());
+      unawaited(process.stderr.drain<void>());
+      return;
+    }
     process.stdout
         .transform(utf8.decoder)
         .transform(const LineSplitter())

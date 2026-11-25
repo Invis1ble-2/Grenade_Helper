@@ -245,6 +245,18 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
     }
   }
 
+  String _formatErrorMessage(Object error) {
+    if (error is StateError) return error.message;
+    return '$error';
+  }
+
+  void _showErrorSnackBar(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), backgroundColor: Colors.red),
+    );
+  }
+
   Future<void> _createTag() async {
     final templateOptions = await _loadAreaTemplateOptions();
     if (!mounted) return;
@@ -253,14 +265,18 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
       builder: (_) => TagEditDialog(areaTemplateOptions: templateOptions),
     );
     if (result != null && result['action'] == 'save') {
-      final createdTag = await _tagService.createTag(
-        widget.mapId,
-        result['name'],
-        result['color'],
-        dimension: result['dimension'],
-      );
-      await _handleAreaTagPostSetup(createdTag, result);
-      await _loadTags();
+      try {
+        final createdTag = await _tagService.createTag(
+          widget.mapId,
+          result['name'],
+          result['color'],
+          dimension: result['dimension'],
+        );
+        await _handleAreaTagPostSetup(createdTag, result);
+        await _loadTags();
+      } catch (e) {
+        _showErrorSnackBar(_formatErrorMessage(e));
+      }
     }
   }
 
@@ -283,12 +299,22 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
       return;
     }
     if (result['action'] == 'save') {
+      final oldName = tag.name;
+      final oldColor = tag.colorValue;
+      final oldDimension = tag.dimension;
       tag.name = result['name'];
       tag.colorValue = result['color'];
       tag.dimension = result['dimension'];
-      await _tagService.updateTag(tag);
-      await _handleAreaTagPostSetup(tag, result);
-      await _loadTags();
+      try {
+        await _tagService.updateTag(tag);
+        await _handleAreaTagPostSetup(tag, result);
+        await _loadTags();
+      } catch (e) {
+        tag.name = oldName;
+        tag.colorValue = oldColor;
+        tag.dimension = oldDimension;
+        _showErrorSnackBar(_formatErrorMessage(e));
+      }
     }
   }
 
@@ -314,10 +340,9 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
 
   Future<void> _renameGroup(int dimension) async {
     final result = await showRenameTagGroupDialog(context, dimension);
-    if (result != null && result.isNotEmpty) {
-      TagDimension.setName(dimension, result);
-      if (mounted) setState(() {});
-    }
+    if (result == null) return;
+    await _tagService.saveCustomDimensionName(dimension, result);
+    if (mounted) setState(() {});
   }
 
   @override

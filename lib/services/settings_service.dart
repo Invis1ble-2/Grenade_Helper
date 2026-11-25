@@ -229,8 +229,8 @@ class SettingsService {
   Future<void> resetHotkeys() async {
     _writeVersion++;
     if (isDesktop) {
-      await _saveValue(_keyHotkeys, null);
       _cache.remove(_keyHotkeys);
+      await _saveValue(_keyHotkeys, null);
     } else {
       await _prefs?.remove(_keyHotkeys);
     }

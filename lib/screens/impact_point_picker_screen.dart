@@ -55,6 +55,7 @@ class _ImpactPointPickerScreenState
   double? _selectedY;
   late final Offset _fixedPoint;
   MapLayer? _layer;
+  bool _isLoadingLayer = true;
   List<Map<String, dynamic>> _drawingStrokes = [];
 
   bool get _throwMode => !widget.wallbangLineMode && widget.pickThrowPoint;
@@ -111,9 +112,14 @@ class _ImpactPointPickerScreenState
   }
 
   Future<void> _loadLayer() async {
-    final isar = ref.read(isarProvider);
-    _layer = await isar.mapLayers.get(widget.layerId);
-    if (mounted) setState(() {});
+    try {
+      final isar = ref.read(isarProvider);
+      _layer = await isar.mapLayers.get(widget.layerId);
+    } finally {
+      if (mounted) {
+        setState(() => _isLoadingLayer = false);
+      }
+    }
   }
 
   Offset? _getLocalPosition(Offset globalPosition) {
@@ -230,9 +236,21 @@ class _ImpactPointPickerScreenState
 
   @override
   Widget build(BuildContext context) {
-    if (_layer == null) {
+    if (_isLoadingLayer) {
       return const Scaffold(
         body: Center(child: CircularProgressIndicator()),
+      );
+    }
+    if (_layer == null) {
+      return Scaffold(
+        appBar: AppBar(
+          leading: BackButton(
+            onPressed: () => Navigator.maybePop(context),
+          ),
+          title: Text(_resolveAppBarTitle()),
+          centerTitle: true,
+        ),
+        body: const Center(child: Text('关联楼层不存在')),
       );
     }
 

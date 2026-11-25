@@ -7,6 +7,7 @@ import 'package:grenade_helper/models.dart';
 import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/tag.dart';
+import 'package:grenade_helper/services/data/media_cleanup_delegate.dart';
 import 'package:grenade_helper/services/data_service.dart';
 import 'package:grenade_helper/services/media_handle_service.dart';
 import 'package:grenade_helper/services/migration_service.dart';
@@ -514,5 +515,83 @@ void main() {
       1,
     );
     expect(await isar.tags.count(), 2);
+  });
+
+  test('MediaCleanupDelegate.scanOrphanMediaFiles 仅扫描 dataDir 顶层文件而不误判子目录',
+      () async {
+    final tempDir = await Directory.systemTemp.createTemp('gh_scan_orphan_');
+    final isar = await _openTestIsar(tempDir, 'scan_orphan_test');
+    addTearDown(() async {
+      await isar.close(deleteFromDisk: true);
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    final usedTopImg = File(p.join(tempDir.path, 'used_top.png'))
+      ..writeAsBytesSync(const [1, 2, 3]);
+    final orphanTopJpg = File(p.join(tempDir.path, 'orphan_top.jpg'))
+      ..writeAsBytesSync(const [4, 5, 6, 7]);
+    final orphanTopMp4 = File(p.join(tempDir.path, 'orphan_top.mp4'))
+      ..writeAsBytesSync(const [8, 9, 10]);
+    File(p.join(tempDir.path, 'notes.txt')).writeAsStringSync('ignore me');
+
+    final userSubDir = Directory(p.join(tempDir.path, 'user_backup', 'nested'))
+      ..createSync(recursive: true);
+    File(p.join(userSubDir.path, 'keep_sub.png'))
+        .writeAsBytesSync(const [11, 12]);
+    File(p.join(userSubDir.path, 'keep_sub.mp4'))
+        .writeAsBytesSync(const [13, 14]);
+    final flutterAssetsDir = Directory(p.join(tempDir.path, 'flutter_assets'))
+      ..createSync(recursive: true);
+    File(p.join(flutterAssetsDir.path, 'asset.png'))
+        .writeAsBytesSync(const [15, 16]);
+
+    final map = GameMap(name: 'Mirage', backgroundPath: 'assets/bg.webp');
+    final layer =
+        MapLayer(name: 'Default', assetPath: 'assets/radar.svg', sortOrder: 0);
+    final grenade = Grenade(
+      title: 'Ref Grenade',
+      type: GrenadeType.smoke,
+      xRatio: 0.5,
+      yRatio: 0.5,
+    );
+    final step = GrenadeStep(title: 'S1', description: 'D1', stepIndex: 0);
+    final media = StepMedia(localPath: usedTopImg.path, type: MediaType.image);
+
+    await isar.writeTxn(() async {
+      await isar.gameMaps.put(map);
+      layer.map.value = map;
+      await isar.mapLayers.put(layer);
+      await layer.map.save();
+      map.layers.add(layer);
+      await map.layers.save();
+
+      grenade.layer.value = layer;
+      await isar.grenades.put(grenade);
+      await grenade.layer.save();
+      layer.grenades.add(grenade);
+      await layer.grenades.save();
+
+      step.grenade.value = grenade;
+      await isar.grenadeSteps.put(step);
+      await step.grenade.save();
+      grenade.steps.add(step);
+      await grenade.steps.save();
+
+      media.step.value = step;
+      await isar.stepMedias.put(media);
+      await media.step.save();
+      step.medias.add(media);
+      await step.medias.save();
+    });
+
+    final result = await MediaCleanupDelegate(isar).scanOrphanMediaFiles();
+    final orphanNames =
+        result.orphanFiles.map((e) => p.basename(e.path)).toSet();
+    expect(
+      orphanNames,
+      equals({p.basename(orphanTopJpg.path), p.basename(orphanTopMp4.path)}),
+    );
   });
 }

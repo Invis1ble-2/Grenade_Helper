@@ -189,9 +189,30 @@ List<GrenadeCluster> clusterGrenadesByImpact(
 
 bool isSameCluster(GrenadeCluster? c1, GrenadeCluster? c2) {
   if (c1 == null || c2 == null) return false;
-  if (c1 == c2) return true;
+  if (identical(c1, c2) || c1 == c2) return true;
   if (c1.grenades.isEmpty || c2.grenades.isEmpty) return false;
-  return c1.grenades.first.id == c2.grenades.first.id;
+  final ids1 = <int>{
+    for (final g in c1.grenades)
+      if (g.id != 0 && g.id != Isar.autoIncrement) g.id,
+  };
+  if (ids1.isNotEmpty) {
+    for (final g in c2.grenades) {
+      if (g.id != 0 && g.id != Isar.autoIncrement && ids1.contains(g.id)) {
+        return true;
+      }
+    }
+  }
+  final hasTemp1 =
+      c1.grenades.any((g) => g.id == 0 || g.id == Isar.autoIncrement);
+  final hasTemp2 =
+      c2.grenades.any((g) => g.id == 0 || g.id == Isar.autoIncrement);
+  if (hasTemp1 || hasTemp2) {
+    if (c1.grenades.first == c2.grenades.first) return true;
+    final dx = c1.xRatio - c2.xRatio;
+    final dy = c1.yRatio - c2.yRatio;
+    return (dx * dx + dy * dy) < 1e-12;
+  }
+  return false;
 }
 
 double computeAdaptiveClusterThreshold({

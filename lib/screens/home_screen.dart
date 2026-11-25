@@ -24,8 +24,13 @@ export 'home/global_search_delegate.dart' show GlobalSearchDelegate;
 // 地图库首页（统筹现役/非现役分组网格与自定义地图管理）
 class HomeScreen extends ConsumerStatefulWidget {
   final bool embedded;
+  final bool isActiveTab;
 
-  const HomeScreen({super.key, this.embedded = false});
+  const HomeScreen({
+    super.key,
+    this.embedded = false,
+    this.isActiveTab = true,
+  });
 
   @override
   ConsumerState<HomeScreen> createState() => _HomeScreenState();
@@ -34,6 +39,7 @@ class HomeScreen extends ConsumerStatefulWidget {
 class _HomeScreenState extends ConsumerState<HomeScreen> {
   final Set<int> _pendingDeleteMapIds = <int>{};
   bool _inReservePool = false;
+  bool _isSubmittingCustomMap = false;
   StreamSubscription<void>? _mapsWatchSub;
   StreamSubscription<void>? _grenadesWatchSub;
 
@@ -191,7 +197,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
   }
 
-  Future<void> _submitAddCustomMap({
+  Future<bool> _submitAddCustomMap({
     required BuildContext parentContext,
     required BuildContext dialogContext,
     required Isar isar,
@@ -200,100 +206,109 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     required String? backgroundPath,
     required String? iconPath,
   }) async {
-    final mapName = mapNameInput.trim();
-    if (mapName.isEmpty) {
-      ScaffoldMessenger.of(parentContext).showSnackBar(
-        const SnackBar(content: Text('请输入地图名称')),
-      );
-      return;
-    }
-    if (radarPath == null || radarPath.isEmpty) {
-      ScaffoldMessenger.of(parentContext).showSnackBar(
-        const SnackBar(content: Text('请先选择雷达图')),
-      );
-      return;
-    }
-
-    final existed = await isar.gameMaps
-        .filter()
-        .nameEqualTo(mapName, caseSensitive: false)
-        .findFirst();
-    if (!mounted) return;
-    if (!parentContext.mounted) return;
-    if (existed != null) {
-      ScaffoldMessenger.of(parentContext).showSnackBar(
-        const SnackBar(content: Text('地图名称已存在')),
-      );
-      return;
-    }
-
-    final copiedFiles = <String>[];
+    if (_isSubmittingCustomMap) return false;
+    _isSubmittingCustomMap = true;
     try {
-      int? newMapId;
-      final tagService = TagService(isar);
-      final copiedRadarPath =
-          await _copyCustomMapFileToDataDir(isar, radarPath);
-      if (copiedRadarPath.isNotEmpty &&
-          !copiedRadarPath.startsWith('assets/')) {
-        copiedFiles.add(copiedRadarPath);
+      final mapName = mapNameInput.trim();
+      if (mapName.isEmpty) {
+        ScaffoldMessenger.of(parentContext).showSnackBar(
+          const SnackBar(content: Text('请输入地图名称')),
+        );
+        return false;
       }
-      final copiedBackgroundPath = (backgroundPath?.trim().isNotEmpty ?? false)
-          ? await _copyCustomMapFileToDataDir(isar, backgroundPath!)
-          : copiedRadarPath;
-      if (copiedBackgroundPath != copiedRadarPath &&
-          copiedBackgroundPath.isNotEmpty &&
-          !copiedBackgroundPath.startsWith('assets/')) {
-        copiedFiles.add(copiedBackgroundPath);
-      }
-      final copiedIconPath = (iconPath?.trim().isNotEmpty ?? false)
-          ? await _copyCustomMapFileToDataDir(isar, iconPath!)
-          : '';
-      if (copiedIconPath.isNotEmpty && !copiedIconPath.startsWith('assets/')) {
-        copiedFiles.add(copiedIconPath);
+      if (radarPath == null || radarPath.isEmpty) {
+        ScaffoldMessenger.of(parentContext).showSnackBar(
+          const SnackBar(content: Text('请先选择雷达图')),
+        );
+        return false;
       }
 
-      await isar.writeTxn(() async {
-        final newMap = GameMap(
-          name: mapName,
-          backgroundPath: copiedBackgroundPath,
-          iconPath: copiedIconPath,
+      final existed = await isar.gameMaps
+          .filter()
+          .nameEqualTo(mapName, caseSensitive: false)
+          .findFirst();
+      if (!mounted) return false;
+      if (!parentContext.mounted) return false;
+      if (existed != null) {
+        ScaffoldMessenger.of(parentContext).showSnackBar(
+          const SnackBar(content: Text('地图名称已存在')),
         );
-        newMapId = await isar.gameMaps.put(newMap);
+        return false;
+      }
 
-        final newLayer = MapLayer(
-          name: 'Default',
-          assetPath: copiedRadarPath,
-          sortOrder: 0,
+      final copiedFiles = <String>[];
+      try {
+        int? newMapId;
+        final tagService = TagService(isar);
+        final copiedRadarPath =
+            await _copyCustomMapFileToDataDir(isar, radarPath);
+        if (copiedRadarPath.isNotEmpty &&
+            !copiedRadarPath.startsWith('assets/')) {
+          copiedFiles.add(copiedRadarPath);
+        }
+        final copiedBackgroundPath =
+            (backgroundPath?.trim().isNotEmpty ?? false)
+                ? await _copyCustomMapFileToDataDir(isar, backgroundPath!)
+                : copiedRadarPath;
+        if (copiedBackgroundPath != copiedRadarPath &&
+            copiedBackgroundPath.isNotEmpty &&
+            !copiedBackgroundPath.startsWith('assets/')) {
+          copiedFiles.add(copiedBackgroundPath);
+        }
+        final copiedIconPath = (iconPath?.trim().isNotEmpty ?? false)
+            ? await _copyCustomMapFileToDataDir(isar, iconPath!)
+            : '';
+        if (copiedIconPath.isNotEmpty &&
+            !copiedIconPath.startsWith('assets/')) {
+          copiedFiles.add(copiedIconPath);
+        }
+
+        await isar.writeTxn(() async {
+          final newMap = GameMap(
+            name: mapName,
+            backgroundPath: copiedBackgroundPath,
+            iconPath: copiedIconPath,
+          );
+          newMapId = await isar.gameMaps.put(newMap);
+
+          final newLayer = MapLayer(
+            name: 'Default',
+            assetPath: copiedRadarPath,
+            sortOrder: 0,
+          );
+          await isar.mapLayers.put(newLayer);
+          newMap.layers.add(newLayer);
+          await newMap.layers.save();
+        });
+        if (newMapId != null) {
+          await tagService.clearDeletedSystemTagRecordsForMap(newMapId!);
+          await tagService.initializeSystemTags(newMapId!, mapName);
+        }
+      } catch (e) {
+        for (final copiedPath in copiedFiles) {
+          await DataService.deleteMediaFile(copiedPath);
+        }
+        if (!mounted) return false;
+        if (!parentContext.mounted) return false;
+        ScaffoldMessenger.of(parentContext).showSnackBar(
+          SnackBar(content: Text('添加失败：$e')),
         );
-        await isar.mapLayers.put(newLayer);
-        newMap.layers.add(newLayer);
-        await newMap.layers.save();
-      });
-      if (newMapId != null) {
-        await tagService.clearDeletedSystemTagRecordsForMap(newMapId!);
-        await tagService.initializeSystemTags(newMapId!, mapName);
+        return false;
       }
-    } catch (e) {
-      for (final copiedPath in copiedFiles) {
-        await DataService.deleteMediaFile(copiedPath);
+
+      if (!mounted) return false;
+      if (!parentContext.mounted) return false;
+      if (dialogContext.mounted) {
+        Navigator.pop(dialogContext);
       }
-      if (!mounted) return;
-      if (!parentContext.mounted) return;
+      setState(() {});
       ScaffoldMessenger.of(parentContext).showSnackBar(
-        SnackBar(content: Text('添加失败：$e')),
+        SnackBar(content: Text('已添加地图：$mapName')),
       );
-      return;
+      return true;
+    } finally {
+      _isSubmittingCustomMap = false;
     }
-
-    if (!mounted) return;
-    if (!parentContext.mounted) return;
-    if (dialogContext.mounted) {
-      Navigator.pop(dialogContext);
-    }
-    setState(() {});
-    ScaffoldMessenger.of(parentContext).showSnackBar(
-      SnackBar(content: Text('已添加地图：$mapName')),
-    );
   }
 
   Future<void> _showAddCustomMapDialog(
@@ -302,6 +317,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     String? radarPath;
     String? backgroundPath;
     String? iconPath;
+    var isSubmitting = false;
 
     await showDialog<void>(
       context: parentContext,
@@ -316,6 +332,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 children: [
                   TextField(
                     autofocus: true,
+                    enabled: !isSubmitting,
                     onChanged: (value) {
                       mapNameInput = value;
                     },
@@ -330,6 +347,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     buttonText: '选择图片',
                     selectedPath: radarPath,
                     onPressed: () async {
+                      if (isSubmitting) return;
                       final selected = await _pickCustomMapAsset(
                         dialogTitle: '选择雷达图',
                       );
@@ -344,6 +362,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     buttonText: '选择背景',
                     selectedPath: backgroundPath,
                     onPressed: () async {
+                      if (isSubmitting) return;
                       final selected = await _pickCustomMapAsset(
                         dialogTitle: '选择地图背景图（可选）',
                       );
@@ -358,6 +377,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     buttonText: '选择图标',
                     selectedPath: iconPath,
                     onPressed: () async {
+                      if (isSubmitting) return;
                       final selected = await _pickCustomMapAsset(
                         dialogTitle: '选择地图图标（可选）',
                         allowedExtensions: const [
@@ -379,19 +399,28 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               ),
               actions: [
                 TextButton(
-                  onPressed: () => Navigator.pop(dialogContext),
+                  onPressed:
+                      isSubmitting ? null : () => Navigator.pop(dialogContext),
                   child: const Text('取消'),
                 ),
                 FilledButton(
-                  onPressed: () => _submitAddCustomMap(
-                    parentContext: parentContext,
-                    dialogContext: dialogContext,
-                    isar: isar,
-                    mapNameInput: mapNameInput,
-                    radarPath: radarPath,
-                    backgroundPath: backgroundPath,
-                    iconPath: iconPath,
-                  ),
+                  onPressed: isSubmitting
+                      ? null
+                      : () async {
+                          setDialogState(() => isSubmitting = true);
+                          final closed = await _submitAddCustomMap(
+                            parentContext: parentContext,
+                            dialogContext: dialogContext,
+                            isar: isar,
+                            mapNameInput: mapNameInput,
+                            radarPath: radarPath,
+                            backgroundPath: backgroundPath,
+                            iconPath: iconPath,
+                          );
+                          if (!closed && context.mounted) {
+                            setDialogState(() => isSubmitting = false);
+                          }
+                        },
                   child: const Text('添加'),
                 ),
               ],
@@ -542,9 +571,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         1;
 
     return PopScope(
-      canPop: !showingReserve,
+      canPop: !widget.isActiveTab || !showingReserve,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && showingReserve) {
+        if (!didPop && widget.isActiveTab && showingReserve) {
           setState(() => _inReservePool = false);
         }
       },

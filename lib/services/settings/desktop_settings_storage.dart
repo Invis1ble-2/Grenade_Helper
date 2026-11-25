@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -6,22 +7,76 @@ import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+// 基于当前 Zone 唤醒的异步互斥锁，避免跨测试用例 Zone 残留挂起
+class _AsyncSerialLock {
+  bool _busy = false;
+  final List<({Completer<void> completer, Zone zone})> _waiters = [];
+
+  Future<T> run<T>(Future<T> Function() action) async {
+    if (_busy) {
+      final waiter = (completer: Completer<void>(), zone: Zone.current);
+      _waiters.add(waiter);
+      await waiter.completer.future;
+    } else {
+      _busy = true;
+    }
+    try {
+      return await action();
+    } finally {
+      if (_waiters.isEmpty) {
+        _busy = false;
+      } else {
+        final next = _waiters.removeAt(0);
+        next.zone.run(next.completer.complete);
+      }
+    }
+  }
+}
+
 class DesktopSettingsStorage {
   static const String _customPathFileName = 'custom_data_path.txt';
   static const String _settingsFileName = 'settings.json';
   static const Set<String> _ignoredMigrationEntries = {
     'flutter_assets',
     'icudtl.dat',
+    'lock',
     'default.isar-lck',
+    'default.isar.lock',
   };
 
   static const JsonEncoder _prettyJsonEncoder = JsonEncoder.withIndent('  ');
-  static Future<void> _ioChain = Future<void>.value();
+  static final _AsyncSerialLock _settingsIoLock = _AsyncSerialLock();
+  static final _AsyncSerialLock _customDataPathIoLock = _AsyncSerialLock();
 
-  static Future<T> _enqueueIo<T>(Future<T> Function() action) {
-    final next = _ioChain.then((_) => action());
-    _ioChain = next.then<void>((_) {}, onError: (_) {});
-    return next;
+  static Future<T> _enqueueIo<T>(Future<T> Function() action) =>
+      _settingsIoLock.run(action);
+
+  static Future<T> _enqueueCustomDataPathIo<T>(Future<T> Function() action) =>
+      _customDataPathIoLock.run(action);
+
+  static Future<void> _writeTextAtomically(
+    File targetFile,
+    String content,
+  ) async {
+    if (!await targetFile.parent.exists()) {
+      await targetFile.parent.create(recursive: true);
+    }
+    final tmpFile = File('${targetFile.path}.tmp');
+    await tmpFile.writeAsString(content, flush: true);
+    try {
+      await tmpFile.rename(targetFile.path);
+    } catch (_) {
+      // Windows 目标被占用或覆盖受阻时回退直接覆写并清理临时文件
+      try {
+        await targetFile.writeAsString(content, flush: true);
+      } finally {
+        if (await tmpFile.exists()) {
+          try {
+            await tmpFile.delete();
+          } catch (_) {}
+        }
+      }
+    }
   }
 
   static Future<Map<String, dynamic>> loadSettingsFile(File file) {
@@ -84,26 +139,8 @@ class DesktopSettingsStorage {
           }
         }
 
-        if (!await file.parent.exists()) {
-          await file.parent.create(recursive: true);
-        }
         final encoded = _prettyJsonEncoder.convert(fileData);
-        final tmpFile = File('${file.path}.tmp');
-        await tmpFile.writeAsString(encoded, flush: true);
-        try {
-          await tmpFile.rename(file.path);
-        } catch (_) {
-          // Windows 目标被占用或覆盖受阻时回退直接覆写并清理临时文件
-          try {
-            await file.writeAsString(encoded, flush: true);
-          } finally {
-            if (await tmpFile.exists()) {
-              try {
-                await tmpFile.delete();
-              } catch (_) {}
-            }
-          }
-        }
+        await _writeTextAtomically(file, encoded);
         return nextCache;
       } catch (e) {
         debugPrint('[Settings] Error saving values to file: $e');
@@ -144,35 +181,40 @@ class DesktopSettingsStorage {
     return path.join(directory.path, 'data');
   }
 
-  static Future<String?> readCustomDataPathFromConfigFile() async {
-    try {
-      final appSupport = await getApplicationSupportDirectory();
-      final configFile = File(path.join(appSupport.path, _customPathFileName));
-      if (!await configFile.exists()) return null;
-      final customPath = (await configFile.readAsString()).trim();
-      return customPath.isEmpty ? null : customPath;
-    } catch (e) {
-      debugPrint('[Settings] Error reading custom_data_path.txt: $e');
-      return null;
-    }
+  static Future<String?> readCustomDataPathFromConfigFile() {
+    return _enqueueCustomDataPathIo(() async {
+      try {
+        final appSupport = await getApplicationSupportDirectory();
+        final configFile =
+            File(path.join(appSupport.path, _customPathFileName));
+        if (!await configFile.exists()) return null;
+        final customPath = (await configFile.readAsString()).trim();
+        return customPath.isEmpty ? null : customPath;
+      } catch (e) {
+        debugPrint('[Settings] Error reading custom_data_path.txt: $e');
+        return null;
+      }
+    });
   }
 
-  static Future<void> writeCustomDataPathToConfigFile(
-      String? customPath) async {
+  static Future<void> writeCustomDataPathToConfigFile(String? customPath) {
     // 桌面端启动前通过该独立文件定位数据目录。
-    try {
-      final appSupport = await getApplicationSupportDirectory();
-      final configFile = File(path.join(appSupport.path, _customPathFileName));
-      if (customPath == null) {
-        if (await configFile.exists()) {
-          await configFile.delete();
+    return _enqueueCustomDataPathIo(() async {
+      try {
+        final appSupport = await getApplicationSupportDirectory();
+        final configFile =
+            File(path.join(appSupport.path, _customPathFileName));
+        if (customPath == null) {
+          if (await configFile.exists()) {
+            await configFile.delete();
+          }
+        } else {
+          await _writeTextAtomically(configFile, customPath);
         }
-      } else {
-        await configFile.writeAsString(customPath, flush: true);
+      } catch (e) {
+        debugPrint('[Settings] Error updating legacy config file: $e');
       }
-    } catch (e) {
-      debugPrint('[Settings] Error updating legacy config file: $e');
-    }
+    });
   }
 
   static Future<String> getDataPathBeforeInit() async {
@@ -232,7 +274,9 @@ class DesktopSettingsStorage {
 
     await for (final entity in source.list(recursive: false)) {
       final baseName = path.basename(entity.path);
-      if (_ignoredMigrationEntries.contains(baseName.toLowerCase())) {
+      final lowerName = baseName.toLowerCase();
+      if (_ignoredMigrationEntries.contains(lowerName) ||
+          lowerName.endsWith('.tmp')) {
         continue;
       }
       final targetPath = path.join(destination.absolute.path, baseName);
@@ -244,8 +288,18 @@ class DesktopSettingsStorage {
     }
   }
 
+  static String _normalizeComparePath(String rawPath) {
+    final normalized = path.normalize(Directory(rawPath.trim()).absolute.path);
+    return Platform.isWindows ? normalized.toLowerCase() : normalized;
+  }
+
   static Future<void> moveData(String fromPath, String toPath) async {
-    if (fromPath == toPath) return;
+    final fromNorm = _normalizeComparePath(fromPath);
+    final toNorm = _normalizeComparePath(toPath);
+    if (fromNorm == toNorm) return;
+    if (path.isWithin(fromNorm, toNorm) || path.isWithin(toNorm, fromNorm)) {
+      throw StateError('目标目录不能与源数据目录互相包含');
+    }
 
     final sourceDir = Directory(fromPath);
     if (!sourceDir.existsSync()) return;

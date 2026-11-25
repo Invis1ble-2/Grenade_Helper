@@ -3,6 +3,7 @@ import 'package:grenade_helper/models/tag.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 
+import '../bootstrap/app_globals.dart' show sendOverlayCommand;
 import '../models.dart';
 import 'data_service.dart';
 import 'favorite_folder_service.dart';
@@ -28,6 +29,9 @@ class MapManagementService {
     final targets = maps.where(isCustomMap).toList(growable: false);
     for (final map in targets) {
       await _deleteMapCompletely(map);
+    }
+    if (targets.isNotEmpty) {
+      sendOverlayCommand('reload_data');
     }
     return targets.length;
   }

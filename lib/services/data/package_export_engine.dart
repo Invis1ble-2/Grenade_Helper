@@ -18,7 +18,11 @@ import 'data_package_models.dart';
 import 'package_archive_codec.dart';
 import 'package_sync_helpers.dart';
 
+enum _MobileExportAction { share, saveToFolder }
+
 class PackageExportEngine {
+  static int _exportTempSeq = 0;
+
   final Isar isar;
 
   PackageExportEngine(this.isar);
@@ -74,6 +78,12 @@ class PackageExportEngine {
         if (orderCompare != 0) return orderCompare;
         return a.name.compareTo(b.name);
       });
+    String sanitizeMapExportPath(String rawPath) {
+      final trimmed = rawPath.trim();
+      if (trimmed.isEmpty || isAssetPath(trimmed)) return trimmed;
+      return p.basename(trimmed);
+    }
+
     final layerPayloads = <PackageMapLayerData>[];
     for (final layer in layers) {
       final layerName = layer.name.trim();
@@ -81,7 +91,7 @@ class PackageExportEngine {
       final assetPath = layer.assetPath.trim();
       layerPayloads.add(PackageMapLayerData(
         name: layerName,
-        assetPath: assetPath,
+        assetPath: sanitizeMapExportPath(assetPath),
         sortOrder: layer.sortOrder,
       ));
       if (filesToZip != null) {
@@ -97,8 +107,8 @@ class PackageExportEngine {
     }
     return PackageMapData(
       mapName: mapName,
-      backgroundPath: backgroundPath,
-      iconPath: iconPath,
+      backgroundPath: sanitizeMapExportPath(backgroundPath),
+      iconPath: sanitizeMapExportPath(iconPath),
       layers: layerPayloads,
     );
   }
@@ -222,13 +232,27 @@ class PackageExportEngine {
       g.layer.loadSync();
       g.layer.value?.map.loadSync();
       g.steps.loadSync();
+      final orderedSteps = g.steps.toList(growable: false)
+        ..sort((a, b) {
+          final indexCompare = a.stepIndex.compareTo(b.stepIndex);
+          return indexCompare != 0 ? indexCompare : a.id.compareTo(b.id);
+        });
 
       final stepsData = <Map<String, dynamic>>[];
-      for (final s in g.steps) {
+      for (final s in orderedSteps) {
         s.medias.loadSync();
+        final orderedMedias = s.medias.toList(growable: false)
+          ..sort((a, b) {
+            final orderCompare = a.sortOrder.compareTo(b.sortOrder);
+            return orderCompare != 0 ? orderCompare : a.id.compareTo(b.id);
+          });
         final mediaData = <Map<String, dynamic>>[];
-        for (final m in s.medias) {
-          mediaData.add({'path': p.basename(m.localPath), 'type': m.type});
+        for (final m in orderedMedias) {
+          mediaData.add({
+            'path': p.basename(m.localPath),
+            'type': m.type,
+            'sortOrder': m.sortOrder,
+          });
           filesToZip.add(m.localPath);
         }
         stepsData.add({
@@ -327,8 +351,9 @@ class PackageExportEngine {
     final usedTagUuids = <String>{};
     for (final tag in tagById.values) {
       final uuid = tag.tagUuid.trim();
-      if (uuid.isEmpty || usedTagUuids.contains(uuid)) continue;
-      usedTagUuids.add(uuid);
+      final mapUuidKey = '${tag.mapId}|$uuid';
+      if (uuid.isEmpty || usedTagUuids.contains(mapUuidKey)) continue;
+      usedTagUuids.add(mapUuidKey);
       final mapName = mapById[tag.mapId]?.name ?? '';
       tagsData.add({
         'tagUuid': uuid,
@@ -570,50 +595,55 @@ class PackageExportEngine {
     assertExportEstimateWithinLimit(exportEstimate);
 
     final tempDir = await getTemporaryDirectory();
-    final exportDirPath = p.join(tempDir.path, 'export_temp');
-    final zipPath = p.join(tempDir.path, 'share_data.cs2pkg');
+    final exportToken =
+        '${DateTime.now().microsecondsSinceEpoch}_${++_exportTempSeq}';
+    final exportDirPath = p.join(tempDir.path, 'export_temp_$exportToken');
+    final zipPath = p.join(tempDir.path, 'share_data_$exportToken.cs2pkg');
 
-    await compute(
-      packageFilesInIsolate,
-      PackageParams(
-        exportDirPath: exportDirPath,
-        zipPath: zipPath,
-        jsonData: jsonEncode(exportBundle.toJson()),
-        filesToCopy: exportBundle.filesToZip.toList(),
-        schemaVersion: exportSchemaVersion,
-        packageType: packageTypeExport,
-      ),
-    );
+    var handedOff = false;
+    try {
+      await compute(
+        packageFilesInIsolate,
+        PackageParams(
+          exportDirPath: exportDirPath,
+          zipPath: zipPath,
+          jsonData: jsonEncode(exportBundle.toJson()),
+          filesToCopy: exportBundle.filesToZip.toList(),
+          schemaVersion: exportSchemaVersion,
+          packageType: packageTypeExport,
+        ),
+      );
 
-    final exportedFile = File(zipPath);
-    if (await exportedFile.exists()) {
-      final actualSize = await exportedFile.length();
-      if (actualSize > maxExportPackageSizeBytes) {
-        try {
-          await exportedFile.delete();
-        } catch (_) {}
-        throw StateError(
-          '导出包体 ${formatPackageBytes(actualSize)} 已超过上限 '
-          '${formatPackageBytes(maxExportPackageSizeBytes)}，请减少媒体或分批导出',
-        );
-      }
-    }
-
-    if (!context.mounted) {
-      try {
-        if (await exportedFile.exists()) {
-          await exportedFile.delete();
+      final exportedFile = File(zipPath);
+      if (await exportedFile.exists()) {
+        final actualSize = await exportedFile.length();
+        if (actualSize > maxExportPackageSizeBytes) {
+          throw StateError(
+            '导出包体 ${formatPackageBytes(actualSize)} 已超过上限 '
+            '${formatPackageBytes(maxExportPackageSizeBytes)}，请减少媒体或分批导出',
+          );
         }
-      } catch (_) {}
-      return;
-    }
+      }
 
-    final isDesktop =
-        Platform.isWindows || Platform.isMacOS || Platform.isLinux;
-    if (isDesktop) {
-      await _saveToFolderWithCustomName(context, zipPath);
-    } else {
-      await _showMobileExportSheet(context, zipPath);
+      if (!context.mounted) return;
+
+      final isDesktop =
+          Platform.isWindows || Platform.isMacOS || Platform.isLinux;
+      handedOff = true;
+      if (isDesktop) {
+        await _saveToFolderWithCustomName(context, zipPath);
+      } else {
+        await _showMobileExportSheet(context, zipPath);
+      }
+    } finally {
+      if (!handedOff) {
+        final exportedFile = File(zipPath);
+        try {
+          if (await exportedFile.exists()) {
+            await exportedFile.delete();
+          }
+        } catch (_) {}
+      }
     }
   }
 
@@ -621,47 +651,62 @@ class PackageExportEngine {
     BuildContext context,
     String zipPath,
   ) async {
-    await showModalBottomSheet(
-      context: context,
-      builder: (ctx) => Container(
-        padding: const EdgeInsets.all(20),
-        height: 200,
-        decoration: const BoxDecoration(
-          color: Color(0xFF2A2D33),
-          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+    var delegatedCleanup = false;
+    try {
+      final action = await showModalBottomSheet<_MobileExportAction>(
+        context: context,
+        builder: (ctx) => Container(
+          padding: const EdgeInsets.all(20),
+          height: 200,
+          decoration: const BoxDecoration(
+            color: Color(0xFF2A2D33),
+            borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+          ),
+          child: Column(
+            children: [
+              const Text('选择导出方式',
+                  style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 18,
+                      fontWeight: FontWeight.bold)),
+              const SizedBox(height: 20),
+              ListTile(
+                leading: const Icon(Icons.share, color: Colors.blueAccent),
+                title: const Text('系统分享 (微信/QQ)',
+                    style: TextStyle(color: Colors.white)),
+                onTap: () => Navigator.pop(ctx, _MobileExportAction.share),
+              ),
+              ListTile(
+                leading:
+                    const Icon(Icons.folder_open, color: Colors.orangeAccent),
+                title:
+                    const Text('保存到文件夹', style: TextStyle(color: Colors.white)),
+                onTap: () =>
+                    Navigator.pop(ctx, _MobileExportAction.saveToFolder),
+              ),
+            ],
+          ),
         ),
-        child: Column(
-          children: [
-            const Text('选择导出方式',
-                style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 18,
-                    fontWeight: FontWeight.bold)),
-            const SizedBox(height: 20),
-            ListTile(
-              leading: const Icon(Icons.share, color: Colors.blueAccent),
-              title: const Text('系统分享 (微信/QQ)',
-                  style: TextStyle(color: Colors.white)),
-              onTap: () {
-                Navigator.pop(ctx);
-                SharePlus.instance.share(
-                    ShareParams(files: [XFile(zipPath)], text: 'CS2 道具数据分享'));
-              },
-            ),
-            ListTile(
-              leading:
-                  const Icon(Icons.folder_open, color: Colors.orangeAccent),
-              title:
-                  const Text('保存到文件夹', style: TextStyle(color: Colors.white)),
-              onTap: () async {
-                Navigator.pop(ctx);
-                await _saveToFolderWithCustomName(context, zipPath);
-              },
-            ),
-          ],
-        ),
-      ),
-    );
+      );
+      if (action == _MobileExportAction.share) {
+        await SharePlus.instance.share(
+          ShareParams(files: [XFile(zipPath)], text: 'CS2 道具数据分享'),
+        );
+      } else if (action == _MobileExportAction.saveToFolder &&
+          context.mounted) {
+        delegatedCleanup = true;
+        await _saveToFolderWithCustomName(context, zipPath);
+      }
+    } finally {
+      if (!delegatedCleanup) {
+        final zipFile = File(zipPath);
+        try {
+          if (await zipFile.exists()) {
+            await zipFile.delete();
+          }
+        } catch (_) {}
+      }
+    }
   }
 
   Future<void> _saveToFolderWithCustomName(

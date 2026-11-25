@@ -103,9 +103,19 @@ class LanSyncPackageBuilder {
     Map<String, GameMap> scopedMaps,
   ) async {
     if (scopedMaps.isEmpty) return const {};
-    final result = <String, LanSyncManifestItem>{};
+    final candidates = <({
+      String rawKey,
+      String scopedKey,
+      String mapName,
+      String digest,
+      int updatedAtMs,
+      Map<String, dynamic> payload,
+    })>[];
+    final mapKeysByRawKey = <String, Set<String>>{};
+
     for (final map in scopedMaps.values) {
       final tags = await isar.tags.filter().mapIdEqualTo(map.id).findAll();
+      final normalizedMapName = map.name.trim().toLowerCase();
       for (final tag in tags) {
         final tagUuid = tag.tagUuid.trim();
         if (tagUuid.isEmpty) continue;
@@ -119,14 +129,33 @@ class LanSyncPackageBuilder {
           isSystem: tag.isSystem,
           updatedAt: tag.updatedAt.millisecondsSinceEpoch,
         ).toJson();
-        result[tagUuid] = LanSyncManifestItem(
-          key: tagUuid,
+        final scopedKey = scopedTagUuidKey(map.name, tagUuid);
+        mapKeysByRawKey.putIfAbsent(tagUuid, () => <String>{}).add(
+              normalizedMapName,
+            );
+        candidates.add((
+          rawKey: tagUuid,
+          scopedKey: scopedKey,
           mapName: map.name,
           digest: digestJsonValue(normalizePayloadForSyncDigest(payload)),
           updatedAtMs: tag.updatedAt.millisecondsSinceEpoch,
-          rawData: payload,
-        );
+          payload: payload,
+        ));
       }
+    }
+
+    final result = <String, LanSyncManifestItem>{};
+    for (final item in candidates) {
+      final hasCrossMapConflict =
+          (mapKeysByRawKey[item.rawKey]?.length ?? 0) > 1;
+      final manifestKey = hasCrossMapConflict ? item.scopedKey : item.rawKey;
+      result[manifestKey] = LanSyncManifestItem(
+        key: manifestKey,
+        mapName: item.mapName,
+        digest: item.digest,
+        updatedAtMs: item.updatedAtMs,
+        rawData: item.payload,
+      );
     }
     return result;
   }
@@ -137,9 +166,19 @@ class LanSyncPackageBuilder {
     if (scopedMaps.isEmpty) return const {};
     final tagsById = <int, Tag>{};
     final layerNameById = await _buildLayerNameById(scopedMaps.values);
-    final result = <String, LanSyncManifestItem>{};
+    final perMapItems = <String,
+        ({
+      String baseKey,
+      String scopedKey,
+      String mapName,
+      String normalizedMapName,
+      String digest,
+      int updatedAtMs,
+      Map<String, dynamic> payload,
+    })>{};
     for (final map in scopedMaps.values) {
       final areas = await isar.mapAreas.filter().mapIdEqualTo(map.id).findAll();
+      final normalizedMapName = map.name.trim().toLowerCase();
       for (final area in areas) {
         final tag = tagsById[area.tagId] ?? await isar.tags.get(area.tagId);
         if (tag == null) continue;
@@ -159,20 +198,44 @@ class LanSyncPackageBuilder {
           createdAt: area.createdAt.millisecondsSinceEpoch,
           updatedAt: area.updatedAt.millisecondsSinceEpoch,
         ).toJson();
-        final key =
+        final baseKey =
             buildAreaTombstoneKey(tagUuid: tagUuid, layerName: layerName);
-        final current = result[key];
+        final scopedKey = '$normalizedMapName|$baseKey';
+        final current = perMapItems[scopedKey];
         final updatedAtMs = area.updatedAt.millisecondsSinceEpoch;
         if (current == null || updatedAtMs >= current.updatedAtMs) {
-          result[key] = LanSyncManifestItem(
-            key: key,
+          perMapItems[scopedKey] = (
+            baseKey: baseKey,
+            scopedKey: scopedKey,
             mapName: map.name,
+            normalizedMapName: normalizedMapName,
             digest: digestJsonValue(normalizePayloadForSyncDigest(payload)),
             updatedAtMs: updatedAtMs,
-            rawData: payload,
+            payload: payload,
           );
         }
       }
+    }
+
+    final mapKeysByBaseKey = <String, Set<String>>{};
+    for (final item in perMapItems.values) {
+      mapKeysByBaseKey
+          .putIfAbsent(item.baseKey, () => <String>{})
+          .add(item.normalizedMapName);
+    }
+
+    final result = <String, LanSyncManifestItem>{};
+    for (final item in perMapItems.values) {
+      final hasCrossMapConflict =
+          (mapKeysByBaseKey[item.baseKey]?.length ?? 0) > 1;
+      final manifestKey = hasCrossMapConflict ? item.scopedKey : item.baseKey;
+      result[manifestKey] = LanSyncManifestItem(
+        key: manifestKey,
+        mapName: item.mapName,
+        digest: item.digest,
+        updatedAtMs: item.updatedAtMs,
+        rawData: item.payload,
+      );
     }
     return result;
   }
@@ -193,7 +256,8 @@ class LanSyncPackageBuilder {
       final mapName = packageMap.mapName.trim();
       if (mapName.isEmpty) continue;
       final payload = packageMap.toJson();
-      final digestPayload = await _buildMapDigestPayload(packageMap);
+      final digestPayload =
+          await _buildMapDigestPayload(map, packageMap.mapName);
       result[mapName] = LanSyncManifestItem(
         key: mapName,
         mapName: mapName,
@@ -207,21 +271,30 @@ class LanSyncPackageBuilder {
   }
 
   Future<Map<String, dynamic>> _buildMapDigestPayload(
-    PackageMapData mapData,
+    GameMap map,
+    String mapName,
   ) async {
+    await map.layers.load();
+    final orderedLayers = map.layers.toList(growable: false)
+      ..sort((a, b) {
+        final orderCompare = a.sortOrder.compareTo(b.sortOrder);
+        if (orderCompare != 0) return orderCompare;
+        return a.name.compareTo(b.name);
+      });
     final layerDigests = <Map<String, dynamic>>[];
-    for (final layer in mapData.layers) {
+    for (final layer in orderedLayers) {
+      final layerName = layer.name.trim();
+      if (layerName.isEmpty) continue;
       layerDigests.add({
-        'name': layer.name,
+        'name': layerName,
         'sortOrder': layer.sortOrder,
         'assetDigest': await _buildMapMediaDigestToken(layer.assetPath),
       });
     }
     return {
-      'mapName': mapData.mapName,
-      'backgroundDigest':
-          await _buildMapMediaDigestToken(mapData.backgroundPath),
-      'iconDigest': await _buildMapMediaDigestToken(mapData.iconPath),
+      'mapName': mapName,
+      'backgroundDigest': await _buildMapMediaDigestToken(map.backgroundPath),
+      'iconDigest': await _buildMapMediaDigestToken(map.iconPath),
       'layers': layerDigests,
     };
   }
@@ -548,15 +621,26 @@ class LanSyncPackageBuilder {
       await layer?.map.load();
       final map = layer?.map.value;
       await grenade.steps.load();
+      final orderedSteps = grenade.steps.toList(growable: false)
+        ..sort((a, b) {
+          final indexCompare = a.stepIndex.compareTo(b.stepIndex);
+          return indexCompare != 0 ? indexCompare : a.id.compareTo(b.id);
+        });
 
       final stepsData = <Map<String, dynamic>>[];
-      for (final step in grenade.steps) {
+      for (final step in orderedSteps) {
         await step.medias.load();
+        final orderedMedias = step.medias.toList(growable: false)
+          ..sort((a, b) {
+            final orderCompare = a.sortOrder.compareTo(b.sortOrder);
+            return orderCompare != 0 ? orderCompare : a.id.compareTo(b.id);
+          });
         final mediaData = <Map<String, dynamic>>[];
-        for (final media in step.medias) {
+        for (final media in orderedMedias) {
           mediaData.add({
             'path': media.localPath,
             'type': media.type,
+            'sortOrder': media.sortOrder,
           });
         }
         stepsData.add({
@@ -665,7 +749,11 @@ class LanSyncPackageBuilder {
       normalized.remove('impactGroupRef');
     }
     await grenade.steps.load();
-    final localSteps = grenade.steps.toList(growable: false);
+    final localSteps = grenade.steps.toList(growable: false)
+      ..sort((a, b) {
+        final indexCompare = a.stepIndex.compareTo(b.stepIndex);
+        return indexCompare != 0 ? indexCompare : a.id.compareTo(b.id);
+      });
     final sharedSteps = ((normalized['steps'] as List?) ?? const [])
         .map((e) => Map<String, dynamic>.from(e as Map))
         .toList(growable: false);
@@ -675,7 +763,11 @@ class LanSyncPackageBuilder {
       if (i >= localSteps.length) continue;
       final localStep = localSteps[i];
       await localStep.medias.load();
-      final localMedias = localStep.medias.toList(growable: false);
+      final localMedias = localStep.medias.toList(growable: false)
+        ..sort((a, b) {
+          final orderCompare = a.sortOrder.compareTo(b.sortOrder);
+          return orderCompare != 0 ? orderCompare : a.id.compareTo(b.id);
+        });
       final normalizedMedias = <Map<String, dynamic>>[];
       for (var j = 0; j < medias.length; j++) {
         final mediaMap = Map<String, dynamic>.from(medias[j] as Map);
@@ -684,6 +776,7 @@ class LanSyncPackageBuilder {
             : '';
         normalizedMedias.add({
           'type': mediaMap['type'],
+          'sortOrder': (mediaMap['sortOrder'] as num?)?.toInt() ?? j,
           'contentHash': mediaHash,
         });
       }

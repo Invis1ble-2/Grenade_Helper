@@ -10,8 +10,10 @@ import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/providers.dart';
+import 'package:grenade_helper/screens/area_draw_screen.dart';
 import 'package:grenade_helper/screens/grenade_detail/detail_dialogs.dart';
 import 'package:grenade_helper/screens/grenade_detail_screen.dart';
+import 'package:grenade_helper/screens/impact_point_picker_screen.dart';
 import 'package:grenade_helper/services/media_handle_service.dart';
 import 'package:grenade_helper/theme/app_design_system.dart';
 import 'package:isar_community/isar.dart';
@@ -224,5 +226,108 @@ void main() {
     // 确保 unmount 后 unregister 生效，后续释放调用不会报错
     await MediaHandleService.releaseLocalPaths([fileA.path, fileB.path]);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('ImpactPointPickerScreen 与 AreaDrawScreen 在缺楼层时渲染兜底页面并支持返回',
+      (tester) async {
+    late Directory tempDir;
+    late Isar isar;
+    await tester.runAsync(() async {
+      tempDir = await Directory.systemTemp.createTemp('gh_missing_layer_');
+      isar = await _openTestIsar(
+        tempDir,
+        'missing_layer_db_${DateTime.now().microsecondsSinceEpoch}',
+      );
+    });
+
+    try {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: Scaffold(
+              body: Column(
+                children: [
+                  Builder(
+                    builder: (ctx) => ElevatedButton(
+                      onPressed: () {
+                        Navigator.of(ctx).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => const ImpactPointPickerScreen(
+                              grenadeId: 1,
+                              throwX: 0.5,
+                              throwY: 0.5,
+                              layerId: 999999,
+                            ),
+                          ),
+                        );
+                      },
+                      child: const Text('打开选点'),
+                    ),
+                  ),
+                  Builder(
+                    builder: (ctx) => ElevatedButton(
+                      onPressed: () {
+                        Navigator.of(ctx).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => const AreaDrawScreen.impactArea(
+                              layerId: 999999,
+                            ),
+                          ),
+                        );
+                      },
+                      child: const Text('打开绘制区域'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('打开选点'));
+      await tester.pump();
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        if (find.text('关联楼层不存在').evaluate().isNotEmpty) break;
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('关联楼层不存在'), findsOneWidget);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(find.byType(BackButton), findsOneWidget);
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      expect(find.text('打开选点'), findsOneWidget);
+
+      await tester.tap(find.text('打开绘制区域'));
+      await tester.pump();
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        if (find.text('关联楼层不存在').evaluate().isNotEmpty) break;
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('关联楼层不存在'), findsOneWidget);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(find.byType(BackButton), findsOneWidget);
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      expect(find.text('打开绘制区域'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    } finally {
+      await tester.runAsync(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+    }
   });
 }

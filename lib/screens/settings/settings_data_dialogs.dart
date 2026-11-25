@@ -4,14 +4,19 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:isar_community/isar.dart';
+import 'package:path/path.dart' as p;
 
+import '../../main.dart' show sendOverlayCommand;
 import '../../models.dart';
 import '../../providers.dart';
 import '../../services/data_service.dart';
 import '../../services/map_management_service.dart';
+import '../../services/media_handle_service.dart';
 import '../../services/settings_service.dart';
 import '../../services/tag_service.dart';
 import 'hotkey_editor_dialog.dart';
+
+enum _DataMigrationChoice { migrate, switchWithoutMigrate }
 
 /// 设置页数据管理与存储目录操作弹窗集合
 class SettingsDataActions {
@@ -447,26 +452,22 @@ class SettingsDataActions {
     required SettingsService settingsService,
     required String currentDataPath,
     required ValueChanged<String> onPathUpdated,
+    WidgetRef? ref,
   }) async {
     final result = await FilePicker.platform.getDirectoryPath(
       dialogTitle: '选择数据存储目录',
     );
-    if (result == null) return;
+    if (result == null || !context.mounted) return;
 
-    final oldPath = currentDataPath;
-    if (context.mounted && oldPath != result) {
-      final shouldMigrate = await _showMigrationDialog(context);
-      if (shouldMigrate == true) {
-        await SettingsService.moveData(oldPath, result);
-      }
-    }
-
-    await settingsService.setCustomDataPath(result);
-    onPathUpdated(result);
-
-    if (context.mounted) {
-      _showRestartDialog(context);
-    }
+    await _switchDataDirectory(
+      context: context,
+      settingsService: settingsService,
+      currentDataPath: currentDataPath,
+      targetPath: result,
+      customPathToSave: result,
+      onPathUpdated: onPathUpdated,
+      ref: ref,
+    );
   }
 
   static Future<void> resetToDefaultPath({
@@ -475,17 +476,148 @@ class SettingsDataActions {
     required String currentDataPath,
     required String defaultDataPath,
     required ValueChanged<String> onPathUpdated,
+    WidgetRef? ref,
   }) async {
-    final oldPath = currentDataPath;
-    if (context.mounted && oldPath != defaultDataPath) {
-      final shouldMigrate = await _showMigrationDialog(context);
-      if (shouldMigrate == true) {
-        await SettingsService.moveData(oldPath, defaultDataPath);
+    await _switchDataDirectory(
+      context: context,
+      settingsService: settingsService,
+      currentDataPath: currentDataPath,
+      targetPath: defaultDataPath,
+      customPathToSave: null,
+      onPathUpdated: onPathUpdated,
+      ref: ref,
+    );
+  }
+
+  static String _normalizePathForCompare(String rawPath) {
+    final trimmed = rawPath.trim();
+    if (trimmed.isEmpty) return '';
+    final normalized = p.normalize(Directory(trimmed).absolute.path);
+    return Platform.isWindows ? normalized.toLowerCase() : normalized;
+  }
+
+  static Future<void> _releaseMediaHandlesBeforeMigration(
+    String dirPath, {
+    WidgetRef? ref,
+  }) async {
+    final paths = <String>{};
+    final dir = Directory(dirPath);
+    if (await dir.exists()) {
+      try {
+        await for (final entity in dir.list(
+          recursive: true,
+          followLinks: false,
+        )) {
+          if (entity is! File) continue;
+          final lowerName = p.basename(entity.path).toLowerCase();
+          if (lowerName == 'lock' ||
+              lowerName == 'default.isar' ||
+              lowerName == 'default.isar-lck' ||
+              lowerName == 'default.isar.lock' ||
+              lowerName.endsWith('.tmp')) {
+            continue;
+          }
+          paths.add(entity.path);
+        }
+      } catch (_) {}
+    }
+
+    if (ref != null) {
+      final isar = ref.read(isarProvider);
+      if (isar.isOpen) {
+        for (final media in await isar.stepMedias.where().findAll()) {
+          final raw = media.localPath.trim();
+          if (raw.isNotEmpty) paths.add(raw);
+        }
+        for (final map in await isar.gameMaps.where().findAll()) {
+          final bg = map.backgroundPath.trim();
+          final icon = map.iconPath.trim();
+          if (bg.isNotEmpty && !bg.startsWith('assets/')) paths.add(bg);
+          if (icon.isNotEmpty && !icon.startsWith('assets/')) paths.add(icon);
+        }
+        for (final layer in await isar.mapLayers.where().findAll()) {
+          final asset = layer.assetPath.trim();
+          if (asset.isNotEmpty && !asset.startsWith('assets/')) {
+            paths.add(asset);
+          }
+        }
       }
     }
 
-    await settingsService.setCustomDataPath(null);
-    onPathUpdated(defaultDataPath);
+    if (paths.isEmpty) return;
+    try {
+      await MediaHandleService.releasePaths(paths);
+    } catch (e) {
+      debugPrint('[Settings] Failed to release media handles: $e');
+    }
+  }
+
+  static Future<void> _switchDataDirectory({
+    required BuildContext context,
+    required SettingsService settingsService,
+    required String currentDataPath,
+    required String targetPath,
+    required String? customPathToSave,
+    required ValueChanged<String> onPathUpdated,
+    WidgetRef? ref,
+  }) async {
+    final effectiveOldPath = currentDataPath.trim().isEmpty
+        ? await settingsService.getEffectiveDataPath()
+        : currentDataPath;
+    final oldNorm = _normalizePathForCompare(effectiveOldPath);
+    final targetNorm = _normalizePathForCompare(targetPath);
+
+    if (oldNorm.isNotEmpty && oldNorm == targetNorm) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('目标目录与当前数据目录相同，无需更改')),
+        );
+      }
+      return;
+    }
+
+    if (oldNorm.isNotEmpty &&
+        targetNorm.isNotEmpty &&
+        (p.isWithin(oldNorm, targetNorm) || p.isWithin(targetNorm, oldNorm))) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('目标目录不能位于当前数据目录内部或包含当前目录'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+      return;
+    }
+
+    if (!context.mounted) return;
+    final choice = await _showMigrationDialog(context);
+    if (choice == null || !context.mounted) return;
+
+    if (choice == _DataMigrationChoice.migrate) {
+      _showBlockingProgressDialog(context, '正在迁移数据...');
+      try {
+        await _releaseMediaHandlesBeforeMigration(effectiveOldPath, ref: ref);
+        await SettingsService.moveData(effectiveOldPath, targetPath);
+      } catch (e) {
+        if (context.mounted) {
+          Navigator.pop(context);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('数据迁移失败，已中止切换: $e'),
+              backgroundColor: Colors.red,
+            ),
+          );
+        }
+        return;
+      }
+      if (context.mounted) {
+        Navigator.pop(context);
+      }
+    }
+
+    await settingsService.setCustomDataPath(customPathToSave);
+    onPathUpdated(targetPath);
 
     if (context.mounted) {
       _showRestartDialog(context);
@@ -528,6 +660,7 @@ class SettingsDataActions {
 
     try {
       final deletedCount = await dataService.deleteAllGrenadesForMap(map);
+      sendOverlayCommand('reload_data');
       if (context.mounted) {
         Navigator.pop(context);
         ScaffoldMessenger.of(context).showSnackBar(
@@ -585,6 +718,7 @@ class SettingsDataActions {
       final isar = ref.read(isarProvider);
       final deletedCount =
           await MapManagementService(isar).deleteCustomMaps(maps);
+      sendOverlayCommand('reload_data');
       if (!context.mounted) return;
       Navigator.pop(context);
       ScaffoldMessenger.of(context).showSnackBar(
@@ -602,19 +736,28 @@ class SettingsDataActions {
     }
   }
 
-  static Future<bool?> _showMigrationDialog(BuildContext context) {
-    return showDialog<bool>(
+  static Future<_DataMigrationChoice?> _showMigrationDialog(
+    BuildContext context,
+  ) {
+    return showDialog<_DataMigrationChoice>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('迁移现有数据？'),
         content: const Text('检测到您更改了数据目录。是否将当前目录下的所有数据（数据库、设置、存档等）自动拷贝到新目录下？'),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('跳过'),
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(
+              ctx,
+              _DataMigrationChoice.switchWithoutMigrate,
+            ),
+            child: const Text('不迁移直接切换'),
           ),
           ElevatedButton(
-            onPressed: () => Navigator.pop(ctx, true),
+            onPressed: () => Navigator.pop(ctx, _DataMigrationChoice.migrate),
             style: ElevatedButton.styleFrom(
               backgroundColor: Colors.orange,
               foregroundColor: Colors.black,
@@ -653,13 +796,16 @@ class SettingsDataActions {
     showDialog(
       context: context,
       barrierDismissible: false,
-      builder: (ctx) => AlertDialog(
-        content: Row(
-          children: [
-            const CircularProgressIndicator(),
-            const SizedBox(width: 16),
-            Text(message),
-          ],
+      builder: (ctx) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          content: Row(
+            children: [
+              const CircularProgressIndicator(),
+              const SizedBox(width: 16),
+              Expanded(child: Text(message)),
+            ],
+          ),
         ),
       ),
     );

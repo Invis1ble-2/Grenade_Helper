@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
 import 'package:isar_community/isar.dart';
@@ -11,15 +13,25 @@ final isEditModeProvider = StateProvider.autoDispose<bool>((ref) => false);
 final selectedLayerIndexProvider = StateProvider.autoDispose<int>((ref) => 0);
 final selectedTagIdsProvider = StateProvider.autoDispose<Set<int>>((ref) => {});
 
-final grenadeTagRevisionProvider =
-    StreamProvider.autoDispose<int>((ref) async* {
+final grenadeTagRevisionProvider = StreamProvider.autoDispose<int>((ref) {
   final isar = ref.watch(isarProvider);
-  int revision = 0;
-  yield revision;
-  await for (final _ in isar.grenadeTags.watchLazy()) {
-    revision++;
-    yield revision;
+  final controller = StreamController<int>();
+  var revision = 0;
+  controller.add(revision);
+  void emitRevision(void _) {
+    if (!controller.isClosed) {
+      controller.add(++revision);
+    }
   }
+
+  final linkSub = isar.grenadeTags.watchLazy().listen(emitRevision);
+  final tagSub = isar.tags.watchLazy().listen(emitRevision);
+  ref.onDispose(() {
+    linkSub.cancel();
+    tagSub.cancel();
+    controller.close();
+  });
+  return controller.stream;
 });
 
 // 选中标签（含区域标签）匹配到的道具 ID，未选标签时为 null
@@ -27,8 +39,8 @@ final tagMatchedGrenadeIdsProvider =
     FutureProvider.autoDispose<Set<int>?>((ref) async {
   final isar = ref.watch(isarProvider);
   final selectedTagIds = ref.watch(selectedTagIdsProvider);
-  ref.watch(grenadeTagRevisionProvider);
   if (selectedTagIds.isEmpty) return null;
+  ref.watch(grenadeTagRevisionProvider);
   final tags = await isar.tags.getAll(selectedTagIds.toList());
   final aliveTagIds = [
     for (final tag in tags)

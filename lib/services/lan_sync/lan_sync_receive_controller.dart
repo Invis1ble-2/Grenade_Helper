@@ -345,6 +345,9 @@ class _ControllerRouterDelegate implements LanReceiveRouterDelegate {
   bool verifyPairCode(String code) => _controller._hasValidPairCode(code);
 
   @override
+  void clearPairCode() => _controller.clearPairCode();
+
+  @override
   void saveTrustedPeerSecret(String peerId, String secret) {
     _controller._trustedPeerSecrets[peerId] = secret;
     _controller.notifyListeners();

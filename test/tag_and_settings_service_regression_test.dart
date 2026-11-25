@@ -11,6 +11,7 @@ import 'package:grenade_helper/models.dart';
 import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/tag.dart';
+import 'package:grenade_helper/screens/settings/hotkey_editor_dialog.dart';
 import 'package:grenade_helper/screens/settings/settings_sections.dart';
 import 'package:grenade_helper/services/area_service.dart';
 import 'package:grenade_helper/services/favorite_folder_service.dart';
@@ -19,6 +20,7 @@ import 'package:grenade_helper/services/settings/desktop_settings_storage.dart';
 import 'package:grenade_helper/services/settings/hotkey_models.dart'
     show defaultHotkeyBindings;
 import 'package:grenade_helper/services/settings_service.dart';
+import 'package:grenade_helper/services/tag/builtin_area_importer.dart';
 import 'package:grenade_helper/services/tag/system_tag_ensurer.dart';
 import 'package:grenade_helper/services/tag_service.dart';
 import 'package:grenade_helper/services/tag_uuid_service.dart';
@@ -1532,6 +1534,594 @@ void main() {
       expect(entry.mapName, 'Inferno');
       expect(entry.payload['name'], 'A点爆弹夹');
       expect(entry.payload['nameKey'], 'a点爆弹夹');
+    });
+  });
+
+  group('第五轮默认区域防复活、系统标签降级与维度持久化回归', () {
+    test(
+        'deleteArea(deleteTag:false) 清理本层绑定且 importMissingAreasForMap 不复活；forceOverwrite 恢复且不覆盖同名自定义区域',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_area_no_resurrect_');
+      final isar = await _openTestIsar(tempDir, 'area_no_resurrect');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(
+        name: 'Mirage',
+        backgroundPath: 'assets/backgrounds/mirage.webp',
+        iconPath: 'assets/icons/mirage_icon.svg',
+      );
+      final defaultLayer = MapLayer(
+        name: 'Default',
+        assetPath: 'assets/maps/mirage.png',
+        sortOrder: 0,
+      );
+      final secondLayer = MapLayer(
+        name: 'Second',
+        assetPath: 'assets/maps/mirage_second.png',
+        sortOrder: 1,
+      );
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.putAll([defaultLayer, secondLayer]);
+        map.layers.addAll([defaultLayer, secondLayer]);
+        await map.layers.save();
+      });
+
+      final tagService = TagService(isar);
+      final areaService = AreaService(isar);
+      final importer = BuiltinAreaImporter(isar);
+      await tagService.initializeSystemTags(map.id, map.name);
+
+      final jungleTag = (await tagService.getAllTags(map.id))
+          .firstWhere((t) => t.name == 'Jungle');
+      final a1Tag = (await tagService.getAllTags(map.id))
+          .firstWhere((t) => t.name == 'A1');
+      final jungleDefaultArea = await isar.mapAreas
+          .filter()
+          .mapIdEqualTo(map.id)
+          .tagIdEqualTo(jungleTag.id)
+          .and()
+          .layerIdEqualTo(defaultLayer.id)
+          .findFirst();
+      expect(jungleDefaultArea, isNotNull);
+
+      // 在 secondLayer 补充同标签自定义几何块，验证删除 defaultLayer 几何时仅清理本层绑定
+      final jungleSecondArea = await areaService.createArea(
+        name: 'Jungle',
+        colorValue: jungleTag.colorValue,
+        strokes: '[{"isShape":true,"points":[{"x":0.1,"y":0.1}]}]',
+        mapId: map.id,
+        layerId: secondLayer.id,
+        existingTagId: jungleTag.id,
+      );
+      expect(jungleSecondArea.tagId, jungleTag.id);
+
+      final oldTime = DateTime(2026, 1, 1);
+      final gDefault = Grenade(
+        title: '默认层道具',
+        type: GrenadeType.smoke,
+        xRatio: 0.4,
+        yRatio: 0.6,
+        created: oldTime,
+        updated: oldTime,
+        hasLocalEdits: false,
+      );
+      final gSecond = Grenade(
+        title: '二层道具',
+        type: GrenadeType.smoke,
+        xRatio: 0.4,
+        yRatio: 0.6,
+        created: oldTime,
+        updated: oldTime,
+        hasLocalEdits: false,
+      );
+      await isar.writeTxn(() async {
+        await isar.grenades.putAll([gDefault, gSecond]);
+        gDefault.layer.value = defaultLayer;
+        await gDefault.layer.save();
+        gSecond.layer.value = secondLayer;
+        await gSecond.layer.save();
+        await isar.grenadeTags.putAll([
+          GrenadeTag(grenadeId: gDefault.id, tagId: jungleTag.id),
+          GrenadeTag(grenadeId: gSecond.id, tagId: jungleTag.id),
+        ]);
+      });
+
+      await areaService.deleteArea(jungleDefaultArea!, deleteTag: false);
+
+      // Jungle 系统标签保留，但本层几何已删且本层绑定已清理，二层绑定保留
+      expect(await isar.tags.get(jungleTag.id), isNotNull);
+      expect(await isar.mapAreas.get(jungleDefaultArea.id), isNull);
+      expect(
+        await isar.grenadeTags
+            .filter()
+            .grenadeIdEqualTo(gDefault.id)
+            .tagIdEqualTo(jungleTag.id)
+            .count(),
+        0,
+      );
+      expect(
+        await isar.grenadeTags
+            .filter()
+            .grenadeIdEqualTo(gSecond.id)
+            .tagIdEqualTo(jungleTag.id)
+            .count(),
+        1,
+      );
+      final touchedDefault = await isar.grenades.get(gDefault.id);
+      expect(touchedDefault?.hasLocalEdits, isTrue);
+      expect(touchedDefault!.updatedAt.isAfter(oldTime), isTrue);
+
+      // 非破坏重导缺失区域不会复活用户删除的 Jungle 默认几何
+      await importer.importMissingAreasForMap(map);
+      final afterMissingImport = await isar.mapAreas
+          .filter()
+          .mapIdEqualTo(map.id)
+          .tagIdEqualTo(jungleTag.id)
+          .and()
+          .layerIdEqualTo(defaultLayer.id)
+          .findAll();
+      expect(afterMissingImport, isEmpty);
+
+      // 删除系统 A1 并创建同名用户自定义区域 (isSystem == false)
+      await tagService.deleteTag(a1Tag.id, deleteRelatedAreas: true);
+      const customUserStrokes =
+          '[{"isShape":true,"points":[{"x":0.2,"y":0.2},{"x":0.3,"y":0.2}]}]';
+      const customUserColor = 0xFF991122;
+      final userCustomA1 = await areaService.createArea(
+        name: 'A1',
+        colorValue: customUserColor,
+        strokes: customUserStrokes,
+        mapId: map.id,
+        layerId: defaultLayer.id,
+      );
+      final userCustomA1Tag = (await isar.tags.get(userCustomA1.tagId))!;
+      expect(userCustomA1Tag.isSystem, isFalse);
+
+      // forceOverwrite: true 恢复已删默认 Jungle 几何，且不覆盖已有同名用户自定义区域
+      await importer.initializeForAllMaps(forceOverwrite: true);
+      final restoredJungle = await isar.mapAreas
+          .filter()
+          .mapIdEqualTo(map.id)
+          .tagIdEqualTo(jungleTag.id)
+          .and()
+          .layerIdEqualTo(defaultLayer.id)
+          .findAll();
+      expect(restoredJungle, hasLength(1));
+
+      final keptUserTag = await isar.tags.get(userCustomA1Tag.id);
+      final keptUserArea = await isar.mapAreas.get(userCustomA1.id);
+      expect(keptUserTag?.isSystem, isFalse);
+      expect(keptUserTag?.colorValue, customUserColor);
+      expect(keptUserArea?.tagId, userCustomA1Tag.id);
+      expect(keptUserArea?.colorValue, customUserColor);
+      expect(keptUserArea?.strokes, customUserStrokes);
+    });
+
+    test(
+        'TagService.updateTag 与 AreaService.updateArea 触发系统标签改名降级时 touch 关联道具并写旧 UUID 墓碑',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_sys_demote_tomb_');
+      final isar = await _openTestIsar(tempDir, 'sys_demote_tomb');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final oldTime = DateTime(2026, 1, 1);
+      final map = GameMap(
+        name: 'Mirage',
+        backgroundPath: '',
+        iconPath: 'assets/icons/mirage_icon.svg',
+      );
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      final uuidA1 = TagUuidService.buildSystemTagUuid(
+        mapName: 'Mirage',
+        mapIconPath: 'assets/icons/mirage_icon.svg',
+        dimension: TagDimension.area,
+        tagName: 'A1',
+      );
+      final uuidVip = TagUuidService.buildSystemTagUuid(
+        mapName: 'Mirage',
+        mapIconPath: 'assets/icons/mirage_icon.svg',
+        dimension: TagDimension.area,
+        tagName: 'VIP',
+      );
+
+      late Tag tagA1;
+      late Tag tagVip;
+      late MapArea areaVip;
+      late Grenade grenadeA1;
+      late Grenade grenadeVip;
+
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+
+        tagA1 = Tag(
+          tagUuid: uuidA1,
+          name: 'A1',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          isSystem: true,
+          mapId: map.id,
+          updated: oldTime,
+        );
+        tagVip = Tag(
+          tagUuid: uuidVip,
+          name: 'VIP',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          isSystem: true,
+          mapId: map.id,
+          updated: oldTime,
+        );
+        await isar.tags.putAll([tagA1, tagVip]);
+
+        areaVip = MapArea(
+          name: 'VIP',
+          colorValue: 0xFF4CAF50,
+          strokes: '[]',
+          mapId: map.id,
+          layerId: layer.id,
+          tagId: tagVip.id,
+          createdAt: oldTime,
+          updated: oldTime,
+        );
+        await isar.mapAreas.put(areaVip);
+
+        grenadeA1 = Grenade(
+          title: 'A1绑定道具',
+          type: GrenadeType.smoke,
+          xRatio: 0.2,
+          yRatio: 0.2,
+          created: oldTime,
+          updated: oldTime,
+          hasLocalEdits: false,
+        );
+        grenadeVip = Grenade(
+          title: 'VIP绑定道具',
+          type: GrenadeType.flash,
+          xRatio: 0.3,
+          yRatio: 0.3,
+          created: oldTime,
+          updated: oldTime,
+          hasLocalEdits: false,
+        );
+        await isar.grenades.putAll([grenadeA1, grenadeVip]);
+        await isar.grenadeTags.putAll([
+          GrenadeTag(grenadeId: grenadeA1.id, tagId: tagA1.id),
+          GrenadeTag(grenadeId: grenadeVip.id, tagId: tagVip.id),
+        ]);
+      });
+
+      final tagService = TagService(isar);
+      final areaService = AreaService(isar);
+
+      tagA1.name = '自定义A1';
+      await tagService.updateTag(tagA1);
+      await areaService.updateArea(
+        area: areaVip,
+        name: '自定义VIP',
+        colorValue: 0xFFFF9800,
+        strokes: '[]',
+        layerId: layer.id,
+      );
+
+      final deletedUuids =
+          await SystemTagEnsurer(isar).loadDeletedSystemTagUuids(map.id);
+      expect(deletedUuids,
+          containsAll([uuidA1.toLowerCase(), uuidVip.toLowerCase()]));
+
+      final touchedA1 = await isar.grenades.get(grenadeA1.id);
+      final touchedVip = await isar.grenades.get(grenadeVip.id);
+      expect(touchedA1?.hasLocalEdits, isTrue);
+      expect(touchedA1!.updatedAt.isAfter(oldTime), isTrue);
+      expect(touchedVip?.hasLocalEdits, isTrue);
+      expect(touchedVip!.updatedAt.isAfter(oldTime), isTrue);
+
+      final tagTombstones = await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const [LanSyncEntityTombstoneType.tag],
+      );
+      expect(
+        tagTombstones.containsKey('${LanSyncEntityTombstoneType.tag}|$uuidA1'),
+        isTrue,
+      );
+      expect(
+        tagTombstones.containsKey('${LanSyncEntityTombstoneType.tag}|$uuidVip'),
+        isTrue,
+      );
+      final areaTombstones = await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const [LanSyncEntityTombstoneType.area],
+      );
+      expect(
+        areaTombstones
+            .containsKey('${LanSyncEntityTombstoneType.area}|$uuidVip|default'),
+        isTrue,
+      );
+    });
+
+    test('标签分组自定义维度名称持久化、重启重载恢复与恢复默认', () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_dim_name_persist_');
+      final isar = await _openTestIsar(tempDir, 'dim_name_persist');
+      addTearDown(() async {
+        TagDimension.loadFromMap(const {});
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(name: 'Mirage', backgroundPath: '');
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+      });
+
+      final tagService = TagService(isar);
+      final ensurer = SystemTagEnsurer(isar);
+
+      await tagService.saveCustomDimensionName(TagDimension.role, '攻防阵营');
+      await tagService.saveCustomDimensionName(TagDimension.purpose, '战术意图');
+      expect(TagDimension.getName(TagDimension.role), '攻防阵营');
+      expect(TagDimension.getName(TagDimension.purpose), '战术意图');
+
+      // 清空内存静态缓存模拟冷重启，再调用 initializeSystemTags 重载持久化维度名
+      TagDimension.loadFromMap(const {});
+      expect(TagDimension.getName(TagDimension.role), '角色');
+      await tagService.initializeSystemTags(map.id, map.name);
+      expect(TagDimension.getName(TagDimension.role), '攻防阵营');
+      expect(TagDimension.getName(TagDimension.purpose), '战术意图');
+
+      // 传空白恢复默认，仅移除对应维度而保留其余自定义维度名
+      await tagService.saveCustomDimensionName(TagDimension.role, '   ');
+      expect(TagDimension.getName(TagDimension.role), '角色');
+      expect(TagDimension.getName(TagDimension.purpose), '战术意图');
+      expect(await ensurer.loadCustomDimensionNames(),
+          {TagDimension.purpose: '战术意图'});
+
+      // 清空全部自定义维度名后持久化键移除
+      await tagService.saveCustomDimensionName(TagDimension.purpose, '');
+      expect(TagDimension.getName(TagDimension.purpose), '目的');
+      final prefs = await SharedPreferences.getInstance();
+      expect(
+          prefs.containsKey('tag_service.custom_dimension_names.v1'), isFalse);
+    });
+  });
+
+  group('第五轮设置迁移、热键同步与界面 clamp 回归', () {
+    test('SettingsService.moveData 拦截同路径与父子嵌套，跳过忽略项并支持跨 Zone 互斥写锁', () async {
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_move_data_guard_');
+      addTearDown(() async {
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      final srcDir = Directory(p.join(rootDir.path, 'src'))..createSync();
+      final childDir = Directory(p.join(srcDir.path, 'nested_target'))
+        ..createSync();
+      final dstDir = Directory(p.join(rootDir.path, 'dst'));
+
+      File(p.join(srcDir.path, 'keep.txt')).writeAsStringSync('hello');
+      File(p.join(srcDir.path, 'lock')).writeAsStringSync('lock');
+      File(p.join(srcDir.path, 'temp_write.tmp')).writeAsStringSync('tmp');
+      File(p.join(srcDir.path, 'default.isar.lock')).writeAsStringSync('lck');
+
+      // 同路径与父子嵌套拦截防止无限递归拷贝
+      await SettingsService.moveData(
+          srcDir.path, '${srcDir.path}${p.separator}');
+      await expectLater(
+        () => SettingsService.moveData(srcDir.path, childDir.path),
+        throwsA(isA<StateError>()),
+      );
+      await expectLater(
+        () => SettingsService.moveData(childDir.path, srcDir.path),
+        throwsA(isA<StateError>()),
+      );
+
+      // 正常目录迁移跳过系统忽略项与 .tmp 临时文件
+      await SettingsService.moveData(srcDir.path, dstDir.path);
+      expect(File(p.join(dstDir.path, 'keep.txt')).readAsStringSync(), 'hello');
+      expect(File(p.join(dstDir.path, 'lock')).existsSync(), isFalse);
+      expect(File(p.join(dstDir.path, 'temp_write.tmp')).existsSync(), isFalse);
+      expect(
+        File(p.join(dstDir.path, 'default.isar.lock')).existsSync(),
+        isFalse,
+      );
+
+      // 跨 Zone 并发调用 DesktopSettingsStorage.saveSettingsEntries 不死锁且不丢失键
+      final settingsFile = File(p.join(rootDir.path, 'zoned_settings.json'));
+      await Future.wait([
+        for (var i = 0; i < 6; i++)
+          runZoned(
+            () => DesktopSettingsStorage.saveSettingsEntries(
+              settingsFile,
+              {'zone_key_$i': i},
+            ),
+          ),
+      ]);
+      final loaded =
+          await DesktopSettingsStorage.loadSettingsFile(settingsFile);
+      for (var i = 0; i < 6; i++) {
+        expect(loaded['zone_key_$i'], i);
+      }
+    });
+
+    test('SettingsService.resetHotkeys 先同步清除内存缓存再落盘，防止并发读取脏热键', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_reset_hotkeys_sync_');
+      final appSupportDir = Directory(p.join(rootDir.path, 'app_support'))
+        ..createSync();
+      const pathProviderChannel =
+          MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathProviderChannel, (call) async {
+        if (call.method == 'getApplicationSupportDirectory') {
+          return appSupportDir.path;
+        }
+        return rootDir.path;
+      });
+      addTearDown(() async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathProviderChannel, null);
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      final settings = SettingsService();
+      await settings.init();
+      await settings.saveHotkey(
+        HotkeyAction.nextGrenade,
+        const HotkeyConfig(key: LogicalKeyboardKey.keyB),
+      );
+      expect(
+        settings.getHotkeys()[HotkeyAction.nextGrenade]?.key,
+        LogicalKeyboardKey.keyB,
+      );
+
+      // 发起重置且尚未 await 落盘时，同步读取内存即刻恢复默认热键
+      final resetFuture = settings.resetHotkeys();
+      expect(
+        settings.getHotkeys()[HotkeyAction.nextGrenade]?.key,
+        LogicalKeyboardKey.pageDown,
+      );
+      await resetFuture;
+
+      final settingsFile =
+          File(p.join(appSupportDir.path, 'data', 'settings.json'));
+      final diskMap =
+          jsonDecode(settingsFile.readAsStringSync()) as Map<String, dynamic>;
+      expect(diskMap.containsKey('desktop_hotkeys'), isFalse);
+    });
+
+    testWidgets('HotkeyEditorDialog 支持 Meta 修饰键录制并保存', (tester) async {
+      HotkeyConfig? savedConfig;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: HotkeyEditorDialog(
+              action: HotkeyAction.toggleOverlay,
+              label: '显示/隐藏悬浮窗',
+              currentConfig: const HotkeyConfig(key: LogicalKeyboardKey.keyG),
+              onSave: (config) async {
+                savedConfig = config;
+                return null;
+              },
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('G'));
+      await tester.pump();
+      expect(find.text('请按下新的快捷键组合...'), findsOneWidget);
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyK);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyK);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await tester.pump();
+
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+
+      expect(savedConfig, isNotNull);
+      expect(savedConfig!.key, LogicalKeyboardKey.keyK);
+      expect(savedConfig!.modifiers, contains(LogicalKeyboardKey.meta));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('SettingsSections 对越界透明度与索引安全 clamp 渲染不抛 RangeError',
+        (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: Column(
+                children: [
+                  DesktopOverlaySection(
+                    overlayOpacity: 0.0,
+                    overlaySize: -1,
+                    overlayNavSpeed: 99,
+                    onOverlayOpacityChanged: (_) {},
+                    onOverlaySizeChanged: (_) {},
+                    onOverlayNavSpeedChanged: (_) {},
+                  ),
+                  DesktopOverlaySection(
+                    overlayOpacity: double.nan,
+                    overlaySize: 99,
+                    overlayNavSpeed: -5,
+                    onOverlayOpacityChanged: (_) {},
+                    onOverlaySizeChanged: (_) {},
+                    onOverlayNavSpeedChanged: (_) {},
+                  ),
+                  GeneralAppearanceSection(
+                    isDesktop: true,
+                    themeMode: 99,
+                    closeToTray: true,
+                    onThemeModeChanged: (_) {},
+                    onCloseToTrayChanged: (_) {},
+                  ),
+                  MapDisplaySection(
+                    isDesktop: true,
+                    mapLineColor: 0xFFE040FB,
+                    mapLineOpacity: 2.0,
+                    impactAreaOpacity: -1.0,
+                    mapMarkerUseEmoji: false,
+                    onMapLineColorChanged: (_) {},
+                    onMapLineOpacityChanged: (_) {},
+                    onImpactAreaOpacityChanged: (_) {},
+                    onMapMarkerUseEmojiChanged: (_) {},
+                  ),
+                  MarkerOperationSection(
+                    isDesktop: false,
+                    grenadeCreateMode: -3,
+                    showMapGrenadeList: false,
+                    highDensityClusterMode: true,
+                    markerMoveMode: 99,
+                    joystickOpacity: 0.0,
+                    joystickSpeed: -2,
+                    onGrenadeCreateModeChanged: (_) {},
+                    onShowMapGrenadeListChanged: (_) {},
+                    onHighDensityClusterModeChanged: (_) {},
+                    onMarkerMoveModeChanged: (_) {},
+                    onJoystickOpacityChanged: (_) {},
+                    onJoystickSpeedChanged: (_) {},
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('30%'), findsOneWidget);
+      expect(find.text('小 (500×800)'), findsOneWidget);
+      expect(find.text('大 (600×950)'), findsOneWidget);
+      expect(find.text('90%'), findsOneWidget);
+      expect(find.text('100%'), findsOneWidget);
+      expect(find.text('10%'), findsNWidgets(2));
+      expect(find.text('5 档'), findsOneWidget);
+      expect(find.text('1 档'), findsNWidgets(2));
+      expect(tester.takeException(), isNull);
     });
   });
 }

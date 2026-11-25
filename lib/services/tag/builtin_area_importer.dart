@@ -78,6 +78,7 @@ class BuiltinAreaImporter {
           map.id,
           expectedUuidByName.values,
         );
+        await systemEnsurer.clearDeletedBuiltinAreaKeysForMap(map.id);
       }
       final deletedSystemTagUuids = forceOverwrite
           ? const <String>{}
@@ -98,6 +99,7 @@ class BuiltinAreaImporter {
 
       final toCreate = <Tag>[];
       final toUpdate = <Tag>[];
+      final colorResetTagIds = <int>{};
 
       for (final name in requiredNames) {
         final expectedUuid = expectedUuidByName[name]!;
@@ -146,6 +148,9 @@ class BuiltinAreaImporter {
         }
 
         if (existing.isSystem) {
+          if (forceOverwrite) {
+            colorResetTagIds.add(existing.id);
+          }
           final uuidOccupiedByOther = allMapTags.any(
             (tag) =>
                 tag.id != existing.id &&
@@ -202,6 +207,28 @@ class BuiltinAreaImporter {
       addedAreas += upsertSummary.addedAreas;
       updatedAreas += upsertSummary.updatedAreas;
       removedDuplicateAreas += upsertSummary.removedDuplicateAreas;
+
+      if (forceOverwrite && colorResetTagIds.isNotEmpty) {
+        final areasToAlign = <MapArea>[];
+        final now = DateTime.now();
+        for (final tagId in colorResetTagIds) {
+          final linked =
+              await isar.mapAreas.filter().tagIdEqualTo(tagId).findAll();
+          for (final area in linked) {
+            if (area.colorValue != areaColor) {
+              area.colorValue = areaColor;
+              area.updatedAt = now;
+              areasToAlign.add(area);
+            }
+          }
+        }
+        if (areasToAlign.isNotEmpty) {
+          await isar.writeTxn(() async {
+            await isar.mapAreas.putAll(areasToAlign);
+          });
+          updatedAreas += areasToAlign.length;
+        }
+      }
     }
 
     return DefaultAreaTagReimportSummary(
@@ -225,24 +252,19 @@ class BuiltinAreaImporter {
   }) {
     final normalizedExpectedUuid = normalizeTagUuid(expectedUuid);
     final uuidMatched = existingAreaTags
-            .where(
-              (tag) =>
-                  tag.isSystem &&
-                  normalizeTagUuid(tag.tagUuid) == normalizedExpectedUuid,
-            )
-            .cast<Tag?>()
-            .firstOrNull ??
-        existingAreaTags
-            .where(
-              (tag) => normalizeTagUuid(tag.tagUuid) == normalizedExpectedUuid,
-            )
-            .cast<Tag?>()
-            .firstOrNull;
+        .where(
+          (tag) =>
+              tag.isSystem &&
+              normalizeTagUuid(tag.tagUuid) == normalizedExpectedUuid,
+        )
+        .cast<Tag?>()
+        .firstOrNull;
     if (uuidMatched != null) return uuidMatched;
 
-    final sameNameTags = existingAreaTags.where((tag) => tag.name == name);
-    return sameNameTags.where((tag) => tag.isSystem).cast<Tag?>().firstOrNull ??
-        sameNameTags.cast<Tag?>().firstOrNull;
+    return existingAreaTags
+        .where((tag) => tag.isSystem && tag.name == name)
+        .cast<Tag?>()
+        .firstOrNull;
   }
 
   Future<void> importMissingAreasForMap(GameMap map) async {
@@ -283,8 +305,12 @@ class BuiltinAreaImporter {
         .filter()
         .mapIdEqualTo(map.id)
         .dimensionEqualTo(TagDimension.area)
+        .isSystemEqualTo(true)
         .findAll();
     final tagByName = <String, Tag>{for (final tag in areaTags) tag.name: tag};
+    final deletedBuiltinAreaKeys = overwriteExisting
+        ? const <String>{}
+        : await SystemTagEnsurer(isar).loadDeletedBuiltinAreaKeys(map.id);
 
     final existingAreas =
         await isar.mapAreas.filter().mapIdEqualTo(map.id).findAll();
@@ -329,6 +355,15 @@ class BuiltinAreaImporter {
       }
 
       if (newest == null) {
+        final deletedAreaKey = SystemTagEnsurer.buildDeletedBuiltinAreaKey(
+          tag.tagUuid,
+          layer.name,
+        );
+        if (!overwriteExisting &&
+            deletedAreaKey.isNotEmpty &&
+            deletedBuiltinAreaKeys.contains(deletedAreaKey)) {
+          return;
+        }
         toPut.add(MapArea(
           name: preset.name,
           colorValue: preset.colorValue,

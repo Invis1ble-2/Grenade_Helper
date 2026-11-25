@@ -346,6 +346,7 @@ class _ExportSelectScreenState extends ConsumerState<ExportSelectScreen> {
           _selectedGrenadeIds.remove(grenade.id);
           if (list.isEmpty) {
             _grenadesByMap.remove(entry.key);
+            _selectedMapNames.remove(entry.key);
           }
         }
         break;

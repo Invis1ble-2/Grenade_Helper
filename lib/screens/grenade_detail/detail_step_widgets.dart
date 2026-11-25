@@ -540,6 +540,7 @@ class GrenadeStepCard extends StatelessWidget {
                   IconButton(
                     icon: const Icon(Icons.close, size: 20, color: Colors.red),
                     onPressed: onDeleteStep,
+                    tooltip: '删除步骤',
                   ),
                 ],
               ],

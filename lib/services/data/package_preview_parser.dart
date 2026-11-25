@@ -165,6 +165,7 @@ class PackagePreviewParser {
 
       List<dynamic> grenadesData = [];
       final tagsByUuid = <String, PackageTagData>{};
+      final tagsByScopedKey = <String, PackageTagData>{};
       final areas = <PackageAreaData>[];
       final favoriteFolders = <PackageFavoriteFolderData>[];
       final impactGroups = <PackageImpactGroupData>[];
@@ -181,10 +182,15 @@ class PackagePreviewParser {
         final tagsRaw = decoded['tags'];
         if (tagsRaw is List) {
           for (final raw in tagsRaw) {
-            if (raw is! Map<String, dynamic>) continue;
-            final tag = PackageTagData.fromJson(raw);
+            if (raw is! Map) continue;
+            final tag = PackageTagData.fromJson(Map<String, dynamic>.from(raw));
             if (tag.tagUuid.isEmpty) continue;
             tagsByUuid[tag.tagUuid] = tag;
+            final scopedKey = scopedTagUuidKey(tag.mapName, tag.tagUuid);
+            final previous = tagsByScopedKey[scopedKey];
+            if (previous == null || tag.updatedAt >= previous.updatedAt) {
+              tagsByScopedKey[scopedKey] = tag;
+            }
           }
         }
         final areasRaw = decoded['areas'];
@@ -263,7 +269,9 @@ class PackagePreviewParser {
         schemaVersion = 1;
       }
 
+      final tags = tagsByScopedKey.values.toList(growable: false);
       if (grenadesData.isEmpty &&
+          tags.isEmpty &&
           tagsByUuid.isEmpty &&
           areas.isEmpty &&
           favoriteFolders.isEmpty &&
@@ -353,7 +361,7 @@ class PackagePreviewParser {
       }
 
       final metadataPreviewCounts = await _buildMetadataPreviewCounts(
-        tagsByUuid: tagsByUuid,
+        tags: tags,
         areas: areas,
         favoriteFolders: favoriteFolders,
         impactGroups: impactGroups,
@@ -373,6 +381,7 @@ class PackagePreviewParser {
         packageFileSizes: packageFileSizes,
         availablePackageFiles: availablePackageFiles,
         tagsByUuid: tagsByUuid,
+        tags: tags,
         areas: areas,
         favoriteFolders: favoriteFolders,
         impactGroups: impactGroups,
@@ -389,15 +398,15 @@ class PackagePreviewParser {
   }
 
   Future<MetadataPreviewCounts> _buildMetadataPreviewCounts({
-    required Map<String, PackageTagData> tagsByUuid,
+    required List<PackageTagData> tags,
     required List<PackageAreaData> areas,
     required List<PackageFavoriteFolderData> favoriteFolders,
     required List<PackageImpactGroupData> impactGroups,
     required List<PackageMapData> maps,
     required Map<String, String> packageFileHashes,
   }) async {
-    final changedTags = await _countChangedPreviewTags(tagsByUuid);
-    final changedAreas = await _countChangedPreviewAreas(areas);
+    final changedTags = await _countChangedPreviewTags(tags);
+    final changedAreas = await _countChangedPreviewAreas(areas, tags);
     final changedFavoriteFolders =
         await _countChangedPreviewFavoriteFolders(favoriteFolders);
     final changedImpactGroups =
@@ -416,16 +425,14 @@ class PackagePreviewParser {
   }
 
   Future<int> _countChangedPreviewTags(
-    Map<String, PackageTagData> tagsByUuid,
+    List<PackageTagData> tags,
   ) async {
-    if (tagsByUuid.isEmpty) return 0;
-    final mapNames = tagsByUuid.values
-        .map((e) => e.mapName.trim())
-        .where((e) => e.isNotEmpty)
-        .toSet();
+    if (tags.isEmpty) return 0;
+    final mapNames =
+        tags.map((e) => e.mapName.trim()).where((e) => e.isNotEmpty).toSet();
     final context = await buildLocalTagContext(isar, mapNames);
     var count = 0;
-    for (final shared in tagsByUuid.values) {
+    for (final shared in tags) {
       if (shared.tagUuid.trim().isEmpty || shared.mapName.trim().isEmpty) {
         continue;
       }
@@ -471,48 +478,54 @@ class PackagePreviewParser {
 
   Future<int> _countChangedPreviewAreas(
     List<PackageAreaData> areas,
+    List<PackageTagData> tags,
   ) async {
     if (areas.isEmpty) return 0;
     final dedupedShared = <String, PackageAreaData>{};
     for (final area in areas) {
-      final key = '${area.tagUuid}|${area.mapName}|${area.layerName}';
+      final key =
+          '${scopedTagUuidKey(area.mapName, area.tagUuid)}|${area.layerName}';
       final previous = dedupedShared[key];
       if (previous == null || area.updatedAt >= previous.updatedAt) {
         dedupedShared[key] = area;
       }
     }
 
+    final sharedTagByScopedKey = <String, PackageTagData>{
+      for (final tag in tags) scopedTagUuidKey(tag.mapName, tag.tagUuid): tag,
+    };
     final mapNames = dedupedShared.values
         .map((e) => e.mapName.trim())
         .where((e) => e.isNotEmpty)
         .toSet();
-    final mapByName = <String, GameMap>{};
+    final tagContext = await buildLocalTagContext(isar, mapNames);
     final layerIdByMapAndName = <String, int>{};
-    for (final name in mapNames) {
-      final map = await isar.gameMaps.filter().nameEqualTo(name).findFirst();
-      if (map == null) continue;
-      mapByName[name] = map;
-      await map.layers.load();
-      for (final layer in map.layers) {
-        layerIdByMapAndName['${map.name}|${layer.name}'] = layer.id;
-      }
-    }
-    final localTagByMapAndUuid = <String, Tag>{};
-    final allTags = await isar.tags.where().findAll();
-    for (final tag in allTags) {
-      final uuid = tag.tagUuid.trim();
-      if (uuid.isNotEmpty) {
-        localTagByMapAndUuid['${tag.mapId}|$uuid'] = tag;
+    for (final entry in tagContext.mapByName.entries) {
+      await entry.value.layers.load();
+      for (final layer in entry.value.layers) {
+        layerIdByMapAndName['${entry.key}|${layer.name}'] = layer.id;
       }
     }
 
     final existingAreasByMapAndTag = <String, List<MapArea>>{};
     var count = 0;
     for (final shared in dedupedShared.values) {
-      final map = mapByName[shared.mapName];
-      final localTag = map == null
+      final map = tagContext.mapByName[shared.mapName];
+      Tag? localTag = map == null
           ? null
-          : localTagByMapAndUuid['${map.id}|${shared.tagUuid.trim()}'];
+          : tagContext.findByMapAndUuid(map.id, shared.tagUuid);
+      if (localTag == null && map != null) {
+        final sharedTag = sharedTagByScopedKey[
+            scopedTagUuidKey(shared.mapName, shared.tagUuid)];
+        if (sharedTag != null) {
+          localTag = tagContext.localBySemantic[
+              semanticTagKey(map.id, sharedTag.dimension, sharedTag.name)];
+        }
+        if (localTag == null && shared.name.trim().isNotEmpty) {
+          localTag = tagContext.localBySemantic[
+              semanticTagKey(map.id, TagDimension.area, shared.name)];
+        }
+      }
       final layerId =
           layerIdByMapAndName['${shared.mapName}|${shared.layerName}'];
       if (map == null || localTag == null || layerId == null) {
@@ -531,6 +544,10 @@ class PackagePreviewParser {
           existing.where((a) => a.layerId == layerId).toList(growable: false);
       if (sameLayer.isEmpty) {
         count++;
+        continue;
+      }
+      if (sameLayer
+          .any((localArea) => isSharedAreaEquivalent(localArea, shared))) {
         continue;
       }
       sameLayer.sort((a, b) {

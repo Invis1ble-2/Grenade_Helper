@@ -248,6 +248,7 @@ class _OverlaySingleMediaItemState extends State<OverlaySingleMediaItem> {
             ? widget.videoPlayerKey
             : ValueKey(widget.media.localPath),
         file: file,
+        allowFullScreen: false,
       ),
     );
   }
