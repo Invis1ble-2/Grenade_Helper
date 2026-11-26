@@ -1,5 +1,3 @@
-import 'dart:convert';
-
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -8,6 +6,7 @@ import 'package:photo_view/photo_view.dart';
 import '../models.dart';
 import '../providers.dart';
 import '../widgets/path_image_provider.dart';
+import 'area_draw/area_draw_models.dart';
 import 'impact_picker/impact_picker_painters.dart';
 import 'impact_picker/impact_picker_widgets.dart';
 
@@ -56,7 +55,7 @@ class _ImpactPointPickerScreenState
   late final Offset _fixedPoint;
   MapLayer? _layer;
   bool _isLoadingLayer = true;
-  List<Map<String, dynamic>> _drawingStrokes = [];
+  List<DrawStroke> _drawingStrokes = const [];
 
   bool get _throwMode =>
       !widget.wallbangLineMode &&
@@ -100,12 +99,10 @@ class _ImpactPointPickerScreenState
     }
     _loadLayer();
 
-    if (widget.readOnly && widget.existingStrokes != null) {
-      try {
-        final parsed = jsonDecode(widget.existingStrokes!) as List;
-        _drawingStrokes =
-            parsed.map((e) => Map<String, dynamic>.from(e)).toList();
-      } catch (_) {}
+    if (widget.readOnly &&
+        widget.existingStrokes != null &&
+        widget.existingStrokes!.isNotEmpty) {
+      _drawingStrokes = AreaDrawCodec.decodeStrokes(widget.existingStrokes!);
     }
   }
 

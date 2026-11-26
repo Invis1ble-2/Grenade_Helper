@@ -12,6 +12,7 @@ import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/providers.dart';
+import 'package:grenade_helper/screens/grenade_preview_screen.dart';
 import 'package:grenade_helper/screens/import_preview/import_preview_items.dart';
 import 'package:grenade_helper/screens/import_preview/import_preview_map_selection_view.dart';
 import 'package:grenade_helper/screens/import_preview_screen.dart';
@@ -30,6 +31,7 @@ import 'package:grenade_helper/services/favorite_folder_service.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_local_store.dart';
 import 'package:grenade_helper/services/overlay_ipc_server.dart';
 import 'package:grenade_helper/services/settings_service.dart';
+import 'package:grenade_helper/services/tag/system_tag_ensurer.dart';
 import 'package:grenade_helper/widgets/map_icon.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
@@ -3860,6 +3862,745 @@ void main() {
           tagIdByUuid[scopedTagUuidKey('MapB', 'pending-u1')], pendingTwo.id);
       expect(
           tagIdByUuid[scopedTagUuidKey('MapB', 'pending-u3')], pendingTwo.id);
+    });
+  });
+
+  group('第十一轮数据同步、预览与导入隔离回归', () {
+    test('区域标签改名改色同步关联 MapArea 时推进 updatedAt 与计数且防旧墓碑误删', () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_area_tag_sync_ts_');
+      final isar = await _openTestIsar(tempDir, 'area_tag_sync_ts');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final (mapA, layerA) = await _createMapWithDefaultLayer(isar, 'MapA');
+      final t1 = DateTime(2026, 11, 20, 10);
+      final t2 = DateTime(2026, 11, 21, 10);
+      final t3 = DateTime(2026, 11, 22, 10);
+      final t4 = DateTime(2026, 11, 23, 10);
+
+      late Tag areaTag;
+      late MapArea area;
+      await isar.writeTxn(() async {
+        areaTag = Tag(
+          tagUuid: 'area-rename-u1',
+          name: '旧区域名',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          mapId: mapA.id,
+          updated: t1,
+        );
+        await isar.tags.put(areaTag);
+        area = MapArea(
+          name: '旧区域名',
+          colorValue: 0xFF4CAF50,
+          strokes: '[{"points":[{"x":0.1,"y":0.1},{"x":0.2,"y":0.2}]}]',
+          mapId: mapA.id,
+          layerId: layerA.id,
+          tagId: areaTag.id,
+          createdAt: t1,
+          updated: t1,
+        );
+        await isar.mapAreas.put(area);
+      });
+
+      final dataService = DataService(isar);
+      final tagOnlyPkgPath = p.join(tempDir.path, 'tag_only_sync.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_tag_only'),
+          zipPath: tagOnlyPkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            'tags': [
+              {
+                'tagUuid': 'area-rename-u1',
+                'mapName': 'MapA',
+                'name': '新区域名',
+                'dimension': TagDimension.area,
+                'colorValue': 0xFFE91E63,
+                'isSystem': false,
+                'updatedAt': t3.millisecondsSinceEpoch,
+              },
+            ],
+            'grenades': const [],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+
+      final tagOnlyPreview = await dataService.previewPackage(
+        tagOnlyPkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(tagOnlyPreview, isNotNull);
+      final tagOnlyResult = await dataService.importFromPreview(
+        tagOnlyPreview!,
+        const {},
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(tagOnlyResult, contains('区域同步 1 条'));
+      final syncedArea1 = await isar.mapAreas.get(area.id);
+      expect(syncedArea1, isNotNull);
+      expect(syncedArea1!.name, '新区域名');
+      expect(syncedArea1.colorValue, 0xFFE91E63);
+      expect(syncedArea1.updatedAt, t3);
+
+      // 早于新更新时间 t3 的旧区域墓碑 t2 必须被跳过，不能误删本地已同步区域
+      final staleTombPkgPath = p.join(tempDir.path, 'stale_area_tomb.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_stale_tomb'),
+          zipPath: staleTombPkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            'entityTombstones': [
+              {
+                'entityType': LanSyncEntityTombstoneType.area,
+                'entityKey': buildAreaTombstoneKey(
+                  tagUuid: 'area-rename-u1',
+                  layerName: 'Default',
+                ),
+                'mapName': 'MapA',
+                'deletedAt': t2.millisecondsSinceEpoch,
+                'payload': {
+                  'tagUuid': 'area-rename-u1',
+                  'layerName': 'Default',
+                },
+              },
+            ],
+            'grenades': const [],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+      final staleTombPreview = await dataService.previewPackage(
+        staleTombPkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(staleTombPreview, isNotNull);
+      final staleTombResult = await dataService.importFromPreview(
+        staleTombPreview!,
+        const {},
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(staleTombResult, contains('忽略 1 条较新的区域删除'));
+      expect(await isar.mapAreas.get(area.id), isNotNull);
+
+      // 标签二次改名且携带内容等效但时间戳更新至 t4 的 area 载荷时，去重仅计 1 条区域同步
+      final bothPkgPath = p.join(tempDir.path, 'both_tag_and_area.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_both_tag_area'),
+          zipPath: bothPkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            'tags': [
+              {
+                'tagUuid': 'area-rename-u1',
+                'mapName': 'MapA',
+                'name': '再改区域名',
+                'dimension': TagDimension.area,
+                'colorValue': 0xFF009688,
+                'isSystem': false,
+                'updatedAt': t4.millisecondsSinceEpoch,
+              },
+            ],
+            'areas': [
+              {
+                'tagUuid': 'area-rename-u1',
+                'mapName': 'MapA',
+                'layerName': 'Default',
+                'name': '再改区域名',
+                'colorValue': 0xFF009688,
+                'strokes': '[{"points":[{"x":0.1,"y":0.1},{"x":0.2,"y":0.2}]}]',
+                'createdAt': t1.millisecondsSinceEpoch,
+                'updatedAt': t4.millisecondsSinceEpoch,
+              },
+            ],
+            'grenades': const [],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+      final bothPreview = await dataService.previewPackage(
+        bothPkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(bothPreview, isNotNull);
+      final bothResult = await dataService.importFromPreview(
+        bothPreview!,
+        const {},
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(bothResult, contains('区域同步 1 条'));
+      final syncedArea2 = await isar.mapAreas.get(area.id);
+      expect(syncedArea2?.updatedAt, t4);
+      expect(syncedArea2?.name, '再改区域名');
+    });
+
+    test('区域标签降级为自定义维度时清理本地关联 MapArea 并记防复活键且不导出孤儿区域', () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_area_demote_clean_');
+      final isar = await _openTestIsar(tempDir, 'area_demote_clean');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final (mapA, layerA) = await _createMapWithDefaultLayer(isar, 'Mirage');
+      final tOld = DateTime(2026, 11, 20, 10);
+      final tNew = DateTime(2026, 11, 24, 10);
+
+      late Tag sysAreaTag;
+      late MapArea linkedArea;
+      late Tag orphanCustomTag;
+      late Grenade dummyGrenade;
+      await isar.writeTxn(() async {
+        sysAreaTag = Tag(
+          tagUuid: 'sys-area-demote-u1',
+          name: '内置A区',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          isSystem: true,
+          mapId: mapA.id,
+          updated: tOld,
+        );
+        orphanCustomTag = Tag(
+          tagUuid: 'orphan-custom-u2',
+          name: '普通自定义标',
+          colorValue: 0xFF607D8B,
+          dimension: TagDimension.custom,
+          isSystem: false,
+          mapId: mapA.id,
+          updated: tOld,
+        );
+        await isar.tags.putAll([sysAreaTag, orphanCustomTag]);
+        linkedArea = MapArea(
+          name: '内置A区',
+          colorValue: 0xFF4CAF50,
+          strokes: '[{"points":[{"x":0.2,"y":0.2}]}]',
+          mapId: mapA.id,
+          layerId: layerA.id,
+          tagId: sysAreaTag.id,
+          createdAt: tOld,
+          updated: tOld,
+        );
+        final orphanArea = MapArea(
+          name: '残留非区域孤儿',
+          colorValue: 0xFF607D8B,
+          strokes: '[{"points":[{"x":0.5,"y":0.5}]}]',
+          mapId: mapA.id,
+          layerId: layerA.id,
+          tagId: orphanCustomTag.id,
+          createdAt: tOld,
+          updated: tOld,
+        );
+        await isar.mapAreas.putAll([linkedArea, orphanArea]);
+        dummyGrenade = Grenade(
+          uniqueId: 'demote-check-g1',
+          title: '导出校验道具',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          xRatio: 0.3,
+          yRatio: 0.3,
+          created: tNew,
+          updated: tNew,
+        );
+        await isar.grenades.put(dummyGrenade);
+        dummyGrenade.layer.value = layerA;
+        await dummyGrenade.layer.save();
+        await isar.grenadeTags.put(
+          GrenadeTag(grenadeId: dummyGrenade.id, tagId: orphanCustomTag.id),
+        );
+      });
+
+      final dataService = DataService(isar);
+      final pkgPath = p.join(tempDir.path, 'demote_area_tag.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_demote_area'),
+          zipPath: pkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            'tags': [
+              {
+                'tagUuid': 'sys-area-demote-u1',
+                'mapName': 'Mirage',
+                'name': '降级改名自定义',
+                'dimension': TagDimension.custom,
+                'colorValue': 0xFFFF9800,
+                'isSystem': false,
+                'updatedAt': tNew.millisecondsSinceEpoch,
+              },
+            ],
+            'areas': [
+              {
+                'tagUuid': 'sys-area-demote-u1',
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'name': '幽灵重建区',
+                'colorValue': 0xFFFF9800,
+                'strokes': '[{"points":[{"x":0.3,"y":0.3}]}]',
+                'createdAt': tNew.millisecondsSinceEpoch,
+                'updatedAt': tNew.millisecondsSinceEpoch,
+              },
+            ],
+            'grenades': const [],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+
+      final preview = await dataService.previewPackage(
+        pkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(preview, isNotNull);
+      await dataService.importFromPreview(
+        preview!,
+        const {},
+        mode: ImportPackageMode.lanSync,
+      );
+
+      final updatedTag = await isar.tags.get(sysAreaTag.id);
+      expect(updatedTag?.dimension, TagDimension.custom);
+      expect(updatedTag?.name, '降级改名自定义');
+      expect(
+        await isar.mapAreas.filter().tagIdEqualTo(sysAreaTag.id).findAll(),
+        isEmpty,
+      );
+
+      final deletedAreaKeys =
+          await SystemTagEnsurer(isar).loadDeletedBuiltinAreaKeys(mapA.id);
+      expect(
+        deletedAreaKeys,
+        contains(
+          SystemTagEnsurer.buildDeletedBuiltinAreaKey(
+            'sys-area-demote-u1',
+            'Default',
+          ),
+        ),
+      );
+      await SystemTagEnsurer(isar)
+          .ensureForMap(mapA, mapNameFallback: 'Mirage');
+      expect(
+        await isar.mapAreas.filter().tagIdEqualTo(sysAreaTag.id).findAll(),
+        isEmpty,
+      );
+
+      final exportBundle = await PackageExportEngine(isar).buildExportBundle([
+        dummyGrenade,
+      ]);
+      expect(exportBundle.areas, isEmpty);
+      final manifest = await dataService.buildLanSyncManifest(
+        mapKeys: {normalizeMapNameKey('Mirage')},
+      );
+      expect(manifest.areas, isEmpty);
+    });
+
+    test('ImportPackageMode.lanSync 全部跳过较旧版本道具时返回成功提示文案', () async {
+      final tempDir = await Directory.systemTemp.createTemp('gh_lan_skip_msg_');
+      final isar = await _openTestIsar(tempDir, 'lan_skip_msg');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final (_, layerA) = await _createMapWithDefaultLayer(isar, 'MapA');
+      final tOld = DateTime(2026, 11, 20, 10);
+      final tNew = DateTime(2026, 11, 24, 10);
+
+      await isar.writeTxn(() async {
+        final localGrenade = Grenade(
+          uniqueId: 'g-skip-older-1',
+          title: '本地较新烟',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          xRatio: 0.5,
+          yRatio: 0.5,
+          created: tOld,
+          updated: tNew,
+        );
+        await isar.grenades.put(localGrenade);
+        localGrenade.layer.value = layerA;
+        await localGrenade.layer.save();
+      });
+
+      final pkgPath = p.join(tempDir.path, 'older_grenade.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_older_g'),
+          zipPath: pkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            'grenades': [
+              {
+                'uniqueId': 'g-skip-older-1',
+                'title': '旧版本烟',
+                'type': GrenadeType.smoke,
+                'team': TeamType.t,
+                'mapName': 'MapA',
+                'layerName': 'Default',
+                'x': 0.5,
+                'y': 0.5,
+                'createdAt': tOld.millisecondsSinceEpoch,
+                'updatedAt': tOld.millisecondsSinceEpoch,
+                'steps': const [],
+              },
+            ],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+
+      final dataService = DataService(isar);
+      final preview = await dataService.previewPackage(
+        pkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(preview, isNotNull);
+      expect(preview!.grenadesByMap['MapA']!.single.status, ImportStatus.skip);
+
+      final lanMsg = await dataService.importFromPreview(
+        preview,
+        const {'g-skip-older-1'},
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(lanMsg, contains('成功'));
+      expect(lanMsg, '同步成功：跳过 1 个较旧版本');
+
+      final normalMsg = await dataService.importFromPreview(
+        preview,
+        const {'g-skip-older-1'},
+        mode: ImportPackageMode.normal,
+      );
+      expect(normalMsg, '未导入：跳过 1 个较旧版本');
+    });
+
+    test('PackagePreviewParser 对齐 schema<3、无楼层/孤儿地图跳过、拒更标签区域与缺媒体计数口径',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_preview_counts_v2_');
+      final isar = await _openTestIsar(tempDir, 'preview_counts_v2');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final tOld = DateTime(2026, 11, 20, 10);
+      final tNew = DateTime(2026, 11, 24, 10);
+      final localBgFile = File(p.join(tempDir.path, 'local_bg.png'));
+      final localLayerFile = File(p.join(tempDir.path, 'local_layer.png'));
+      final pngBytes = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+      );
+      await localBgFile.writeAsBytes(pngBytes);
+      await localLayerFile.writeAsBytes(pngBytes);
+
+      late GameMap customPicMap;
+      await isar.writeTxn(() async {
+        final emptyLayerMap = GameMap(name: 'NoLayerMap', backgroundPath: '');
+        await isar.gameMaps.put(emptyLayerMap);
+
+        customPicMap = GameMap(
+          name: 'CustomPicMap',
+          backgroundPath: localBgFile.path,
+        );
+        final picLayer = MapLayer(
+          name: 'Default',
+          assetPath: localLayerFile.path,
+          sortOrder: 0,
+        );
+        await isar.gameMaps.put(customPicMap);
+        await isar.mapLayers.put(picLayer);
+        picLayer.map.value = customPicMap;
+        await picLayer.map.save();
+        customPicMap.layers.add(picLayer);
+        await customPicMap.layers.save();
+
+        await isar.tags.put(
+          Tag(
+            tagUuid: 'newer-local-custom-u1',
+            name: '本地较新非区域',
+            colorValue: 0xFF2196F3,
+            dimension: TagDimension.custom,
+            mapId: customPicMap.id,
+            updated: tNew,
+          ),
+        );
+      });
+
+      final dataService = DataService(isar);
+
+      // 1) schemaVersion == 2 时收藏夹与爆点分组变化计数必须为 0
+      final schema2PkgPath = p.join(tempDir.path, 'schema2_meta.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_schema2'),
+          zipPath: schema2PkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': 2,
+            'packageType': packageTypeExport,
+            'favoriteFolders': [
+              {
+                'mapName': 'CustomPicMap',
+                'name': '旧版忽略夹',
+                'nameKey': '旧版忽略夹',
+                'sortOrder': 1,
+                'updatedAt': tNew.millisecondsSinceEpoch,
+              },
+            ],
+            'impactGroups': [
+              {
+                'mapName': 'CustomPicMap',
+                'layerName': 'Default',
+                'type': GrenadeType.smoke,
+                'name': '旧版忽略分组',
+                'impactXRatio': 0.5,
+                'impactYRatio': 0.5,
+                'updatedAt': tNew.millisecondsSinceEpoch,
+              },
+            ],
+            'grenades': [
+              {
+                'uniqueId': 'schema2-g1',
+                'title': '旧包道具',
+                'type': GrenadeType.smoke,
+                'team': TeamType.t,
+                'mapName': 'CustomPicMap',
+                'layerName': 'Default',
+                'x': 0.5,
+                'y': 0.5,
+                'createdAt': tNew.millisecondsSinceEpoch,
+                'updatedAt': tNew.millisecondsSinceEpoch,
+                'steps': const [],
+              },
+            ],
+          }),
+          filesToCopy: const [],
+          schemaVersion: 2,
+          packageType: packageTypeExport,
+        ),
+      );
+      final schema2Preview = await dataService.previewPackage(schema2PkgPath);
+      expect(schema2Preview, isNotNull);
+      expect(schema2Preview!.changedFavoriteFolderCount, 0);
+      expect(schema2Preview.changedImpactGroupCount, 0);
+
+      // 2) 无楼层/孤儿地图且不可建时标为 skip，拒更非区域标签不计入孤儿区域，缺媒体地图不计入 changedMapCount
+      final alignedPkgPath = p.join(tempDir.path, 'aligned_preview.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_aligned'),
+          zipPath: alignedPkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            'maps': [
+              {
+                'mapName': 'CustomPicMap',
+                'backgroundPath': 'missing_pkg_bg.png',
+                'iconPath': '',
+                'layers': [
+                  {
+                    'name': 'Default',
+                    'assetPath': 'missing_pkg_layer.png',
+                    'sortOrder': 0,
+                  },
+                ],
+              },
+            ],
+            'tags': [
+              {
+                'tagUuid': 'newer-local-custom-u1',
+                'mapName': 'CustomPicMap',
+                'name': '旧包强转区域',
+                'dimension': TagDimension.area,
+                'colorValue': 0xFF4CAF50,
+                'isSystem': false,
+                'updatedAt': tOld.millisecondsSinceEpoch,
+              },
+            ],
+            'areas': [
+              {
+                'tagUuid': 'newer-local-custom-u1',
+                'mapName': 'CustomPicMap',
+                'layerName': 'Default',
+                'name': '不应计数的孤儿区',
+                'colorValue': 0xFF4CAF50,
+                'strokes': '[{"points":[{"x":0.1,"y":0.1}]}]',
+                'createdAt': tOld.millisecondsSinceEpoch,
+                'updatedAt': tOld.millisecondsSinceEpoch,
+              },
+            ],
+            'grenades': [
+              {
+                'uniqueId': 'no-layer-g1',
+                'title': '无楼层地图道具',
+                'type': GrenadeType.smoke,
+                'team': TeamType.t,
+                'mapName': 'NoLayerMap',
+                'layerName': 'Default',
+                'x': 0.2,
+                'y': 0.2,
+                'createdAt': tNew.millisecondsSinceEpoch,
+                'updatedAt': tNew.millisecondsSinceEpoch,
+                'steps': const [],
+              },
+              {
+                'uniqueId': 'orphan-map-g1',
+                'title': '孤儿地图道具',
+                'type': GrenadeType.flash,
+                'team': TeamType.ct,
+                'mapName': 'OrphanMap',
+                'layerName': 'Default',
+                'x': 0.3,
+                'y': 0.3,
+                'createdAt': tNew.millisecondsSinceEpoch,
+                'updatedAt': tNew.millisecondsSinceEpoch,
+                'steps': const [],
+              },
+            ],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+      final alignedPreview = await dataService.previewPackage(
+        alignedPkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(alignedPreview, isNotNull);
+      expect(
+        alignedPreview!.grenadesByMap['NoLayerMap']!.single.status,
+        ImportStatus.skip,
+      );
+      expect(
+        alignedPreview.grenadesByMap['OrphanMap']!.single.status,
+        ImportStatus.skip,
+      );
+      expect(alignedPreview.changedTagCount, 0);
+      expect(alignedPreview.changedAreaCount, 0);
+      expect(alignedPreview.changedMapCount, 0);
+    });
+
+    testWidgets('GrenadePreviewScreen 外部包隔离宿主机路径并安全容错非预期脏 JSON 类型',
+        (tester) async {
+      tester.view.physicalSize = const Size(1000, 1800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory tempDir;
+      late File hostSecretImg;
+      late File hostSecretVideo;
+      late List<int> pngBytes;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_preview_dirty_');
+        pngBytes = base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+        );
+        hostSecretImg = File(p.join(tempDir.path, 'host_secret.png'));
+        hostSecretVideo = File(p.join(tempDir.path, 'host_secret.mp4'));
+        await hostSecretImg.writeAsBytes(pngBytes);
+        await hostSecretVideo.writeAsBytes(const [0, 1, 2, 3]);
+      });
+      addTearDown(() async {
+        await tester.runAsync(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      final externalHostPathItem = GrenadePreviewItem(
+        uniqueId: 'ext-isolate-1',
+        title: '外部包隔离校验',
+        type: GrenadeType.smoke,
+        mapName: 'Mirage',
+        layerName: 'Default',
+        status: ImportStatus.newItem,
+        updatedAt: DateTime(2026, 11, 24),
+        rawData: {
+          'steps': [
+            {
+              'index': '2',
+              'title': 12345,
+              'description': {'nested': true},
+              'medias': [
+                {'sortOrder': '1', 'path': hostSecretImg.path, 'type': '0'},
+                {'sortOrder': '2', 'path': hostSecretVideo.path, 'type': '1'},
+                {'sortOrder': '0', 'path': 999, 'type': 'bad'},
+              ],
+            },
+            {
+              'index': '1',
+              'title': '首步文本',
+              'description': '正常描述',
+              'medias': [
+                {'sortOrder': '0', 'path': 'mem_ok.png', 'type': '0'},
+              ],
+            },
+          ],
+        },
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: GrenadePreviewScreen(
+            grenade: externalHostPathItem,
+            memoryImages: {'mem_ok.png': pngBytes},
+            packageFilePath: p.join(tempDir.path, 'missing_pkg.cs2pkg'),
+            packageFileHashes: const {},
+            packageFileSizes: const {},
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 30)),
+      );
+      await tester.pump();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('首步文本'), findsOneWidget);
+      expect(find.text('步骤 2'), findsOneWidget);
+      expect(
+        tester.getTopLeft(find.text('首步文本')).dy,
+        lessThan(tester.getTopLeft(find.text('步骤 2')).dy),
+      );
+      expect(find.text('视频预览（导入后可播放）'), findsNothing);
+      expect(find.text('无法加载媒体'), findsWidgets);
+      final images = tester.widgetList<Image>(find.byType(Image)).toList();
+      expect(images, hasLength(1));
+      expect(images.single.image, isA<MemoryImage>());
     });
   });
 }

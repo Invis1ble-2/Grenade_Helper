@@ -135,6 +135,23 @@ class OverlayIpcServer {
     }
   }
 
+  @visibleForTesting
+  Future<({int port, String token})> startServerForTesting() async {
+    if (_disposed) {
+      throw StateError('OverlayIpcServer disposed');
+    }
+    await _startServerIfNeeded();
+    final server = _server;
+    final token = _token;
+    if (_disposed || server == null || token == null) {
+      throw StateError('OverlayIpcServer disposed');
+    }
+    return (port: server.port, token: token);
+  }
+
+  @visibleForTesting
+  Future<void> closeSocketQuietlyForTesting() => _closeSocketQuietly();
+
   Future<void> dispose() {
     final existing = _disposingFuture;
     if (existing != null) return existing;
@@ -233,6 +250,8 @@ class OverlayIpcServer {
         'cmd': 'init',
         'args': _buildInitConfig().toJson(),
       });
+      // 握手发出初始快照后立即绑定监听，防止子进程 ready 前数据库写入漏推
+      _rebindGrenadeWatcher();
     } catch (e) {
       debugPrint('[OverlayIpcServer] Request error: $e');
     }
@@ -421,7 +440,10 @@ class OverlayIpcServer {
 
   Future<void> _closeSocketQuietly() async {
     final socket = _socket;
+    if (socket == null) return;
     _socket = null;
+    _completePendingReleaseAcks();
+    _cancelGrenadeWatcher();
     await _closeWebSocketQuietly(socket);
   }
 

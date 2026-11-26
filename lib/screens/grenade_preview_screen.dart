@@ -25,13 +25,24 @@ class GrenadePreviewScreen extends StatelessWidget {
     this.packageFileSizes,
   });
 
+  String _readString(Object? value) => value is String ? value : '';
+
+  int? _readInt(Object? value) {
+    if (value is num) return value.isFinite ? value.toInt() : null;
+    if (value is String) {
+      final parsed = num.tryParse(value.trim());
+      return parsed != null && parsed.isFinite ? parsed.toInt() : null;
+    }
+    return null;
+  }
+
   List<Map<String, dynamic>> _sortSteps(List<dynamic> rawSteps) {
     final indexed =
         <({int originalIndex, int sortKey, Map<String, dynamic> step})>[];
     final maps = rawSteps.whereType<Map>().toList(growable: false);
     for (var i = 0; i < maps.length; i++) {
       final step = Map<String, dynamic>.from(maps[i]);
-      final sortKey = (step['index'] as num?)?.toInt() ?? i;
+      final sortKey = _readInt(step['index']) ?? i;
       indexed.add((originalIndex: i, sortKey: sortKey, step: step));
     }
     indexed.sort((a, b) {
@@ -47,7 +58,7 @@ class GrenadePreviewScreen extends StatelessWidget {
     final maps = rawMedias.whereType<Map>().toList(growable: false);
     for (var i = 0; i < maps.length; i++) {
       final media = Map<String, dynamic>.from(maps[i]);
-      final sortKey = (media['sortOrder'] as num?)?.toInt() ?? i;
+      final sortKey = _readInt(media['sortOrder']) ?? i;
       indexed.add((originalIndex: i, sortKey: sortKey, media: media));
     }
     indexed.sort((a, b) {
@@ -117,8 +128,8 @@ class GrenadePreviewScreen extends StatelessWidget {
 
   Widget _buildStepCard(
       BuildContext context, Map<String, dynamic> stepData, int index) {
-    final title = stepData['title'] as String? ?? '';
-    final description = stepData['description'] as String? ?? '';
+    final title = _readString(stepData['title']);
+    final description = _readString(stepData['description']);
     final rawMedias = stepData['medias'];
     final medias = _sortMedias(rawMedias is List ? rawMedias : const []);
 
@@ -184,14 +195,17 @@ class GrenadePreviewScreen extends StatelessWidget {
   }
 
   Widget _buildMediaItem(Map<String, dynamic> mediaData) {
-    final path = mediaData['path'] as String? ?? '';
+    final path = _readString(mediaData['path']);
     final lookupKey = extractArchiveFileNameFromPackagePath(path);
-    final type = (mediaData['type'] as num?)?.toInt() ?? 0;
+    final type = _readInt(mediaData['type']) ?? 0;
     final imageBytes = memoryImages[path] ??
         (lookupKey.isEmpty ? null : memoryImages[lookupKey]);
+    final isLocalPreview = packageFilePath == null;
 
     if (type == MediaType.video) {
-      final hasLocalFile = path.isNotEmpty && File(path).existsSync();
+      // 预览外部包时禁止探测宿主机本地路径
+      final hasLocalFile =
+          isLocalPreview && path.isNotEmpty && File(path).existsSync();
       final hasManifestMetadata =
           packageFileHashes != null || packageFileSizes != null;
       final hasPackageEntry = packageFilePath != null &&
@@ -211,18 +225,19 @@ class GrenadePreviewScreen extends StatelessWidget {
 
     if (imageBytes == null) {
       if (path.isNotEmpty) {
-        final file = File(path);
-        if (file.existsSync()) {
-          return _buildImageContainer(
-            Image.file(
-              file,
-              fit: BoxFit.contain,
-              width: double.infinity,
-              errorBuilder: _buildBrokenImageError,
-            ),
-          );
-        }
-        if (packageFilePath != null && lookupKey.isNotEmpty) {
+        if (isLocalPreview) {
+          final file = File(path);
+          if (file.existsSync()) {
+            return _buildImageContainer(
+              Image.file(
+                file,
+                fit: BoxFit.contain,
+                width: double.infinity,
+                errorBuilder: _buildBrokenImageError,
+              ),
+            );
+          }
+        } else if (lookupKey.isNotEmpty) {
           return FutureBuilder<List<int>?>(
             future: DataService.readPackageMediaBytes(
               packageFilePath: packageFilePath!,

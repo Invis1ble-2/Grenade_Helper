@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -11,6 +12,7 @@ import 'package:grenade_helper/services/overlay_state_service.dart';
 import 'package:grenade_helper/services/settings/hotkey_models.dart'
     show normalizeHotkeyPrimaryKey;
 import 'package:grenade_helper/services/settings_service.dart';
+import 'package:grenade_helper/services/window_service.dart';
 import 'package:grenade_helper/services/windows_navigation_polling_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -1001,6 +1003,202 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+
+  group('第十一轮异步队列容错与热键编辑弹窗连发拦截回归', () {
+    test(
+        'HotkeyService 与 WindowService 队列前序 unawaited 抛错不泄露 Zone 异常且后续照常执行，await reloadFromSettings 正常抛错',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      final tmpDir = await Directory.systemTemp.createTemp('gh_hk_win_unaw_');
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      const navChannel = MethodChannel('grenade_helper/windows_navigation');
+      const trayChannel = MethodChannel('tray_manager');
+      const winChannel = MethodChannel('window_manager');
+      final overlayEnabledCalls = <bool>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(navChannel, (call) async {
+        if (call.method == 'setOverlayHotkeysEnabled') {
+          overlayEnabledCalls.add(call.arguments as bool);
+        }
+        return null;
+      });
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(trayChannel, (call) async => true);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(winChannel, (call) async => null);
+
+      final settings = _ThrowingOnceHotkeysSettingsService();
+      await settings.init();
+      final hotkeyService = HotkeyService(settings);
+      final failingHotkeyProxy = _FailingOnceQueueHotkeyService(settings);
+      final windowService = WindowService(settings)
+        ..setHotkeyService(failingHotkeyProxy);
+
+      addTearDown(() async {
+        await windowService.dispose();
+        await failingHotkeyProxy.dispose();
+        await hotkeyService.dispose();
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(navChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(trayChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(winChannel, null);
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+
+      final zoneErrors = <Object>[];
+      var showCalls = 0;
+      Object? reloadError;
+      Object? bodyError;
+      await runZonedGuarded(() async {
+        try {
+          await hotkeyService.init();
+
+          // 1) 通过录键恢复内部 unawaited(_enqueueSync) 触发前序抛错，Zone 无未捕获异常且后续照常执行
+          final token = hotkeyService.acquireRecordingPause();
+          settings.throwOnNextGetHotkeys = true;
+          hotkeyService.releaseRecordingPause(token);
+          await hotkeyService.registerOverlayHotkeys();
+          await hotkeyService.unregisterOverlayHotkeys();
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+
+          // 2) 显式 await reloadFromSettings() 仍向调用方正常抛出异常
+          settings.throwOnNextGetHotkeys = true;
+          try {
+            await hotkeyService.reloadFromSettings();
+          } catch (e) {
+            reloadError = e;
+          }
+
+          // 3) WindowService 串行队列在 unawaited showOverlay 抛错后不泄露至 Zone 且后续可正常显隐
+          await failingHotkeyProxy.init();
+          windowService.onShowOverlay = () => showCalls++;
+          failingHotkeyProxy.throwOnNextRegister = true;
+          unawaited(windowService.showOverlay());
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          await windowService.hideOverlay();
+          await windowService.showOverlay();
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        } catch (e) {
+          bodyError = e;
+        }
+      }, (error, _) {
+        zoneErrors.add(error);
+      });
+
+      expect(bodyError, isNull);
+      expect(zoneErrors, isEmpty);
+      expect(overlayEnabledCalls, equals([false, true, false, false, true]));
+      expect(reloadError, isA<StateError>());
+      expect(showCalls, 1);
+      expect(windowService.isOverlayVisible, isTrue);
+    });
+
+    testWidgets(
+        'HotkeyEditorDialog 长按 Esc 连续重复不关闭弹窗保留 Esc，保存期间 PopScope 拦截返回且禁重入',
+        (tester) async {
+      HotkeyConfig? savedConfig;
+      final saveCompleter = Completer<String?>();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () => showDialog<void>(
+                  context: ctx,
+                  builder: (_) => HotkeyEditorDialog(
+                    action: HotkeyAction.toggleOverlay,
+                    label: '呼出',
+                    currentConfig: null,
+                    onSave: (cfg) {
+                      savedConfig = cfg;
+                      return saveCompleter.future;
+                    },
+                  ),
+                ),
+                child: const Text('打开弹窗'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('打开弹窗'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('点击此处开始设置'));
+      await tester.pump();
+      expect(find.text('请按下新的快捷键组合...'), findsOneWidget);
+
+      // 长按 Esc：按下 + 多次 Repeat + 抬起，弹窗不关闭且保留 Esc
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      await tester.sendKeyRepeatEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      await tester.sendKeyRepeatEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+
+      expect(find.byType(HotkeyEditorDialog), findsOneWidget);
+      expect(find.text('Esc'), findsOneWidget);
+      expect(find.text('请按下新的快捷键组合...'), findsNothing);
+
+      // 进入保存态期间 PopScope.canPop == false、按 Esc / 尝试返回 / 点击录键框均被拦截
+      await tester.tap(find.text('保存'));
+      await tester.pump();
+      final popScope = tester.widget<PopScope<dynamic>>(
+        find.descendant(
+          of: find.byType(HotkeyEditorDialog),
+          matching: find.byWidgetPredicate((w) => w is PopScope),
+        ),
+      );
+      expect(popScope.canPop, isFalse);
+
+      await Navigator.of(tester.element(find.byType(HotkeyEditorDialog)))
+          .maybePop();
+      await tester.pump();
+      expect(find.byType(HotkeyEditorDialog), findsOneWidget);
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      expect(find.byType(HotkeyEditorDialog), findsOneWidget);
+
+      await tester.tap(find.text('Esc'));
+      await tester.pump();
+      expect(find.text('请按下新的快捷键组合...'), findsNothing);
+
+      saveCompleter.complete(null);
+      await tester.pumpAndSettle();
+      expect(find.byType(HotkeyEditorDialog), findsNothing);
+      expect(savedConfig?.key, LogicalKeyboardKey.escape);
+      expect(tester.takeException(), isNull);
+    });
+  });
+}
+
+class _FailingOnceQueueHotkeyService extends HotkeyService {
+  bool throwOnNextRegister = false;
+
+  _FailingOnceQueueHotkeyService(super.settings);
+
+  @override
+  Future<void> registerOverlayHotkeys() {
+    if (throwOnNextRegister) {
+      throwOnNextRegister = false;
+      return Future<void>.error(StateError('simulated register failure'));
+    }
+    return super.registerOverlayHotkeys();
+  }
 }
 
 class _ThrowingOnceHotkeysSettingsService extends SettingsService {

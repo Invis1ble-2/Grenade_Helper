@@ -84,8 +84,8 @@ Future<void> runOverlayProcess(List<String> args) async {
   var isClosingProcess = false;
 
   Future<void> enqueueVisibilityOp(Future<void> Function() task) {
-    final next = visibilityQueue.catchError((Object _) {}).then((_) => task());
-    visibilityQueue = next;
+    final next = visibilityQueue.then((_) => task());
+    visibilityQueue = next.catchError((Object _) {});
     return next;
   }
 

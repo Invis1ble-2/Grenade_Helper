@@ -28,11 +28,13 @@ import 'package:grenade_helper/services/overlay_ipc_client.dart';
 import 'package:grenade_helper/services/overlay_ipc_server.dart';
 import 'package:grenade_helper/services/overlay_state_service.dart';
 import 'package:grenade_helper/services/settings_service.dart';
+import 'package:grenade_helper/services/window_service.dart';
 import 'package:grenade_helper/widgets/grenade_type_icon.dart';
 import 'package:grenade_helper/widgets/path_image_provider.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:tray_manager/tray_manager.dart' show MenuItem;
 
 Future<void> _initIsarCoreForWidgetTest() async {
   final libraries = <Abi, String>{};
@@ -2076,6 +2078,265 @@ void main() {
       zoneErrors.add(error);
     });
 
+    expect(zoneErrors, isEmpty);
+  });
+
+  test('WindowService._performForceExit 在 onExitApp 或托盘销毁抛错时仍关库关窗，关窗抛错后可重试退出',
+      () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    SharedPreferences.setMockInitialValues({'close_to_tray': false});
+    final tmpDir = await Directory.systemTemp.createTemp('gh_win_force_exit_');
+    const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+    const trayChannel = MethodChannel('tray_manager');
+    const winChannel = MethodChannel('window_manager');
+
+    var trayDestroyCalls = 0;
+    var winCloseCalls = 0;
+    var throwOnWinClose = true;
+    final preventCloseCalls = <bool>[];
+
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(trayChannel, (call) async {
+      if (call.method == 'destroy') {
+        trayDestroyCalls++;
+        throw PlatformException(code: 'tray_destroy_fail');
+      }
+      return true;
+    });
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(winChannel, (call) async {
+      if (call.method == 'setPreventClose') {
+        final args = call.arguments as Map<dynamic, dynamic>?;
+        preventCloseCalls.add(args?['isPreventClose'] == true);
+        return true;
+      }
+      if (call.method == 'close') {
+        winCloseCalls++;
+        if (throwOnWinClose) {
+          throw PlatformException(code: 'window_close_fail');
+        }
+        return true;
+      }
+      return null;
+    });
+
+    final settings = SettingsService();
+    await settings.init();
+    final windowService = WindowService(settings);
+    var exitAppCalls = 0;
+    var closeDbCalls = 0;
+    windowService.onExitApp = () async {
+      exitAppCalls++;
+      throw StateError('simulated onExitApp error');
+    };
+    windowService.onCloseDatabase = () async {
+      closeDbCalls++;
+    };
+
+    addTearDown(() async {
+      await windowService.dispose();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, null);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(trayChannel, null);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(winChannel, null);
+      if (await tmpDir.exists()) {
+        await tmpDir.delete(recursive: true);
+      }
+    });
+
+    final zoneErrors = <Object>[];
+    Object? bodyError;
+    await runZonedGuarded(() async {
+      try {
+        // 1) 关窗抛错时：onExitApp 与托盘抛错均不阻断关库，且 _exitFuture 被复位允许重试
+        windowService.onWindowClose();
+        for (var i = 0; i < 30 && winCloseCalls < 1; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        // 2) 解除关窗抛错后通过托盘退出菜单重试，可重新完成全链路退出
+        throwOnWinClose = false;
+        windowService.onTrayMenuItemClick(MenuItem(key: 'exit'));
+        for (var i = 0; i < 30 && winCloseCalls < 2; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      } catch (e) {
+        bodyError = e;
+      }
+    }, (error, _) {
+      zoneErrors.add(error);
+    });
+
+    expect(bodyError, isNull);
+    expect(zoneErrors, isEmpty);
+    expect(exitAppCalls, 2);
+    expect(trayDestroyCalls, 2);
+    expect(closeDbCalls, 2);
+    expect(winCloseCalls, 2);
+    expect(preventCloseCalls, equals([false, false]));
+  });
+
+  test(
+      'OverlayIpcServer 在 init 后未收 ready 前即绑定监听推数，且静默关闭/替换连接时立即完成 releaseMediaFiles',
+      () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    await _initIsarCoreForWidgetTest();
+    SharedPreferences.setMockInitialValues({});
+    final tmpDir = await Directory.systemTemp.createTemp('gh_ovl_ipc_ws_');
+    const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+    final isar = await _openWidgetTestIsar(
+      tmpDir,
+      'ovl_ipc_ws_${DateTime.now().microsecondsSinceEpoch}',
+    );
+    addTearDown(() async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, null);
+      if (isar.isOpen) {
+        await isar.close(deleteFromDisk: true);
+      }
+      if (await tmpDir.exists()) {
+        await tmpDir.delete(recursive: true);
+      }
+    });
+
+    final settings = SettingsService();
+    await settings.init();
+    late GameMap map;
+    late MapLayer layer;
+    await isar.writeTxn(() async {
+      map = GameMap(name: 'Anubis', backgroundPath: '');
+      layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      await isar.gameMaps.put(map);
+      await isar.mapLayers.put(layer);
+      layer.map.value = map;
+      await layer.map.save();
+      map.layers.add(layer);
+      await map.layers.save();
+    });
+
+    final ipcServer = OverlayIpcServer(
+      isar: isar,
+      settingsService: settings,
+    );
+    addTearDown(ipcServer.dispose);
+    ipcServer.setActiveMap(map, layer);
+
+    final zoneErrors = <Object>[];
+    Object? bodyError;
+    await runZonedGuarded(() async {
+      try {
+        final info = await ipcServer.startServerForTesting();
+
+        Future<void> waitUntil(
+          bool Function() predicate, {
+          Duration timeout = const Duration(seconds: 3),
+        }) async {
+          final deadline = DateTime.now().add(timeout);
+          while (!predicate()) {
+            if (DateTime.now().isAfter(deadline)) {
+              throw TimeoutException('waitUntil timed out', timeout);
+            }
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+        }
+
+        // 1) 连接并收到 init 后（不发送 ready）写入道具，验证服务端已绑定监听并推送快照
+        final ws1 = await WebSocket.connect(
+          'ws://127.0.0.1:${info.port}/?token=${info.token}',
+        );
+        addTearDown(() => ws1.close().catchError((Object _) {}));
+        final msgs1 = <Map<String, dynamic>>[];
+        final sub1 = ws1.listen((raw) {
+          if (raw is String) {
+            msgs1.add(jsonDecode(raw) as Map<String, dynamic>);
+          }
+        });
+        addTearDown(sub1.cancel);
+        await waitUntil(() => msgs1.any((m) => m['cmd'] == 'init'));
+
+        await isar.writeTxn(() async {
+          final grenade = Grenade(
+            title: '握手期增量道具',
+            type: GrenadeType.smoke,
+            team: TeamType.t,
+            xRatio: 0.3,
+            yRatio: 0.4,
+          );
+          await isar.grenades.put(grenade);
+          grenade.layer.value = layer;
+          await grenade.layer.save();
+        });
+
+        await waitUntil(() => msgs1.any((m) => m['cmd'] == 'set_map_snapshot'));
+        final snapshotMsg =
+            msgs1.lastWhere((m) => m['cmd'] == 'set_map_snapshot');
+        final snapshotJson = snapshotMsg['args'] as Map<String, dynamic>;
+        final grenadesJson = snapshotJson['grenades'] as List<dynamic>;
+        expect(
+          grenadesJson.any((g) => (g as Map)['title'] == '握手期增量道具'),
+          isTrue,
+        );
+
+        // 2) 未回执 media_released 时调用 closeSocketQuietlyForTesting，releaseMediaFiles 立即结束
+        final sw1 = Stopwatch()..start();
+        final releaseFuture1 = ipcServer.releaseMediaFiles(['demo/test.mp4']);
+        await waitUntil(() => msgs1.any((m) => m['cmd'] == 'release_media'));
+        await ipcServer.closeSocketQuietlyForTesting();
+        await releaseFuture1.timeout(const Duration(milliseconds: 1000));
+        sw1.stop();
+        expect(sw1.elapsedMilliseconds, lessThan(1000));
+        expect(ipcServer.isConnected, isFalse);
+
+        // 3) 新 WebSocket 升级替换旧连接触发 _closeSocketQuietly，挂起的 releaseMediaFiles 同样立即结束
+        final ws2 = await WebSocket.connect(
+          'ws://127.0.0.1:${info.port}/?token=${info.token}',
+        );
+        addTearDown(() => ws2.close().catchError((Object _) {}));
+        final msgs2 = <Map<String, dynamic>>[];
+        final sub2 = ws2.listen((raw) {
+          if (raw is String) {
+            msgs2.add(jsonDecode(raw) as Map<String, dynamic>);
+          }
+        });
+        addTearDown(sub2.cancel);
+        await waitUntil(() => msgs2.any((m) => m['cmd'] == 'init'));
+
+        final sw2 = Stopwatch()..start();
+        final releaseFuture2 = ipcServer.releaseMediaFiles(['demo/test2.mp4']);
+        await waitUntil(() => msgs2.any((m) => m['cmd'] == 'release_media'));
+
+        final ws3 = await WebSocket.connect(
+          'ws://127.0.0.1:${info.port}/?token=${info.token}',
+        );
+        addTearDown(() => ws3.close().catchError((Object _) {}));
+        final msgs3 = <Map<String, dynamic>>[];
+        final sub3 = ws3.listen((raw) {
+          if (raw is String) {
+            msgs3.add(jsonDecode(raw) as Map<String, dynamic>);
+          }
+        });
+        addTearDown(sub3.cancel);
+
+        await releaseFuture2.timeout(const Duration(milliseconds: 1000));
+        sw2.stop();
+        expect(sw2.elapsedMilliseconds, lessThan(1000));
+        await waitUntil(() => msgs3.any((m) => m['cmd'] == 'init'));
+      } catch (e) {
+        bodyError = e;
+      }
+    }, (error, _) {
+      zoneErrors.add(error);
+    });
+
+    expect(bodyError, isNull);
     expect(zoneErrors, isEmpty);
   });
 }

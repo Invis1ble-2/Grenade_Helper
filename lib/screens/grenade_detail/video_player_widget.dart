@@ -319,7 +319,11 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
       } else {
         chewie?.removeListener(_onChewieControllerChanged);
         _wasControllerFullScreen = false;
-        unawaited(video?.pause());
+        if (video != null) {
+          scheduleMicrotask(() {
+            unawaited(video.pause());
+          });
+        }
         _chewieController = null;
         _videoController = null;
         _activeControllerPath = null;
@@ -422,7 +426,8 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
         await controller.dispose();
         return;
       }
-      final chewie = ChewieController(
+      late final ChewieController chewie;
+      chewie = ChewieController(
         videoPlayerController: controller,
         autoPlay: false,
         looping: true,
@@ -430,7 +435,13 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
         allowFullScreen: widget.allowFullScreen,
         aspectRatio: controller.value.aspectRatio,
         customControls: SettingsService.isDesktop
-            ? const InstantHideDesktopVideoControls()
+            ? InstantHideDesktopVideoControls(
+                isHostActive: () =>
+                    mounted &&
+                    !_disposed &&
+                    _activeDisposeFuture == null &&
+                    identical(_chewieController, chewie),
+              )
             : null,
         routePageBuilder: _buildFullScreenRoutePage,
         errorBuilder: (context, errorMessage) {
@@ -452,7 +463,14 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
       }
       setState(() {});
     } catch (e) {
-      await controller?.dispose();
+      if (controller != null) {
+        if (controller.value.hasError || controller.value.isInitialized) {
+          await controller.dispose();
+        } else {
+          // create 阶段抛错时 _creatingCompleter 不会完成，避免 await dispose 永久挂起
+          unawaited(controller.dispose().catchError((Object _) {}));
+        }
+      }
       if (!mounted || _released || generation != _initGeneration) return;
       _errorMessage = e.toString();
       setState(() {});
@@ -492,14 +510,58 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
   @override
   void dispose() {
     _disposed = true;
+    final closingPaths = <String>{
+      if (_activeControllerPath != null && _activeControllerPath!.isNotEmpty)
+        _activeControllerPath!,
+      if (_inflightInitPath != null && _inflightInitPath!.isNotEmpty)
+        _inflightInitPath!,
+    };
+    final inflight = _inflightInitFuture;
+    final hasActiveHandle = _videoController != null ||
+        inflight != null ||
+        _activeDisposeFuture != null;
+    if (hasActiveHandle) {
+      final currentPath = MediaHandleService.normalizePath(widget.file.path);
+      if (currentPath.isNotEmpty) {
+        closingPaths.add(currentPath);
+      }
+    }
+    final videoToPause = _videoController;
+    final isFullScreen =
+        _fullScreenRoute != null || _chewieController?.isFullScreen == true;
+
     MediaHandleService.unregister(this);
     MediaHandleService.unregister(_pendingMediaHandleToken);
     _initGeneration++;
-    if (_fullScreenRoute != null || _chewieController?.isFullScreen == true) {
-      unawaited(_videoController?.pause());
+    if (isFullScreen) {
+      if (videoToPause != null) {
+        // 避免在 finalizeTree 锁树阶段同步触发 pause() 通知全屏路由子树
+        scheduleMicrotask(() {
+          unawaited(videoToPause.pause());
+        });
+      }
       _markRouteClosing(_fullScreenRoute, deferMicrotask: true);
     }
-    unawaited(_disposeControllersAsync());
+    final disposeFuture = _disposeControllersAsync();
+    if (hasActiveHandle && closingPaths.isNotEmpty) {
+      final cleanupFuture = Future.wait<void>([
+        if (inflight != null) inflight.catchError((Object _) {}),
+        disposeFuture.catchError((Object _) {}),
+      ]).then((_) {});
+      final closingTokens = <Object>[];
+      for (final path in closingPaths) {
+        final token = Object();
+        closingTokens.add(token);
+        MediaHandleService.register(token, path, () => cleanupFuture);
+      }
+      unawaited(
+        cleanupFuture.whenComplete(() {
+          for (final token in closingTokens) {
+            MediaHandleService.unregister(token);
+          }
+        }),
+      );
+    }
     super.dispose();
   }
 

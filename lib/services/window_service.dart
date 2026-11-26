@@ -96,34 +96,45 @@ class WindowService with TrayListener, WindowListener {
     }
   }
 
+  void _guardAsync(Future<void> future, String context) {
+    unawaited(
+      future.catchError((Object e) {
+        debugPrint('[WindowService] $context failed: $e');
+      }),
+    );
+  }
+
   @override
   void onTrayMenuItemClick(MenuItem menuItem) {
     switch (menuItem.key) {
       case 'show_main':
-        showMainWindow();
+        _guardAsync(showMainWindow(), 'showMainWindow');
       case 'show_overlay':
-        if (_targetOverlayVisible) {
-          hideOverlay();
-        } else {
-          showOverlay();
-        }
+        _guardAsync(
+          _targetOverlayVisible ? hideOverlay() : showOverlay(),
+          'toggleOverlayFromTray',
+        );
       case 'exit':
-        forceExitApp();
+        _guardAsync(forceExitApp(), 'forceExitApp');
     }
   }
 
   @override
   void onTrayIconMouseDown() {
-    showMainWindow();
+    _guardAsync(showMainWindow(), 'onTrayIconMouseDown');
   }
 
   @override
   void onTrayIconRightMouseDown() {
-    trayManager.popUpContextMenu();
+    _guardAsync(trayManager.popUpContextMenu(), 'onTrayIconRightMouseDown');
   }
 
   @override
-  void onWindowClose() async {
+  void onWindowClose() {
+    _guardAsync(_handleWindowClose(), 'onWindowClose');
+  }
+
+  Future<void> _handleWindowClose() async {
     if (_settings.getCloseToTray()) {
       await windowManager.hide();
       _isMainWindowVisible = false;
@@ -171,9 +182,8 @@ class WindowService with TrayListener, WindowListener {
   }
 
   Future<void> _enqueueOverlayTransition(Future<void> Function() task) {
-    final next =
-        _overlaySyncQueue.catchError((Object _) {}).then((_) => task());
-    _overlaySyncQueue = next;
+    final next = _overlaySyncQueue.then((_) => task());
+    _overlaySyncQueue = next.catchError((Object _) {});
     return next;
   }
 
@@ -234,17 +244,30 @@ class WindowService with TrayListener, WindowListener {
   }
 
   Future<void> _performForceExit() async {
-    await onExitApp?.call();
-    _removeListeners();
-    await trayManager.destroy();
+    try {
+      await onExitApp?.call();
+    } catch (e) {
+      debugPrint('[WindowService] Error in onExitApp: $e');
+    }
+    try {
+      await trayManager.destroy();
+    } catch (e) {
+      debugPrint('[WindowService] Error destroying tray: $e');
+    }
     try {
       await onCloseDatabase?.call();
       debugPrint('[WindowService] Database closed successfully.');
     } catch (e) {
       debugPrint('[WindowService] Error closing database: $e');
     }
-    await windowManager.setPreventClose(false);
-    await windowManager.close();
+    try {
+      await windowManager.setPreventClose(false);
+      await windowManager.close();
+      _removeListeners();
+    } catch (e) {
+      _exitFuture = null;
+      debugPrint('[WindowService] Error closing window: $e');
+    }
   }
 
   Future<void> dispose() async {

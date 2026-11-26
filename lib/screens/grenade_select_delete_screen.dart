@@ -122,21 +122,27 @@ class _GrenadeSelectDeleteScreenState
 
       if (confirmed != true || !mounted) return;
 
+      ModalRoute<dynamic>? progressRoute;
+      NavigatorState? progressNav;
       showDialog<void>(
         context: context,
         barrierDismissible: false,
-        builder: (ctx) => const PopScope(
-          canPop: false,
-          child: AlertDialog(
-            content: Row(
-              children: [
-                CircularProgressIndicator(),
-                SizedBox(width: 16),
-                Text('正在删除...'),
-              ],
+        builder: (dialogCtx) {
+          progressRoute ??= ModalRoute.of(dialogCtx);
+          progressNav ??= Navigator.maybeOf(dialogCtx);
+          return const PopScope(
+            canPop: false,
+            child: AlertDialog(
+              content: Row(
+                children: [
+                  CircularProgressIndicator(),
+                  SizedBox(width: 16),
+                  Text('正在删除...'),
+                ],
+              ),
             ),
-          ),
-        ),
+          );
+        },
       );
 
       var deletedCount = 0;
@@ -152,8 +158,16 @@ class _GrenadeSelectDeleteScreenState
       } catch (e) {
         deleteError = e;
       } finally {
-        if (mounted) {
-          Navigator.of(context, rootNavigator: true).pop();
+        // 按捕获到的自身路由精确关闭进度条，避免误关闭后续路由
+        if (progressRoute != null &&
+            progressRoute!.isActive &&
+            progressNav != null &&
+            progressNav!.mounted) {
+          if (progressRoute!.isCurrent) {
+            progressNav!.pop();
+          } else {
+            progressNav!.removeRoute(progressRoute!);
+          }
         }
       }
 

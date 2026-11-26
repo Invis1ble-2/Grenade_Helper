@@ -312,6 +312,22 @@ class PackagePreviewParser {
             ..addAll(filteredMaps);
         }
 
+        final creatableMapNames = <String>{};
+        final creatableLayersByMap = <String, Set<String>>{};
+        for (final mapData in maps) {
+          final normMap = normalizeMapNameKey(mapData.mapName);
+          if (normMap.isEmpty) continue;
+          creatableMapNames.add(normMap);
+          final layerSet =
+              creatableLayersByMap.putIfAbsent(normMap, () => <String>{});
+          for (final layer in mapData.layers) {
+            final lowerLayer = layer.name.trim().toLowerCase();
+            if (lowerLayer.isNotEmpty) {
+              layerSet.add(lowerLayer);
+            }
+          }
+        }
+
         final grenadesByMap = <String, List<GrenadePreviewItem>>{};
         final displayMapNameByNorm = <String, String>{};
         final seenPreviewUniqueIds = <String>{};
@@ -360,11 +376,21 @@ class PackagePreviewParser {
             }
             uniqueId = candidateId;
           }
-          var status = ImportStatus.newItem;
+          var status = ImportStatus.skip;
+          final hasCreatableLayers =
+              creatableLayersByMap[normMapKey]?.isNotEmpty ?? false;
 
-          if (map != null) {
+          if (map == null) {
+            if (creatableMapNames.contains(normMapKey) && hasCreatableLayers) {
+              status = ImportStatus.newItem;
+            }
+          } else {
             final layer = await resolveTargetLayerForImport(map, layerName);
-            if (layer != null) {
+            if (layer == null) {
+              if (!isBuiltinAssetMap(map) && hasCreatableLayers) {
+                status = ImportStatus.newItem;
+              }
+            } else {
               final existing = await findExistingGrenadeForImport(
                 isar,
                 layer,
@@ -373,16 +399,16 @@ class PackagePreviewParser {
                 xRatio: xRatio,
                 yRatio: yRatio,
               );
-              if (existing != null) {
-                if (await lanSyncBuilder.shouldImportGrenadeOverLocal(
-                  existing,
-                  item,
-                  packageFileHashes,
-                )) {
-                  status = ImportStatus.update;
-                } else {
-                  status = ImportStatus.skip;
-                }
+              if (existing == null) {
+                status = ImportStatus.newItem;
+              } else if (await lanSyncBuilder.shouldImportGrenadeOverLocal(
+                existing,
+                item,
+                packageFileHashes,
+              )) {
+                status = ImportStatus.update;
+              } else {
+                status = ImportStatus.skip;
               }
             }
           }
@@ -404,12 +430,16 @@ class PackagePreviewParser {
         }
 
         final metadataPreviewCounts = await _buildMetadataPreviewCounts(
+          schemaVersion: schemaVersion,
           tags: tags,
           areas: areas,
           favoriteFolders: favoriteFolders,
           impactGroups: impactGroups,
           maps: maps,
           packageFileHashes: packageFileHashes,
+          availablePackageFiles: availablePackageFiles,
+          creatableMapNames: creatableMapNames,
+          creatableLayersByMap: creatableLayersByMap,
         );
 
         return PackagePreviewResult(
@@ -446,37 +476,86 @@ class PackagePreviewParser {
   }
 
   Future<MetadataPreviewCounts> _buildMetadataPreviewCounts({
+    required int schemaVersion,
     required List<PackageTagData> tags,
     required List<PackageAreaData> areas,
     required List<PackageFavoriteFolderData> favoriteFolders,
     required List<PackageImpactGroupData> impactGroups,
     required List<PackageMapData> maps,
     required Map<String, String> packageFileHashes,
+    required Set<String> availablePackageFiles,
+    required Set<String> creatableMapNames,
+    required Map<String, Set<String>> creatableLayersByMap,
   }) async {
-    final creatableMapNames = <String>{};
-    final creatableLayersByMap = <String, Set<String>>{};
-    for (final mapData in maps) {
-      final normMap = normalizeMapNameKey(mapData.mapName);
-      if (normMap.isEmpty) continue;
-      creatableMapNames.add(normMap);
-      final layerSet =
-          creatableLayersByMap.putIfAbsent(normMap, () => <String>{});
-      for (final layer in mapData.layers) {
-        final lowerLayer = layer.name.trim().toLowerCase();
-        if (lowerLayer.isNotEmpty) {
-          layerSet.add(lowerLayer);
-        }
-      }
-    }
-
+    final tagMapNames = <String>{
+      for (final tag in tags)
+        if (tag.mapName.trim().isNotEmpty) tag.mapName.trim(),
+      for (final area in areas)
+        if (area.mapName.trim().isNotEmpty) area.mapName.trim(),
+    };
+    final previewTagContext = await buildLocalTagContext(isar, tagMapNames);
     final creatableTagsByScopedUuid = <String, PackageTagData>{};
     final creatableTagsByMapAndSemantic = <String, PackageTagData>{};
+    final resolvedTagDimensionByScopedKey = <String, int>{};
     for (final tag in tags) {
       final normMap = normalizeMapNameKey(tag.mapName);
       final uuid = tag.tagUuid.trim();
       if (normMap.isEmpty || uuid.isEmpty) continue;
-      creatableTagsByScopedUuid[scopedTagUuidKey(normMap, uuid)] = tag;
+      final scopedKey = scopedTagUuidKey(normMap, uuid);
       final lowerName = tag.name.trim().toLowerCase();
+      final map = previewTagContext.mapByName[tag.mapName.trim()];
+      if (map == null) {
+        if (!creatableMapNames.contains(normMap)) continue;
+        resolvedTagDimensionByScopedKey[scopedKey] = tag.dimension;
+        creatableTagsByScopedUuid[scopedKey] = tag;
+        if (lowerName.isNotEmpty) {
+          creatableTagsByMapAndSemantic[
+              '$normMap|${tag.dimension}|$lowerName'] = tag;
+        }
+        continue;
+      }
+
+      final localByUuid = previewTagContext.findByMapAndUuid(map.id, uuid);
+      if (localByUuid != null) {
+        final rejectedByNewerLocal =
+            tag.updatedAt < localByUuid.updatedAt.millisecondsSinceEpoch;
+        if (rejectedByNewerLocal) {
+          resolvedTagDimensionByScopedKey[scopedKey] = localByUuid.dimension;
+          continue;
+        }
+        final willApplyShared =
+            tag.updatedAt > localByUuid.updatedAt.millisecondsSinceEpoch &&
+                isTagDifferent(localByUuid, tag);
+        resolvedTagDimensionByScopedKey[scopedKey] =
+            willApplyShared ? tag.dimension : localByUuid.dimension;
+        if (willApplyShared &&
+            tag.dimension == TagDimension.area &&
+            lowerName.isNotEmpty) {
+          creatableTagsByMapAndSemantic[
+              '$normMap|${tag.dimension}|$lowerName'] = tag;
+        }
+        continue;
+      }
+
+      final semanticTag = previewTagContext
+          .localBySemantic[semanticTagKey(map.id, tag.dimension, tag.name)];
+      if (semanticTag != null) {
+        final rejectedByNewerLocal =
+            tag.updatedAt < semanticTag.updatedAt.millisecondsSinceEpoch;
+        if (rejectedByNewerLocal) {
+          resolvedTagDimensionByScopedKey[scopedKey] = semanticTag.dimension;
+          continue;
+        }
+        final willApplyShared =
+            tag.updatedAt > semanticTag.updatedAt.millisecondsSinceEpoch &&
+                isTagDifferent(semanticTag, tag);
+        resolvedTagDimensionByScopedKey[scopedKey] =
+            willApplyShared ? tag.dimension : semanticTag.dimension;
+        continue;
+      }
+
+      resolvedTagDimensionByScopedKey[scopedKey] = tag.dimension;
+      creatableTagsByScopedUuid[scopedKey] = tag;
       if (lowerName.isNotEmpty) {
         creatableTagsByMapAndSemantic['$normMap|${tag.dimension}|$lowerName'] =
             tag;
@@ -497,21 +576,27 @@ class PackagePreviewParser {
       creatableLayersByMap: creatableLayersByMap,
       creatableTagsByScopedUuid: creatableTagsByScopedUuid,
       creatableTagsByMapAndSemantic: creatableTagsByMapAndSemantic,
+      resolvedTagDimensionByScopedKey: resolvedTagDimensionByScopedKey,
     );
-    final changedFavoriteFolders = await _countChangedPreviewFavoriteFolders(
-      favoriteFolders,
-      byMap,
-      creatableMapNames: creatableMapNames,
-    );
-    final changedImpactGroups = await _countChangedPreviewImpactGroups(
-      impactGroups,
-      byMap,
-      creatableMapNames: creatableMapNames,
-      creatableLayersByMap: creatableLayersByMap,
-    );
+    final changedFavoriteFolders = schemaVersion < 3
+        ? 0
+        : await _countChangedPreviewFavoriteFolders(
+            favoriteFolders,
+            byMap,
+            creatableMapNames: creatableMapNames,
+          );
+    final changedImpactGroups = schemaVersion < 3
+        ? 0
+        : await _countChangedPreviewImpactGroups(
+            impactGroups,
+            byMap,
+            creatableMapNames: creatableMapNames,
+            creatableLayersByMap: creatableLayersByMap,
+          );
     final changedMaps = await _countChangedPreviewMaps(
       maps,
       packageFileHashes: packageFileHashes,
+      availablePackageFiles: availablePackageFiles,
       byMap: byMap,
     );
     return MetadataPreviewCounts(
@@ -610,6 +695,7 @@ class PackagePreviewParser {
     required Map<String, Set<String>> creatableLayersByMap,
     required Map<String, PackageTagData> creatableTagsByScopedUuid,
     required Map<String, PackageTagData> creatableTagsByMapAndSemantic,
+    required Map<String, int> resolvedTagDimensionByScopedKey,
   }) async {
     if (areas.isEmpty) return 0;
     final dedupedShared = <String, PackageAreaData>{};
@@ -673,17 +759,28 @@ class PackagePreviewParser {
             (lowerLayer.isNotEmpty &&
                 (creatableLayersByMap[normMap]?.contains(lowerLayer) ?? false));
         final lowerAreaName = shared.name.trim().toLowerCase();
-        final tagAvailable = localTag != null ||
-            (mapAvailable &&
-                (creatableTagsByScopedUuid.containsKey(scopedKey) ||
-                    (sharedTag == null &&
-                        lowerAreaName.isNotEmpty &&
-                        creatableTagsByMapAndSemantic.containsKey(
-                            '$normMap|${TagDimension.area}|$lowerAreaName'))));
-        if (mapAvailable && layerAvailable && tagAvailable) {
+        final creatableTag = creatableTagsByScopedUuid[scopedKey] ??
+            (sharedTag == null && lowerAreaName.isNotEmpty
+                ? creatableTagsByMapAndSemantic[
+                    '$normMap|${TagDimension.area}|$lowerAreaName']
+                : null);
+        final tagAvailable =
+            localTag != null || (mapAvailable && creatableTag != null);
+        final finalDim = resolvedTagDimensionByScopedKey[scopedKey] ??
+            localTag?.dimension ??
+            creatableTag?.dimension;
+        if (mapAvailable &&
+            layerAvailable &&
+            tagAvailable &&
+            finalDim == TagDimension.area) {
           count++;
           _recordMapMetadataChange(byMap, shared.mapName);
         }
+        continue;
+      }
+      final finalTagDimension =
+          resolvedTagDimensionByScopedKey[scopedKey] ?? localTag.dimension;
+      if (finalTagDimension != TagDimension.area) {
         continue;
       }
       final cacheKey = '${map.id}|${localTag.id}';
@@ -906,6 +1003,7 @@ class PackagePreviewParser {
   Future<int> _countChangedPreviewMaps(
     List<PackageMapData> maps, {
     required Map<String, String> packageFileHashes,
+    required Set<String> availablePackageFiles,
     required Map<String, int> byMap,
   }) async {
     if (maps.isEmpty) return 0;
@@ -918,6 +1016,8 @@ class PackagePreviewParser {
             shared,
             local,
             packageFileHashes: packageFileHashes,
+            availablePackageFiles: availablePackageFiles,
+            treatMissingPackageFileAsNoop: true,
           )) {
         count++;
         _recordMapMetadataChange(byMap, shared.mapName);

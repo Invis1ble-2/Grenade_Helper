@@ -210,8 +210,9 @@ void main() {
     );
     await tester.pump();
 
-    // 无原生插件时 VideoPlayerController.initialize 无法完成，界面保持加载指示器
-    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    // 无原生插件时 create 阶段抛错不再挂起等待，立即脱离加载态展示错误文本
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(find.textContaining('UnimplementedError'), findsOneWidget);
 
     await tester.pumpWidget(
       MaterialApp(
@@ -221,7 +222,8 @@ void main() {
       ),
     );
     await tester.pump();
-    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(find.textContaining('UnimplementedError'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();

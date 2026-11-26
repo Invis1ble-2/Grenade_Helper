@@ -389,7 +389,7 @@ class PackageExportEngine {
       for (final area in areas) {
         if (!usedMapIds.contains(area.mapId)) continue;
         final tag = tagById[area.tagId];
-        if (tag == null) continue;
+        if (tag == null || tag.dimension != TagDimension.area) continue;
         final tagUuid = tag.tagUuid.trim();
         if (tagUuid.isEmpty) continue;
         final mapName = mapById[area.mapId]?.name ?? '';

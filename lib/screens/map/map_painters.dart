@@ -7,6 +7,7 @@ import '../../models.dart';
 import '../../spawn_point_data.dart';
 import '../../widgets/grenade_type_icon.dart';
 import '../../widgets/square_brush.dart';
+import '../area_draw/area_draw_models.dart';
 import 'map_clustering.dart';
 
 export '../../widgets/dashed_line_painter.dart' show DashedLinePainter;
@@ -393,7 +394,7 @@ class ClusterBatchPainter extends CustomPainter {
 }
 
 class ImpactAreaPainter extends CustomPainter {
-  final List<Map<String, dynamic>> strokes;
+  final List<DrawStroke> strokes;
   final List<Offset> currentStroke;
   final double currentStrokeWidth;
   final bool isCurrentEraser;
@@ -420,37 +421,29 @@ class ImpactAreaPainter extends CustomPainter {
     );
 
     for (final stroke in strokes) {
-      final rawPoints = stroke['points'] ?? stroke['p'];
-      if (rawPoints is! List) continue;
-      final points = <Offset>[];
-      for (final p in rawPoints) {
-        if (p is List && p.length >= 2 && p[0] is num && p[1] is num) {
-          points
-              .add(Offset((p[0] as num).toDouble(), (p[1] as num).toDouble()));
-        } else if (p is Map && p['x'] is num && p['y'] is num) {
-          points.add(
-              Offset((p['x'] as num).toDouble(), (p['y'] as num).toDouble()));
-        }
-      }
-      if (points.isEmpty) continue;
-      final widthRatio =
-          ((stroke['widthRatio'] as num?) ?? (stroke['w'] as num?))?.toDouble();
-      final width = widthRatio != null
-          ? ((widthRatio > 1.0 ? widthRatio / 1000.0 : widthRatio) *
-                  imageBounds.width)
-              .clamp(3.0, 120.0)
-          : ((stroke['strokeWidth'] as num?)?.toDouble() ?? 15.0);
-      final isEraser = stroke['isEraser'] as bool? ?? false;
-      final isShape = stroke['isShape'] as bool? ?? false;
-      if (!isShape && parseSquareBrush(stroke)) {
+      if (stroke.points.isEmpty) continue;
+      final width = (stroke.widthRatio * imageBounds.width).clamp(3.0, 120.0);
+      if (!stroke.isShape && stroke.isSquare) {
         final paint = Paint()
-          ..color = isEraser ? Colors.transparent : color.withValues(alpha: 1.0)
-          ..blendMode = isEraser ? BlendMode.clear : BlendMode.srcOver;
+          ..color = stroke.isEraser
+              ? Colors.transparent
+              : color.withValues(alpha: 1.0)
+          ..blendMode = stroke.isEraser ? BlendMode.clear : BlendMode.srcOver;
         paintSquareBrush(
-            canvas, points.map(_limitPoint).toList(), width, paint);
+          canvas,
+          stroke.points.map(_limitPoint).toList(growable: false),
+          width,
+          paint,
+        );
         continue;
       }
-      _drawStroke(canvas, points, width, isEraser, isShape: isShape);
+      _drawStroke(
+        canvas,
+        stroke.points,
+        width,
+        stroke.isEraser,
+        isShape: stroke.isShape,
+      );
     }
 
     if (currentStroke.isNotEmpty) {

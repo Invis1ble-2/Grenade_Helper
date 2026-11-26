@@ -388,8 +388,12 @@ class PackageImportEntityUpserter {
             !selectedUniqueIds.contains(item.uniqueId)) {
           continue;
         }
-        final itemMap =
-            (item.rawData['mapName'] as String? ?? entry.key).trim();
+        final rawItemMap = (item.rawData['mapName'] as String?)?.trim() ?? '';
+        final itemMap = rawItemMap.isNotEmpty
+            ? rawItemMap
+            : (item.mapName.trim().isNotEmpty
+                ? item.mapName.trim()
+                : entry.key.trim());
         for (final uuid in readTagUuids(item.rawData)) {
           addRef(itemMap, uuid);
         }
@@ -407,6 +411,7 @@ class PackageImportEntityUpserter {
     required Map<String, ImportTagConflictResolution> tagResolutions,
     Set<String>? allowedMapNames,
     Set<String>? selectedUniqueIds,
+    Set<int>? outSyncedAreaIds,
     void Function(int changedCount)? onChangedCount,
   }) async {
     if (selectedTagUuids.isEmpty) {
@@ -582,6 +587,8 @@ class PackageImportEntityUpserter {
     final toCreate = <Tag>[];
     final createdMappings = <({String mapName, String sharedUuid, Tag tag})>[];
     final tagsNeedingAreaSync = <Tag>[];
+    final demotedAreaTags =
+        <({Tag tag, bool wasSystemArea, String prevUuid})>[];
     final demotedSystemTags = <({int mapId, String oldUuid})>[];
     final tagIdByUuid = <String, int>{};
 
@@ -619,15 +626,25 @@ class PackageImportEntityUpserter {
               contentDifferent: isTagDifferent(localByUuid, shared),
             )) {
           final wasSystem = localByUuid.isSystem;
-          final oldUuid = localByUuid.tagUuid.trim();
+          final wasArea = localByUuid.dimension == TagDimension.area;
+          final wasSystemArea = wasSystem && wasArea;
+          final prevUuid = localByUuid.tagUuid.trim();
           final nameOrColorChanged = localByUuid.name != shared.name ||
               localByUuid.colorValue != shared.colorValue;
           applySharedFieldsAndSyncSemantic(localByUuid, shared, map.id);
-          if (wasSystem && !localByUuid.isSystem && oldUuid.isNotEmpty) {
-            demotedSystemTags.add((mapId: map.id, oldUuid: oldUuid));
+          final demotedFromArea =
+              wasArea && localByUuid.dimension != TagDimension.area;
+          if (wasSystem && !localByUuid.isSystem && prevUuid.isNotEmpty) {
+            demotedSystemTags.add((mapId: map.id, oldUuid: prevUuid));
           }
           toPut.add(localByUuid);
-          if (nameOrColorChanged) {
+          if (demotedFromArea) {
+            demotedAreaTags.add((
+              tag: localByUuid,
+              wasSystemArea: wasSystemArea,
+              prevUuid: prevUuid,
+            ));
+          } else if (nameOrColorChanged) {
             tagsNeedingAreaSync.add(localByUuid);
           }
         }
@@ -655,6 +672,8 @@ class PackageImportEntityUpserter {
               contentDifferent: contentDifferent,
             )) {
           final wasSystem = semanticTag.isSystem;
+          final wasArea = semanticTag.dimension == TagDimension.area;
+          final wasSystemArea = wasSystem && wasArea;
           final oldTagUuid = semanticTag.tagUuid.trim();
           var uuidChanged = false;
           final nameOrColorChanged = semanticTag.name != shared.name ||
@@ -683,6 +702,8 @@ class PackageImportEntityUpserter {
             }
           }
           applySharedFieldsAndSyncSemantic(semanticTag, shared, map.id);
+          final demotedFromArea =
+              wasArea && semanticTag.dimension != TagDimension.area;
           if (!isPendingCreate &&
               wasSystem &&
               (!semanticTag.isSystem || uuidChanged) &&
@@ -691,7 +712,13 @@ class PackageImportEntityUpserter {
           }
           if (!isPendingCreate) {
             toPut.add(semanticTag);
-            if (nameOrColorChanged) {
+            if (demotedFromArea) {
+              demotedAreaTags.add((
+                tag: semanticTag,
+                wasSystemArea: wasSystemArea,
+                prevUuid: oldTagUuid,
+              ));
+            } else if (nameOrColorChanged) {
               tagsNeedingAreaSync.add(semanticTag);
             }
           }
@@ -733,6 +760,56 @@ class PackageImportEntityUpserter {
       context.localBySemantic[semanticKey] = newTag;
     }
 
+    final demotedAreaTagIds = <int>{};
+    final builtinAreaKeysToMark =
+        <({int mapId, String uuid, String layerName})>[];
+    if (demotedAreaTags.isNotEmpty) {
+      final layerNameById = <int, String>{};
+      final mapByIdCache = <int, GameMap?>{};
+      for (final entry in demotedAreaTags) {
+        final target = entry.tag;
+        if (target.id == Isar.autoIncrement ||
+            !demotedAreaTagIds.add(target.id)) {
+          continue;
+        }
+        if (!entry.wasSystemArea || entry.prevUuid.isEmpty) continue;
+        final linkedAreas =
+            await isar.mapAreas.filter().tagIdEqualTo(target.id).findAll();
+        for (final area in linkedAreas) {
+          var layerName = 'Default';
+          if (area.layerId != null) {
+            var cached = layerNameById[area.layerId!];
+            if (cached == null) {
+              final areaMap = mapByIdCache[area.mapId] ??=
+                  await isar.gameMaps.get(area.mapId);
+              if (areaMap != null) {
+                await areaMap.layers.load();
+                for (final layer in areaMap.layers) {
+                  layerNameById[layer.id] = layer.name;
+                }
+              }
+              cached = layerNameById[area.layerId!];
+              if (cached == null) {
+                final layer = await isar.mapLayers.get(area.layerId!);
+                if (layer != null) {
+                  cached = layer.name;
+                  layerNameById[layer.id] = cached;
+                }
+              }
+            }
+            if (cached != null && cached.trim().isNotEmpty) {
+              layerName = cached.trim();
+            }
+          }
+          builtinAreaKeysToMark.add((
+            mapId: area.mapId,
+            uuid: entry.prevUuid,
+            layerName: layerName,
+          ));
+        }
+      }
+    }
+
     if (toPut.isNotEmpty || toCreate.isNotEmpty) {
       await isar.writeTxn(() async {
         if (toPut.isNotEmpty) {
@@ -741,10 +818,24 @@ class PackageImportEntityUpserter {
         for (final tag in toCreate) {
           await isar.tags.put(tag);
         }
+        if (demotedAreaTagIds.isNotEmpty) {
+          final deleteIds = <int>{};
+          for (final tagId in demotedAreaTagIds) {
+            final linkedAreas =
+                await isar.mapAreas.filter().tagIdEqualTo(tagId).findAll();
+            for (final area in linkedAreas) {
+              deleteIds.add(area.id);
+            }
+          }
+          if (deleteIds.isNotEmpty) {
+            await isar.mapAreas.deleteAll(deleteIds.toList(growable: false));
+          }
+        }
         if (tagsNeedingAreaSync.isNotEmpty) {
           final areasToSync = <MapArea>[];
           final syncedTagIds = <int>{};
           for (final tag in tagsNeedingAreaSync) {
+            if (demotedAreaTagIds.contains(tag.id)) continue;
             if (!syncedTagIds.add(tag.id)) continue;
             final linkedAreas =
                 await isar.mapAreas.filter().tagIdEqualTo(tag.id).findAll();
@@ -754,6 +845,10 @@ class PackageImportEntityUpserter {
               }
               area.name = tag.name;
               area.colorValue = tag.colorValue;
+              if (tag.updatedAt.isAfter(area.updatedAt)) {
+                area.updatedAt = tag.updatedAt;
+              }
+              outSyncedAreaIds?.add(area.id);
               areasToSync.add(area);
             }
           }
@@ -764,10 +859,17 @@ class PackageImportEntityUpserter {
       });
     }
 
-    if (demotedSystemTags.isNotEmpty) {
+    if (demotedSystemTags.isNotEmpty || builtinAreaKeysToMark.isNotEmpty) {
       final ensurer = SystemTagEnsurer(isar);
       for (final entry in demotedSystemTags) {
         await ensurer.markDeletedSystemTagUuid(entry.mapId, entry.oldUuid);
+      }
+      for (final entry in builtinAreaKeysToMark) {
+        await ensurer.markDeletedBuiltinAreaKey(
+          entry.mapId,
+          entry.uuid,
+          entry.layerName,
+        );
       }
     }
 
@@ -806,10 +908,11 @@ class PackageImportEntityUpserter {
     required Map<String, int> tagIdByUuid,
     required Map<String, ImportAreaConflictResolution> areaResolutions,
     Set<String>? allowedMapNames,
+    Set<int>? tagSyncedAreaIds,
     void Function(int changedCount)? onChangedCount,
   }) async {
     if (preview.areas.isEmpty || selectedTagUuids.isEmpty) {
-      onChangedCount?.call(0);
+      onChangedCount?.call(tagSyncedAreaIds?.length ?? 0);
       return;
     }
 
@@ -825,7 +928,7 @@ class PackageImportEntityUpserter {
       }
     }
     if (mapNames.isEmpty) {
-      onChangedCount?.call(0);
+      onChangedCount?.call(tagSyncedAreaIds?.length ?? 0);
       return;
     }
 
@@ -857,7 +960,11 @@ class PackageImportEntityUpserter {
       final map = mapByNormName[normalizeMapNameKey(shared.mapName)];
       if (map == null) continue;
       final finalTag = tagById[tagId] ?? await isar.tags.get(tagId);
-      if (finalTag == null || finalTag.mapId != map.id) continue;
+      if (finalTag == null ||
+          finalTag.mapId != map.id ||
+          finalTag.dimension != TagDimension.area) {
+        continue;
+      }
       tagById[tagId] = finalTag;
       final layer = await resolveTargetLayerForImport(map, shared.layerName);
       if (layer == null ||
@@ -897,12 +1004,24 @@ class PackageImportEntityUpserter {
       final target = sameLayer.first;
       final resolution =
           areaResolutions[scopedKey] ?? areaResolutions[shared.tagUuid];
-      final contentDifferent = !isSharedAreaEquivalent(target, shared);
+      final isEquivalent = isSharedAreaEquivalent(target, shared);
+      if (isEquivalent) {
+        if (resolution != ImportAreaConflictResolution.keepLocal &&
+            shared.updatedAt > target.updatedAt.millisecondsSinceEpoch) {
+          target.updatedAt =
+              DateTime.fromMillisecondsSinceEpoch(shared.updatedAt);
+          putAreas.add(target);
+          for (final duplicate in sameLayer.skip(1)) {
+            deleteAreaIds.add(duplicate.id);
+          }
+        }
+        continue;
+      }
+      const contentDifferent = true;
       final shouldApplyShared =
           resolution == ImportAreaConflictResolution.overwriteShared ||
               (resolution == null &&
-                  shared.updatedAt > target.updatedAt.millisecondsSinceEpoch &&
-                  contentDifferent);
+                  shared.updatedAt > target.updatedAt.millisecondsSinceEpoch);
       if (!shouldApplyShared) {
         continue;
       }
@@ -924,7 +1043,7 @@ class PackageImportEntityUpserter {
     }
 
     if (putAreas.isEmpty && deleteAreaIds.isEmpty) {
-      onChangedCount?.call(0);
+      onChangedCount?.call(tagSyncedAreaIds?.length ?? 0);
       return;
     }
     await isar.writeTxn(() async {
@@ -935,6 +1054,15 @@ class PackageImportEntityUpserter {
         await isar.mapAreas.delete(id);
       }
     });
-    onChangedCount?.call(putAreas.length);
+    final changedAreaIds = <int>{...?tagSyncedAreaIds};
+    var extraNewCount = 0;
+    for (final area in putAreas) {
+      if (area.id != Isar.autoIncrement) {
+        changedAreaIds.add(area.id);
+      } else {
+        extraNewCount++;
+      }
+    }
+    onChangedCount?.call(changedAreaIds.length + extraNewCount);
   }
 }

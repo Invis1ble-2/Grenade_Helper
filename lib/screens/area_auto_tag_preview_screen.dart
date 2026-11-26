@@ -35,6 +35,7 @@ class _AreaAutoTagPreviewScreenState
 
   bool _isLoading = true;
   bool _isSyncing = false;
+  int _loadGeneration = 0;
   bool _showImpact = false;
   bool _tagByImpact = false;
   bool _showOnlyMatched = false;
@@ -67,6 +68,7 @@ class _AreaAutoTagPreviewScreenState
   }
 
   Future<void> _loadData({bool showLoading = true}) async {
+    final generation = ++_loadGeneration;
     if (showLoading) {
       setState(() => _isLoading = true);
     }
@@ -75,7 +77,7 @@ class _AreaAutoTagPreviewScreenState
         widget.area,
         previewLayerId: _selectedPreviewLayerId,
       );
-      if (!mounted) return;
+      if (!mounted || generation != _loadGeneration) return;
       setState(() {
         _layer = evaluation.previewLayer;
         _availableLayers = evaluation.availableLayers;
@@ -88,7 +90,7 @@ class _AreaAutoTagPreviewScreenState
         _strokeGroups = evaluation.previewLayerStrokeGroups;
       });
     } finally {
-      if (mounted) {
+      if (mounted && generation == _loadGeneration && _isLoading) {
         setState(() => _isLoading = false);
       }
     }
@@ -98,19 +100,34 @@ class _AreaAutoTagPreviewScreenState
     if (_isSyncing) return;
     setState(() => _isSyncing = true);
 
-    final result = await _areaService.syncAreaTag(widget.area,
-        useImpactPoint: _tagByImpact);
-    sendOverlayCommand('reload_data');
+    try {
+      final result = await _areaService.syncAreaTag(widget.area,
+          useImpactPoint: _tagByImpact);
+      sendOverlayCommand('reload_data');
 
-    if (!mounted) return;
-    setState(() => _isSyncing = false);
+      if (!mounted) return;
+      setState(() => _isSyncing = false);
 
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      content: Text(
-          '${_tagByImpact ? "按爆点" : "按站位"}同步：处理${result.processedGrenades}个，命中${result.matchedGrenades}个，新增${result.addedLinks}条，移除${result.removedLinks}条'),
-      backgroundColor: Colors.green,
-    ));
-    await _loadData(showLoading: false);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(
+            '${_tagByImpact ? "按爆点" : "按站位"}同步：处理${result.processedGrenades}个，命中${result.matchedGrenades}个，新增${result.addedLinks}条，移除${result.removedLinks}条'),
+        backgroundColor: Colors.green,
+      ));
+      await _loadData(showLoading: false);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('同步区域标签失败: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    } finally {
+      if (mounted && _isSyncing) {
+        setState(() => _isSyncing = false);
+      }
+    }
   }
 
   ({int existing, int willAdd, int willRemove}) _buildSyncPreviewCounts() {

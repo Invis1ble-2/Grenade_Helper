@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 
+import '../../data/builtin_maps.dart';
 import '../../models.dart';
 import '../../models/map_area.dart';
 import '../../models/tag.dart';
@@ -278,15 +279,25 @@ Future<bool> isLocalFileEquivalentToPackagePath({
   required String localPath,
   required String sharedRawPath,
   required Map<String, String> packageFileHashes,
+  Set<String>? availablePackageFiles,
+  bool treatMissingPackageFileAsNoop = false,
 }) async {
-  final normalizedLocal = localPath.trim();
-  final normalizedShared = sharedRawPath.trim();
+  final normalizedShared = normalizeLegacyBuiltinAssetPath(sharedRawPath);
+  final rawLocal = localPath.trim();
+  final normalizedLocal = isAssetPath(rawLocal)
+      ? normalizeLegacyBuiltinAssetPath(rawLocal)
+      : rawLocal;
   if (normalizedShared.isEmpty) return normalizedLocal.isEmpty;
   if (isAssetPath(normalizedShared)) {
     return normalizedLocal == normalizedShared;
   }
-  if (normalizedLocal.isEmpty) return false;
   final fileName = extractArchiveFileNameFromPackagePath(normalizedShared);
+  if (treatMissingPackageFileAsNoop &&
+      fileName.isNotEmpty &&
+      !(availablePackageFiles?.contains(fileName) ?? false)) {
+    return true;
+  }
+  if (normalizedLocal.isEmpty) return false;
   final expectedHash = packageFileHashes[fileName] ?? '';
   if (expectedHash.isEmpty) {
     return normalizedLocal == normalizedShared;
@@ -299,11 +310,15 @@ Future<bool> isSharedMapEquivalentToLocal(
   PackageMapData shared,
   GameMap local, {
   required Map<String, String> packageFileHashes,
+  Set<String>? availablePackageFiles,
+  bool treatMissingPackageFileAsNoop = false,
 }) async {
   if (!await isLocalFileEquivalentToPackagePath(
     localPath: local.backgroundPath,
     sharedRawPath: shared.backgroundPath,
     packageFileHashes: packageFileHashes,
+    availablePackageFiles: availablePackageFiles,
+    treatMissingPackageFileAsNoop: treatMissingPackageFileAsNoop,
   )) {
     return false;
   }
@@ -311,6 +326,8 @@ Future<bool> isSharedMapEquivalentToLocal(
     localPath: local.iconPath,
     sharedRawPath: shared.iconPath,
     packageFileHashes: packageFileHashes,
+    availablePackageFiles: availablePackageFiles,
+    treatMissingPackageFileAsNoop: treatMissingPackageFileAsNoop,
   )) {
     return false;
   }
@@ -335,6 +352,8 @@ Future<bool> isSharedMapEquivalentToLocal(
       localPath: localLayer.assetPath,
       sharedRawPath: sharedLayer.assetPath,
       packageFileHashes: packageFileHashes,
+      availablePackageFiles: availablePackageFiles,
+      treatMissingPackageFileAsNoop: treatMissingPackageFileAsNoop,
     )) {
       return false;
     }
@@ -531,7 +550,12 @@ Set<String> collectSelectedMapNames(
   for (final entry in preview.grenadesByMap.entries) {
     for (final item in entry.value) {
       if (!selectedUniqueIds.contains(item.uniqueId)) continue;
-      final mapName = (item.rawData['mapName'] as String? ?? entry.key).trim();
+      final rawMapName = (item.rawData['mapName'] as String?)?.trim() ?? '';
+      final mapName = rawMapName.isNotEmpty
+          ? rawMapName
+          : (item.mapName.trim().isNotEmpty
+              ? item.mapName.trim()
+              : entry.key.trim());
       if (mapName.isNotEmpty) {
         mapNames.add(mapName);
       }

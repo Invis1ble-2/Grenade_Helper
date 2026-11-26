@@ -219,9 +219,19 @@ List<Widget> buildMapMarkerOverlayWidgets({
     );
     final visibleClusters = selectedClusterForImpact == null
         ? cachedClusters
-        : cachedClusters
-            .where((c) => isSameCluster(c, selectedClusterForImpact))
-            .toList();
+        : [
+            ...cachedClusters
+                .where((c) => isSameCluster(c, selectedClusterForImpact)),
+          ];
+    if (selectedClusterForImpact != null) {
+      for (final entry in spawnPartition.spawnEntries) {
+        final c = entry.cluster;
+        if (isSameCluster(c, selectedClusterForImpact) &&
+            !visibleClusters.any((existing) => isSameCluster(existing, c))) {
+          visibleClusters.add(c);
+        }
+      }
+    }
     final visibleClustersInViewport = visibleClusters
         .where((c) =>
             (activeThrowCluster != null &&

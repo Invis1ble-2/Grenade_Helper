@@ -482,8 +482,12 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
     PointerScrollEvent event,
     BoxConstraints constraints,
   ) {
-    final RenderBox? renderBox = context.findRenderObject() as RenderBox?;
-    if (renderBox == null) return;
+    if (!constraints.hasBoundedWidth ||
+        !constraints.hasBoundedHeight ||
+        constraints.maxWidth <= 0 ||
+        constraints.maxHeight <= 0) {
+      return;
+    }
 
     final double scrollDelta = event.scrollDelta.dy;
     if (scrollDelta == 0) return;
@@ -499,16 +503,14 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
 
     if ((newScale - currentScale).abs() < 0.0001) return;
 
-    final Size size = renderBox.size;
-    final Offset viewportCenter = size.center(Offset.zero);
+    final Offset viewportCenter = constraints.biggest.center(Offset.zero);
     final Offset cursorPosition = event.localPosition - viewportCenter;
 
     final double scaleRatio = newScale / currentScale;
     final Offset newPosition =
         cursorPosition * (1 - scaleRatio) + currentPosition * scaleRatio;
 
-    _photoViewController.scale = newScale;
-    _photoViewController.position = newPosition;
+    _photoViewController.updateMultiple(scale: newScale, position: newPosition);
   }
 
   Offset? _localToRatio(Offset localPos, DrawImageBounds imageBounds) {

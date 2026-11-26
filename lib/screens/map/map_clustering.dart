@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
@@ -6,6 +5,7 @@ import 'package:isar_community/isar.dart';
 
 import '../../models.dart';
 import '../../spawn_point_data.dart';
+import '../area_draw/area_draw_models.dart';
 
 typedef MapImageBounds = ({
   double width,
@@ -345,14 +345,9 @@ bool isRatioSegmentVisible(
       minY > visibleRect.bottom + marginY);
 }
 
-List<Map<String, dynamic>> parseImpactStrokes(String? json) {
-  if (json == null || json.isEmpty) return [];
-  try {
-    final parsed = jsonDecode(json) as List;
-    return parsed.map((e) => Map<String, dynamic>.from(e)).toList();
-  } catch (_) {
-    return [];
-  }
+List<DrawStroke> parseImpactStrokes(String? json) {
+  if (json == null || json.isEmpty) return const <DrawStroke>[];
+  return AreaDrawCodec.decodeStrokes(json);
 }
 
 // 按楼层聚合已标记爆点，阈值与地图默认缩放下一致

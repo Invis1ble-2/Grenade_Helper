@@ -4,8 +4,11 @@ import 'dart:ffi' show Abi;
 import 'dart:io';
 
 import 'package:chewie/chewie.dart';
+// ignore: implementation_imports
+import 'package:chewie/src/notifiers/index.dart' show PlayerNotifier;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -43,6 +46,7 @@ import 'package:grenade_helper/widgets/radar_mini_map.dart';
 import 'package:grenade_helper/widgets/video_controls/desktop_video_bottom_bar.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
+import 'package:provider/provider.dart' show ChangeNotifierProvider;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
 // ignore: depend_on_referenced_packages
@@ -2781,6 +2785,465 @@ void main() {
       expect(fakePlatform.disposedPlayerIds, contains(playerA2));
       expect(fakePlatform.createdPlayerIds.length, countBeforeB);
       expect(find.byType(Chewie), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('第十一轮视频全屏锁定、Notifier销毁防护与句柄清理等待回归', () {
+    testWidgets('VideoPlayerWidget 全屏播放中同帧卸载父组件不因锁树期同步 pause 触发异常',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final prevPlatform = VideoPlayerPlatform.instance;
+      final fakePlatform = _FakeVideoPlayerPlatform();
+      VideoPlayerPlatform.instance = fakePlatform;
+      addTearDown(() async {
+        VideoPlayerPlatform.instance = prevPlatform;
+        await fakePlatform.closeAll();
+      });
+
+      late Directory tempDir;
+      late File videoFile;
+      await tester.runAsync(() async {
+        tempDir =
+            await Directory.systemTemp.createTemp('gh_vid_fs_play_dispose_');
+        videoFile = File(p.join(tempDir.path, 'fs_play.mp4'))
+          ..writeAsBytesSync(const [1, 2, 3, 4]);
+      });
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.runAsync(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      var showVideo = true;
+      late StateSetter rebuildHost;
+      final navKey = GlobalKey<NavigatorState>();
+      final playerKey = GlobalKey<VideoPlayerWidgetState>();
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 640,
+                height: 360,
+                child: StatefulBuilder(
+                  builder: (_, setState) {
+                    rebuildHost = setState;
+                    return showVideo
+                        ? VideoPlayerWidget(key: playerKey, file: videoFile)
+                        : const SizedBox.shrink();
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 30; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        if (find.byType(Chewie).evaluate().isNotEmpty) break;
+      }
+      final playerId = fakePlatform.createdPlayerIds.single;
+
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: Offset.zero);
+      addTearDown(mouse.removePointer);
+      await mouse.moveTo(tester.getCenter(find.byType(DesktopVideoBottomBar)));
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.tap(find.byIcon(Icons.fullscreen));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.byIcon(Icons.fullscreen_exit), findsOneWidget);
+
+      // 进入全屏后再起播，确保全屏子树在 isPlaying == true 态监听视频控制器
+      playerKey.currentState!.togglePlayPause();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(
+        tester
+            .widget<VideoPlayer>(find.byType(VideoPlayer).first)
+            .controller
+            .value
+            .isPlaying,
+        isTrue,
+      );
+
+      rebuildHost(() => showVideo = false);
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+
+      for (var i = 0; i < 30; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump(const Duration(milliseconds: 25));
+        if (fakePlatform.disposedPlayerIds.contains(playerId) &&
+            !navKey.currentState!.canPop()) {
+          break;
+        }
+      }
+      await tester.pump(const Duration(milliseconds: 450));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(
+          fakePlatform.pauseCountByPlayer[playerId], greaterThanOrEqualTo(1));
+      expect(fakePlatform.disposedPlayerIds, contains(playerId));
+      expect(navKey.currentState!.canPop(), isFalse);
+    });
+
+    testWidgets(
+        '全屏控制栏在宿主失活或共享 PlayerNotifier 已销毁后响应 postFrameCallback、_initTimer 与悬停不崩溃',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final prevPlatform = VideoPlayerPlatform.instance;
+      final fakePlatform = _FakeVideoPlayerPlatform();
+      VideoPlayerPlatform.instance = fakePlatform;
+      addTearDown(() async {
+        VideoPlayerPlatform.instance = prevPlatform;
+        await fakePlatform.closeAll();
+      });
+
+      late Directory tempDir;
+      late File videoFile;
+      await tester.runAsync(() async {
+        tempDir =
+            await Directory.systemTemp.createTemp('gh_vid_notifier_guard_');
+        videoFile = File(p.join(tempDir.path, 'guard.mp4'))
+          ..writeAsBytesSync(const [1, 2, 3, 4]);
+      });
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 450));
+        await tester.runAsync(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      // ① 真实全屏打开且 200ms 初始化计时未到前卸载宿主，同时派发悬停与按键推进窗口
+      var showHostVideo = true;
+      late StateSetter rebuildHost;
+      final navKey = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 640,
+                height: 360,
+                child: StatefulBuilder(
+                  builder: (_, setState) {
+                    rebuildHost = setState;
+                    return showHostVideo
+                        ? VideoPlayerWidget(file: videoFile)
+                        : const SizedBox.shrink();
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 30; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        if (find.byType(Chewie).evaluate().isNotEmpty) break;
+      }
+
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: Offset.zero);
+      addTearDown(mouse.removePointer);
+      await mouse.moveTo(tester.getCenter(find.byType(DesktopVideoBottomBar)));
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.tap(find.byIcon(Icons.fullscreen));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.byIcon(Icons.fullscreen_exit), findsAtLeastNWidgets(1));
+
+      rebuildHost(() => showHostVideo = false);
+      await mouse.moveTo(const Offset(640, 360));
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.space);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.space);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      for (var i = 0; i < 30; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump(const Duration(milliseconds: 25));
+        if (!navKey.currentState!.canPop()) {
+          break;
+        }
+      }
+      await tester.pump(const Duration(milliseconds: 450));
+      expect(tester.takeException(), isNull);
+      expect(navKey.currentState!.canPop(), isFalse);
+
+      // ② 直接销毁共享 PlayerNotifier 后在同一控件存活期间触发 postFrameCallback、_initTimer 与悬停
+      final vc1 = VideoPlayerController.file(videoFile);
+      final vc2 = VideoPlayerController.file(videoFile);
+      await tester.runAsync(() async {
+        await vc1.initialize();
+        await vc2.initialize();
+      });
+      final cc1 = ChewieController(
+        videoPlayerController: vc1,
+        autoPlay: false,
+        showControlsOnInitialize: true,
+      );
+      final cc2 = ChewieController(
+        videoPlayerController: vc2,
+        autoPlay: true,
+        showControlsOnInitialize: true,
+      );
+      final notifier = PlayerNotifier.init();
+      var notifierDisposed = false;
+      void disposeNotifierOnce() {
+        if (notifierDisposed) return;
+        notifierDisposed = true;
+        notifier.dispose();
+      }
+
+      var controllersCleaned = false;
+      Future<void> cleanupControllers() async {
+        if (controllersCleaned) return;
+        controllersCleaned = true;
+        cc1.dispose();
+        cc2.dispose();
+        await vc1.dispose();
+        await vc2.dispose();
+        disposeNotifierOnce();
+      }
+
+      addTearDown(() async {
+        await tester.runAsync(cleanupControllers);
+      });
+
+      var hostActive = true;
+      var activeChewie = cc1;
+      late StateSetter rebuildControls;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: ChangeNotifierProvider<PlayerNotifier>.value(
+              value: notifier,
+              child: StatefulBuilder(
+                builder: (_, setState) {
+                  rebuildControls = setState;
+                  return ChewieControllerProvider(
+                    controller: activeChewie,
+                    child: SizedBox(
+                      width: 640,
+                      height: 360,
+                      child: InstantHideDesktopVideoControls(
+                        isHostActive: () => hostActive,
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // 先排队一条置位回调，同帧切换 autoPlay 控制器以注册 postFrameCallback，确保回调执行前 notifier 已销毁
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        hostActive = false;
+        disposeNotifierOnce();
+      });
+      rebuildControls(() => activeChewie = cc2);
+      await tester.pump();
+
+      await mouse.moveTo(const Offset(320, 180));
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(tester.takeException(), isNull);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.runAsync(cleanupControllers);
+    });
+
+    testWidgets(
+        'VideoPlayerWidget 进入 dispose 后在延迟释放或初始化收尾窗口调用 MediaHandleService.releaseLocalPaths 会等待销毁完成',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final prevPlatform = VideoPlayerPlatform.instance;
+      final fakePlatform = _FakeVideoPlayerPlatform();
+      VideoPlayerPlatform.instance = fakePlatform;
+      addTearDown(() async {
+        VideoPlayerPlatform.instance = prevPlatform;
+        await fakePlatform.closeAll();
+      });
+
+      late Directory tempDir;
+      late File fileA;
+      late File fileB;
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_vid_dispose_wait_');
+        fileA = File(p.join(tempDir.path, 'dispose_a.mp4'))
+          ..writeAsBytesSync(const [1, 2, 3, 4]);
+        fileB = File(p.join(tempDir.path, 'dispose_b.mp4'))
+          ..writeAsBytesSync(const [5, 6, 7, 8]);
+      });
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.runAsync(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      // ① 已就绪播放器在 dispose() 帧末等待或平台释放尚未完结时，releaseLocalPaths 不可 0ms 放行
+      final disposeGateA = Completer<void>();
+      addTearDown(() {
+        if (!disposeGateA.isCompleted) disposeGateA.complete();
+      });
+      fakePlatform.disposeGateBuilder = (playerId) =>
+          playerId == 1 && !disposeGateA.isCompleted ? disposeGateA : null;
+
+      var showA = true;
+      late StateSetter rebuildA;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 640,
+                height: 360,
+                child: StatefulBuilder(
+                  builder: (_, setState) {
+                    rebuildA = setState;
+                    return showA
+                        ? VideoPlayerWidget(file: fileA)
+                        : const SizedBox.shrink();
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 30; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        if (find.byType(Chewie).evaluate().isNotEmpty) break;
+      }
+      expect(fakePlatform.createdPlayerIds, equals([1]));
+
+      rebuildA(() => showA = false);
+      await tester.pump();
+      var releaseADone = false;
+      unawaited(
+        MediaHandleService.releaseLocalPaths([fileA.path])
+            .whenComplete(() => releaseADone = true),
+      );
+      await tester.pump(const Duration(milliseconds: 60));
+      for (var i = 0; i < 15; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+        if (fakePlatform.disposedPlayerIds.contains(1)) break;
+      }
+      expect(fakePlatform.disposedPlayerIds, contains(1));
+      expect(releaseADone, isFalse);
+
+      disposeGateA.complete();
+      for (var i = 0; i < 30; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+        if (releaseADone) break;
+      }
+      expect(releaseADone, isTrue);
+
+      // ② 初始化在途期间触发 dispose()，同样必须等待底层的创建与清理彻底结束
+      final createGateB = Completer<void>();
+      addTearDown(() {
+        if (!createGateB.isCompleted) createGateB.complete();
+      });
+      fakePlatform.disposeGateBuilder = null;
+      fakePlatform.createGateBuilder = (_, ds) {
+        if ((ds.uri ?? '').contains('dispose_b.mp4') &&
+            !createGateB.isCompleted) {
+          return createGateB;
+        }
+        return null;
+      };
+
+      var showB = true;
+      late StateSetter rebuildB;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 640,
+                height: 360,
+                child: StatefulBuilder(
+                  builder: (_, setState) {
+                    rebuildB = setState;
+                    return showB
+                        ? VideoPlayerWidget(file: fileB)
+                        : const SizedBox.shrink();
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      final playerB = fakePlatform.createdPlayerIds.last;
+
+      rebuildB(() => showB = false);
+      await tester.pump();
+      var releaseBDone = false;
+      unawaited(
+        MediaHandleService.releaseLocalPaths([fileB.path])
+            .whenComplete(() => releaseBDone = true),
+      );
+      await tester.pump(const Duration(milliseconds: 60));
+      expect(releaseBDone, isFalse);
+
+      createGateB.complete();
+      for (var i = 0; i < 30; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+        if (releaseBDone && fakePlatform.disposedPlayerIds.contains(playerB)) {
+          break;
+        }
+      }
+      expect(releaseBDone, isTrue);
+      expect(fakePlatform.disposedPlayerIds, contains(playerB));
       expect(tester.takeException(), isNull);
     });
   });

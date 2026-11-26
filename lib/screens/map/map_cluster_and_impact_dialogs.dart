@@ -185,6 +185,7 @@ class _MapClusterListPanelContentState
     extends ConsumerState<MapClusterListPanelContent> {
   bool _isMultiSelectMode = false;
   final Set<int> _selectedIds = <int>{};
+  final Set<int> _dismissedIds = <int>{};
   Future<List<ImpactGroup>>? _groupsFuture;
 
   @override
@@ -202,15 +203,25 @@ class _MapClusterListPanelContentState
         oldWidget.cluster.yRatio != widget.cluster.yRatio) {
       _isMultiSelectMode = false;
       _selectedIds.clear();
+      _dismissedIds.clear();
       _reloadGroups();
-    } else if (!widget.isEditMode) {
-      _isMultiSelectMode = false;
-      _selectedIds.clear();
     } else {
       final validIds = widget.grenades.map((g) => g.id).toSet();
-      _selectedIds.removeWhere((id) => !validIds.contains(id));
+      _dismissedIds.retainWhere(validIds.contains);
+      if (!widget.isEditMode) {
+        _isMultiSelectMode = false;
+        _selectedIds.clear();
+      } else {
+        _selectedIds.removeWhere((id) => !validIds.contains(id));
+      }
     }
   }
+
+  List<Grenade> get _activeGrenades => _dismissedIds.isEmpty
+      ? widget.grenades
+      : widget.grenades
+          .where((g) => !_dismissedIds.contains(g.id))
+          .toList(growable: false);
 
   void _reloadGroups() {
     final isar = ref.read(isarProvider);
@@ -224,7 +235,7 @@ class _MapClusterListPanelContentState
 
   Map<int, List<Grenade>> _getTypeGroups() {
     final groups = <int, List<Grenade>>{};
-    for (final g in widget.grenades) {
+    for (final g in _activeGrenades) {
       groups.putIfAbsent(g.type, () => []).add(g);
     }
     return groups;
@@ -257,26 +268,27 @@ class _MapClusterListPanelContentState
             final isDone = snapshot.connectionState == ConnectionState.done;
             final customGroups = snapshot.data ?? [];
             final validGroupIds = customGroups.map((g) => g.id).toSet();
+            final activeGrenades = _activeGrenades;
             List<Grenade> displayGrenades;
             if (widget.selectedImpactGroupId != null) {
               if (widget.selectedImpactGroupId == -1) {
-                displayGrenades = widget.grenades
+                displayGrenades = activeGrenades
                     .where((g) => isGrenadeUnassignedToGroup(g, validGroupIds))
                     .toList();
               } else {
-                displayGrenades = widget.grenades
+                displayGrenades = activeGrenades
                     .where(
                         (g) => g.impactGroupId == widget.selectedImpactGroupId)
                     .toList();
               }
             } else if (widget.selectedImpactTypeFilter != null) {
-              displayGrenades = widget.grenades
+              displayGrenades = activeGrenades
                   .where((g) => g.type == widget.selectedImpactTypeFilter)
                   .toList();
             } else {
-              displayGrenades = widget.grenades;
+              displayGrenades = activeGrenades;
             }
-            final unassignedGrenades = widget.grenades
+            final unassignedGrenades = activeGrenades
                 .where((g) => isGrenadeUnassignedToGroup(g, validGroupIds))
                 .toList();
             final isSubView = widget.selectedImpactGroupId != null ||
@@ -289,7 +301,7 @@ class _MapClusterListPanelContentState
                 !widget.isEditMode &&
                 isSubView &&
                 displayGrenades.isEmpty &&
-                widget.grenades.isNotEmpty;
+                activeGrenades.isNotEmpty;
             if (hasMissingSelectedGroup || hasEmptyBrowseSubView) {
               WidgetsBinding.instance.addPostFrameCallback((_) {
                 if (!mounted) return;
@@ -307,7 +319,7 @@ class _MapClusterListPanelContentState
                 widget.isImpactMode &&
                 customGroups.length == 1 &&
                 unassignedGrenades.isEmpty &&
-                widget.grenades.isNotEmpty;
+                activeGrenades.isNotEmpty;
             if (isSingleGroupAutoSelected &&
                 widget.selectedImpactGroupId == null &&
                 widget.selectedImpactTypeFilter == null) {
@@ -322,7 +334,7 @@ class _MapClusterListPanelContentState
                 widget.selectedImpactGroupId == customGroups.first.id;
             final showTypeSelector = widget.isImpactMode &&
                 !isSubView &&
-                (widget.grenades.length > 1 || customGroups.isNotEmpty);
+                (activeGrenades.length > 1 || customGroups.isNotEmpty);
             return Column(
               children: [
                 Container(
@@ -351,18 +363,18 @@ class _MapClusterListPanelContentState
                         ),
                       Text(
                         showTypeSelector
-                            ? "该爆点共 ${widget.grenades.length} 个道具"
+                            ? "该爆点共 ${activeGrenades.length} 个道具"
                             : _isMultiSelectMode
                                 ? "已选择 ${_selectedIds.length} 个"
                                 : widget.selectedImpactGroupId != null
                                     ? "${widget.selectedImpactGroupId == -1 ? "未分类" : (customGroups.any((g) => g.id == widget.selectedImpactGroupId) ? customGroups.firstWhere((g) => g.id == widget.selectedImpactGroupId).name : "未知分组")} (${displayGrenades.length})"
                                     : widget.selectedImpactTypeFilter != null
                                         ? "${mapTypeName(widget.selectedImpactTypeFilter!)} (${displayGrenades.length})"
-                                        : widget.grenades.length == 1
-                                            ? (widget.grenades.first
-                                                    .description ??
+                                        : activeGrenades.length == 1
+                                            ? (activeGrenades
+                                                    .first.description ??
                                                 "未命名爆点")
-                                            : "该点位共 ${widget.grenades.length} 个道具",
+                                            : "该点位共 ${activeGrenades.length} 个道具",
                         style: TextStyle(
                           fontSize: 14,
                           fontWeight: FontWeight.bold,
@@ -376,7 +388,7 @@ class _MapClusterListPanelContentState
                                   widget.selectedImpactGroupId != -1) ||
                               (widget.selectedImpactGroupId == null &&
                                   widget.selectedImpactTypeFilter == null &&
-                                  widget.grenades.length == 1)))
+                                  activeGrenades.length == 1)))
                         IconButton(
                           icon: const Icon(Icons.edit, size: 16),
                           padding: const EdgeInsets.only(left: 4),
@@ -396,8 +408,8 @@ class _MapClusterListPanelContentState
                               isar: isar,
                               group: group,
                               grenade:
-                                  widget.grenades.length == 1 && group == null
-                                      ? widget.grenades.first
+                                  activeGrenades.length == 1 && group == null
+                                      ? activeGrenades.first
                                       : null,
                               onSuccess: () {
                                 _updatePanelState(_reloadGroups);
@@ -452,7 +464,7 @@ class _MapClusterListPanelContentState
                                         if (confirm == true) {
                                           final selectedSet =
                                               _selectedIds.toSet();
-                                          final toDelete = widget.grenades
+                                          final toDelete = activeGrenades
                                               .where((g) =>
                                                   selectedSet.contains(g.id))
                                               .toList();
@@ -468,8 +480,10 @@ class _MapClusterListPanelContentState
                                           await widget.onDeleteGrenadesInBatch(
                                               toDelete);
                                           if (!mounted) return;
-                                          if (widget.grenades.isEmpty ||
-                                              widget.grenades.every((g) =>
+                                          final remainingGrenades =
+                                              _activeGrenades;
+                                          if (remainingGrenades.isEmpty ||
+                                              remainingGrenades.every((g) =>
                                                   toDeleteIds.contains(g.id))) {
                                             widget.onClosePanel();
                                           } else {
@@ -540,7 +554,7 @@ class _MapClusterListPanelContentState
                                   widget.onClosePanel();
                                   final isSubset = isSubView &&
                                       displayGrenades.length <
-                                          widget.grenades.length;
+                                          activeGrenades.length;
                                   if (isSubset &&
                                       widget.onStartMoveImpactSubCluster !=
                                           null) {
@@ -938,11 +952,29 @@ class _MapClusterListPanelContentState
                                       );
                                     },
                                     onDismissed: (_) async {
-                                      final wasLastOne =
-                                          widget.grenades.length <= 1;
-                                      await widget.onDeleteGrenadesInBatch([g]);
-                                      if (mounted && wasLastOne) {
-                                        widget.onClosePanel();
+                                      final wasLastOne = !widget.grenades.any(
+                                        (item) =>
+                                            item.id != g.id &&
+                                            !_dismissedIds.contains(item.id),
+                                      );
+                                      // 同步剔除已滑出条目，防止父级异步删除期间并发重建报错
+                                      _updatePanelState(() {
+                                        _dismissedIds.add(g.id);
+                                        _selectedIds.remove(g.id);
+                                      });
+                                      try {
+                                        await widget
+                                            .onDeleteGrenadesInBatch([g]);
+                                        if (mounted && wasLastOne) {
+                                          widget.onClosePanel();
+                                        }
+                                      } catch (_) {
+                                        if (mounted) {
+                                          _updatePanelState(
+                                            () => _dismissedIds.remove(g.id),
+                                          );
+                                        }
+                                        rethrow;
                                       }
                                     },
                                     child: listItem,

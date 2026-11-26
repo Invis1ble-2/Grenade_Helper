@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../widgets/square_brush.dart';
+import '../area_draw/area_draw_models.dart';
 
 export '../../widgets/dashed_line_painter.dart' show DashedLinePainter;
 
@@ -41,7 +42,7 @@ PickerImageBounds computePickerImageBounds(
 
 /// 爆点只读范围覆盖绘制器。
 class ImpactAreaPainter extends CustomPainter {
-  final List<Map<String, dynamic>> strokes;
+  final List<DrawStroke> strokes;
   final Color color;
   final double opacity;
   final PickerImageBounds imageBounds;
@@ -53,32 +54,6 @@ class ImpactAreaPainter extends CustomPainter {
     required this.opacity,
   });
 
-  List<Offset> _extractPoints(dynamic rawPoints) {
-    if (rawPoints is! List) return const [];
-    final points = <Offset>[];
-    for (final p in rawPoints) {
-      if (p is List && p.length >= 2 && p[0] is num && p[1] is num) {
-        points.add(Offset((p[0] as num).toDouble(), (p[1] as num).toDouble()));
-      } else if (p is Map && p['x'] is num && p['y'] is num) {
-        points.add(
-          Offset((p['x'] as num).toDouble(), (p['y'] as num).toDouble()),
-        );
-      }
-    }
-    return points;
-  }
-
-  double _extractStrokeWidth(Map<String, dynamic> stroke) {
-    final widthRatio =
-        ((stroke['widthRatio'] as num?) ?? (stroke['w'] as num?))?.toDouble();
-    if (widthRatio != null) {
-      final normalized = widthRatio > 1.0 ? widthRatio / 1000.0 : widthRatio;
-      return (normalized * imageBounds.width).clamp(3.0, 120.0);
-    }
-    final strokeWidth = (stroke['strokeWidth'] as num?)?.toDouble();
-    return strokeWidth ?? 15.0;
-  }
-
   @override
   void paint(Canvas canvas, Size size) {
     canvas.saveLayer(
@@ -86,24 +61,29 @@ class ImpactAreaPainter extends CustomPainter {
       Paint()..color = Colors.white.withValues(alpha: opacity),
     );
     for (final stroke in strokes) {
-      final points = _extractPoints(stroke['points'] ?? stroke['p']);
-      if (points.isEmpty) continue;
-      final width = _extractStrokeWidth(stroke);
-      final isEraser = stroke['isEraser'] == true || stroke['e'] == 1;
-      final isShape = stroke['isShape'] == true || stroke['s'] == 1;
-      if (!isShape && parseSquareBrush(stroke)) {
+      if (stroke.points.isEmpty) continue;
+      final width = (stroke.widthRatio * imageBounds.width).clamp(3.0, 120.0);
+      if (!stroke.isShape && stroke.isSquare) {
         final paint = Paint()
-          ..color = isEraser ? Colors.transparent : color.withValues(alpha: 1.0)
-          ..blendMode = isEraser ? BlendMode.clear : BlendMode.srcOver;
+          ..color = stroke.isEraser
+              ? Colors.transparent
+              : color.withValues(alpha: 1.0)
+          ..blendMode = stroke.isEraser ? BlendMode.clear : BlendMode.srcOver;
         paintSquareBrush(
           canvas,
-          points.map(_toCanvasPoint).toList(),
+          stroke.points.map(_toCanvasPoint).toList(growable: false),
           width,
           paint,
         );
         continue;
       }
-      _drawStroke(canvas, points, width, isEraser, isShape);
+      _drawStroke(
+        canvas,
+        stroke.points,
+        width,
+        stroke.isEraser,
+        stroke.isShape,
+      );
     }
     canvas.restore();
   }

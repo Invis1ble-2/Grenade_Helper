@@ -206,6 +206,7 @@ class LanSyncPackageBuilder {
         final tag = tagsById[area.tagId] ?? await isar.tags.get(area.tagId);
         if (tag == null) continue;
         tagsById[area.tagId] = tag;
+        if (tag.dimension != TagDimension.area) continue;
         final tagUuid = tag.tagUuid.trim();
         if (tagUuid.isEmpty) continue;
         final layerName = area.layerId == null
@@ -297,6 +298,7 @@ class LanSyncPackageBuilder {
         rawData: payload,
         filesToZip: filesToZip,
         archiveNameBySourcePath: archiveNameBySourcePath,
+        meta: digestPayload,
       );
     }
     return result;

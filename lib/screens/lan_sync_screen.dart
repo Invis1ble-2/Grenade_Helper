@@ -694,6 +694,60 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     return local.updatedAtMs >= remote.updatedAtMs;
   }
 
+  bool _shouldSendIncrementalMap(
+    LanSyncManifestItem local,
+    LanSyncRemoteManifestItem? remote,
+  ) {
+    if (remote == null) return true;
+    if (local.digest == remote.digest) return false;
+    final localMeta = local.meta;
+    final remoteMeta = remote.meta;
+    if (localMeta == null || remoteMeta == null) {
+      return _shouldSendIncrementalItem(local, remote);
+    }
+    final localBg = (localMeta['backgroundDigest'] as String? ?? '').trim();
+    final remoteBg = (remoteMeta['backgroundDigest'] as String? ?? '').trim();
+    if (localBg != remoteBg) return true;
+    final localIcon = (localMeta['iconDigest'] as String? ?? '').trim();
+    final remoteIcon = (remoteMeta['iconDigest'] as String? ?? '').trim();
+    if (localIcon != remoteIcon) return true;
+
+    final remoteLayerByName = <String, Map<String, dynamic>>{};
+    final remoteLayerByLowerName = <String, Map<String, dynamic>>{};
+    final rawRemoteLayers = remoteMeta['layers'];
+    if (rawRemoteLayers is List) {
+      for (final raw in rawRemoteLayers) {
+        if (raw is! Map) continue;
+        final layerMap = Map<String, dynamic>.from(raw);
+        final layerName = (layerMap['name'] as String? ?? '').trim();
+        if (layerName.isEmpty) continue;
+        remoteLayerByName[layerName] = layerMap;
+        remoteLayerByLowerName[layerName.toLowerCase()] = layerMap;
+      }
+    }
+
+    final rawLocalLayers = localMeta['layers'];
+    if (rawLocalLayers is List) {
+      for (final raw in rawLocalLayers) {
+        if (raw is! Map) continue;
+        final localLayer = Map<String, dynamic>.from(raw);
+        final layerName = (localLayer['name'] as String? ?? '').trim();
+        if (layerName.isEmpty) continue;
+        final remoteLayer = remoteLayerByName[layerName] ??
+            remoteLayerByLowerName[layerName.toLowerCase()];
+        if (remoteLayer == null) return true;
+        final localSort = (localLayer['sortOrder'] as num?)?.toInt() ?? 0;
+        final remoteSort = (remoteLayer['sortOrder'] as num?)?.toInt() ?? 0;
+        if (localSort != remoteSort) return true;
+        final localAsset = (localLayer['assetDigest'] as String? ?? '').trim();
+        final remoteAsset =
+            (remoteLayer['assetDigest'] as String? ?? '').trim();
+        if (localAsset != remoteAsset) return true;
+      }
+    }
+    return false;
+  }
+
   String _stripMapPrefix(String key, String normMap) {
     final trimmed = key.trim();
     if (normMap.isEmpty) return trimmed;
@@ -891,7 +945,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     for (final entry in localManifest.maps.entries) {
       final remoteMap = manifestResp.maps[entry.key] ??
           remoteMapsByNormName[normalizeMapNameKey(entry.key)];
-      if (!_shouldSendIncrementalItem(entry.value, remoteMap)) {
+      if (!_shouldSendIncrementalMap(entry.value, remoteMap)) {
         continue;
       }
       mapPayloads.add(Map<String, dynamic>.from(entry.value.rawData));
@@ -1041,9 +1095,10 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       final renamedTo = normalizeFolderNameKey(
         candidate.payload['renamedToNameKey'] as String? ?? '',
       );
-      if (renamedTo.isEmpty ||
-          renamedTo == nameKey ||
-          !branchVisited.add(renamedTo)) {
+      if (renamedTo.isEmpty) {
+        return true;
+      }
+      if (renamedTo == nameKey || !branchVisited.add(renamedTo)) {
         return false;
       }
       final targetManifestKey = buildFavoriteFolderTombstoneKey(
@@ -1753,6 +1808,8 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     String transferRequestId,
     String historyDetail,
   ) async {
+    _handledImportTaskIds.add(task.id);
+    await _receiveController.removeTask(task.id);
     if (transferRequestId.isNotEmpty) {
       await _receiveController.markIncomingRequestStatus(
         transferRequestId,
@@ -1766,7 +1823,6 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       detail: historyDetail,
       success: true,
     );
-    await _receiveController.removeTask(task.id);
   }
 
   Future<void> _completeImportTask(
@@ -1906,22 +1962,28 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   Future<void> _importTaskSilently(LanReceivedPackageTask task) async {
     final isar = ref.read(isarProvider);
     final transferRequestId = (task.transferRequestId ?? '').trim();
-    if (!await _ensureImportFileExists(
-      task,
-      transferRequestId,
-      missingHistoryTitle: '静默导入失败',
-      snackBarDuration: const Duration(seconds: 1),
-    )) {
-      return;
-    }
-    if (!mounted || _disposed) return;
-
     await _beginImportTask(task, transferRequestId);
     if (transferRequestId.isNotEmpty) {
       _activeImportTransferRequestId = transferRequestId;
     }
 
     try {
+      if (!await _ensureImportFileExists(
+        task,
+        transferRequestId,
+        missingHistoryTitle: '静默导入失败',
+        snackBarDuration: const Duration(seconds: 1),
+      )) {
+        return;
+      }
+      if (!mounted || _disposed) {
+        await _cancelImportTask(
+          task,
+          transferRequestId,
+          '${task.fileName} · 已退出同步页面，导入取消',
+        );
+        return;
+      }
       final dataService = DataService(isar);
       final preview = await dataService.previewPackage(
         task.filePath,
@@ -2060,20 +2122,19 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
 
   Future<void> _openImportPreview(LanReceivedPackageTask task) async {
     final transferRequestId = (task.transferRequestId ?? '').trim();
-    if (!await _ensureImportFileExists(
-      task,
-      transferRequestId,
-      missingHistoryTitle: '导入失败',
-    )) {
-      return;
-    }
-
     await _beginImportTask(task, transferRequestId);
     if (transferRequestId.isNotEmpty) {
       _activeImportTransferRequestId = transferRequestId;
     }
 
     try {
+      if (!await _ensureImportFileExists(
+        task,
+        transferRequestId,
+        missingHistoryTitle: '导入失败',
+      )) {
+        return;
+      }
       if (!mounted || _disposed) {
         await _cancelImportTask(task, transferRequestId, task.fileName);
         return;
@@ -2140,10 +2201,14 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
 
   Future<void> _removePendingTask(String taskId) async {
     final task = _receiveController.tasks
-        .where((e) => e.id == taskId)
+        .where((e) =>
+            e.id == taskId &&
+            e.status == LanReceiveTaskStatus.pending &&
+            !_handledImportTaskIds.contains(taskId))
         .cast<LanReceivedPackageTask?>()
         .firstWhere((e) => e != null, orElse: () => null);
     if (task == null) return;
+    _handledImportTaskIds.add(task.id);
     final transferRequestId = (task.transferRequestId ?? '').trim();
     await _cancelImportTask(
       task,

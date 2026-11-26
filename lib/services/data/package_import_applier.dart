@@ -163,12 +163,14 @@ class PackageImportApplier {
         allowedMapNames: allowedMapNames,
       );
 
+      final tagSyncedAreaIds = <int>{};
       tagIdByUuid = await entityUpserter.upsertTagsForImport(
         preview,
         selectedTagUuids,
         tagResolutions: tagResolutions,
         allowedMapNames: allowedMapNames,
         selectedUniqueIds: scopedSelectionIds,
+        outSyncedAreaIds: tagSyncedAreaIds,
         onChangedCount: (count) => syncedTagCount = count,
       );
       await entityUpserter.upsertAreasForImport(
@@ -177,6 +179,7 @@ class PackageImportApplier {
         tagIdByUuid: tagIdByUuid,
         areaResolutions: areaResolutions,
         allowedMapNames: allowedMapNames,
+        tagSyncedAreaIds: tagSyncedAreaIds,
         onChangedCount: (count) => syncedAreaCount = count,
       );
       favoriteFolderIdByRef =
@@ -382,7 +385,9 @@ class PackageImportApplier {
     }
 
     if (messages.isEmpty && skippedCount > 0) {
-      return '未导入：跳过 $skippedCount 个较旧版本';
+      return mode == ImportPackageMode.lanSync
+          ? '同步成功：跳过 $skippedCount 个较旧版本'
+          : '未导入：跳过 $skippedCount 个较旧版本';
     }
     if (skippedCount > 0) {
       messages.add('跳过 $skippedCount 个较旧版本');

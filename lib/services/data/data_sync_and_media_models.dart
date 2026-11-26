@@ -12,6 +12,7 @@ class LanSyncManifestItem {
   final Map<String, dynamic> rawData;
   final Set<String> filesToZip;
   final Map<String, String> archiveNameBySourcePath;
+  final Map<String, dynamic>? meta;
 
   const LanSyncManifestItem({
     required this.key,
@@ -21,12 +22,14 @@ class LanSyncManifestItem {
     this.rawData = const {},
     this.filesToZip = const <String>{},
     this.archiveNameBySourcePath = const {},
+    this.meta,
   });
 
   Map<String, dynamic> toManifestJson() => {
         'digest': digest,
         'updatedAtMs': updatedAtMs,
         'mapName': mapName,
+        if (meta != null && meta!.isNotEmpty) 'meta': meta,
       };
 }
 

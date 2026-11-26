@@ -115,8 +115,8 @@ class HotkeyService {
   }
 
   Future<void> _enqueueSync(Future<void> Function() task) {
-    final next = _syncQueue.catchError((Object _) {}).then((_) => task());
-    _syncQueue = next;
+    final next = _syncQueue.then((_) => task());
+    _syncQueue = next.catchError((Object _) {});
     return next;
   }
 

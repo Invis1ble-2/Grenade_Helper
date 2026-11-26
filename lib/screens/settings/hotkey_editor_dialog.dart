@@ -65,6 +65,7 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
   HotkeyConfig? _newConfig;
   final FocusNode _focusNode = FocusNode();
   Object? _pauseToken;
+  LogicalKeyboardKey? _consumedKeyPendingUp;
   bool _isListening = false;
   bool _isSaving = false;
   String? _errorText;
@@ -88,6 +89,9 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
   }
 
   void _setListening(bool listening) {
+    if (listening) {
+      _consumedKeyPendingUp = null;
+    }
     if (_isListening == listening) return;
     _isListening = listening;
     if (listening && _pauseToken == null) {
@@ -96,164 +100,197 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
     widget.onListeningChanged?.call(listening);
   }
 
+  bool _matchesConsumedKey(LogicalKeyboardKey key) {
+    final pending = _consumedKeyPendingUp;
+    if (pending == null) return false;
+    return key == pending ||
+        normalizeHotkeyPrimaryKey(key) == normalizeHotkeyPrimaryKey(pending);
+  }
+
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (_consumedKeyPendingUp != null) {
+      if (event is KeyUpEvent && _matchesConsumedKey(event.logicalKey)) {
+        _consumedKeyPendingUp = null;
+        return KeyEventResult.handled;
+      }
+      if ((event is KeyRepeatEvent || event is KeyDownEvent) &&
+          _matchesConsumedKey(event.logicalKey)) {
+        return KeyEventResult.handled;
+      }
+      if (event is KeyDownEvent) {
+        _consumedKeyPendingUp = null;
+      }
+    }
+    if (_isSaving) {
+      return KeyEventResult.handled;
+    }
+    if (!_isListening) {
+      return KeyEventResult.ignored;
+    }
+    if (event is KeyDownEvent) {
+      // 监听态消费包括修饰键与 Tab/Esc 在内的所有事件，避免误关弹窗或移走焦点
+      if (_isModifierKey(event.logicalKey)) {
+        return KeyEventResult.handled;
+      }
+      if (Platform.isWindows &&
+          !WindowsHotkeyPollingService.isSupportedLogicalKey(
+            event.logicalKey,
+          )) {
+        setState(() {
+          _errorText = '当前平台暂不支持该按键，请更换按键';
+        });
+        return KeyEventResult.handled;
+      }
+
+      final modifiers = <LogicalKeyboardKey>{};
+      if (HardwareKeyboard.instance.isAltPressed) {
+        modifiers.add(LogicalKeyboardKey.alt);
+      }
+      if (HardwareKeyboard.instance.isControlPressed) {
+        modifiers.add(LogicalKeyboardKey.control);
+      }
+      if (HardwareKeyboard.instance.isShiftPressed) {
+        modifiers.add(LogicalKeyboardKey.shift);
+      }
+      if (HardwareKeyboard.instance.isMetaPressed) {
+        modifiers.add(LogicalKeyboardKey.meta);
+      }
+
+      final normalizedKey = normalizeHotkeyPrimaryKey(event.logicalKey);
+      setState(() {
+        _newConfig = HotkeyConfig(
+          key: normalizedKey,
+          modifiers: modifiers,
+        );
+        _setListening(false);
+        _consumedKeyPendingUp = event.logicalKey;
+        _errorText = null;
+      });
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.handled;
+  }
+
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
-      title: Text('设置快捷键: ${widget.label}'),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(
-            '当前: ${widget.currentConfig?.toDisplayString() ?? "未设置"}',
-            style: TextStyle(color: Colors.grey[500]),
-          ),
-          const SizedBox(height: 24),
-          Focus(
-            focusNode: _focusNode,
-            autofocus: true,
-            onKeyEvent: (node, event) {
-              if (!_isListening) return KeyEventResult.ignored;
-              if (event is KeyDownEvent) {
-                // 监听态消费包括修饰键与 Tab/Esc 在内的所有事件，避免误关弹窗或移走焦点
-                if (_isModifierKey(event.logicalKey)) {
-                  return KeyEventResult.handled;
-                }
-                if (Platform.isWindows &&
-                    !WindowsHotkeyPollingService.isSupportedLogicalKey(
-                      event.logicalKey,
-                    )) {
-                  setState(() {
-                    _errorText = '当前平台暂不支持该按键，请更换按键';
-                  });
-                  return KeyEventResult.handled;
-                }
-
-                final modifiers = <LogicalKeyboardKey>{};
-                if (HardwareKeyboard.instance.isAltPressed) {
-                  modifiers.add(LogicalKeyboardKey.alt);
-                }
-                if (HardwareKeyboard.instance.isControlPressed) {
-                  modifiers.add(LogicalKeyboardKey.control);
-                }
-                if (HardwareKeyboard.instance.isShiftPressed) {
-                  modifiers.add(LogicalKeyboardKey.shift);
-                }
-                if (HardwareKeyboard.instance.isMetaPressed) {
-                  modifiers.add(LogicalKeyboardKey.meta);
-                }
-
-                final normalizedKey =
-                    normalizeHotkeyPrimaryKey(event.logicalKey);
-                setState(() {
-                  _newConfig = HotkeyConfig(
-                    key: normalizedKey,
-                    modifiers: modifiers,
-                  );
-                  _setListening(false);
-                  _errorText = null;
-                });
-                return KeyEventResult.handled;
-              }
-              return KeyEventResult.handled;
-            },
-            child: GestureDetector(
-              onTap: () {
-                setState(() {
-                  _setListening(true);
-                  _errorText = null;
-                });
-                _focusNode.requestFocus();
-              },
-              child: Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(24),
-                decoration: BoxDecoration(
-                  color: _isListening
-                      ? Theme.of(context)
-                          .colorScheme
-                          .primary
-                          .withValues(alpha: 0.1)
-                      : Colors.grey.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
+    return PopScope(
+      canPop: !_isSaving,
+      child: AlertDialog(
+        title: Text('设置快捷键: ${widget.label}'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              '当前: ${widget.currentConfig?.toDisplayString() ?? "未设置"}',
+              style: TextStyle(color: Colors.grey[500]),
+            ),
+            const SizedBox(height: 24),
+            Focus(
+              focusNode: _focusNode,
+              autofocus: true,
+              onKeyEvent: _handleKeyEvent,
+              child: GestureDetector(
+                onTap: _isSaving
+                    ? null
+                    : () {
+                        setState(() {
+                          _setListening(true);
+                          _errorText = null;
+                        });
+                        _focusNode.requestFocus();
+                      },
+                child: Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(24),
+                  decoration: BoxDecoration(
                     color: _isListening
-                        ? Theme.of(context).colorScheme.primary
-                        : Colors.grey,
-                    width: 2,
-                  ),
-                ),
-                child: Column(
-                  children: [
-                    Icon(
-                      _isListening ? Icons.keyboard : Icons.touch_app,
-                      size: 40,
+                        ? Theme.of(context)
+                            .colorScheme
+                            .primary
+                            .withValues(alpha: 0.1)
+                        : Colors.grey.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
                       color: _isListening
                           ? Theme.of(context).colorScheme.primary
                           : Colors.grey,
+                      width: 2,
                     ),
-                    const SizedBox(height: 12),
-                    Text(
-                      _isListening
-                          ? '请按下新的快捷键组合...'
-                          : _newConfig?.toDisplayString() ?? '点击此处开始设置',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w500,
+                  ),
+                  child: Column(
+                    children: [
+                      Icon(
+                        _isListening ? Icons.keyboard : Icons.touch_app,
+                        size: 40,
                         color: _isListening
                             ? Theme.of(context).colorScheme.primary
-                            : null,
+                            : Colors.grey,
                       ),
-                    ),
-                  ],
+                      const SizedBox(height: 12),
+                      Text(
+                        _isListening
+                            ? '请按下新的快捷键组合...'
+                            : _newConfig?.toDisplayString() ?? '点击此处开始设置',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w500,
+                          color: _isListening
+                              ? Theme.of(context).colorScheme.primary
+                              : null,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
-          ),
-          if (_errorText != null) ...[
-            const SizedBox(height: 12),
-            Text(
-              _errorText!,
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
-            ),
+            if (_errorText != null) ...[
+              const SizedBox(height: 12),
+              Text(
+                _errorText!,
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+            ],
           ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: _isSaving ? null : () => Navigator.pop(context),
+            child: const Text('取消'),
+          ),
+          ElevatedButton(
+            onPressed: _newConfig != null && !_isSaving
+                ? () async {
+                    setState(() {
+                      _setListening(false);
+                      _isSaving = true;
+                      _errorText = null;
+                    });
+
+                    final error = await widget.onSave(_newConfig!);
+                    if (!mounted || !context.mounted) return;
+
+                    if (error == null) {
+                      Navigator.pop(context);
+                      return;
+                    }
+
+                    setState(() {
+                      _isSaving = false;
+                      _errorText = error;
+                    });
+                  }
+                : null,
+            child: _isSaving
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Text('保存'),
+          ),
         ],
       ),
-      actions: [
-        TextButton(
-          onPressed: _isSaving ? null : () => Navigator.pop(context),
-          child: const Text('取消'),
-        ),
-        ElevatedButton(
-          onPressed: _newConfig != null && !_isSaving
-              ? () async {
-                  setState(() {
-                    _isSaving = true;
-                    _errorText = null;
-                  });
-
-                  final error = await widget.onSave(_newConfig!);
-                  if (!mounted || !context.mounted) return;
-
-                  if (error == null) {
-                    Navigator.pop(context);
-                    return;
-                  }
-
-                  setState(() {
-                    _isSaving = false;
-                    _errorText = error;
-                  });
-                }
-              : null,
-          child: _isSaving
-              ? const SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : const Text('保存'),
-        ),
-      ],
     );
   }
 

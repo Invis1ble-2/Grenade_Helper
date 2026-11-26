@@ -74,11 +74,13 @@ class LanSyncRemoteManifestItem {
   final String digest;
   final int updatedAtMs;
   final String mapName;
+  final Map<String, dynamic>? meta;
 
   const LanSyncRemoteManifestItem({
     required this.digest,
     required this.updatedAtMs,
     required this.mapName,
+    this.meta,
   });
 }
 
@@ -368,6 +370,9 @@ class LanSyncTransferClient {
         digest: digest,
         updatedAtMs: value['updatedAtMs'] as int? ?? 0,
         mapName: (value['mapName'] as String? ?? defaultMapName ?? '').trim(),
+        meta: value['meta'] is Map
+            ? Map<String, dynamic>.from(value['meta'] as Map)
+            : null,
       );
     }
     return result;

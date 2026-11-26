@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' show Abi;
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -13,6 +15,7 @@ import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/providers.dart';
 import 'package:grenade_helper/screens/area_auto_tag/area_scope_painter.dart';
+import 'package:grenade_helper/screens/area_auto_tag_preview_screen.dart';
 import 'package:grenade_helper/screens/area_draw/area_draw_models.dart';
 import 'package:grenade_helper/screens/area_draw/area_stroke_painter.dart';
 import 'package:grenade_helper/screens/area_draw_screen.dart';
@@ -25,6 +28,7 @@ import 'package:grenade_helper/services/lan_sync/lan_sync_local_store.dart';
 import 'package:grenade_helper/services/tag/system_tag_ensurer.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
+import 'package:photo_view/photo_view.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 Future<void> _initIsarCoreForUiTest() async {
@@ -1547,4 +1551,503 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+
+  group('第十一轮区域预览乱序竞态、同步失败恢复与非对称画布滚轮锚定回归', () {
+    testWidgets('AreaAutoTagPreviewScreen 快速切换预览楼层时不倒退覆盖且同步失败后弹出提示并恢复可点击',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory dir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layer1;
+      late MapLayer layer2;
+      late MapLayer layer3;
+      late MapArea area;
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_area_preview_r11_');
+        isar = await _openTestIsar(
+          dir,
+          'area_preview_r11_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        map = GameMap(name: 'Vertigo', backgroundPath: '');
+        layer1 = MapLayer(name: '1楼', assetPath: '', sortOrder: 0);
+        layer2 = MapLayer(name: '2楼', assetPath: '', sortOrder: 1);
+        layer3 = MapLayer(name: '3楼', assetPath: '', sortOrder: 2);
+        final g1 = Grenade(
+          title: 'L1命中',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          xRatio: 0.2,
+          yRatio: 0.2,
+        );
+        final g2a = Grenade(
+          title: 'L2点A',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          xRatio: 0.85,
+          yRatio: 0.85,
+        );
+        final g2b = Grenade(
+          title: 'L2点B',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          xRatio: 0.88,
+          yRatio: 0.88,
+        );
+        final g3a = Grenade(
+          title: 'L3点A',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          xRatio: 0.9,
+          yRatio: 0.9,
+        );
+        final g3b = Grenade(
+          title: 'L3点B',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          xRatio: 0.92,
+          yRatio: 0.92,
+        );
+        final g3c = Grenade(
+          title: 'L3点C',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          xRatio: 0.94,
+          yRatio: 0.94,
+        );
+        final strokes = AreaDrawCodec.encodeStrokes([
+          DrawStroke(
+            points: const [
+              Offset(0.1, 0.1),
+              Offset(0.3, 0.1),
+              Offset(0.3, 0.3),
+              Offset(0.1, 0.3),
+              Offset(0.1, 0.1),
+            ],
+            widthRatio: 0.04,
+            isEraser: false,
+            isShape: true,
+          ),
+        ]);
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.putAll([layer1, layer2, layer3]);
+          for (final l in [layer1, layer2, layer3]) {
+            l.map.value = map;
+            await l.map.save();
+          }
+          map.layers.addAll([layer1, layer2, layer3]);
+          await map.layers.save();
+          final tag = Tag(
+            tagUuid: 'tag-uuid-preview-r11',
+            name: 'A包点',
+            colorValue: Colors.teal.toARGB32(),
+            dimension: TagDimension.area,
+            mapId: map.id,
+          );
+          await isar.tags.put(tag);
+          await isar.grenades.putAll([g1, g2a, g2b, g3a, g3b, g3c]);
+          g1.layer.value = layer1;
+          g2a.layer.value = layer2;
+          g2b.layer.value = layer2;
+          g3a.layer.value = layer3;
+          g3b.layer.value = layer3;
+          g3c.layer.value = layer3;
+          for (final g in [g1, g2a, g2b, g3a, g3b, g3c]) {
+            await g.layer.save();
+          }
+          area = MapArea(
+            name: 'A包点',
+            colorValue: Colors.teal.toARGB32(),
+            strokes: strokes,
+            mapId: map.id,
+            layerId: null,
+            tagId: tag.id,
+            createdAt: DateTime(2026, 1, 1),
+          );
+          await isar.mapAreas.put(area);
+        });
+      });
+      addTearDown(() async {
+        if (isar.isOpen) {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+        }
+      });
+
+      Completer<void>? nextGetMapGate;
+      var failNextGetMap = false;
+      var getMapCalls = 0;
+      final interceptIsar = _AreaPreviewInterceptIsar(
+        isar,
+        onGetMap: (fetch) async {
+          getMapCalls++;
+          if (failNextGetMap) {
+            failNextGetMap = false;
+            throw StateError('模拟同步写库失败');
+          }
+          final gate = nextGetMapGate;
+          if (gate != null) {
+            nextGetMapGate = null;
+            await gate.future;
+          }
+          return fetch();
+        },
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(interceptIsar)],
+          child: MaterialApp(
+            home: AreaAutoTagPreviewScreen(gameMap: map, area: area),
+          ),
+        ),
+      );
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.text('1楼').evaluate().isNotEmpty,
+      );
+      expect(find.byIcon(Icons.place), findsOneWidget);
+
+      // 先稳定切到 3 楼，确保 1 楼与 2 楼均处于未选中态以测试 1 -> 2 乱序切换
+      await tester.tap(find.widgetWithText(ChoiceChip, '3楼'));
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => tester
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '3楼'))
+            .selected,
+      );
+      expect(find.byIcon(Icons.place), findsNWidgets(3));
+
+      final slowLayer1Gate = Completer<void>();
+      addTearDown(() {
+        if (!slowLayer1Gate.isCompleted) slowLayer1Gate.complete();
+      });
+      nextGetMapGate = slowLayer1Gate;
+      await tester.tap(find.widgetWithText(ChoiceChip, '1楼'));
+      await tester.pump();
+
+      await tester.tap(find.widgetWithText(ChoiceChip, '2楼'));
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => tester
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '2楼'))
+            .selected,
+      );
+      expect(find.byIcon(Icons.place), findsNWidgets(2));
+
+      slowLayer1Gate.complete();
+      await _pumpUntilSettledSafely(tester,
+          frames: 8, extraFramesAfterMatch: 4);
+      expect(
+        tester
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '2楼'))
+            .selected,
+        isTrue,
+      );
+      expect(
+        tester
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '1楼'))
+            .selected,
+        isFalse,
+      );
+      expect(find.byIcon(Icons.place), findsNWidgets(2));
+
+      // 再点击 1 楼仍能发出请求并切换成功，证明 _selectedPreviewLayerId 未被慢返回污染
+      final callsBeforeRetry = getMapCalls;
+      await tester.tap(find.widgetWithText(ChoiceChip, '1楼'));
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => tester
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '1楼'))
+            .selected,
+      );
+      expect(getMapCalls, greaterThan(callsBeforeRetry));
+      expect(find.byIcon(Icons.place), findsOneWidget);
+
+      // 触发同步异常后必须弹出错误提示并复位 _isSyncing，再次点击可恢复同步成功（独立 Isar 隔离验证）
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+
+      late Directory dir2;
+      late Isar isar2;
+      late GameMap map2;
+      late MapArea area2;
+      await tester.runAsync(() async {
+        dir2 = await Directory.systemTemp.createTemp('gh_area_sync_retry_');
+        isar2 = await _openTestIsar(
+          dir2,
+          'area_sync_retry_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        map2 = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        final g = Grenade(
+          title: 'A1烟雾',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          xRatio: 0.2,
+          yRatio: 0.2,
+        );
+        await isar2.writeTxn(() async {
+          await isar2.gameMaps.put(map2);
+          await isar2.mapLayers.put(layer);
+          layer.map.value = map2;
+          await layer.map.save();
+          map2.layers.add(layer);
+          await map2.layers.save();
+          final tag = Tag(
+            tagUuid: 'tag-uuid-sync-retry-r11',
+            name: 'A1烟',
+            colorValue: Colors.teal.toARGB32(),
+            dimension: TagDimension.area,
+            mapId: map2.id,
+          );
+          await isar2.tags.put(tag);
+          await isar2.grenades.put(g);
+          g.layer.value = layer;
+          await g.layer.save();
+          area2 = MapArea(
+            name: 'A1烟',
+            colorValue: Colors.teal.toARGB32(),
+            strokes: AreaDrawCodec.encodeStrokes([
+              DrawStroke(
+                points: const [
+                  Offset(0.1, 0.1),
+                  Offset(0.3, 0.1),
+                  Offset(0.3, 0.3),
+                  Offset(0.1, 0.3),
+                  Offset(0.1, 0.1),
+                ],
+                widthRatio: 0.04,
+                isEraser: false,
+                isShape: true,
+              ),
+            ]),
+            mapId: map2.id,
+            layerId: null,
+            tagId: tag.id,
+            createdAt: DateTime(2026, 1, 1),
+          );
+          await isar2.mapAreas.put(area2);
+        });
+      });
+      addTearDown(() async {
+        if (isar2.isOpen) {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() => _closeAndDeleteDir(dir2, isar2));
+        }
+      });
+
+      var failNextSync = true;
+      var syncGetMapCalls = 0;
+      final syncInterceptIsar = _AreaPreviewInterceptIsar(
+        isar2,
+        onGetMap: (fetch) async {
+          syncGetMapCalls++;
+          if (failNextSync && syncGetMapCalls == 2) {
+            failNextSync = false;
+            throw StateError('模拟同步写库失败');
+          }
+          return fetch();
+        },
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(syncInterceptIsar)],
+          child: MaterialApp(
+            home: AreaAutoTagPreviewScreen(gameMap: map2, area: area2),
+          ),
+        ),
+      );
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.text('同步该区域标签').evaluate().isNotEmpty,
+      );
+
+      await tester.tap(find.text('同步该区域标签'));
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.textContaining('同步区域标签失败:').evaluate().isNotEmpty,
+      );
+      expect(find.textContaining('同步区域标签失败:'), findsOneWidget);
+      final syncBtnAfterFail = tester.widget<ElevatedButton>(
+        find.ancestor(
+          of: find.text('同步该区域标签'),
+          matching: find.byWidgetPredicate((w) => w is ElevatedButton),
+        ),
+      );
+      expect(syncBtnAfterFail.onPressed, isNotNull);
+      ScaffoldMessenger.of(
+        tester.element(find.byType(AreaAutoTagPreviewScreen)),
+      ).clearSnackBars();
+      for (var i = 0; i < 16; i++) {
+        await tester.pump(const Duration(milliseconds: 25));
+      }
+
+      await tester.tap(find.text('同步该区域标签'));
+      await _pumpUntilSettledSafely(
+        tester,
+        frames: 30,
+        extraFramesAfterMatch: 15,
+        until: () => find.textContaining('按站位同步：处理').evaluate().isNotEmpty,
+      );
+      expect(find.textContaining('按站位同步：处理'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      await tester.runAsync(() => _closeAndDeleteDir(dir2, isar2));
+    });
+
+    testWidgets('AreaDrawScreen 桌面非对称顶底栏布局中按画布中心锚定滚轮缩放且无垂直漂移', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory dir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layer;
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_draw_wheel_anchor_');
+        isar = await _openTestIsar(
+          dir,
+          'draw_wheel_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        map = GameMap(name: 'Dust2', backgroundPath: '');
+        layer = MapLayer(name: 'Main', assetPath: '', sortOrder: 0);
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.put(layer);
+          layer.map.value = map;
+          await layer.map.save();
+          map.layers.add(layer);
+          await map.layers.save();
+        });
+      });
+      addTearDown(() async {
+        if (isar.isOpen) {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+        }
+      });
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            home: AreaDrawScreen(
+              gameMap: map,
+              layer: layer,
+              initialName: '中路',
+            ),
+          ),
+        ),
+      );
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.byType(PhotoView).evaluate().isNotEmpty,
+      );
+
+      final canvasRect = tester.getRect(find.byType(PhotoView));
+      final topMargin = canvasRect.top;
+      final bottomMargin = 900.0 - canvasRect.bottom;
+      expect((topMargin - bottomMargin).abs(), greaterThan(10.0));
+
+      final controller = tester
+          .widget<PhotoView>(find.byType(PhotoView))
+          .controller! as PhotoViewController;
+      expect(controller.scale ?? 1.0, closeTo(1.0, 1e-4));
+      expect(controller.position, Offset.zero);
+
+      // ① 在画布几何中心滚轮放大时，position 必须保持原点零垂直漂移
+      await tester.sendEventToBinding(
+        PointerScrollEvent(
+          position: canvasRect.center,
+          scrollDelta: const Offset(0, -120),
+        ),
+      );
+      await tester.pump();
+      expect(controller.scale, closeTo(1.1, 1e-4));
+      expect(controller.position.dx, closeTo(0.0, 1e-4));
+      expect(controller.position.dy, closeTo(0.0, 1e-4));
+
+      // ② 在画布内指定非中心偏移滚轮放大时，缩放后位置应严格匹配画布中心锚定公式
+      const localOffset = Offset(180, 120);
+      final prevScale = controller.scale!;
+      final prevPosition = controller.position;
+      await tester.sendEventToBinding(
+        PointerScrollEvent(
+          position: canvasRect.topLeft + localOffset,
+          scrollDelta: const Offset(0, -120),
+        ),
+      );
+      await tester.pump();
+
+      final newScale = prevScale * 1.1;
+      final ratio = newScale / prevScale;
+      final viewportCenter =
+          Offset(canvasRect.width / 2, canvasRect.height / 2);
+      final cursor = localOffset - viewportCenter;
+      final expectedPos = cursor * (1 - ratio) + prevPosition * ratio;
+      expect(controller.scale, closeTo(newScale, 1e-4));
+      expect(controller.position.dx, closeTo(expectedPos.dx, 1e-4));
+      expect(controller.position.dy, closeTo(expectedPos.dy, 1e-4));
+      expect(tester.takeException(), isNull);
+    });
+  });
+}
+
+class _AreaPreviewInterceptIsar implements Isar {
+  final Isar _real;
+  final Future<GameMap?> Function(Future<GameMap?> Function() fetch) onGetMap;
+
+  _AreaPreviewInterceptIsar(
+    this._real, {
+    required this.onGetMap,
+  });
+
+  @override
+  bool get isOpen => _real.isOpen;
+
+  @override
+  IsarCollection<T> collection<T>() {
+    if (T == GameMap) {
+      return _InterceptingGameMapCollection(
+        _real.collection<GameMap>(),
+        onGetMap,
+      ) as IsarCollection<T>;
+    }
+    return _real.collection<T>();
+  }
+
+  @override
+  Future<T> writeTxn<T>(
+    Future<T> Function() callback, {
+    bool silent = false,
+  }) =>
+      _real.writeTxn(callback, silent: silent);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _InterceptingGameMapCollection implements IsarCollection<GameMap> {
+  final IsarCollection<GameMap> _real;
+  final Future<GameMap?> Function(Future<GameMap?> Function() fetch) _onGetMap;
+
+  _InterceptingGameMapCollection(this._real, this._onGetMap);
+
+  @override
+  Future<GameMap?> get(Id id) => _onGetMap(() => _real.get(id));
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
