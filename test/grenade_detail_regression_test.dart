@@ -1271,6 +1271,167 @@ void main() {
         });
       }
     });
+
+    testWidgets('GrenadeDetailScreen 进入删库状态后用 IgnorePointer 屏蔽主体交互并禁用写入与添加步骤入口',
+        timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory tempDir;
+      late Isar realIsar;
+      late int grenadeId;
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_detail_lock_ui_');
+        realIsar = await _openTestIsar(
+          tempDir,
+          'detail_lock_ui_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        final map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        final grenade = Grenade(
+          title: '删库屏蔽交互道具',
+          type: GrenadeType.smoke,
+          xRatio: 0.4,
+          yRatio: 0.4,
+        );
+        await realIsar.writeTxn(() async {
+          await realIsar.gameMaps.put(map);
+          await realIsar.mapLayers.put(layer);
+          layer.map.value = map;
+          await layer.map.save();
+          map.layers.add(layer);
+          await map.layers.save();
+          grenadeId = await realIsar.grenades.put(grenade);
+          grenade.layer.value = layer;
+          await grenade.layer.save();
+        });
+      });
+
+      final deleteGate = Completer<void>();
+      final deleteEntered = Completer<void>();
+      var gateEnabled = false;
+      var writeTxnCallsDuringDelete = 0;
+      final proxyIsar = _DetailGateWriteTxnIsar(
+        realIsar,
+        onWriteTxn: () async {
+          if (!gateEnabled) return;
+          writeTxnCallsDuringDelete++;
+          if (!deleteEntered.isCompleted) {
+            deleteEntered.complete();
+          }
+          await deleteGate.future;
+        },
+      );
+
+      try {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(proxyIsar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: Scaffold(
+                body: Builder(
+                  builder: (ctx) => ElevatedButton(
+                    onPressed: () {
+                      Navigator.of(ctx).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => GrenadeDetailScreen(
+                            grenadeId: grenadeId,
+                            isEditing: true,
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('打开锁屏详情'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('打开锁屏详情'));
+        await tester.pump();
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 40));
+          if (find.byIcon(Icons.delete_outline).evaluate().isNotEmpty) break;
+        }
+
+        // 点击删除进入 _isDeleting = true：即使仍在确认弹窗等待期间，页面主体已被 IgnorePointer 屏蔽
+        gateEnabled = true;
+        await tester.tap(find.byIcon(Icons.delete_outline));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.text('确认删除'), findsOneWidget);
+
+        final scaffoldAncestor = find.ancestor(
+          of: find.byType(Scaffold),
+          matching: find.byType(IgnorePointer),
+        );
+        expect(
+          scaffoldAncestor.evaluate().any((e) {
+            final widget = e.widget as IgnorePointer;
+            return widget.ignoring;
+          }),
+          isTrue,
+        );
+
+        final titleField = tester.widget<TextField>(find.byType(TextField));
+        expect(titleField.enabled, isFalse);
+
+        final favBtn = tester.widget<IconButton>(
+          find.ancestor(
+            of: find.byIcon(Icons.star_border),
+            matching: find.byType(IconButton),
+          ),
+        );
+        expect(favBtn.onPressed, isNull);
+
+        final addStepFab = tester.widget<FloatingActionButton>(
+          find.byType(FloatingActionButton),
+        );
+        expect(addStepFab.onPressed, isNull);
+
+        // 确认删除后进入异步删库挂起态，交互屏蔽保持有效且无多余写库
+        await tester.tap(find.text('删除'));
+        await tester.pump();
+        for (var i = 0; i < 40 && !deleteEntered.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 40));
+        }
+        expect(deleteEntered.isCompleted, isTrue);
+        expect(writeTxnCallsDuringDelete, 1);
+
+        deleteGate.complete();
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 40));
+          if (realIsar.grenades.getSync(grenadeId) == null) break;
+        }
+        expect(realIsar.grenades.getSync(grenadeId), isNull);
+        expect(tester.takeException(), isNull);
+      } finally {
+        if (!deleteGate.isCompleted) deleteGate.complete();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 100));
+        await tester.runAsync(() async {
+          if (realIsar.isOpen) {
+            await realIsar.close(deleteFromDisk: true);
+          }
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      }
+    });
   });
 }
 

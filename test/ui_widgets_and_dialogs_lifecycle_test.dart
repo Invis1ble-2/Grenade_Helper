@@ -35,6 +35,8 @@ import 'package:grenade_helper/screens/map/map_favorites_and_tags_sheets.dart'
     as map_sheets;
 import 'package:grenade_helper/screens/map/map_impact_dialogs.dart';
 import 'package:grenade_helper/screens/map/map_providers.dart';
+import 'package:grenade_helper/screens/settings_screen.dart';
+import 'package:grenade_helper/screens/shell/liquid_glass_navigation_bar.dart';
 import 'package:grenade_helper/screens/tag_manager/tag_manager_dialogs.dart';
 import 'package:grenade_helper/screens/tag_manager_screen.dart';
 import 'package:grenade_helper/services/favorite_folder_service.dart';
@@ -4192,6 +4194,350 @@ void main() {
 
       expect(find.byType(PlaybackSpeedDialog), findsNothing);
       expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('第十四轮界面回退、移动端倍速与 SettingsService 实时同步回归', () {
+    testWidgets('LiquidGlassNavigationBar 着色器加载失败时回退高斯模糊正常渲染且无 ErrorWidget',
+        (tester) async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMessageHandler('flutter/assets', (message) async {
+        final key = const StringCodec().decodeMessage(message);
+        if (key == 'shaders/liquid_glass.frag') {
+          return null;
+        }
+        return null;
+      });
+      addTearDown(
+          () => messenger.setMockMessageHandler('flutter/assets', null));
+
+      var selected = 1;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            bottomNavigationBar: StatefulBuilder(
+              builder: (_, setState) => LiquidGlassNavigationBar(
+                selectedIndex: selected,
+                onDestinationSelected: (idx) => setState(() => selected = idx),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.byType(ErrorWidget), findsNothing);
+      expect(find.byType(BackdropFilter), findsAtLeastNWidgets(1));
+      expect(find.text('地图库'), findsOneWidget);
+      expect(find.text('传输'), findsOneWidget);
+      expect(find.text('设置'), findsOneWidget);
+
+      await tester.tap(find.text('地图库'));
+      await tester.pumpAndSettle();
+      expect(selected, 0);
+    });
+
+    testWidgets(
+        'TargetPlatform.iOS 下真实 VideoPlayerWidget 渲染 MaterialControls 并通过 _showMobileOptionsSheet 调节倍速与安全退场',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final prevIsDesktopOverride = SettingsService.debugIsDesktopOverride;
+      SettingsService.debugIsDesktopOverride = false;
+      final prevTargetPlatform = debugDefaultTargetPlatformOverride;
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      final prevPlatform = VideoPlayerPlatform.instance;
+      final fakePlatform = _FakeVideoPlayerPlatform();
+      VideoPlayerPlatform.instance = fakePlatform;
+
+      late Directory tempDir;
+      late File videoFile;
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_vid_ios_mat_');
+        videoFile = File(p.join(tempDir.path, 'ios_mat.mp4'))
+          ..writeAsBytesSync(const [1, 2, 3]);
+      });
+
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.runAsync(() async {
+          await fakePlatform.closeAll();
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+        VideoPlayerPlatform.instance = prevPlatform;
+        debugDefaultTargetPlatformOverride = prevTargetPlatform;
+        SettingsService.debugIsDesktopOverride = prevIsDesktopOverride;
+      });
+
+      var showVideo = true;
+      late StateSetter rebuildHost;
+      final navKey = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 640,
+                height: 360,
+                child: StatefulBuilder(
+                  builder: (_, setState) {
+                    rebuildHost = setState;
+                    return showVideo
+                        ? VideoPlayerWidget(file: videoFile)
+                        : const SizedBox.shrink();
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      for (var i = 0; i < 30; i++) {
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.pump(const Duration(milliseconds: 20));
+        if (find.byType(MaterialControls).evaluate().isNotEmpty) break;
+      }
+      await tester.pump(const Duration(milliseconds: 250));
+
+      // iOS 移动端分支下真实渲染 MaterialControls，禁用 CupertinoControls 与桌面控制栏
+      expect(find.byType(MaterialControls), findsOneWidget);
+      expect(find.byType(CupertinoControls), findsNothing);
+      expect(find.byType(InstantHideDesktopVideoControls), findsNothing);
+      final chewieWidget = tester.widget<Chewie>(find.byType(Chewie));
+      expect(chewieWidget.controller.allowPlaybackSpeedChanging, isFalse);
+      expect(chewieWidget.controller.optionsBuilder, isNotNull);
+
+      // 唤出控制条并通过 Icons.more_vert 走通 _showMobileOptionsSheet 选择 1.5 倍速
+      await tester.tap(find.byType(MaterialControls));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byIcon(Icons.more_vert));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byType(PlaybackSpeedDialog), findsOneWidget);
+
+      await tester.tap(find.text('1.5'));
+      await tester.pump();
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byType(PlaybackSpeedDialog), findsNothing);
+      expect(
+        chewieWidget.controller.videoPlayerController.value.playbackSpeed,
+        1.5,
+      );
+
+      // 等控制栏自动隐藏后再次打开倍速表单，随后卸载宿主验证弹窗自动安全关闭且无残留 Timer
+      await tester.pump(const Duration(seconds: 4));
+      await tester.tap(find.byType(MaterialControls));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byIcon(Icons.more_vert));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byType(PlaybackSpeedDialog), findsOneWidget);
+      expect(navKey.currentState!.canPop(), isTrue);
+
+      rebuildHost(() => showVideo = false);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pump(const Duration(seconds: 4));
+
+      expect(find.byType(VideoPlayerWidget), findsNothing);
+      expect(find.byType(PlaybackSpeedDialog), findsNothing);
+      expect(navKey.currentState!.canPop(), isFalse);
+      expect(tester.takeException(), isNull);
+    });
+
+    test('SettingsService 作为 Listenable 在配置变更与 reload 时通知监听且支持回调内安全解绑',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_settings_listenable_');
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => rootDir.path);
+      addTearDown(() async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      final service = SettingsService();
+      var notifyCount = 0;
+      void counterListener() => notifyCount++;
+      late VoidCallback selfRemoving;
+      var selfRemoveCount = 0;
+      selfRemoving = () {
+        selfRemoveCount++;
+        service.removeListener(selfRemoving);
+      };
+
+      service.addListener(counterListener);
+      service.addListener(selfRemoving);
+      expect(service, isA<Listenable>());
+
+      await service.init();
+      expect(notifyCount, 1);
+      expect(selfRemoveCount, 1);
+
+      await service.setOverlayNavSpeed(5);
+      expect(notifyCount, 2);
+
+      await service.setOverlayOpacity(0.65);
+      expect(notifyCount, 3);
+
+      await service.saveHotkey(
+        HotkeyAction.toggleOverlay,
+        HotkeyConfig(
+          key: LogicalKeyboardKey.keyK,
+          modifiers: {LogicalKeyboardKey.control},
+        ),
+      );
+      expect(notifyCount, 4);
+
+      await service.resetHotkeys();
+      expect(notifyCount, 5);
+
+      await service.setCustomDataPath(rootDir.path);
+      expect(notifyCount, 6);
+
+      await service.reload();
+      expect(notifyCount, 7);
+
+      service.removeListener(counterListener);
+      await service.setOverlayNavSpeed(2);
+      expect(notifyCount, 7);
+      expect(selfRemoveCount, 1);
+    });
+
+    testWidgets('SettingsScreen 外部修改设置实时同步更新界面，切换实例解绑旧监听且 dispose 后不抛异常',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory rootA;
+      late Directory rootB;
+      late Isar isar;
+      await tester.runAsync(() async {
+        rootA = await Directory.systemTemp.createTemp('gh_settings_sync_a_');
+        rootB = await Directory.systemTemp.createTemp('gh_settings_sync_b_');
+        isar = await _openTestIsar(rootA, 'settings_sync');
+      });
+
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      var activeRoot = rootA.path;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => activeRoot);
+      addTearDown(() async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        await tester.runAsync(() async {
+          await isar.close(deleteFromDisk: true);
+          if (await rootA.exists()) await rootA.delete(recursive: true);
+          if (await rootB.exists()) await rootB.delete(recursive: true);
+        });
+      });
+
+      final serviceA = SettingsService();
+      final serviceB = SettingsService();
+      await tester.runAsync(() async {
+        await serviceA.init();
+        activeRoot = rootB.path;
+        await serviceB.init();
+        await serviceB.setOverlayNavSpeed(2);
+      });
+
+      SettingsService? currentService = serviceA;
+      var showScreen = true;
+      late StateSetter rebuildHost;
+      Future<void> flushSettingsIo() async {
+        for (var i = 0; i < 6; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+      }
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: StatefulBuilder(
+              builder: (_, setState) {
+                rebuildHost = setState;
+                return showScreen
+                    ? SettingsScreen(
+                        settingsService: currentService,
+                        isActiveTab: true,
+                      )
+                    : const Scaffold(body: Text('已卸载'));
+              },
+            ),
+          ),
+        ),
+      );
+      await flushSettingsIo();
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('快捷键与悬浮窗'));
+      await tester.pumpAndSettle();
+      await tester.drag(find.byType(ListView), const Offset(0, -900));
+      await tester.pumpAndSettle();
+      expect(find.text('3 档'), findsOneWidget);
+      expect(find.text('90%'), findsOneWidget);
+
+      // 外部修改 serviceA，已打开的 SettingsScreen 立即同步更新 UI
+      await tester.runAsync(() async {
+        await serviceA.setOverlayNavSpeed(5);
+        await serviceA.setOverlayOpacity(0.5);
+      });
+      await tester.pump();
+      expect(find.text('5 档'), findsOneWidget);
+      expect(find.text('50%'), findsOneWidget);
+
+      // 切换实例为 serviceB 后，改写旧 serviceA 不应再影响界面，改写 serviceB 应立即同步
+      rebuildHost(() => currentService = serviceB);
+      await flushSettingsIo();
+      await tester.pumpAndSettle();
+      expect(find.text('2 档'), findsOneWidget);
+
+      await tester.runAsync(() => serviceA.setOverlayNavSpeed(1));
+      await tester.pump();
+      expect(find.text('2 档'), findsOneWidget);
+
+      await tester.runAsync(() => serviceB.setOverlayNavSpeed(4));
+      await tester.pump();
+      expect(find.text('4 档'), findsOneWidget);
+
+      // dispose 解绑监听后再外部修改 serviceB，不得抛 setState after dispose
+      rebuildHost(() => showScreen = false);
+      await tester.pumpAndSettle();
+      await tester.runAsync(() => serviceB.setOverlayNavSpeed(1));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
     });
   });
 }

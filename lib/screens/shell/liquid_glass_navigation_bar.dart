@@ -60,10 +60,9 @@ class _LiquidGlassNavigationBarState extends State<LiquidGlassNavigationBar> {
       future: _glassProgram,
       builder: (context, snapshot) {
         if (snapshot.hasError) {
-          return ErrorWidget.withDetails(
-            message: 'Liquid glass shader failed to load',
-            error: FlutterError('${snapshot.error}'),
-          );
+          _barFilter ??= ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14);
+          _indicatorFilter ??= ui.ImageFilter.blur(sigmaX: 10, sigmaY: 10);
+          return _buildBar(context);
         }
         final program = snapshot.data;
         if (program == null) {

@@ -2521,6 +2521,278 @@ void main() {
       }
     });
   });
+
+  group('第十四轮区域画布与预览重挂复位及无闪烁刷新回归', () {
+    testWidgets('AreaDrawScreen 零宽高视口卸载重挂后复位 PhotoViewController 且首帧直接渲染子内容',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory dir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layer;
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_draw_reattach_');
+        isar = await _openTestIsar(
+          dir,
+          'draw_reattach_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.put(layer);
+          layer.map.value = map;
+          await layer.map.save();
+          map.layers.add(layer);
+          await map.layers.save();
+        });
+      });
+      addTearDown(() async {
+        if (isar.isOpen) {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+        }
+      });
+
+      var viewportSize = const Size(800, 600);
+      late StateSetter rebuildBox;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            home: Align(
+              alignment: Alignment.topLeft,
+              child: StatefulBuilder(
+                builder: (_, setState) {
+                  rebuildBox = setState;
+                  return SizedBox(
+                    width: viewportSize.width,
+                    height: viewportSize.height,
+                    child: AreaDrawScreen(
+                      gameMap: map,
+                      layer: layer,
+                      initialName: '重挂复位区域',
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.byType(PhotoView).evaluate().isNotEmpty,
+      );
+
+      final rect = tester.getRect(find.byType(PhotoView));
+      final controller = tester
+          .widget<PhotoView>(find.byType(PhotoView))
+          .controller! as PhotoViewController;
+      // 非中心位置滚轮放大两次，确保 scale 放大且 position 产生平移
+      for (var i = 0; i < 4; i++) {
+        await tester.sendEventToBinding(
+          PointerScrollEvent(
+            position: rect.topLeft + const Offset(120, 100),
+            scrollDelta: const Offset(0, -120),
+          ),
+        );
+        await tester.pump();
+      }
+      expect(controller.scale!, greaterThan(1.3));
+      expect(controller.position, isNot(Offset.zero));
+
+      // 切为零宽高视口触发 _photoViewDetached = true 并卸载 PhotoView
+      rebuildBox(() => viewportSize = const Size(400, 0));
+      await tester.pump();
+      expect(find.byType(PhotoView), findsNothing);
+
+      // 恢复正常视口，首帧立即挂载 PhotoView 且控制器复位，StreamBuilder 带 initialData 渲染
+      rebuildBox(() => viewportSize = const Size(800, 600));
+      await tester.pump();
+      expect(find.byType(PhotoView), findsOneWidget);
+      expect(find.byType(CustomPaint), findsWidgets);
+      expect(controller.scale ?? 1.0, closeTo(1.0, 1e-4));
+      expect(controller.position, Offset.zero);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('AreaAutoTagPreviewScreen 已有图层刷新保留当前缩放视角不重建遮罩，零宽高重挂后才复位控制器',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      tester.view.physicalSize = const Size(1280, 960);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory dir;
+      late Isar isar;
+      late GameMap map;
+      late MapArea area;
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_preview_keep_zoom_');
+        isar = await _openTestIsar(
+          dir,
+          'preview_keep_zoom_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        final strokes = AreaDrawCodec.encodeStrokes([
+          DrawStroke(
+            points: const [
+              Offset(0.1, 0.1),
+              Offset(0.3, 0.1),
+              Offset(0.3, 0.3),
+              Offset(0.1, 0.3),
+              Offset(0.1, 0.1),
+            ],
+            widthRatio: 0.04,
+            isEraser: false,
+            isShape: true,
+          ),
+        ]);
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.put(layer);
+          layer.map.value = map;
+          await layer.map.save();
+          map.layers.add(layer);
+          await map.layers.save();
+          final tag = Tag(
+            tagUuid: 'tag-keep-zoom',
+            name: 'A1烟',
+            colorValue: Colors.teal.toARGB32(),
+            dimension: TagDimension.area,
+            mapId: map.id,
+          );
+          await isar.tags.put(tag);
+          final g = Grenade(
+            title: '区域内道具',
+            type: GrenadeType.smoke,
+            xRatio: 0.2,
+            yRatio: 0.2,
+          );
+          await isar.grenades.put(g);
+          g.layer.value = layer;
+          await g.layer.save();
+          area = MapArea(
+            name: 'A1烟',
+            colorValue: Colors.teal.toARGB32(),
+            strokes: strokes,
+            mapId: map.id,
+            layerId: layer.id,
+            tagId: tag.id,
+            createdAt: DateTime(2026, 1, 1),
+          );
+          await isar.mapAreas.put(area);
+        });
+      });
+      addTearDown(() async {
+        if (isar.isOpen) {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+        }
+      });
+
+      Completer<void>? refreshGate;
+      var refreshEntered = false;
+      final interceptIsar = _AreaPreviewInterceptIsar(
+        isar,
+        onGetMap: (fetch) async {
+          final gate = refreshGate;
+          if (gate != null) {
+            refreshGate = null;
+            refreshEntered = true;
+            await gate.future;
+          }
+          return fetch();
+        },
+      );
+
+      var viewportSize = const Size(960, 720);
+      late StateSetter rebuildBox;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(interceptIsar)],
+          child: MaterialApp(
+            home: Align(
+              alignment: Alignment.topLeft,
+              child: StatefulBuilder(
+                builder: (_, setState) {
+                  rebuildBox = setState;
+                  return SizedBox(
+                    width: viewportSize.width,
+                    height: viewportSize.height,
+                    child: AreaAutoTagPreviewScreen(gameMap: map, area: area),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.byType(PhotoView).evaluate().isNotEmpty,
+      );
+
+      final controller = tester
+          .widget<PhotoView>(find.byType(PhotoView))
+          .controller! as PhotoViewController;
+      controller.scale = 1.6;
+      controller.position = const Offset(30, -25);
+      await tester.pump();
+      final zoomedScale = controller.scale!;
+      final zoomedPos = controller.position;
+      expect(zoomedScale, greaterThan(1.3));
+      expect(zoomedPos, isNot(Offset.zero));
+
+      // 点击刷新按钮挂起异步加载期间：不展示全屏转圈遮罩、不销毁 PhotoView，且完整保留缩放视角
+      final gate = Completer<void>();
+      addTearDown(() {
+        if (!gate.isCompleted) gate.complete();
+      });
+      refreshGate = gate;
+      await tester.tap(find.byIcon(Icons.refresh).first);
+      await tester.pump();
+      await _pumpUntilSettledSafely(
+        tester,
+        frames: 20,
+        extraFramesAfterMatch: 0,
+        until: () => refreshEntered,
+      );
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(find.byType(PhotoView), findsOneWidget);
+      expect(controller.scale!, closeTo(zoomedScale, 1e-4));
+      expect(controller.position, zoomedPos);
+
+      gate.complete();
+      await _pumpUntilSettledSafely(
+        tester,
+        frames: 20,
+        until: () => find.byType(PhotoView).evaluate().isNotEmpty,
+      );
+      expect(controller.scale!, closeTo(zoomedScale, 1e-4));
+      expect(controller.position, zoomedPos);
+
+      // 再收缩为零宽高触发卸载后重挂，控制器应按约定复位
+      rebuildBox(() => viewportSize = const Size(400, 0));
+      await tester.pump();
+      expect(find.byType(PhotoView), findsNothing);
+
+      rebuildBox(() => viewportSize = const Size(960, 720));
+      await tester.pump();
+      expect(find.byType(PhotoView), findsOneWidget);
+      expect(controller.scale ?? 1.0, closeTo(1.0, 1e-4));
+      expect(controller.position, Offset.zero);
+      expect(tester.takeException(), isNull);
+    });
+  });
 }
 
 class _AreaPreviewInterceptIsar implements Isar {

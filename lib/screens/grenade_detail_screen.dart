@@ -181,7 +181,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _markAsLocallyEdited() async {
-    if (grenade == null) return;
+    if (grenade == null || _isDeleting) return;
     final now = DateTime.now();
     await _isar.writeTxn(() async {
       await _touchGrenadeInTxn(grenade!.id, now);
@@ -198,7 +198,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     void Function(Grenade target) updater, {
     bool cleanupOrphanedGroup = false,
   }) async {
-    if (grenade == null) return;
+    if (grenade == null || _isDeleting) return;
     final now = DateTime.now();
     Grenade? persisted;
     DeletedImpactGroupSnapshot? deletedGroupSnapshot;
@@ -239,7 +239,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     String? sourceUrl,
     String? sourceNote,
   }) async {
-    if (grenade == null) return;
+    if (grenade == null || _isDeleting) return;
     if (title != null) {
       _originalTitle = title;
     }
@@ -326,7 +326,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _handleFavoriteAction() async {
-    if (grenade == null) return;
+    if (grenade == null || _isDeleting) return;
     final folderService = FavoriteFolderService(_isar);
 
     if (grenade!.isFavorite) {
@@ -357,7 +357,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
       folderService: folderService,
       mapId: mapId,
     );
-    if (folderId == null) return;
+    if (folderId == null || _isDeleting) return;
 
     await folderService.setFavorite(
       grenade!.id,
@@ -372,7 +372,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _updateImpactPoint(double x, double y) async {
-    if (grenade == null) return;
+    if (grenade == null || _isDeleting) return;
     final now = DateTime.now();
     Grenade? persisted;
     DeletedImpactGroupSnapshot? deletedGroupSnapshot;
@@ -436,7 +436,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _viewImpactPoint() async {
-    if (grenade == null) return;
+    if (grenade == null || _isDeleting) return;
     final layer = await _loadGrenadeLayer();
     if (layer == null || !mounted) return;
     final isWallbang = grenade!.type == GrenadeType.wallbang;
@@ -463,7 +463,8 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _pickThrowPoint() async {
-    if (grenade == null ||
+    if (_isDeleting ||
+        grenade == null ||
         grenade!.impactXRatio == null ||
         grenade!.impactYRatio == null) {
       return;
@@ -505,7 +506,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _pickImpactPoint() async {
-    if (grenade == null) return;
+    if (grenade == null || _isDeleting) return;
     final isWallbang = grenade!.type == GrenadeType.wallbang;
     final hasTargetPoint = isWallbang
         ? hasValidWallbangLine(grenade!)
@@ -542,7 +543,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _drawImpactArea() async {
-    if (grenade == null) return;
+    if (grenade == null || _isDeleting) return;
     final layer = await _loadGrenadeLayer();
     if (layer == null || !mounted) return;
 
@@ -586,7 +587,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _clearImpactPoint() async {
-    if (grenade == null) return;
+    if (grenade == null || _isDeleting) return;
     final isWallbang = grenade!.type == GrenadeType.wallbang;
     final confirm = await showClearImpactPointDialog(
       context,
@@ -658,6 +659,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _startAddStep() async {
+    if (_isDeleting) return;
     var title = '';
     var description = '';
     while (true) {
@@ -691,7 +693,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     int? mediaType,
   }) async {
     final currentGrenade = grenade;
-    if (currentGrenade == null) return;
+    if (currentGrenade == null || _isDeleting) return;
     final sorted = _sortedSteps();
     final nextStepIndex = sorted.isEmpty ? 0 : sorted.last.stepIndex + 1;
     final step = GrenadeStep(
@@ -738,6 +740,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     String desc,
     bool isImage,
   ) async {
+    if (_isDeleting) return false;
     final dataPath = _isar.directory ?? '';
     final path = await pickAndProcessDetailMedia(
       context,
@@ -759,6 +762,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _appendMediaToStep(GrenadeStep step, bool isImage) async {
+    if (_isDeleting) return;
     final path = await pickAndProcessDetailMedia(
       context,
       dataPath: _isar.directory ?? '',
@@ -802,6 +806,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _editStep(GrenadeStep step) async {
+    if (_isDeleting) return;
     final result = await showEditStepBottomSheet(
       context,
       initialTitle: step.title,
@@ -830,7 +835,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _editImage(StepMedia media) async {
-    if (grenade == null) return;
+    if (grenade == null || _isDeleting) return;
     final updated = await editDetailStepImage(
       context,
       isar: _isar,
@@ -853,12 +858,13 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _confirmDeleteMedia(StepMedia media) async {
+    if (_isDeleting) return;
     final confirm = await showDetailDeleteConfirmDialog(
       context,
       title: '确认删除',
       content: media.type == MediaType.image ? '确定要删除这张图片吗？' : '确定要删除这个视频吗？',
     );
-    if (confirm != true) return;
+    if (confirm != true || _isDeleting) return;
 
     await DataService(_isar).deleteStepMedia(media);
     await _markAsLocallyEdited();
@@ -867,12 +873,13 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _deleteStep(GrenadeStep step) async {
+    if (_isDeleting) return;
     final confirm = await showDetailDeleteConfirmDialog(
       context,
       title: '删除步骤',
       content: '确定要删除这个步骤及其关联媒体文件吗？',
     );
-    if (confirm != true || !mounted) return;
+    if (confirm != true || !mounted || _isDeleting) return;
     await DataService(_isar).deleteStep(step);
     await _markAsLocallyEdited();
     await _loadData(resetTitle: false);
@@ -884,6 +891,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     int fromIndex,
     int toIndex,
   ) async {
+    if (_isDeleting) return;
     final mediaList = step.medias.toList()
       ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
 
@@ -933,13 +941,14 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _editAuthor() async {
+    if (_isDeleting) return;
     final author = await showEditAuthorBottomSheet(
       context,
       initialAuthor: grenade?.author ?? '',
       authorHistory: _authorHistory,
       defaultAuthor: defaultGrenadeAuthor,
     );
-    if (author == null || !mounted) return;
+    if (author == null || !mounted || _isDeleting) return;
     await _updateGrenade(author: author);
     if (author.isNotEmpty) {
       await _saveAuthorToHistory(author);
@@ -954,12 +963,13 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _editSource() async {
+    if (_isDeleting) return;
     final result = await showEditSourceBottomSheet(
       context,
       initialUrl: grenade?.sourceUrl ?? '',
       initialNote: grenade?.sourceNote ?? '',
     );
-    if (result == null || !mounted) return;
+    if (result == null || !mounted || _isDeleting) return;
     await _updateGrenade(sourceUrl: result.url, sourceNote: result.note);
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -1019,81 +1029,88 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, result) => _handlePopInvoked(didPop),
-      child: Scaffold(
-        appBar: AppBar(
-          title: isEditing
-              ? TextField(
-                  controller: _titleController,
-                  style: TextStyle(
-                    color: Theme.of(context).appBarTheme.foregroundColor,
-                    fontSize: 18,
-                  ),
-                  decoration: InputDecoration(
-                    border: InputBorder.none,
-                    hintText: '输入标题',
-                    hintStyle: TextStyle(color: Theme.of(context).hintColor),
-                    suffixIcon: IconButton(
-                      icon: const Icon(
-                        Icons.check_circle,
-                        color: Colors.greenAccent,
-                      ),
-                      tooltip: '保存标题',
-                      onPressed: () {
-                        FocusScope.of(context).unfocus();
-                        _updateGrenade(title: _titleController.text);
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(
-                            content: Text('标题已更新'),
-                            duration: Duration(milliseconds: 500),
-                          ),
-                        );
-                      },
+      // 删除确认与异步删库期间屏蔽页面交互，独立 Dialog 路由不受此子树影响
+      child: IgnorePointer(
+        ignoring: _isDeleting,
+        child: Scaffold(
+          appBar: AppBar(
+            title: isEditing
+                ? TextField(
+                    enabled: !_isDeleting,
+                    controller: _titleController,
+                    style: TextStyle(
+                      color: Theme.of(context).appBarTheme.foregroundColor,
+                      fontSize: 18,
                     ),
-                  ),
-                  onSubmitted: (val) => _updateGrenade(title: val),
-                )
-              : Text(grenade!.title),
-          actions: [
-            IconButton(
-              icon: Icon(
-                grenade!.isFavorite ? Icons.star : Icons.star_border,
-                color: Colors.yellowAccent,
-              ),
-              onPressed: _handleFavoriteAction,
-            ),
-            if (isEditing)
+                    decoration: InputDecoration(
+                      border: InputBorder.none,
+                      hintText: '输入标题',
+                      hintStyle: TextStyle(color: Theme.of(context).hintColor),
+                      suffixIcon: IconButton(
+                        icon: const Icon(
+                          Icons.check_circle,
+                          color: Colors.greenAccent,
+                        ),
+                        tooltip: '保存标题',
+                        onPressed: _isDeleting
+                            ? null
+                            : () {
+                                FocusScope.of(context).unfocus();
+                                _updateGrenade(title: _titleController.text);
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('标题已更新'),
+                                    duration: Duration(milliseconds: 500),
+                                  ),
+                                );
+                              },
+                      ),
+                    ),
+                    onSubmitted: (val) => _updateGrenade(title: val),
+                  )
+                : Text(grenade!.title),
+            actions: [
               IconButton(
-                icon: const Icon(Icons.delete_outline, color: Colors.red),
-                onPressed: _isDeleting ? null : _deleteGrenade,
+                icon: Icon(
+                  grenade!.isFavorite ? Icons.star : Icons.star_border,
+                  color: Colors.yellowAccent,
+                ),
+                onPressed: _isDeleting ? null : _handleFavoriteAction,
               ),
-          ],
-        ),
-        body: Column(
-          children: [
-            GrenadeDetailHeader(
-              isEditing: isEditing,
-              grenadeType: grenade!.type,
-              grenadeTeam: grenade!.team,
-              stepCount: steps.length,
-              onTypeChanged: (value) => _updateGrenade(type: value),
-            ),
-            Expanded(
-              child: GrenadeResponsiveStepLayout(
-                steps: steps,
-                onSelectStep: _focusStep,
-                content: _buildStepList(isEditing, steps),
+              if (isEditing)
+                IconButton(
+                  icon: const Icon(Icons.delete_outline, color: Colors.red),
+                  onPressed: _isDeleting ? null : _deleteGrenade,
+                ),
+            ],
+          ),
+          body: Column(
+            children: [
+              GrenadeDetailHeader(
+                isEditing: isEditing,
+                grenadeType: grenade!.type,
+                grenadeTeam: grenade!.team,
+                stepCount: steps.length,
+                onTypeChanged: (value) => _updateGrenade(type: value),
               ),
-            ),
-          ],
+              Expanded(
+                child: GrenadeResponsiveStepLayout(
+                  steps: steps,
+                  onSelectStep: _focusStep,
+                  content: _buildStepList(isEditing, steps),
+                ),
+              ),
+            ],
+          ),
+          floatingActionButton: isEditing
+              ? FloatingActionButton.extended(
+                  onPressed: _isDeleting ? null : _startAddStep,
+                  icon: const Icon(Icons.add),
+                  label: const Text('添加步骤'),
+                  backgroundColor: Colors.orange,
+                )
+              : null,
         ),
-        floatingActionButton: isEditing
-            ? FloatingActionButton.extended(
-                onPressed: _startAddStep,
-                icon: const Icon(Icons.add),
-                label: const Text('添加步骤'),
-                backgroundColor: Colors.orange,
-              )
-            : null,
       ),
     );
   }
@@ -1139,11 +1156,13 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
             grenadeTeam: grenade!.team,
             cachedTags: _grenadeTags,
             onTeamChanged: (team) {
+              if (_isDeleting) return;
               if (grenade != null && grenade!.team != team) {
                 setState(() => grenade!.team = team);
               }
             },
             onTagsChanged: () {
+              if (_isDeleting) return;
               _loadData(resetTitle: false);
               sendOverlayCommand('reload_data');
             },
@@ -1167,8 +1186,10 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
               onDeleteStep: () => _deleteStep(step),
               onSwapMediaOrder: (fromIndex, toIndex) =>
                   _swapMediaOrder(step, fromIndex, toIndex),
-              onOpenFullscreenImage: (path) =>
-                  showFullscreenDetailImage(context, path),
+              onOpenFullscreenImage: (path) {
+                if (_isDeleting) return;
+                showFullscreenDetailImage(context, path);
+              },
               onEditImage: _editImage,
               onDeleteMedia: _confirmDeleteMedia,
             ),

@@ -77,6 +77,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
   static const double _maxZoomScale = 5.0;
 
   late final PhotoViewController _photoViewController;
+  bool _photoViewDetached = false;
   List<MapLayer> _availableLayers = [];
   MapLayer? _selectedLayer;
   final GlobalKey _stackKey = GlobalKey();
@@ -1141,6 +1142,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
   @override
   Widget build(BuildContext context) {
     if (_selectedLayer == null) {
+      _photoViewDetached = true;
       return Scaffold(
         appBar: AppBar(
           title: Text(widget.isImpactAreaMode ? '绘制爆点区域' : '绘制区域'),
@@ -1206,7 +1208,15 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
                     child: LayoutBuilder(builder: (context, constraints) {
                       if (constraints.maxWidth <= 0 ||
                           constraints.maxHeight <= 0) {
+                        _photoViewDetached = true;
                         return const ColoredBox(color: Colors.black);
+                      }
+                      if (_photoViewDetached) {
+                        _photoViewDetached = false;
+                        // 重挂前复位控制器并同步 prevValue，避免 PhotoView 首帧沿用旧缩放
+                        _photoViewController.reset();
+                        _photoViewController.prevValue =
+                            _photoViewController.value;
                       }
                       final imageBounds = AreaDrawCodec.computeImageBounds(
                         constraints.maxWidth,
@@ -1253,6 +1263,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
                               initialScale: PhotoViewComputedScale.contained,
                               child: StreamBuilder<PhotoViewControllerValue>(
                                 stream: _photoViewController.outputStateStream,
+                                initialData: _photoViewController.value,
                                 builder: (context, snapshot) {
                                   final scale = snapshot.data?.scale ?? 1.0;
                                   final markerScale = 1.0 / scale;

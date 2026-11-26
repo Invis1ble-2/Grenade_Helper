@@ -49,6 +49,7 @@ class _GrenadeSelectDeleteScreenState
     final gen = ++_loadGen;
     setState(() {
       if (clearSelection) {
+        _grenades = [];
         _selectedIds.clear();
       }
       _isLoading = true;
@@ -211,7 +212,7 @@ class _GrenadeSelectDeleteScreenState
       appBar: AppBar(
         title: const Text('选择删除道具'),
         actions: [
-          if (_grenades.isNotEmpty)
+          if (!_isLoading && _grenades.isNotEmpty)
             TextButton.icon(
               onPressed: _selectAll,
               icon: Icon(

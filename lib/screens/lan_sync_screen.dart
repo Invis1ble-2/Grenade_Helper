@@ -1077,6 +1077,59 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       ));
     }
 
+    bool isLocalFavoriteRenameChainValid(
+      LanSyncEntityTombstoneEntry candidate,
+      int minDeletedAt,
+      Set<String> branchVisited,
+    ) {
+      if (candidate.deletedAt < minDeletedAt) return false;
+      final normMap = normalizeMapNameKey(candidate.mapName);
+      final nameKey = normalizeFolderNameKey(
+        candidate.payload['nameKey'] as String? ?? '',
+      );
+      if (normMap.isEmpty || nameKey.isEmpty) return false;
+      final manifestKey = buildFavoriteFolderTombstoneKey(
+        mapName: normMap,
+        nameKey: nameKey,
+      );
+      final localFolder = localManifest.favoriteFolders[manifestKey];
+      if (localFolder != null &&
+          localFolder.updatedAtMs < candidate.deletedAt) {
+        return false;
+      }
+      final renamedTo = normalizeFolderNameKey(
+        candidate.payload['renamedToNameKey'] as String? ?? '',
+      );
+      if (renamedTo.isEmpty) {
+        return true;
+      }
+      if (renamedTo == nameKey || !branchVisited.add(renamedTo)) {
+        return false;
+      }
+      final targetManifestKey = buildFavoriteFolderTombstoneKey(
+        mapName: normMap,
+        nameKey: renamedTo,
+      );
+      final localTarget = localManifest.favoriteFolders[targetManifestKey];
+      final next = entityTombstonesByScopedComposite[
+          '${LanSyncEntityTombstoneType.favoriteFolder}|$normMap|$targetManifestKey'];
+      // 本地已落地于往返最终存活夹时直接放行，避免误追更早旧墓碑
+      if (localTarget != null &&
+          localTarget.updatedAtMs >= candidate.deletedAt &&
+          (next == null || localTarget.updatedAtMs > next.deletedAt)) {
+        return true;
+      }
+      if (next != null && next.deletedAt >= candidate.deletedAt) {
+        return isLocalFavoriteRenameChainValid(
+          next,
+          candidate.deletedAt,
+          branchVisited,
+        );
+      }
+      return localTarget != null &&
+          localTarget.updatedAtMs >= candidate.deletedAt;
+    }
+
     bool isDownstreamFavoriteTombstoneConsistent(
       LanSyncEntityTombstoneEntry candidate,
       int minDeletedAt,
@@ -1098,9 +1151,9 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         return false;
       }
       final localFolder = localManifest.favoriteFolders[manifestKey];
-      if (localFolder == null ||
+      if (localFolder != null &&
           localFolder.updatedAtMs < candidate.deletedAt) {
-        return true;
+        return false;
       }
       final renamedTo = normalizeFolderNameKey(
         candidate.payload['renamedToNameKey'] as String? ?? '',
@@ -1115,23 +1168,28 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         mapName: normMap,
         nameKey: renamedTo,
       );
-      final localTarget = localManifest.favoriteFolders[targetManifestKey];
-      if (localTarget != null &&
-          localTarget.updatedAtMs >= candidate.deletedAt) {
-        return true;
-      }
-      final next = entityTombstonesByScopedComposite[
-          '${LanSyncEntityTombstoneType.favoriteFolder}|$normMap|$targetManifestKey'];
-      if (next == null) return false;
-      final remoteNext = manifestResp.favoriteFolders[targetManifestKey];
-      if (remoteNext != null && next.deletedAt <= remoteNext.updatedAtMs) {
+      final remoteTarget = manifestResp.favoriteFolders[targetManifestKey];
+      if (remoteTarget != null &&
+          candidate.deletedAt <= remoteTarget.updatedAtMs) {
         return false;
       }
-      return isDownstreamFavoriteTombstoneConsistent(
-        next,
-        candidate.deletedAt,
-        branchVisited,
-      );
+      final localTarget = localManifest.favoriteFolders[targetManifestKey];
+      final next = entityTombstonesByScopedComposite[
+          '${LanSyncEntityTombstoneType.favoriteFolder}|$normMap|$targetManifestKey'];
+      if (localTarget != null &&
+          localTarget.updatedAtMs >= candidate.deletedAt &&
+          (next == null || localTarget.updatedAtMs > next.deletedAt)) {
+        return true;
+      }
+      if (next != null && next.deletedAt >= candidate.deletedAt) {
+        return isDownstreamFavoriteTombstoneConsistent(
+          next,
+          candidate.deletedAt,
+          branchVisited,
+        );
+      }
+      return localTarget != null &&
+          localTarget.updatedAtMs >= candidate.deletedAt;
     }
 
     for (final target in remoteEntityTargets) {
@@ -1163,11 +1221,10 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         if (startNameKey.isNotEmpty) {
           visited.add(startNameKey);
         }
-        // 仅当改名起点在本地被同键重建时拦截不完整下游链，未重建的合法上游仍可按跳下发
-        if (target.local != null &&
-            startRenamedTo.isNotEmpty &&
+        // 对任意改名起点校验发送端本地链自洽性，防止悬空或断链污染远端
+        if (startRenamedTo.isNotEmpty &&
             startRenamedTo != startNameKey &&
-            !isDownstreamFavoriteTombstoneConsistent(
+            !isLocalFavoriteRenameChainValid(
               tombstone,
               tombstone.deletedAt,
               Set<String>.from(visited),
@@ -1204,8 +1261,21 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         final remoteNext = manifestResp.favoriteFolders[nextEntityKey];
         final next = entityTombstonesByScopedComposite[
             '${LanSyncEntityTombstoneType.favoriteFolder}|$currentNormMap|$nextEntityKey'];
-        if (next == null ||
-            (remoteNext != null && next.deletedAt <= remoteNext.updatedAtMs) ||
+        if (next == null) {
+          break;
+        }
+        final nextRenamedTo = normalizeFolderNameKey(
+          next.payload['renamedToNameKey'] as String? ?? '',
+        );
+        final localCurrentTarget = localManifest.favoriteFolders[nextEntityKey];
+        // 仅当下一跳为改名墓碑且本地已落地同名存活夹时停止追踪，纯删除墓碑须继续下发
+        if (nextRenamedTo.isNotEmpty &&
+            nextRenamedTo != renamedTo &&
+            localCurrentTarget != null &&
+            localCurrentTarget.updatedAtMs > next.deletedAt) {
+          break;
+        }
+        if ((remoteNext != null && next.deletedAt <= remoteNext.updatedAtMs) ||
             !isDownstreamFavoriteTombstoneConsistent(
               next,
               current.deletedAt,

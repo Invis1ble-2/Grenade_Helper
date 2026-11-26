@@ -99,12 +99,52 @@ class PackageTombstoneAndMapImporter {
   Future<EntityTombstoneApplyResult> applyEntityTombstones(
     PackagePreviewResult preview, {
     Set<String>? allowedMapNames,
+    Set<String>? selectedUniqueIds,
   }) async {
     if (preview.entityTombstones.isEmpty) {
       return const EntityTombstoneApplyResult(
         deletedCount: 0,
         skippedCount: 0,
       );
+    }
+
+    final incomingGrenadeIntentByUid = <String,
+        ({
+      int updatedAtMs,
+      bool isFavorite,
+      String? folderRefKey,
+    })>{};
+    if (selectedUniqueIds != null && selectedUniqueIds.isNotEmpty) {
+      for (final mapGrenades in preview.grenadesByMap.values) {
+        for (final item in mapGrenades) {
+          if (!selectedUniqueIds.contains(item.uniqueId)) continue;
+          if (!item.rawData.containsKey('isFavorite') &&
+              !item.rawData.containsKey('favoriteFolderRef')) {
+            continue;
+          }
+          final rawUid = (item.rawData['uniqueId'] as String? ?? '').trim();
+          final uid = rawUid.isNotEmpty ? rawUid : item.uniqueId.trim();
+          if (uid.isEmpty) continue;
+          final isFavorite = item.rawData['isFavorite'] == true;
+          final ref = isFavorite ? readFavoriteFolderRef(item.rawData) : null;
+          final folderRefKey = ref == null
+              ? null
+              : favoriteFolderRefKey(
+                  mapName: ref.mapName,
+                  nameKey: ref.nameKey,
+                );
+          final updatedAtMs = (item.rawData['updatedAt'] as num?)?.toInt() ??
+              item.updatedAt.millisecondsSinceEpoch;
+          final previous = incomingGrenadeIntentByUid[uid];
+          if (previous == null || updatedAtMs >= previous.updatedAtMs) {
+            incomingGrenadeIntentByUid[uid] = (
+              updatedAtMs: updatedAtMs,
+              isFavorite: isFavorite && folderRefKey != null,
+              folderRefKey: folderRefKey,
+            );
+          }
+        }
+      }
     }
 
     final deletedByType = <String, int>{};
@@ -165,6 +205,7 @@ class PackageTombstoneAndMapImporter {
       if (!isMapNameAllowed(allowedMapNames, mapName)) continue;
 
       var skipped = false;
+      var persistTombstone = true;
       switch (entityType) {
         case LanSyncEntityTombstoneType.tag:
           final tagUuid =
@@ -365,50 +406,78 @@ class PackageTombstoneAndMapImporter {
               .filter()
               .favoriteFolderIdEqualTo(folder.id)
               .findAll();
-          final newerFavorites = folderGrenades
-              .where((g) => g.isFavorite && g.updatedAt.isAfter(deletedAt))
-              .toList(growable: false);
+          final currentFolderRefKey = favoriteFolderRefKey(
+            mapName: map.name,
+            nameKey: nameKey,
+          );
+          final newerFavorites = folderGrenades.where((g) {
+            if (!g.isFavorite || !g.updatedAt.isAfter(deletedAt)) {
+              return false;
+            }
+            final uid = (g.uniqueId ?? '').trim();
+            final incoming =
+                uid.isEmpty ? null : incomingGrenadeIntentByUid[uid];
+            if (incoming != null &&
+                incoming.updatedAtMs >= g.updatedAt.millisecondsSinceEpoch &&
+                (!incoming.isFavorite ||
+                    incoming.folderRefKey != currentFolderRefKey)) {
+              return false;
+            }
+            return true;
+          }).toList(growable: false);
           if (folderService.isDefaultFolder(folder) &&
               newerFavorites.isNotEmpty) {
             final olderFavorites = folderGrenades
                 .where((g) => !g.updatedAt.isAfter(deletedAt))
                 .toList(growable: false);
-            if (olderFavorites.isEmpty) {
-              markSkipped(entityType);
-              skipped = true;
-              break;
-            }
             var latestUpdatedAt = newerFavorites.first.updatedAt;
             for (final grenade in newerFavorites.skip(1)) {
               if (grenade.updatedAt.isAfter(latestUpdatedAt)) {
                 latestUpdatedAt = grenade.updatedAt;
               }
             }
-            // 默认收藏夹存在较新收藏时仅解绑较旧道具并推进夹时间戳，避免误删较新收藏
+            // 默认收藏夹存在较新收藏时保留该夹并推进时间戳，同时禁止持久化幽灵墓碑
             await isar.writeTxn(() async {
-              for (final grenade in olderFavorites) {
-                grenade.isFavorite = false;
-                grenade.favoriteFolderId = null;
+              if (olderFavorites.isNotEmpty) {
+                for (final grenade in olderFavorites) {
+                  grenade.isFavorite = false;
+                  grenade.favoriteFolderId = null;
+                }
+                await isar.grenades.putAll(olderFavorites);
               }
-              await isar.grenades.putAll(olderFavorites);
               if (latestUpdatedAt.isAfter(folder.updatedAt)) {
                 folder.updatedAt = latestUpdatedAt;
                 await isar.favoriteFolders.put(folder);
               }
             });
-            markDeleted(entityType);
+            persistTombstone = false;
+            if (olderFavorites.isEmpty) {
+              markSkipped(entityType);
+            } else {
+              markDeleted(entityType);
+            }
             break;
           }
           if (newerFavorites.isNotEmpty &&
               !folderService.isDefaultFolder(folder)) {
             final defaultFolder =
                 await folderService.getOrCreateDefaultFolder(map.id);
+            var latestUpdatedAt = newerFavorites.first.updatedAt;
+            for (final grenade in newerFavorites.skip(1)) {
+              if (grenade.updatedAt.isAfter(latestUpdatedAt)) {
+                latestUpdatedAt = grenade.updatedAt;
+              }
+            }
             await isar.writeTxn(() async {
               for (final grenade in newerFavorites) {
                 grenade.isFavorite = true;
                 grenade.favoriteFolderId = defaultFolder.id;
               }
               await isar.grenades.putAll(newerFavorites);
+              if (latestUpdatedAt.isAfter(defaultFolder.updatedAt)) {
+                defaultFolder.updatedAt = latestUpdatedAt;
+                await isar.favoriteFolders.put(defaultFolder);
+              }
             });
           }
           await folderService.deleteFolder(
@@ -495,7 +564,7 @@ class PackageTombstoneAndMapImporter {
           break;
       }
 
-      if (!skipped) {
+      if (!skipped && persistTombstone) {
         final scopedKey = LanSyncStoreCodec.disambiguatedEntityTombstoneKey(
           entityType,
           entityKey,

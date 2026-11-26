@@ -181,7 +181,9 @@ class _MainAppState extends ConsumerState<MainApp> {
     if (!server.isConnected) {
       throw StateError('Overlay process is not connected');
     }
-    server.sendCommand('show_overlay');
+    if (!server.trySendCommand('show_overlay')) {
+      throw StateError('Failed to send show_overlay command');
+    }
   }
 
   void _hideOverlay() {

@@ -27,16 +27,49 @@ class PackageConflictCollector {
     required int mapId,
     required Tag localByUuid,
     required PackageTagData shared,
+    bool clearOldSlot = true,
+    bool fillNewSlot = true,
   }) {
     final oldKey =
         semanticTagKey(mapId, localByUuid.dimension, localByUuid.name);
     final newKey = semanticTagKey(mapId, shared.dimension, shared.name);
     if (oldKey == newKey) return;
-    final existing = context.localBySemantic[oldKey];
-    if (existing != null && existing.id == localByUuid.id) {
-      context.localBySemantic.remove(oldKey);
+    if (clearOldSlot) {
+      final existing = context.localBySemantic[oldKey];
+      if (existing != null && existing.id == localByUuid.id) {
+        context.localBySemantic.remove(oldKey);
+      }
     }
-    context.localBySemantic[newKey] = localByUuid;
+    // 目标语义槽仍被未移走的本地标签占用时保留原占用者，避免掩盖后续语义冲突
+    if (fillNewSlot && context.localBySemantic[newKey] == null) {
+      context.localBySemantic[newKey] = localByUuid;
+    }
+  }
+
+  void _syncSimulatedSemanticSlots(
+    LocalTagContext context,
+    List<({int mapId, Tag localByUuid, PackageTagData shared})> updates,
+  ) {
+    for (final item in updates) {
+      _syncSimulatedSemanticSlot(
+        context: context,
+        mapId: item.mapId,
+        localByUuid: item.localByUuid,
+        shared: item.shared,
+        clearOldSlot: true,
+        fillNewSlot: false,
+      );
+    }
+    for (final item in updates) {
+      _syncSimulatedSemanticSlot(
+        context: context,
+        mapId: item.mapId,
+        localByUuid: item.localByUuid,
+        shared: item.shared,
+        clearOldSlot: false,
+        fillNewSlot: true,
+      );
+    }
   }
 
   Future<ImportConflictBundle> collectTagConflicts(
@@ -83,6 +116,8 @@ class PackageConflictCollector {
     final unmatchedTags = <PackageTagData>[];
 
     // 先扫描同地图同 UUID 认领并模拟改名释放旧语义槽位，避免异 UUID 误报夺舍冲突
+    final pendingSlotSyncs =
+        <({int mapId, Tag localByUuid, PackageTagData shared})>[];
     for (final shared in scopedTags) {
       final uuid = shared.tagUuid.trim();
       final map = context.mapByName[shared.mapName.trim()];
@@ -111,14 +146,14 @@ class PackageConflictCollector {
       } else if (shared.updatedAt >
               localByUuid.updatedAt.millisecondsSinceEpoch &&
           contentDifferent) {
-        _syncSimulatedSemanticSlot(
-          context: context,
+        pendingSlotSyncs.add((
           mapId: map.id,
           localByUuid: localByUuid,
           shared: shared,
-        );
+        ));
       }
     }
+    _syncSimulatedSemanticSlots(context, pendingSlotSyncs);
 
     for (final shared in unmatchedTags) {
       final uuid = shared.tagUuid.trim();
@@ -198,17 +233,21 @@ class PackageConflictCollector {
       for (final tag in effectiveTags)
         scopedTagUuidKey(tag.mapName, tag.tagUuid): tag,
     };
-    final areaMapNames = dedupedShared.values
-        .map((e) => e.mapName.trim())
-        .where((e) => e.isNotEmpty)
-        .toSet();
-    final context = await buildLocalTagContext(isar, areaMapNames);
-    final finalDimensionByTagId = <int, int>{};
     final scopedTags = collectScopedImportTags(
       preview,
       usedUuids,
       allowedMapNames: allowedMapNames,
     );
+    final areaMapNames = <String>{
+      for (final area in dedupedShared.values)
+        if (area.mapName.trim().isNotEmpty) area.mapName.trim(),
+      for (final tag in scopedTags)
+        if (tag.mapName.trim().isNotEmpty) tag.mapName.trim(),
+    };
+    final context = await buildLocalTagContext(isar, areaMapNames);
+    final finalDimensionByTagId = <int, int>{};
+    final pendingSlotSyncs =
+        <({int mapId, Tag localByUuid, PackageTagData shared})>[];
     for (final shared in scopedTags) {
       final uuid = shared.tagUuid.trim();
       final map = context.mapByName[shared.mapName.trim()];
@@ -232,14 +271,14 @@ class PackageConflictCollector {
       finalDimensionByTagId[localByUuid.id] =
           willApply ? shared.dimension : localByUuid.dimension;
       if (willApply) {
-        _syncSimulatedSemanticSlot(
-          context: context,
+        pendingSlotSyncs.add((
           mapId: map.id,
           localByUuid: localByUuid,
           shared: shared,
-        );
+        ));
       }
     }
+    _syncSimulatedSemanticSlots(context, pendingSlotSyncs);
 
     final layerIdByMapAndName = <String, int>{};
     final layerIdByNormMapAndLowerName = <String, int>{};

@@ -6493,6 +6493,696 @@ void main() {
         });
       }
     });
+
+    testWidgets('收藏夹往返改名链 P->A(t1)->B(t2)->A(t3) 含远端并发 B 时按本地真相收敛且不误删并发 B',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 2400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final dbDirA =
+          Directory.systemTemp.createTempSync('gh_lan_roundtrip_chain_a_');
+      final dbDirB =
+          Directory.systemTemp.createTempSync('gh_lan_roundtrip_chain_b_');
+      final tmpDir =
+          Directory.systemTemp.createTempSync('gh_lan_roundtrip_chain_tmp_');
+      _mockTempPathProvider(tmpDir);
+      late Isar isarA;
+      late Isar isarB;
+      try {
+        await tester.runAsync(() async {
+          final ts = DateTime.now().microsecondsSinceEpoch;
+          isarA = await _openTestIsar(dbDirA, 'roundtrip_a_$ts');
+          isarB = await _openTestIsar(dbDirB, 'roundtrip_b_$ts');
+        });
+
+        final t0 = DateTime(2026, 11, 26, 12, 0).millisecondsSinceEpoch;
+        final t1 = DateTime(2026, 11, 26, 12, 5).millisecondsSinceEpoch;
+        final t2 = DateTime(2026, 11, 26, 12, 10).millisecondsSinceEpoch;
+        final t3 = DateTime(2026, 11, 26, 12, 15).millisecondsSinceEpoch;
+        late Map<String, dynamic> remoteManifestJson;
+
+        await tester.runAsync(() async {
+          final mapA = GameMap(name: 'MapRoundTrip', backgroundPath: '');
+          final layerA = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isarA.writeTxn(() async {
+            await isarA.gameMaps.put(mapA);
+            await isarA.mapLayers.put(layerA);
+            layerA.map.value = mapA;
+            await layerA.map.save();
+            mapA.layers.add(layerA);
+            await mapA.layers.save();
+
+            // 发送端本地最终仅保留往返合法终点 A(t3)
+            final folderA = FavoriteFolder(
+              mapId: mapA.id,
+              name: 'A',
+              nameKey: 'a',
+              sortOrder: 5,
+              created: DateTime.fromMillisecondsSinceEpoch(t3),
+              updated: DateTime.fromMillisecondsSinceEpoch(t3),
+            );
+            await isarA.favoriteFolders.put(folderA);
+          });
+
+          await LanSyncLocalStore().upsertEntityTombstones([
+            LanSyncEntityTombstoneEntry(
+              entityType: LanSyncEntityTombstoneType.favoriteFolder,
+              entityKey: buildFavoriteFolderTombstoneKey(
+                  mapName: 'MapRoundTrip', nameKey: 'p'),
+              mapName: 'MapRoundTrip',
+              deletedAt: t1,
+              payload: const {
+                'nameKey': 'p',
+                'renamedToNameKey': 'a',
+                'renamedToName': 'A',
+              },
+            ),
+            LanSyncEntityTombstoneEntry(
+              entityType: LanSyncEntityTombstoneType.favoriteFolder,
+              entityKey: buildFavoriteFolderTombstoneKey(
+                  mapName: 'MapRoundTrip', nameKey: 'a'),
+              mapName: 'MapRoundTrip',
+              deletedAt: t2,
+              payload: const {
+                'nameKey': 'a',
+                'renamedToNameKey': 'b',
+                'renamedToName': 'B',
+              },
+            ),
+            LanSyncEntityTombstoneEntry(
+              entityType: LanSyncEntityTombstoneType.favoriteFolder,
+              entityKey: buildFavoriteFolderTombstoneKey(
+                  mapName: 'MapRoundTrip', nameKey: 'b'),
+              mapName: 'MapRoundTrip',
+              deletedAt: t3,
+              payload: const {
+                'nameKey': 'b',
+                'renamedToNameKey': 'a',
+                'renamedToName': 'A',
+              },
+            ),
+          ]);
+
+          final mapB = GameMap(name: 'MapRoundTrip', backgroundPath: '');
+          final layerB = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isarB.writeTxn(() async {
+            await isarB.gameMaps.put(mapB);
+            await isarB.mapLayers.put(layerB);
+            layerB.map.value = mapB;
+            await layerB.map.save();
+            mapB.layers.add(layerB);
+            await mapB.layers.save();
+
+            final remoteP = FavoriteFolder(
+              mapId: mapB.id,
+              name: 'P',
+              nameKey: 'p',
+              sortOrder: 1,
+              created: DateTime.fromMillisecondsSinceEpoch(t0),
+              updated: DateTime.fromMillisecondsSinceEpoch(t0),
+            );
+            // 远端并发存在更新的 B(t3) 干扰，不应被旧中间跳 A->B 拦截或破坏
+            final remoteConcurrentB = FavoriteFolder(
+              mapId: mapB.id,
+              name: 'B',
+              nameKey: 'b',
+              sortOrder: 8,
+              created: DateTime.fromMillisecondsSinceEpoch(t3),
+              updated: DateTime.fromMillisecondsSinceEpoch(t3),
+            );
+            await isarB.favoriteFolders.putAll([remoteP, remoteConcurrentB]);
+
+            final gFromP = Grenade(
+              title: '旧P道具',
+              type: GrenadeType.smoke,
+              xRatio: 0.2,
+              yRatio: 0.2,
+              isFavorite: true,
+              uniqueId: 'rt-g-p',
+              created: DateTime.fromMillisecondsSinceEpoch(t0),
+              updated: DateTime.fromMillisecondsSinceEpoch(t0),
+            )..favoriteFolderId = remoteP.id;
+            final gConcurrentB = Grenade(
+              title: '远端并发B道具',
+              type: GrenadeType.flash,
+              xRatio: 0.6,
+              yRatio: 0.6,
+              isFavorite: true,
+              uniqueId: 'rt-g-b',
+              created: DateTime.fromMillisecondsSinceEpoch(t3),
+              updated: DateTime.fromMillisecondsSinceEpoch(t3),
+            )..favoriteFolderId = remoteConcurrentB.id;
+            await isarB.grenades.putAll([gFromP, gConcurrentB]);
+            gFromP.layer.value = layerB;
+            gConcurrentB.layer.value = layerB;
+            await gFromP.layer.save();
+            await gConcurrentB.layer.save();
+          });
+
+          remoteManifestJson = (await DataService(isarB).buildLanSyncManifest(
+            mapKeys: {normalizeMapNameKey('MapRoundTrip')},
+          ))
+              .toManifestJson();
+        });
+
+        await HttpOverrides.runWithHttpOverrides(() async {
+          List<int>? uploadedBytes;
+          var uploadCount = 0;
+          final uploadedDone = Completer<void>();
+          final server = await tester.runAsync(
+            () => HttpServer.bind(InternetAddress.loopbackIPv4, 0),
+          );
+          try {
+            server!.listen((req) async {
+              if (req.uri.path == '/v1/transfer/manifest') {
+                await req.drain<void>();
+                req.response.statusCode = HttpStatus.ok;
+                req.response.headers.contentType = ContentType.json;
+                req.response
+                    .write(jsonEncode({'ok': true, ...remoteManifestJson}));
+                await req.response.close();
+                return;
+              }
+              if (req.uri.path == '/v1/transfer/request') {
+                await req.drain<void>();
+                req.response.statusCode = HttpStatus.ok;
+                req.response.headers.contentType = ContentType.json;
+                req.response.write(jsonEncode({
+                  'ok': true,
+                  'requestId': 'req-rt-1',
+                  'status': 'pending',
+                }));
+                await req.response.close();
+                return;
+              }
+              if (req.uri.path == '/v1/transfer/request_status') {
+                req.response.statusCode = HttpStatus.ok;
+                req.response.headers.contentType = ContentType.json;
+                req.response.write(jsonEncode({
+                  'ok': true,
+                  'requestId': 'req-rt-1',
+                  'status': uploadedDone.isCompleted ? 'imported' : 'approved',
+                }));
+                await req.response.close();
+                return;
+              }
+              if (req.uri.path == '/v1/transfer/package') {
+                final bytes = <int>[];
+                await for (final chunk in req) {
+                  bytes.addAll(chunk);
+                }
+                uploadedBytes = bytes;
+                uploadCount++;
+                req.response.statusCode = HttpStatus.ok;
+                req.response.headers.contentType = ContentType.json;
+                req.response.write(
+                    jsonEncode({'ok': true, 'syncEnvelopeId': 'env-rt-1'}));
+                await req.response.close();
+                if (!uploadedDone.isCompleted) uploadedDone.complete();
+                return;
+              }
+              req.response.statusCode = HttpStatus.notFound;
+              await req.response.close();
+            });
+
+            await tester.pumpWidget(
+              ProviderScope(
+                overrides: [isarProvider.overrideWithValue(isarA)],
+                child: const MaterialApp(home: LanSyncScreen()),
+              ),
+            );
+            for (var i = 0; i < 60; i++) {
+              await tester.runAsync(
+                  () => Future<void>.delayed(const Duration(milliseconds: 50)));
+              await tester.pump(const Duration(milliseconds: 100));
+              if (find.text('增量').evaluate().isNotEmpty &&
+                  find.byType(LanSyncSendSection).evaluate().isNotEmpty) {
+                final ss = tester.widget<LanSyncSendSection>(
+                    find.byType(LanSyncSendSection));
+                if (!ss.isLoadingLocal && !ss.isScanningDevices) break;
+              }
+            }
+            await tester.ensureVisible(find.text('增量'));
+            await tester.tap(find.text('增量'));
+            await tester.pump();
+
+            tester
+                .widget<LanSyncSendSection>(find.byType(LanSyncSendSection))
+                .onSendToHostPort('127.0.0.1', server.port);
+            await tester.pump();
+            for (var i = 0; i < 160 && !uploadedDone.isCompleted; i++) {
+              await tester.runAsync(
+                  () => Future<void>.delayed(const Duration(milliseconds: 50)));
+              await tester.pump(const Duration(milliseconds: 200));
+            }
+            expect(uploadedDone.isCompleted, isTrue);
+            expect(uploadCount, 1);
+
+            final pkgFile =
+                File(p.join(tmpDir.path, 'uploaded_roundtrip.cs2pkg'))
+                  ..writeAsBytesSync(uploadedBytes!);
+            await tester.runAsync(() async {
+              final remoteService = DataService(isarB);
+              final preview = await remoteService.previewPackage(
+                pkgFile.path,
+                mode: ImportPackageMode.lanSync,
+              );
+              expect(preview, isNotNull);
+              // 仅下发 P->A，本地已落地最终 A(t3) 后不再追踪旧中间跳 A->B
+              expect(
+                preview!.entityTombstones.map((e) => e.entityKey).toList(),
+                [
+                  buildFavoriteFolderTombstoneKey(
+                      mapName: 'MapRoundTrip', nameKey: 'p')
+                ],
+              );
+              expect(preview.favoriteFolders.map((e) => e.nameKey).toSet(),
+                  equals({'a'}));
+
+              await remoteService.importFromPreview(
+                preview,
+                const {},
+                mode: ImportPackageMode.lanSync,
+              );
+
+              final mapB2 = await isarB.gameMaps
+                  .filter()
+                  .nameEqualTo('MapRoundTrip')
+                  .findFirst();
+              final foldersB = await isarB.favoriteFolders
+                  .filter()
+                  .mapIdEqualTo(mapB2!.id)
+                  .findAll();
+              expect(foldersB.any((f) => f.nameKey == 'p'), isFalse);
+              final folderA = foldersB.firstWhere((f) => f.nameKey == 'a');
+              final folderB = foldersB.firstWhere((f) => f.nameKey == 'b');
+              expect(folderA.sortOrder, 5);
+              expect(folderA.updatedAt.millisecondsSinceEpoch, t3);
+              expect(folderB.sortOrder, 8);
+              final movedG = await isarB.grenades
+                  .filter()
+                  .uniqueIdEqualTo('rt-g-p')
+                  .findFirst();
+              final keptG = await isarB.grenades
+                  .filter()
+                  .uniqueIdEqualTo('rt-g-b')
+                  .findFirst();
+              expect(movedG!.favoriteFolderId, folderA.id);
+              expect(keptG!.favoriteFolderId, folderB.id);
+
+              remoteManifestJson = (await remoteService.buildLanSyncManifest(
+                mapKeys: {normalizeMapNameKey('MapRoundTrip')},
+              ))
+                  .toManifestJson();
+            });
+
+            for (var i = 0; i < 40; i++) {
+              await tester.runAsync(
+                  () => Future<void>.delayed(const Duration(milliseconds: 30)));
+              await tester.pump(const Duration(milliseconds: 100));
+              final ss = tester
+                  .widget<LanSyncSendSection>(find.byType(LanSyncSendSection));
+              if (!ss.isSendingAll && !ss.isScanningDevices) break;
+            }
+            ScaffoldMessenger.of(tester.element(find.byType(LanSyncScreen)))
+                .clearSnackBars();
+            await tester.pump();
+            tester
+                .widget<LanSyncSendSection>(find.byType(LanSyncSendSection))
+                .onSendToHostPort('127.0.0.1', server.port);
+            await tester.pump();
+            for (var i = 0; i < 160; i++) {
+              await tester.runAsync(
+                  () => Future<void>.delayed(const Duration(milliseconds: 50)));
+              await tester.pump(const Duration(milliseconds: 100));
+              final ss = tester
+                  .widget<LanSyncSendSection>(find.byType(LanSyncSendSection));
+              if (!ss.isSendingAll &&
+                  find.text('当前范围没有可同步的增量变更').evaluate().isNotEmpty) {
+                break;
+              }
+            }
+            expect(find.text('当前范围没有可同步的增量变更'), findsOneWidget);
+            expect(uploadCount, 1);
+
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump(const Duration(seconds: 2));
+            expect(tester.takeException(), isNull);
+          } finally {
+            await tester.runAsync(() async {
+              await server?.close(force: true);
+            });
+          }
+        }, _DirectHttpOverrides());
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 2));
+        await tester.runAsync(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          if (isarA.isOpen) await isarA.close(deleteFromDisk: true);
+          if (isarB.isOpen) await isarB.close(deleteFromDisk: true);
+          for (var i = 0; i < 10; i++) {
+            await Future<void>.delayed(const Duration(milliseconds: 30));
+            final lockedA = await dbDirA.exists() &&
+                await dbDirA
+                    .list(recursive: true, followLinks: false)
+                    .any((e) => e.path.endsWith('.isar-lck'));
+            final lockedB = await dbDirB.exists() &&
+                await dbDirB
+                    .list(recursive: true, followLinks: false)
+                    .any((e) => e.path.endsWith('.isar-lck'));
+            if (!lockedA && !lockedB) break;
+          }
+          if (await dbDirA.exists()) await dbDirA.delete(recursive: true);
+          if (await dbDirB.exists()) await dbDirB.delete(recursive: true);
+          if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+        });
+      }
+    });
+
+    testWidgets('收藏夹悬空改名起点被拦截，且下游链路 localFolder 为 null 时不再短路漏检远端目标冲突',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 2400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final dbDirA =
+          Directory.systemTemp.createTempSync('gh_lan_dangling_null_a_');
+      final dbDirB =
+          Directory.systemTemp.createTempSync('gh_lan_dangling_null_b_');
+      final tmpDir =
+          Directory.systemTemp.createTempSync('gh_lan_dangling_null_tmp_');
+      _mockTempPathProvider(tmpDir);
+      late Isar isarA;
+      late Isar isarB;
+      try {
+        await tester.runAsync(() async {
+          final ts = DateTime.now().microsecondsSinceEpoch;
+          isarA = await _openTestIsar(dbDirA, 'dangling_null_a_$ts');
+          isarB = await _openTestIsar(dbDirB, 'dangling_null_b_$ts');
+        });
+
+        final t0 = DateTime(2026, 11, 26, 13, 0).millisecondsSinceEpoch;
+        final t1 = DateTime(2026, 11, 26, 13, 5).millisecondsSinceEpoch;
+        final t2 = DateTime(2026, 11, 26, 13, 10).millisecondsSinceEpoch;
+        final t3 = DateTime(2026, 11, 26, 13, 15).millisecondsSinceEpoch;
+        late Map<String, dynamic> remoteManifestJson;
+
+        await tester.runAsync(() async {
+          final mapA = GameMap(name: 'MapConflict', backgroundPath: '');
+          final layerA = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isarA.writeTxn(() async {
+            await isarA.gameMaps.put(mapA);
+            await isarA.mapLayers.put(layerA);
+            layerA.map.value = mapA;
+            await layerA.map.save();
+            mapA.layers.add(layerA);
+            await mapA.layers.save();
+          });
+          // 先测悬空起点 X->Y：本地既无 X 也无 Y
+          await LanSyncLocalStore().upsertEntityTombstones([
+            LanSyncEntityTombstoneEntry(
+              entityType: LanSyncEntityTombstoneType.favoriteFolder,
+              entityKey: buildFavoriteFolderTombstoneKey(
+                  mapName: 'MapConflict', nameKey: 'x'),
+              mapName: 'MapConflict',
+              deletedAt: t1,
+              payload: const {
+                'nameKey': 'x',
+                'renamedToNameKey': 'y',
+                'renamedToName': 'Y',
+              },
+            ),
+          ]);
+
+          final mapB = GameMap(name: 'MapConflict', backgroundPath: '');
+          final layerB = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isarB.writeTxn(() async {
+            await isarB.gameMaps.put(mapB);
+            await isarB.mapLayers.put(layerB);
+            layerB.map.value = mapB;
+            await layerB.map.save();
+            mapB.layers.add(layerB);
+            await mapB.layers.save();
+            final remoteX = FavoriteFolder(
+              mapId: mapB.id,
+              name: 'X',
+              nameKey: 'x',
+              sortOrder: 1,
+              created: DateTime.fromMillisecondsSinceEpoch(t0),
+              updated: DateTime.fromMillisecondsSinceEpoch(t0),
+            );
+            await isarB.favoriteFolders.put(remoteX);
+          });
+          remoteManifestJson = (await DataService(isarB).buildLanSyncManifest(
+            mapKeys: {normalizeMapNameKey('MapConflict')},
+          ))
+              .toManifestJson();
+        });
+
+        await HttpOverrides.runWithHttpOverrides(() async {
+          List<int>? uploadedBytes;
+          var uploadCount = 0;
+          final uploadedDone = Completer<void>();
+          final server = await tester.runAsync(
+            () => HttpServer.bind(InternetAddress.loopbackIPv4, 0),
+          );
+          try {
+            server!.listen((req) async {
+              if (req.uri.path == '/v1/transfer/manifest') {
+                await req.drain<void>();
+                req.response.statusCode = HttpStatus.ok;
+                req.response.headers.contentType = ContentType.json;
+                req.response
+                    .write(jsonEncode({'ok': true, ...remoteManifestJson}));
+                await req.response.close();
+                return;
+              }
+              if (req.uri.path == '/v1/transfer/request') {
+                await req.drain<void>();
+                req.response.statusCode = HttpStatus.ok;
+                req.response.headers.contentType = ContentType.json;
+                req.response.write(jsonEncode({
+                  'ok': true,
+                  'requestId': 'req-dn-1',
+                  'status': 'pending',
+                }));
+                await req.response.close();
+                return;
+              }
+              if (req.uri.path == '/v1/transfer/request_status') {
+                req.response.statusCode = HttpStatus.ok;
+                req.response.headers.contentType = ContentType.json;
+                req.response.write(jsonEncode({
+                  'ok': true,
+                  'requestId': 'req-dn-1',
+                  'status': uploadedDone.isCompleted ? 'imported' : 'approved',
+                }));
+                await req.response.close();
+                return;
+              }
+              if (req.uri.path == '/v1/transfer/package') {
+                final bytes = <int>[];
+                await for (final chunk in req) {
+                  bytes.addAll(chunk);
+                }
+                uploadedBytes = bytes;
+                uploadCount++;
+                req.response.statusCode = HttpStatus.ok;
+                req.response.headers.contentType = ContentType.json;
+                req.response.write(
+                    jsonEncode({'ok': true, 'syncEnvelopeId': 'env-dn-1'}));
+                await req.response.close();
+                if (!uploadedDone.isCompleted) uploadedDone.complete();
+                return;
+              }
+              req.response.statusCode = HttpStatus.notFound;
+              await req.response.close();
+            });
+
+            await tester.pumpWidget(
+              ProviderScope(
+                overrides: [isarProvider.overrideWithValue(isarA)],
+                child: const MaterialApp(home: LanSyncScreen()),
+              ),
+            );
+            for (var i = 0; i < 60; i++) {
+              await tester.runAsync(
+                  () => Future<void>.delayed(const Duration(milliseconds: 50)));
+              await tester.pump(const Duration(milliseconds: 100));
+              if (find.text('增量').evaluate().isNotEmpty &&
+                  find.byType(LanSyncSendSection).evaluate().isNotEmpty) {
+                final ss = tester.widget<LanSyncSendSection>(
+                    find.byType(LanSyncSendSection));
+                if (!ss.isLoadingLocal && !ss.isScanningDevices) break;
+              }
+            }
+            await tester.ensureVisible(find.text('增量'));
+            await tester.tap(find.text('增量'));
+            await tester.pump();
+
+            tester
+                .widget<LanSyncSendSection>(find.byType(LanSyncSendSection))
+                .onSendToHostPort('127.0.0.1', server.port);
+            await tester.pump();
+            for (var i = 0; i < 160; i++) {
+              await tester.runAsync(
+                  () => Future<void>.delayed(const Duration(milliseconds: 50)));
+              await tester.pump(const Duration(milliseconds: 100));
+              final ss = tester
+                  .widget<LanSyncSendSection>(find.byType(LanSyncSendSection));
+              if (!ss.isSendingAll &&
+                  find.text('当前范围没有可同步的增量变更').evaluate().isNotEmpty) {
+                break;
+              }
+            }
+            expect(find.text('当前范围没有可同步的增量变更'), findsOneWidget);
+            expect(uploadCount, 0);
+
+            // 场景2：M->N(t1)->Q(t2) 且本地仅存活 Q(t3)，无 M/N(localFolder==null)，远端有 M(t0) 与并发 Q(t3)
+            await tester.runAsync(() async {
+              final mapA = (await isarA.gameMaps
+                  .filter()
+                  .nameEqualTo('MapConflict')
+                  .findFirst())!;
+              await isarA.writeTxn(() async {
+                final folderQ = FavoriteFolder(
+                  mapId: mapA.id,
+                  name: 'Q',
+                  nameKey: 'q',
+                  sortOrder: 4,
+                  created: DateTime.fromMillisecondsSinceEpoch(t3),
+                  updated: DateTime.fromMillisecondsSinceEpoch(t3),
+                );
+                await isarA.favoriteFolders.put(folderQ);
+              });
+              await LanSyncLocalStore().upsertEntityTombstones([
+                LanSyncEntityTombstoneEntry(
+                  entityType: LanSyncEntityTombstoneType.favoriteFolder,
+                  entityKey: buildFavoriteFolderTombstoneKey(
+                      mapName: 'MapConflict', nameKey: 'm'),
+                  mapName: 'MapConflict',
+                  deletedAt: t1,
+                  payload: const {
+                    'nameKey': 'm',
+                    'renamedToNameKey': 'n',
+                    'renamedToName': 'N',
+                  },
+                ),
+                LanSyncEntityTombstoneEntry(
+                  entityType: LanSyncEntityTombstoneType.favoriteFolder,
+                  entityKey: buildFavoriteFolderTombstoneKey(
+                      mapName: 'MapConflict', nameKey: 'n'),
+                  mapName: 'MapConflict',
+                  deletedAt: t2,
+                  payload: const {
+                    'nameKey': 'n',
+                    'renamedToNameKey': 'q',
+                    'renamedToName': 'Q',
+                  },
+                ),
+              ]);
+
+              final mapB = (await isarB.gameMaps
+                  .filter()
+                  .nameEqualTo('MapConflict')
+                  .findFirst())!;
+              await isarB.writeTxn(() async {
+                await isarB.favoriteFolders.clear();
+                final remoteM = FavoriteFolder(
+                  mapId: mapB.id,
+                  name: 'M',
+                  nameKey: 'm',
+                  sortOrder: 1,
+                  created: DateTime.fromMillisecondsSinceEpoch(t0),
+                  updated: DateTime.fromMillisecondsSinceEpoch(t0),
+                );
+                final remoteQ = FavoriteFolder(
+                  mapId: mapB.id,
+                  name: 'Q',
+                  nameKey: 'q',
+                  sortOrder: 9,
+                  created: DateTime.fromMillisecondsSinceEpoch(t3),
+                  updated: DateTime.fromMillisecondsSinceEpoch(t3),
+                );
+                await isarB.favoriteFolders.putAll([remoteM, remoteQ]);
+              });
+              remoteManifestJson =
+                  (await DataService(isarB).buildLanSyncManifest(
+                mapKeys: {normalizeMapNameKey('MapConflict')},
+              ))
+                      .toManifestJson();
+            });
+
+            ScaffoldMessenger.of(tester.element(find.byType(LanSyncScreen)))
+                .clearSnackBars();
+            await tester.pump();
+            tester
+                .widget<LanSyncSendSection>(find.byType(LanSyncSendSection))
+                .onSendToHostPort('127.0.0.1', server.port);
+            await tester.pump();
+            for (var i = 0; i < 160 && !uploadedDone.isCompleted; i++) {
+              await tester.runAsync(
+                  () => Future<void>.delayed(const Duration(milliseconds: 50)));
+              await tester.pump(const Duration(milliseconds: 200));
+            }
+            expect(uploadedDone.isCompleted, isTrue);
+            expect(uploadCount, 1);
+
+            final pkgFile =
+                File(p.join(tmpDir.path, 'uploaded_null_downstream.cs2pkg'))
+                  ..writeAsBytesSync(uploadedBytes!);
+            await tester.runAsync(() async {
+              final preview = await DataService(isarB).previewPackage(
+                pkgFile.path,
+                mode: ImportPackageMode.lanSync,
+              );
+              expect(preview, isNotNull);
+              // 下游 N->Q 因 remoteTarget(Q.t3 >= t2) 被拦截，不因 localFolder(N)==null 短路漏检
+              expect(
+                preview!.entityTombstones.map((e) => e.entityKey).toList(),
+                [
+                  buildFavoriteFolderTombstoneKey(
+                      mapName: 'MapConflict', nameKey: 'm')
+                ],
+              );
+            });
+
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump(const Duration(seconds: 2));
+            expect(tester.takeException(), isNull);
+          } finally {
+            await tester.runAsync(() async {
+              await server?.close(force: true);
+            });
+          }
+        }, _DirectHttpOverrides());
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 2));
+        await tester.runAsync(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          if (isarA.isOpen) await isarA.close(deleteFromDisk: true);
+          if (isarB.isOpen) await isarB.close(deleteFromDisk: true);
+          for (var i = 0; i < 10; i++) {
+            await Future<void>.delayed(const Duration(milliseconds: 30));
+            final lockedA = await dbDirA.exists() &&
+                await dbDirA
+                    .list(recursive: true, followLinks: false)
+                    .any((e) => e.path.endsWith('.isar-lck'));
+            final lockedB = await dbDirB.exists() &&
+                await dbDirB
+                    .list(recursive: true, followLinks: false)
+                    .any((e) => e.path.endsWith('.isar-lck'));
+            if (!lockedA && !lockedB) break;
+          }
+          if (await dbDirA.exists()) await dbDirA.delete(recursive: true);
+          if (await dbDirB.exists()) await dbDirB.delete(recursive: true);
+          if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+        });
+      }
+    });
   });
 }
 

@@ -5277,6 +5277,729 @@ void main() {
       expect((await isar.tags.get(newMappedId!))!.name, '中路控制');
     });
   });
+
+  group('第十四轮标签改名合并、区域去重、混合大小写与同毫秒爆点分组回归', () {
+    test('同 UUID 标签改名撞同图异 UUID 系统标签时完整合并关联并清理黑名单，且预览与导入一致', () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_tag_rename_merge_');
+      final isar = await _openTestIsar(
+        tempDir,
+        'tag_rename_merge_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      SharedPreferences.setMockInitialValues({});
+      final (map, layer) = await _createMapWithDefaultLayer(isar, 'Mirage');
+      final t100 = DateTime.fromMillisecondsSinceEpoch(1700000000100);
+      final t150 = DateTime.fromMillisecondsSinceEpoch(1700000000150);
+      final t200 = DateTime.fromMillisecondsSinceEpoch(1700000000200);
+      const winnerStrokes =
+          '[{"points":[{"x":0.1,"y":0.1},{"x":0.2,"y":0.2}]}]';
+      const occupantStrokes =
+          '[{"points":[{"x":0.7,"y":0.7},{"x":0.8,"y":0.8}]}]';
+
+      late Tag winner;
+      late Tag occupant;
+      late Grenade gBoth;
+      late Grenade gOccOnly;
+      await isar.writeTxn(() async {
+        winner = Tag(
+          tagUuid: 'uuid-winner',
+          name: '旧区域A',
+          colorValue: 0xFF111111,
+          dimension: TagDimension.area,
+          mapId: map.id,
+          isSystem: false,
+          updated: t100,
+        );
+        occupant = Tag(
+          tagUuid: 'uuid-occ',
+          name: '目标区域B',
+          colorValue: 0xFF222222,
+          dimension: TagDimension.area,
+          mapId: map.id,
+          isSystem: true,
+          updated: t100,
+        );
+        await isar.tags.putAll([winner, occupant]);
+        await isar.mapAreas.putAll([
+          MapArea(
+            name: '旧区域A',
+            colorValue: 0xFF111111,
+            strokes: winnerStrokes,
+            mapId: map.id,
+            layerId: layer.id,
+            tagId: winner.id,
+            createdAt: t100,
+            updated: t100,
+          ),
+          MapArea(
+            name: '目标区域B',
+            colorValue: 0xFF222222,
+            strokes: occupantStrokes,
+            mapId: map.id,
+            layerId: layer.id,
+            tagId: occupant.id,
+            createdAt: t100,
+            updated: t150,
+          ),
+        ]);
+
+        gBoth = Grenade(
+          title: '双绑道具',
+          type: GrenadeType.smoke,
+          xRatio: 0.2,
+          yRatio: 0.2,
+          uniqueId: 'merge-g-both',
+          created: t100,
+          updated: t100,
+        );
+        gOccOnly = Grenade(
+          title: '仅占坑道具',
+          type: GrenadeType.flash,
+          xRatio: 0.4,
+          yRatio: 0.4,
+          uniqueId: 'merge-g-occ',
+          created: t100,
+          updated: t100,
+        );
+        await isar.grenades.putAll([gBoth, gOccOnly]);
+        gBoth.layer.value = layer;
+        gOccOnly.layer.value = layer;
+        await gBoth.layer.save();
+        await gOccOnly.layer.save();
+        await isar.grenadeTags.putAll([
+          GrenadeTag(grenadeId: gBoth.id, tagId: winner.id),
+          GrenadeTag(grenadeId: gBoth.id, tagId: occupant.id),
+          GrenadeTag(grenadeId: gOccOnly.id, tagId: occupant.id),
+        ]);
+      });
+
+      final pkgPath = p.join(tempDir.path, 'tag_rename_merge.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_merge'),
+          zipPath: pkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            'tags': [
+              {
+                'tagUuid': 'uuid-winner',
+                'mapName': 'Mirage',
+                'name': '目标区域B',
+                'dimension': TagDimension.area,
+                'colorValue': 0xFF333333,
+                'isSystem': false,
+                'updatedAt': t200.millisecondsSinceEpoch,
+              },
+            ],
+            'grenades': [
+              {
+                'uniqueId': 'merge-g-new',
+                'title': '同包引用合并双方道具',
+                'type': GrenadeType.smoke,
+                'team': TeamType.t,
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'x': 0.5,
+                'y': 0.5,
+                'tagUuids': ['uuid-occ', 'uuid-winner'],
+                'createdAt': t200.millisecondsSinceEpoch,
+                'updatedAt': t200.millisecondsSinceEpoch,
+                'steps': const [],
+              },
+            ],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+
+      final dataService = DataService(isar);
+      final preview = await dataService.previewPackage(
+        pkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(preview, isNotNull);
+      expect(preview!.changedTagCount, 1);
+
+      final builder = LanSyncPackageBuilder(isar, PackageExportEngine(isar));
+      final collector = PackageConflictCollector(isar, builder);
+      final conflictBundle = await collector.collectTagConflicts(
+        preview,
+        const {'merge-g-new'},
+      );
+      expect(conflictBundle.tagConflicts, isEmpty);
+
+      await dataService.importFromPreview(
+        preview,
+        const {'merge-g-new'},
+        mode: ImportPackageMode.lanSync,
+      );
+
+      expect(await isar.tags.get(occupant.id), isNull);
+      final savedWinner = await isar.tags.get(winner.id);
+      expect(savedWinner, isNotNull);
+      expect(savedWinner!.name, '目标区域B');
+
+      final allAreas =
+          await isar.mapAreas.filter().mapIdEqualTo(map.id).findAll();
+      expect(allAreas.length, 1);
+      expect(allAreas.single.tagId, winner.id);
+      expect(allAreas.single.strokes, occupantStrokes);
+      expect(allAreas.single.name, '目标区域B');
+
+      final gNew = await isar.grenades
+          .filter()
+          .uniqueIdEqualTo('merge-g-new')
+          .findFirst();
+      for (final gId in [gBoth.id, gOccOnly.id, gNew!.id]) {
+        final links =
+            await isar.grenadeTags.filter().grenadeIdEqualTo(gId).findAll();
+        expect(links.map((e) => e.tagId).toList(), [winner.id]);
+      }
+
+      final deletedSysUuids =
+          await SystemTagEnsurer(isar).loadDeletedSystemTagUuids(map.id);
+      expect(deletedSysUuids, contains('uuid-occ'));
+    });
+
+    test('链式改名 T1(A->B)+T2(B->C) 无冲突通过，且未移走 occupant 不被两阶段模拟槽位掩盖冲突', () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_tag_chain_slot_');
+      final isar = await _openTestIsar(
+        tempDir,
+        'tag_chain_slot_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final (map, _) = await _createMapWithDefaultLayer(isar, 'Mirage');
+      final t100 = DateTime.fromMillisecondsSinceEpoch(1700000000100);
+      final t200 = DateTime.fromMillisecondsSinceEpoch(1700000000200);
+      final t300 = DateTime.fromMillisecondsSinceEpoch(1700000000300);
+
+      late Tag t1;
+      late Tag t2;
+      late Tag tStay;
+      await isar.writeTxn(() async {
+        t1 = Tag(
+          tagUuid: 'chain-u1',
+          name: '槽位A',
+          colorValue: 0xFF111111,
+          dimension: TagDimension.custom,
+          mapId: map.id,
+          updated: t100,
+        );
+        t2 = Tag(
+          tagUuid: 'chain-u2',
+          name: '槽位B',
+          colorValue: 0xFF222222,
+          dimension: TagDimension.custom,
+          mapId: map.id,
+          updated: t100,
+        );
+        tStay = Tag(
+          tagUuid: 'stay-u',
+          name: '未移走槽位',
+          colorValue: 0xFF333333,
+          dimension: TagDimension.custom,
+          mapId: map.id,
+          updated: t300,
+        );
+        await isar.tags.putAll([t1, t2, tStay]);
+      });
+
+      // 场景1：链式改名 A->B 与 B->C 同时新标签复用 A，先跑 A->B 后跑 B->C 仍零冲突
+      final chainPkgPath = p.join(tempDir.path, 'tag_chain_rename.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_chain'),
+          zipPath: chainPkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            'tags': [
+              {
+                'tagUuid': 'chain-u1',
+                'mapName': 'Mirage',
+                'name': '槽位B',
+                'dimension': TagDimension.custom,
+                'colorValue': 0xFF111111,
+                'isSystem': false,
+                'updatedAt': t200.millisecondsSinceEpoch,
+              },
+              {
+                'tagUuid': 'chain-u2',
+                'mapName': 'Mirage',
+                'name': '槽位C',
+                'dimension': TagDimension.custom,
+                'colorValue': 0xFF222222,
+                'isSystem': false,
+                'updatedAt': t200.millisecondsSinceEpoch,
+              },
+              {
+                'tagUuid': 'chain-u3-reuse-a',
+                'mapName': 'Mirage',
+                'name': '槽位A',
+                'dimension': TagDimension.custom,
+                'colorValue': 0xFF444444,
+                'isSystem': false,
+                'updatedAt': t200.millisecondsSinceEpoch,
+              },
+            ],
+            'grenades': [
+              {
+                'uniqueId': 'chain-g1',
+                'title': '链式测试',
+                'type': GrenadeType.smoke,
+                'team': TeamType.t,
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'x': 0.5,
+                'y': 0.5,
+                'tagUuids': ['chain-u1', 'chain-u2', 'chain-u3-reuse-a'],
+                'createdAt': t200.millisecondsSinceEpoch,
+                'updatedAt': t200.millisecondsSinceEpoch,
+                'steps': const [],
+              },
+            ],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+
+      final dataService = DataService(isar);
+      final chainPreview = await dataService.previewPackage(
+        chainPkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(chainPreview!.changedTagCount, 3);
+      final builder = LanSyncPackageBuilder(isar, PackageExportEngine(isar));
+      final collector = PackageConflictCollector(isar, builder);
+      final chainConflicts = await collector.collectTagConflicts(
+        chainPreview,
+        const {'chain-g1'},
+      );
+      expect(chainConflicts.tagConflicts, isEmpty);
+
+      // 场景2：T1 试图改名为 '未移走槽位'(t200)，同时异 UUID 新标签也声明 '未移走槽位'(t200)，未移走者(t300)不得被掩盖
+      final occPkgPath = p.join(tempDir.path, 'tag_occ_mask.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_occ'),
+          zipPath: occPkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            'tags': [
+              {
+                'tagUuid': 'chain-u1',
+                'mapName': 'Mirage',
+                'name': '未移走槽位',
+                'dimension': TagDimension.custom,
+                'colorValue': 0xFF111111,
+                'isSystem': false,
+                'updatedAt': t200.millisecondsSinceEpoch,
+              },
+              {
+                'tagUuid': 'foreign-u-occ',
+                'mapName': 'Mirage',
+                'name': '未移走槽位',
+                'dimension': TagDimension.custom,
+                'colorValue': 0xFF555555,
+                'isSystem': false,
+                'updatedAt': t300.millisecondsSinceEpoch,
+              },
+            ],
+            'grenades': [
+              {
+                'uniqueId': 'occ-g1',
+                'title': '占槽冲突校验',
+                'type': GrenadeType.smoke,
+                'team': TeamType.t,
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'x': 0.5,
+                'y': 0.5,
+                'tagUuids': ['chain-u1', 'foreign-u-occ'],
+                'createdAt': t300.millisecondsSinceEpoch,
+                'updatedAt': t300.millisecondsSinceEpoch,
+                'steps': const [],
+              },
+            ],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+      final occPreview = await dataService.previewPackage(
+        occPkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      final occConflicts = await collector.collectTagConflicts(
+        occPreview!,
+        const {'occ-g1'},
+      );
+      expect(occConflicts.tagConflicts.length, 1);
+      expect(occConflicts.tagConflicts.single.localTag.id, tStay.id);
+      expect(
+          occConflicts.tagConflicts.single.sharedTag.tagUuid, 'foreign-u-occ');
+    });
+
+    test(
+        'upsertAreasForImport 按 (mapId, tagId, layerId) 去重且大小写混合 mapName 下预览与冲突收集正常建库上下文',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_area_dedup_case_');
+      final isar = await _openTestIsar(
+        tempDir,
+        'area_dedup_case_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final (map, layer) = await _createMapWithDefaultLayer(isar, 'Mirage');
+      final t100 = DateTime.fromMillisecondsSinceEpoch(1700000000100);
+      final t200 = DateTime.fromMillisecondsSinceEpoch(1700000000200);
+      final t300 = DateTime.fromMillisecondsSinceEpoch(1700000000300);
+
+      const strokesRes = '[{"points":[{"x":0.1,"y":0.1},{"x":0.2,"y":0.2}]}]';
+      const strokesOld = '[{"points":[{"x":0.3,"y":0.3},{"x":0.4,"y":0.4}]}]';
+      const strokesNewest =
+          '[{"points":[{"x":0.8,"y":0.8},{"x":0.9,"y":0.9}]}]';
+
+      late Tag tagOcc;
+      late Tag tagMove;
+      late Tag tagCase;
+      await isar.writeTxn(() async {
+        tagOcc = Tag(
+          tagUuid: 'area-occ-uuid',
+          name: '重合区域',
+          colorValue: 0xFF111111,
+          dimension: TagDimension.area,
+          mapId: map.id,
+          updated: t100,
+        );
+        tagMove = Tag(
+          tagUuid: 'area-move-uuid',
+          name: '待改名区域',
+          colorValue: 0xFF222222,
+          dimension: TagDimension.area,
+          mapId: map.id,
+          updated: t100,
+        );
+        tagCase = Tag(
+          tagUuid: 'area-case-uuid',
+          name: '大小写升级区',
+          colorValue: 0xFF333333,
+          dimension: TagDimension.custom,
+          mapId: map.id,
+          updated: t100,
+        );
+        await isar.tags.putAll([tagOcc, tagMove, tagCase]);
+        // 为大小写场景预置同层本地 MapArea，测试 tags.mapName('MIRAGE') != areas.mapName('mirage') 时的冲突识别与计数
+        await isar.mapAreas.put(
+          MapArea(
+            name: '大小写升级区',
+            colorValue: 0xFF333333,
+            strokes: strokesOld,
+            mapId: map.id,
+            layerId: layer.id,
+            tagId: tagCase.id,
+            createdAt: t100,
+            updated: t200,
+          ),
+        );
+      });
+
+      final casePkgPath = p.join(tempDir.path, 'area_case_context.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_case'),
+          zipPath: casePkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            'tags': [
+              {
+                'tagUuid': 'area-case-uuid',
+                'mapName': 'MIRAGE',
+                'name': '大小写升级区',
+                'dimension': TagDimension.area,
+                'colorValue': 0xFF333333,
+                'isSystem': false,
+                'updatedAt': t300.millisecondsSinceEpoch,
+              },
+            ],
+            'areas': [
+              {
+                'tagUuid': 'area-case-uuid',
+                'mapName': 'mirage',
+                'layerName': 'Default',
+                'name': '大小写升级区',
+                'colorValue': 0xFF333333,
+                'strokes': strokesNewest,
+                'createdAt': t100.millisecondsSinceEpoch,
+                'updatedAt': t200.millisecondsSinceEpoch,
+              },
+            ],
+            'grenades': [
+              {
+                'uniqueId': 'case-g1',
+                'title': '大小写上下文道具',
+                'type': GrenadeType.smoke,
+                'team': TeamType.t,
+                'mapName': 'mirage',
+                'layerName': 'Default',
+                'x': 0.5,
+                'y': 0.5,
+                'tagUuids': ['area-case-uuid'],
+                'createdAt': t300.millisecondsSinceEpoch,
+                'updatedAt': t300.millisecondsSinceEpoch,
+                'steps': const [],
+              },
+            ],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+
+      final dataService = DataService(isar);
+      final casePreview = await dataService.previewPackage(
+        casePkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(casePreview!.changedAreaCount, 1);
+      final builder = LanSyncPackageBuilder(isar, PackageExportEngine(isar));
+      final collector = PackageConflictCollector(isar, builder);
+      final areaConflicts = await collector.collectAreaConflicts(
+        casePreview,
+        const {'case-g1'},
+        tagResolutions: const {},
+      );
+      expect(areaConflicts.length, 1);
+      expect(areaConflicts.single.tagUuid, 'area-case-uuid');
+
+      // 再测多 UUID 合并至同一 tagId 后同毫秒优先保留有 areaResolutions 候选，再测更新时间戳候选覆盖
+      final upserter = PackageImportEntityUpserter(isar);
+      final tiePreview = PackagePreviewResult(
+        grenadesByMap: const {},
+        filePath: 'dummy.cs2pkg',
+        memoryImages: const {},
+        schemaVersion: lanSyncSchemaVersion,
+        tags: [
+          PackageTagData(
+            tagUuid: 'area-move-uuid',
+            mapName: 'Mirage',
+            name: '重合区域',
+            dimension: TagDimension.area,
+            colorValue: 0xFF222222,
+            isSystem: false,
+            updatedAt: t200.millisecondsSinceEpoch,
+          ),
+        ],
+        areas: [
+          PackageAreaData(
+            tagUuid: 'area-move-uuid',
+            mapName: 'Mirage',
+            layerName: 'Default',
+            name: '重合区域',
+            colorValue: 0xFF222222,
+            strokes: strokesRes,
+            createdAt: t100.millisecondsSinceEpoch,
+            updatedAt: t200.millisecondsSinceEpoch,
+          ),
+          PackageAreaData(
+            tagUuid: 'area-occ-uuid',
+            mapName: 'Mirage',
+            layerName: 'Default',
+            name: '重合区域',
+            colorValue: 0xFF111111,
+            strokes: strokesOld,
+            createdAt: t100.millisecondsSinceEpoch,
+            updatedAt: t200.millisecondsSinceEpoch,
+          ),
+        ],
+      );
+      final tagIdMap = await upserter.upsertTagsForImport(
+        tiePreview,
+        const {'area-move-uuid', 'area-occ-uuid'},
+        tagResolutions: const {},
+      );
+      expect(tagIdMap[scopedTagUuidKey('Mirage', 'area-occ-uuid')],
+          tagIdMap[scopedTagUuidKey('Mirage', 'area-move-uuid')]);
+      final mergedTagId =
+          tagIdMap[scopedTagUuidKey('Mirage', 'area-move-uuid')]!;
+
+      await upserter.upsertAreasForImport(
+        tiePreview,
+        const {'area-move-uuid', 'area-occ-uuid'},
+        tagIdByUuid: tagIdMap,
+        areaResolutions: {
+          scopedTagUuidKey('Mirage', 'area-move-uuid'):
+              ImportAreaConflictResolution.overwriteShared,
+        },
+      );
+      final areasAfterTie = await isar.mapAreas
+          .filter()
+          .mapIdEqualTo(map.id)
+          .and()
+          .tagIdEqualTo(mergedTagId)
+          .findAll();
+      expect(areasAfterTie.length, 1);
+      expect(areasAfterTie.single.strokes, strokesRes);
+
+      // 不同毫秒时应保留最新 updatedAt 候选 (t300 > t200)
+      final newerPreview = PackagePreviewResult(
+        grenadesByMap: const {},
+        filePath: 'dummy2.cs2pkg',
+        memoryImages: const {},
+        schemaVersion: lanSyncSchemaVersion,
+        areas: [
+          PackageAreaData(
+            tagUuid: 'area-move-uuid',
+            mapName: 'Mirage',
+            layerName: 'Default',
+            name: '重合区域',
+            colorValue: 0xFF222222,
+            strokes: strokesOld,
+            createdAt: t100.millisecondsSinceEpoch,
+            updatedAt: t200.millisecondsSinceEpoch,
+          ),
+          PackageAreaData(
+            tagUuid: 'area-occ-uuid',
+            mapName: 'Mirage',
+            layerName: 'Default',
+            name: '重合区域',
+            colorValue: 0xFF111111,
+            strokes: strokesNewest,
+            createdAt: t100.millisecondsSinceEpoch,
+            updatedAt: t300.millisecondsSinceEpoch,
+          ),
+        ],
+      );
+      await upserter.upsertAreasForImport(
+        newerPreview,
+        const {'area-move-uuid', 'area-occ-uuid'},
+        tagIdByUuid: tagIdMap,
+        areaResolutions: const {},
+      );
+      final areasAfterNewer = await isar.mapAreas
+          .filter()
+          .mapIdEqualTo(map.id)
+          .and()
+          .tagIdEqualTo(mergedTagId)
+          .findAll();
+      expect(areasAfterNewer.length, 1);
+      expect(areasAfterNewer.single.strokes, strokesNewest);
+    });
+
+    test('ImpactGroup 同毫秒内容不同时在预览计数与导入端均通过 shouldApplyIncomingUpdate 一致收敛',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_ig_same_ms_diff_');
+      final isar = await _openTestIsar(
+        tempDir,
+        'ig_same_ms_diff_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final (_, layer) = await _createMapWithDefaultLayer(isar, 'Mirage');
+      final t100 = DateTime.fromMillisecondsSinceEpoch(1700000000100);
+      late ImpactGroup localGroup;
+      await isar.writeTxn(() async {
+        localGroup = ImpactGroup(
+          name: 'a点过点烟',
+          type: GrenadeType.smoke,
+          impactXRatio: 0.4001,
+          impactYRatio: 0.5000,
+          layerId: layer.id,
+          created: t100,
+          updated: t100,
+        );
+        await isar.impactGroups.put(localGroup);
+      });
+
+      final pkgPath = p.join(tempDir.path, 'ig_same_ms_diff.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_ig'),
+          zipPath: pkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            'impactGroups': [
+              {
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'name': 'A点过点烟',
+                'type': GrenadeType.smoke,
+                'impactXRatio': 0.4002,
+                'impactYRatio': 0.5000,
+                'createdAt': t100.millisecondsSinceEpoch,
+                'updatedAt': t100.millisecondsSinceEpoch,
+              },
+            ],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+
+      final dataService = DataService(isar);
+      final preview = await dataService.previewPackage(
+        pkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(preview, isNotNull);
+      expect(preview!.changedImpactGroupCount, 1);
+
+      await dataService.importFromPreview(
+        preview,
+        const {},
+        mode: ImportPackageMode.lanSync,
+      );
+
+      final updated = await isar.impactGroups.get(localGroup.id);
+      expect(updated, isNotNull);
+      expect(updated!.name, 'A点过点烟');
+      expect(updated.impactXRatio, 0.4002);
+
+      // 再次预览同包已收敛，变更数归零
+      final secondPreview = await dataService.previewPackage(
+        pkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(secondPreview!.changedImpactGroupCount, 0);
+    });
+  });
 }
 
 class _PkgOverlaySpy extends OverlayIpcServer {

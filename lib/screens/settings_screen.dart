@@ -89,16 +89,35 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   @override
   void initState() {
     super.initState();
+    widget.settingsService?.addListener(_handleExternalSettingsChanged);
     _loadSettings();
   }
 
   @override
   void didUpdateWidget(SettingsScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.settingsService != widget.settingsService) {
+      oldWidget.settingsService?.removeListener(_handleExternalSettingsChanged);
+      widget.settingsService?.addListener(_handleExternalSettingsChanged);
+    }
     if (oldWidget.settingsService != widget.settingsService ||
         (!oldWidget.isActiveTab && widget.isActiveTab)) {
       _loadSettings();
     }
+  }
+
+  @override
+  void dispose() {
+    widget.settingsService?.removeListener(_handleExternalSettingsChanged);
+    super.dispose();
+  }
+
+  void _handleExternalSettingsChanged() {
+    final service = widget.settingsService;
+    if (!mounted || service == null) return;
+    setState(() {
+      _applyServiceValues(service);
+    });
   }
 
   void _updateStateSetting(VoidCallback apply) {

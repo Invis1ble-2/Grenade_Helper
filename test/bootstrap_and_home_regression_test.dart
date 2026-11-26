@@ -26,6 +26,7 @@ import 'package:grenade_helper/screens/home/global_search_delegate.dart'
 import 'package:grenade_helper/screens/home/home_map_cards.dart';
 import 'package:grenade_helper/screens/home_screen.dart';
 import 'package:grenade_helper/services/hotkey_service.dart';
+import 'package:grenade_helper/services/overlay_ipc_server.dart';
 import 'package:grenade_helper/services/overlay_state_service.dart';
 import 'package:grenade_helper/services/settings_service.dart';
 import 'package:grenade_helper/services/window_service.dart';
@@ -1093,7 +1094,133 @@ void main() {
         expect(tester.takeException(), isNull);
       }
     });
+
+    testWidgets(
+        'MainApp._showOverlay 在 server.trySendCommand(show_overlay) 返回 false 时抛 StateError 并回滚显隐',
+        (tester) async {
+      late Directory tempDir;
+      late Isar isar;
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_main_show_fail_');
+        isar = await _openTestIsar(tempDir, 'main_show_fail');
+      });
+
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      const winChannel = MethodChannel('window_manager');
+      const trayChannel = MethodChannel('tray_manager');
+      const navChannel = MethodChannel('grenade_helper/windows_navigation');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(winChannel, (call) async => true);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(trayChannel, (call) async => true);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(navChannel, (call) async => null);
+
+      final settings = SettingsService();
+      await tester.runAsync(() => settings.init());
+      final hotkeyService = _NoOpInitHotkeyService(settings);
+      final windowService = _NoOpInitWindowService(settings)
+        ..setHotkeyService(hotkeyService);
+      final failServer = _FailShowCmdOverlayIpcServer(
+        isar: isar,
+        settingsService: settings,
+      );
+      app_main.globalIsar = isar;
+      app_main.globalSettingsService = settings;
+      app_main.globalHotkeyService = hotkeyService;
+      app_main.globalWindowService = windowService;
+      app_main.globalOverlayServer = failServer;
+
+      addTearDown(() async {
+        app_main.globalIsar = null;
+        app_main.globalSettingsService = null;
+        app_main.globalHotkeyService = null;
+        app_main.globalWindowService = null;
+        app_main.globalOverlayServer = null;
+        await tester.runAsync(() async {
+          await failServer.dispose();
+          await windowService.dispose();
+          await hotkeyService.dispose();
+        });
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(winChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(trayChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(navChannel, null);
+        await tester.runAsync(() async {
+          await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: const app_main.MainApp(),
+        ),
+      );
+      await tester.pump();
+      expect(windowService.onShowOverlay, isNotNull);
+
+      // 设置期望可见态后直接触发 _showOverlay()，验证 trySendCommand 返回 false 抛出 StateError
+      windowService.isOverlayVisible = true;
+      await expectLater(windowService.onShowOverlay!(), throwsStateError);
+      windowService.isOverlayVisible = false;
+
+      // 通过 WindowService.showOverlay() 触发完整回滚路径，确认状态回滚为 false
+      await windowService.showOverlay();
+      expect(windowService.isOverlayVisible, isFalse);
+
+      // 推进时间排空 MainApp.initState 内部 1s/2s 延时回调再安全卸载
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    });
   });
+}
+
+class _NoOpInitWindowService extends WindowService {
+  _NoOpInitWindowService(super.settings);
+
+  @override
+  Future<void> init() async {}
+}
+
+class _NoOpInitHotkeyService extends HotkeyService {
+  _NoOpInitHotkeyService(super.settings);
+
+  @override
+  Future<void> init() async {}
+
+  @override
+  Future<void> registerOverlayHotkeys() async {}
+
+  @override
+  Future<void> unregisterOverlayHotkeys() async {}
+}
+
+class _FailShowCmdOverlayIpcServer extends OverlayIpcServer {
+  _FailShowCmdOverlayIpcServer({
+    required super.isar,
+    required super.settingsService,
+  });
+
+  @override
+  bool get isConnected => true;
+
+  @override
+  Future<void> ensureRunning() async {}
+
+  @override
+  bool trySendCommand(String command, [Map<String, dynamic>? args]) => false;
 }
 
 class _DelayedCustomMapFilePicker extends FilePicker {

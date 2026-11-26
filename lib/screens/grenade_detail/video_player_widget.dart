@@ -598,7 +598,8 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
                     _activeDisposeFuture == null &&
                     identical(_chewieController, chewie),
               )
-            : null,
+            // iOS 与 Android 统一使用受生命周期保护的 MaterialControls
+            : const MaterialControls(),
         optionsBuilder: SettingsService.isDesktop
             ? null
             : (ctx, extraOptions) =>

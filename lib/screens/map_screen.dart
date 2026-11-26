@@ -67,6 +67,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   bool _isMovingCluster = false;
   Grenade? _movingSingleGrenade;
   late final PhotoViewController _photoViewController;
+  bool _photoViewDetached = false;
+  int? _activePhotoViewLayerId;
   final GlobalKey _stackKey = GlobalKey();
   bool _isSpawnSidebarExpanded = true;
   String _selectedSpawnSidebarTab = 'T';
@@ -1704,14 +1706,22 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   Future<void> _deleteGrenadeFromMapList(Grenade g) async {
     final confirmed = await confirmDeleteGrenadeFromMapList(context, g);
     if (!mounted || !confirmed) return;
-    await _deleteGrenadesInBatch([g]);
-    if (!mounted) return;
-    setState(() {});
-    _showStatusSnackBar("✓ 道具已删除", Colors.redAccent, hideCurrent: false);
+    try {
+      await _deleteGrenadesInBatch([g]);
+      if (!mounted) return;
+      setState(() {});
+      _showStatusSnackBar("✓ 道具已删除", Colors.redAccent, hideCurrent: false);
+    } catch (e) {
+      if (!mounted) return;
+      _showStatusSnackBar('删除失败: $e', Colors.red, hideCurrent: false);
+    }
   }
 
   void _showClusterBottomSheet(GrenadeCluster cluster, int layerId) async {
     setState(() {
+      if (_isInteractiveMoveOrPickActive) {
+        _cancelInteractiveMoveOrPick();
+      }
       if (!isSameCluster(_selectedClusterForImpact, cluster)) {
         _clusterSelectionEpoch++;
         _selectedImpactGroupId = null;
@@ -2813,6 +2823,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     ref.listen<int>(selectedLayerIndexProvider, (prev, next) {
       if (prev != null && prev != next) {
         setState(() {
+          _photoViewDetached = true;
           _clusterSelectionEpoch++;
           _cancelInteractiveMoveOrPick();
           _selectedClusterForImpact = null;
@@ -2857,6 +2868,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
             ? layers[layerIndex]
             : (layers.isNotEmpty ? layers.last : null);
     if (currentLayer == null) {
+      _photoViewDetached = true;
       return const Scaffold(body: Center(child: Text("数据错误：无楼层信息")));
     }
     final layerImageProvider = imageProviderFromPath(currentLayer.assetPath);
@@ -3034,8 +3046,18 @@ class _MapScreenState extends ConsumerState<MapScreen> {
           Expanded(
             child: LayoutBuilder(builder: (context, constraints) {
               if (constraints.maxWidth <= 0 || constraints.maxHeight <= 0) {
+                _photoViewDetached = true;
                 return const ColoredBox(color: Colors.black);
               }
+              if (_photoViewDetached ||
+                  (_activePhotoViewLayerId != null &&
+                      _activePhotoViewLayerId != currentLayer.id)) {
+                _photoViewDetached = false;
+                // 重挂或切层前复位控制器并同步 prevValue，避免首帧沿用旧缩放
+                _photoViewController.reset();
+                _photoViewController.prevValue = _photoViewController.value;
+              }
+              _activePhotoViewLayerId = currentLayer.id;
               final viewportSize =
                   Size(constraints.maxWidth, constraints.maxHeight);
               return Stack(
@@ -3061,6 +3083,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                         maxScale: PhotoViewComputedScale.covered * 5.0,
                         child: StreamBuilder<PhotoViewControllerValue>(
                           stream: _photoViewController.outputStateStream,
+                          initialData: _photoViewController.value,
                           builder: (context, snapshot) {
                             final controllerValue = snapshot.data;
                             final double scale = controllerValue?.scale ?? 1.0;

@@ -55,6 +55,7 @@ class OverlayFooter extends StatelessWidget {
         currentStepIndex < steps.length ? steps[currentStepIndex] : null;
     final stepTitle = currentStep?.title ?? '';
     final stepLabel = stepTitle.isEmpty ? '步骤' : stepTitle;
+    final stepNumber = steps.isEmpty ? 0 : currentStepIndex + 1;
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
@@ -75,7 +76,7 @@ class OverlayFooter extends StatelessWidget {
                 color: Colors.orange,
               ),
               _OverlayNavStepper(
-                text: '$stepLabel ${currentStepIndex + 1}/${steps.length}',
+                text: '$stepLabel $stepNumber/${steps.length}',
                 onPrev: onPrevStep,
                 onNext: onNextStep,
                 color: Colors.blue,

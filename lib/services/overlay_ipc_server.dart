@@ -96,7 +96,9 @@ class OverlayIpcServer {
 
   Future<void> showOverlay() async {
     await ensureRunning();
-    sendCommand('show_overlay');
+    if (!trySendCommand('show_overlay')) {
+      throw StateError('Failed to send show_overlay command');
+    }
   }
 
   void hideOverlay() {
@@ -105,12 +107,15 @@ class OverlayIpcServer {
   }
 
   void sendCommand(String command, [Map<String, dynamic>? args]) {
-    if (_disposed || !isConnected) return;
+    trySendCommand(command, args);
+  }
+
+  bool trySendCommand(String command, [Map<String, dynamic>? args]) {
+    if (_disposed || !isConnected) return false;
     if (command == 'reload_data') {
-      _pushCurrentMapSnapshot();
-      return;
+      return _pushCurrentMapSnapshot();
     }
-    _sendRaw({
+    return _sendRaw({
       'cmd': command,
       if (args != null) 'args': args,
     });
@@ -260,6 +265,14 @@ class OverlayIpcServer {
 
   Future<void> _spawnOverlayProcess() async {
     if (_disposed || _server == null || _token == null) return;
+    final oldProcess = _process;
+    if (oldProcess != null) {
+      // 先清空引用再清理旧进程，避免退出回调误判为当前进程
+      _process = null;
+      try {
+        oldProcess.kill();
+      } catch (_) {}
+    }
     final ready = Completer<void>();
     // 防止在 Process.start 挂起或销毁早退时触发未捕获异步错误
     ready.future.ignore();
@@ -416,6 +429,7 @@ class OverlayIpcServer {
     if (_readyCompleter != null && !_readyCompleter!.isCompleted) {
       _readyCompleter!.completeError(StateError('Overlay socket closed'));
     }
+    unawaited(_closeWebSocketQuietly(closedSocket));
   }
 
   void _rebindGrenadeWatcher() {
@@ -467,14 +481,13 @@ class OverlayIpcServer {
     } catch (_) {}
   }
 
-  void _pushCurrentMapSnapshot() {
-    if (_disposed || !isConnected) return;
+  bool _pushCurrentMapSnapshot() {
+    if (_disposed || !isConnected) return false;
     final snapshot = _buildCurrentMapSnapshot();
     if (snapshot == null) {
-      _sendRaw({'cmd': 'clear_map'});
-    } else {
-      _sendRaw({'cmd': 'set_map_snapshot', 'args': snapshot.toJson()});
+      return _sendRaw({'cmd': 'clear_map'});
     }
+    return _sendRaw({'cmd': 'set_map_snapshot', 'args': snapshot.toJson()});
   }
 
   OverlayMapSnapshot? _buildCurrentMapSnapshot() {
@@ -534,8 +547,15 @@ class OverlayIpcServer {
   bool _sendRaw(Map<String, dynamic> payload) {
     final socket = _socket;
     if (socket == null || socket.readyState != WebSocket.open) return false;
+    final String encoded;
     try {
-      socket.add(jsonEncode(payload));
+      encoded = jsonEncode(payload);
+    } catch (e) {
+      debugPrint('[OverlayIpcServer] Failed to encode payload: $e');
+      return false;
+    }
+    try {
+      socket.add(encoded);
       return true;
     } catch (e) {
       debugPrint('[OverlayIpcServer] Failed to send payload: $e');

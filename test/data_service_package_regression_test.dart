@@ -3953,4 +3953,427 @@ void main() {
       expect(savedNew.favoriteFolderId, defaultFolder.id);
     });
   });
+
+  group('第十四轮默认收藏夹幽灵墓碑与同包意图排除回归', () {
+    test('保留默认收藏夹时不持久化幽灵墓碑且全部较新场景也推进 updatedAt，非默认夹迁移同步推进默认夹时间', () async {
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_def_fav_no_ghost_');
+      final dstDir = Directory(p.join(rootDir.path, 'dst'))..createSync();
+      final stageDir = Directory(p.join(rootDir.path, 'stage'))..createSync();
+      final dstIsar = await _openTestIsar(dstDir, 'def_fav_no_ghost');
+      addTearDown(() async {
+        await dstIsar.close(deleteFromDisk: true);
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      final t1 = DateTime(2026, 11, 26, 14, 0);
+      final t2 = DateTime(2026, 11, 26, 14, 5);
+      final t3 = DateTime(2026, 11, 26, 14, 10);
+      final t4 = DateTime(2026, 11, 26, 14, 15);
+      SharedPreferences.setMockInitialValues({});
+
+      final mapMirage = GameMap(name: 'Mirage', backgroundPath: '');
+      final layerMirage =
+          MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      final mapInferno = GameMap(name: 'Inferno', backgroundPath: '');
+      final layerInferno =
+          MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      final mapDust = GameMap(name: 'Dust2', backgroundPath: '');
+      final layerDust = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      await dstIsar.writeTxn(() async {
+        await dstIsar.gameMaps.putAll([mapMirage, mapInferno, mapDust]);
+        await dstIsar.mapLayers.putAll([layerMirage, layerInferno, layerDust]);
+        mapMirage.layers.add(layerMirage);
+        mapInferno.layers.add(layerInferno);
+        mapDust.layers.add(layerDust);
+        await mapMirage.layers.save();
+        await mapInferno.layers.save();
+        await mapDust.layers.save();
+      });
+
+      final folderService = FavoriteFolderService(dstIsar);
+      // 1) Mirage: 默认夹仅含较新收藏 (olderFavorites.isEmpty -> skipped)，验证仍推进 updatedAt 且不写幽灵墓碑
+      final defMirage =
+          await folderService.getOrCreateDefaultFolder(mapMirage.id);
+      // 2) Inferno: 默认夹含旧+新混合收藏 (deleted 语义)，验证不写幽灵墓碑
+      final defInferno =
+          await folderService.getOrCreateDefaultFolder(mapInferno.id);
+      // 3) Dust2: 自定义夹含较新收藏迁移至默认夹，验证默认夹 updatedAt 同步推进且自定义夹正常记墓碑
+      final defDust = await folderService.getOrCreateDefaultFolder(mapDust.id);
+      final customDust = FavoriteFolder(
+        mapId: mapDust.id,
+        name: 'A大战术',
+        nameKey: normalizeFolderNameKey('A大战术'),
+        sortOrder: 2,
+        created: t1,
+        updated: t1,
+      );
+
+      final gMirageNew = Grenade(
+        title: 'Mirage较新收藏',
+        type: GrenadeType.smoke,
+        team: TeamType.t,
+        isFavorite: true,
+        favoriteFolderId: defMirage.id,
+        xRatio: 0.2,
+        yRatio: 0.2,
+        uniqueId: 'ghost-m-new',
+        created: t1,
+        updated: t3,
+      );
+      final gInfOld = Grenade(
+        title: 'Inferno较旧收藏',
+        type: GrenadeType.smoke,
+        team: TeamType.t,
+        isFavorite: true,
+        favoriteFolderId: defInferno.id,
+        xRatio: 0.3,
+        yRatio: 0.3,
+        uniqueId: 'ghost-i-old',
+        created: t1,
+        updated: t1,
+      );
+      final gInfNew = Grenade(
+        title: 'Inferno较新收藏',
+        type: GrenadeType.flash,
+        team: TeamType.ct,
+        isFavorite: true,
+        favoriteFolderId: defInferno.id,
+        xRatio: 0.4,
+        yRatio: 0.4,
+        uniqueId: 'ghost-i-new',
+        created: t1,
+        updated: t3,
+      );
+      final gDustCustomNew = Grenade(
+        title: 'Dust2迁移较新收藏',
+        type: GrenadeType.he,
+        team: TeamType.ct,
+        isFavorite: true,
+        xRatio: 0.5,
+        yRatio: 0.5,
+        uniqueId: 'ghost-d-new',
+        created: t1,
+        updated: t4,
+      );
+
+      await dstIsar.writeTxn(() async {
+        await dstIsar.favoriteFolders.put(customDust);
+        defMirage.createdAt = t1;
+        defMirage.updatedAt = t1;
+        defInferno.createdAt = t1;
+        defInferno.updatedAt = t1;
+        defDust.createdAt = t1;
+        defDust.updatedAt = t1;
+        await dstIsar.favoriteFolders.putAll([defMirage, defInferno, defDust]);
+        gDustCustomNew.favoriteFolderId = customDust.id;
+        await dstIsar.grenades
+            .putAll([gMirageNew, gInfOld, gInfNew, gDustCustomNew]);
+        gMirageNew.layer.value = layerMirage;
+        gInfOld.layer.value = layerInferno;
+        gInfNew.layer.value = layerInferno;
+        gDustCustomNew.layer.value = layerDust;
+        await gMirageNew.layer.save();
+        await gInfOld.layer.save();
+        await gInfNew.layer.save();
+        await gDustCustomNew.layer.save();
+      });
+
+      final pkgPath = p.join(rootDir.path, 'def_fav_no_ghost.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: stageDir.path,
+          zipPath: pkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'entityTombstones': [
+              {
+                'entityType': LanSyncEntityTombstoneType.favoriteFolder,
+                'entityKey': buildFavoriteFolderTombstoneKey(
+                  mapName: 'Mirage',
+                  nameKey: defMirage.nameKey,
+                ),
+                'mapName': 'Mirage',
+                'deletedAt': t2.millisecondsSinceEpoch,
+                'payload': {'nameKey': defMirage.nameKey},
+              },
+              {
+                'entityType': LanSyncEntityTombstoneType.favoriteFolder,
+                'entityKey': buildFavoriteFolderTombstoneKey(
+                  mapName: 'Inferno',
+                  nameKey: defInferno.nameKey,
+                ),
+                'mapName': 'Inferno',
+                'deletedAt': t2.millisecondsSinceEpoch,
+                'payload': {'nameKey': defInferno.nameKey},
+              },
+              {
+                'entityType': LanSyncEntityTombstoneType.favoriteFolder,
+                'entityKey': buildFavoriteFolderTombstoneKey(
+                  mapName: 'Dust2',
+                  nameKey: customDust.nameKey,
+                ),
+                'mapName': 'Dust2',
+                'deletedAt': t2.millisecondsSinceEpoch,
+                'payload': {'nameKey': customDust.nameKey},
+              },
+            ],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+
+      final service = DataService(dstIsar);
+      final preview = await service.previewPackage(
+        pkgPath,
+        mode: ImportPackageMode.lanSync,
+        requireTrustedPackage: true,
+      );
+      await service.importFromPreview(
+        preview!,
+        const {},
+        mode: ImportPackageMode.lanSync,
+      );
+
+      final savedMirageDef = dstIsar.favoriteFolders.getSync(defMirage.id)!;
+      final savedInfernoDef = dstIsar.favoriteFolders.getSync(defInferno.id)!;
+      final savedDustDef = dstIsar.favoriteFolders.getSync(defDust.id)!;
+      expect(savedMirageDef.updatedAt, t3);
+      expect(savedInfernoDef.updatedAt, t3);
+      expect(savedDustDef.updatedAt, t4);
+      expect(dstIsar.favoriteFolders.getSync(customDust.id), isNull);
+      expect(dstIsar.grenades.getSync(gDustCustomNew.id)!.favoriteFolderId,
+          defDust.id);
+
+      final storedTombstones = await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const {LanSyncEntityTombstoneType.favoriteFolder},
+      );
+      final storedKeys =
+          storedTombstones.values.map((e) => e.entityKey).toSet();
+      expect(
+        storedKeys,
+        isNot(contains(buildFavoriteFolderTombstoneKey(
+          mapName: 'Mirage',
+          nameKey: defMirage.nameKey,
+        ))),
+      );
+      expect(
+        storedKeys,
+        isNot(contains(buildFavoriteFolderTombstoneKey(
+          mapName: 'Inferno',
+          nameKey: defInferno.nameKey,
+        ))),
+      );
+      expect(
+        storedKeys,
+        contains(buildFavoriteFolderTombstoneKey(
+          mapName: 'Dust2',
+          nameKey: customDust.nameKey,
+        )),
+      );
+    });
+
+    test('同包选中取消收藏或换夹道具不再误算入 newerFavorites 阻塞合法旧收藏夹删除墓碑', () async {
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_fav_intent_exclude_');
+      final dstDir = Directory(p.join(rootDir.path, 'dst'))..createSync();
+      final stageDir = Directory(p.join(rootDir.path, 'stage'))..createSync();
+      final dstIsar = await _openTestIsar(dstDir, 'fav_intent_exclude');
+      addTearDown(() async {
+        await dstIsar.close(deleteFromDisk: true);
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      final t1 = DateTime(2026, 11, 26, 15, 0);
+      final t2 = DateTime(2026, 11, 26, 15, 5);
+      final t3 = DateTime(2026, 11, 26, 15, 10);
+      SharedPreferences.setMockInitialValues({});
+
+      final map = GameMap(name: 'Mirage', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      await dstIsar.writeTxn(() async {
+        await dstIsar.gameMaps.put(map);
+        await dstIsar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+      });
+
+      final folderService = FavoriteFolderService(dstIsar);
+      final defaultFolder =
+          await folderService.getOrCreateDefaultFolder(map.id);
+      final folderA = FavoriteFolder(
+        mapId: map.id,
+        name: '旧战术A',
+        nameKey: normalizeFolderNameKey('旧战术A'),
+        sortOrder: 2,
+        created: t1,
+        updated: t1,
+      );
+      final folderB = FavoriteFolder(
+        mapId: map.id,
+        name: '新战术B',
+        nameKey: normalizeFolderNameKey('新战术B'),
+        sortOrder: 3,
+        created: t1,
+        updated: t1,
+      );
+      await dstIsar.writeTxn(() async {
+        defaultFolder.createdAt = t1;
+        defaultFolder.updatedAt = t1;
+        await dstIsar.favoriteFolders.putAll([defaultFolder, folderA, folderB]);
+      });
+
+      final gUnfav = Grenade(
+        title: '同包取消收藏道具',
+        type: GrenadeType.smoke,
+        team: TeamType.t,
+        isFavorite: true,
+        favoriteFolderId: defaultFolder.id,
+        xRatio: 0.2,
+        yRatio: 0.2,
+        uniqueId: 'intent-unfav-1',
+        created: t1,
+        updated: t3,
+      );
+      final gMoved = Grenade(
+        title: '同包换夹道具',
+        type: GrenadeType.flash,
+        team: TeamType.ct,
+        isFavorite: true,
+        favoriteFolderId: folderA.id,
+        xRatio: 0.6,
+        yRatio: 0.6,
+        uniqueId: 'intent-move-1',
+        created: t1,
+        updated: t3,
+      );
+      await dstIsar.writeTxn(() async {
+        await dstIsar.grenades.putAll([gUnfav, gMoved]);
+        gUnfav.layer.value = layer;
+        gMoved.layer.value = layer;
+        await gUnfav.layer.save();
+        await gMoved.layer.save();
+      });
+
+      final pkgPath = p.join(rootDir.path, 'fav_intent_exclude.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: stageDir.path,
+          zipPath: pkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'favoriteFolders': [
+              {
+                'mapName': 'Mirage',
+                'name': '新战术B',
+                'nameKey': folderB.nameKey,
+                'sortOrder': 3,
+                'createdAt': t1.millisecondsSinceEpoch,
+                'updatedAt': t1.millisecondsSinceEpoch,
+              },
+            ],
+            'entityTombstones': [
+              {
+                'entityType': LanSyncEntityTombstoneType.favoriteFolder,
+                'entityKey': buildFavoriteFolderTombstoneKey(
+                  mapName: 'Mirage',
+                  nameKey: defaultFolder.nameKey,
+                ),
+                'mapName': 'Mirage',
+                'deletedAt': t2.millisecondsSinceEpoch,
+                'payload': {'nameKey': defaultFolder.nameKey},
+              },
+              {
+                'entityType': LanSyncEntityTombstoneType.favoriteFolder,
+                'entityKey': buildFavoriteFolderTombstoneKey(
+                  mapName: 'Mirage',
+                  nameKey: folderA.nameKey,
+                ),
+                'mapName': 'Mirage',
+                'deletedAt': t2.millisecondsSinceEpoch,
+                'payload': {'nameKey': folderA.nameKey},
+              },
+            ],
+            'grenades': [
+              {
+                'uniqueId': 'intent-unfav-1',
+                'title': '同包取消收藏道具',
+                'type': GrenadeType.smoke,
+                'team': TeamType.t,
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'x': 0.2,
+                'y': 0.2,
+                'isFavorite': false,
+                'createdAt': t1.millisecondsSinceEpoch,
+                'updatedAt': t3.millisecondsSinceEpoch,
+                'steps': const [],
+              },
+              {
+                'uniqueId': 'intent-move-1',
+                'title': '同包换夹道具',
+                'type': GrenadeType.flash,
+                'team': TeamType.ct,
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'x': 0.6,
+                'y': 0.6,
+                'isFavorite': true,
+                'favoriteFolderRef': {
+                  'mapName': 'Mirage',
+                  'nameKey': folderB.nameKey,
+                  'name': '新战术B',
+                },
+                'createdAt': t1.millisecondsSinceEpoch,
+                'updatedAt': t3.millisecondsSinceEpoch,
+                'steps': const [],
+              },
+            ],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+
+      final service = DataService(dstIsar);
+      final preview = await service.previewPackage(
+        pkgPath,
+        mode: ImportPackageMode.lanSync,
+        requireTrustedPackage: true,
+      );
+      expect(preview, isNotNull);
+
+      // 对照验证：未勾选同包道具时不误排除 newerFavorites，默认夹与 folderA 仍受保护保留
+      await service.importFromPreview(
+        preview!,
+        const {},
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(dstIsar.favoriteFolders.getSync(defaultFolder.id), isNotNull);
+      expect(dstIsar.favoriteFolders.getSync(folderA.id), isNotNull);
+
+      // 勾选同包取消收藏/换夹道具后，不再阻挡合法旧收藏夹墓碑删除原夹
+      await service.importFromPreview(
+        preview,
+        const {'intent-unfav-1', 'intent-move-1'},
+        mode: ImportPackageMode.lanSync,
+      );
+
+      expect(dstIsar.favoriteFolders.getSync(defaultFolder.id), isNull);
+      expect(dstIsar.favoriteFolders.getSync(folderA.id), isNull);
+      final savedUnfav = dstIsar.grenades.getSync(gUnfav.id)!;
+      expect(savedUnfav.isFavorite, isFalse);
+      expect(savedUnfav.favoriteFolderId, isNull);
+      final savedMoved = dstIsar.grenades.getSync(gMoved.id)!;
+      expect(savedMoved.isFavorite, isTrue);
+      expect(savedMoved.favoriteFolderId, folderB.id);
+    });
+  });
 }

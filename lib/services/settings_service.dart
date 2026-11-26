@@ -11,7 +11,7 @@ import 'settings/hotkey_models.dart';
 export 'settings/hotkey_models.dart'
     show HotkeyConfig, HotkeyAction, HotkeyConflictException;
 
-class SettingsService {
+class SettingsService implements Listenable {
   static const String _keyHotkeys = 'desktop_hotkeys';
   static const String _keyOverlayOpacity = 'overlay_opacity';
   static const String _keyOverlaySize = 'overlay_size';
@@ -39,9 +39,33 @@ class SettingsService {
   File? _settingsFile;
   String? _customDataPath;
   int _writeVersion = 0;
+  final Set<VoidCallback> _listeners = <VoidCallback>{};
+
+  @visibleForTesting
+  static bool? debugIsDesktopOverride;
 
   static bool get isDesktop =>
-      Platform.isWindows || Platform.isMacOS || Platform.isLinux;
+      debugIsDesktopOverride ??
+      (Platform.isWindows || Platform.isMacOS || Platform.isLinux);
+
+  @override
+  void addListener(VoidCallback listener) {
+    _listeners.add(listener);
+  }
+
+  @override
+  void removeListener(VoidCallback listener) {
+    _listeners.remove(listener);
+  }
+
+  void _notifyListeners() {
+    if (_listeners.isEmpty) return;
+    for (final listener in List<VoidCallback>.of(_listeners)) {
+      if (_listeners.contains(listener)) {
+        listener();
+      }
+    }
+  }
 
   Future<void> init() async {
     if (isDesktop) {
@@ -82,6 +106,7 @@ class SettingsService {
     } else {
       _prefs = await SharedPreferences.getInstance();
     }
+    _notifyListeners();
   }
 
   Future<void> _saveEntries(Map<String, dynamic> updates) async {
@@ -113,6 +138,7 @@ class SettingsService {
     } else {
       await _prefs?.setInt(key, value);
     }
+    _notifyListeners();
   }
 
   double _getDouble(String key, double defaultValue) {
@@ -137,6 +163,7 @@ class SettingsService {
     } else {
       await _prefs?.setDouble(key, value);
     }
+    _notifyListeners();
   }
 
   bool _getBool(String key, bool defaultValue) {
@@ -154,6 +181,7 @@ class SettingsService {
     } else {
       await _prefs?.setBool(key, value);
     }
+    _notifyListeners();
   }
 
   Future<void> reload() async {
@@ -175,6 +203,7 @@ class SettingsService {
     } else {
       await _prefs?.reload();
     }
+    _notifyListeners();
   }
 
   Map<HotkeyAction, HotkeyConfig> getHotkeys() {
@@ -224,6 +253,7 @@ class SettingsService {
     } else {
       await _prefs?.setString(_keyHotkeys, encoded);
     }
+    _notifyListeners();
   }
 
   Future<void> resetHotkeys() async {
@@ -234,6 +264,7 @@ class SettingsService {
     } else {
       await _prefs?.remove(_keyHotkeys);
     }
+    _notifyListeners();
   }
 
   double getOverlayOpacity() => _getDouble(_keyOverlayOpacity, 0.9);
@@ -259,6 +290,7 @@ class SettingsService {
       await _prefs?.setDouble(_keyOverlayX, x);
       await _prefs?.setDouble(_keyOverlayY, y);
     }
+    _notifyListeners();
   }
 
   (double width, double height) getOverlaySizePixels() =>
@@ -350,6 +382,7 @@ class SettingsService {
         await _prefs?.setString(_keyDataPath, customPath);
       }
     }
+    _notifyListeners();
   }
 
   static Future<String> getDefaultDataPath() =>

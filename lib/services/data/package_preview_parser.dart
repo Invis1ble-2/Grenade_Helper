@@ -480,16 +480,49 @@ class PackagePreviewParser {
     required int mapId,
     required Tag localByUuid,
     required PackageTagData shared,
+    bool clearOldSlot = true,
+    bool fillNewSlot = true,
   }) {
     final oldKey =
         semanticTagKey(mapId, localByUuid.dimension, localByUuid.name);
     final newKey = semanticTagKey(mapId, shared.dimension, shared.name);
     if (oldKey == newKey) return;
-    final existing = context.localBySemantic[oldKey];
-    if (existing != null && existing.id == localByUuid.id) {
-      context.localBySemantic.remove(oldKey);
+    if (clearOldSlot) {
+      final existing = context.localBySemantic[oldKey];
+      if (existing != null && existing.id == localByUuid.id) {
+        context.localBySemantic.remove(oldKey);
+      }
     }
-    context.localBySemantic[newKey] = localByUuid;
+    // 目标语义槽仍被未移走的本地标签占用时保留原占用者，避免掩盖后续语义冲突与计数
+    if (fillNewSlot && context.localBySemantic[newKey] == null) {
+      context.localBySemantic[newKey] = localByUuid;
+    }
+  }
+
+  void _syncSimulatedSemanticSlots(
+    LocalTagContext context,
+    List<({int mapId, Tag localByUuid, PackageTagData shared})> updates,
+  ) {
+    for (final item in updates) {
+      _syncSimulatedSemanticSlot(
+        context: context,
+        mapId: item.mapId,
+        localByUuid: item.localByUuid,
+        shared: item.shared,
+        clearOldSlot: true,
+        fillNewSlot: false,
+      );
+    }
+    for (final item in updates) {
+      _syncSimulatedSemanticSlot(
+        context: context,
+        mapId: item.mapId,
+        localByUuid: item.localByUuid,
+        shared: item.shared,
+        clearOldSlot: false,
+        fillNewSlot: true,
+      );
+    }
   }
 
   Future<MetadataPreviewCounts> _buildMetadataPreviewCounts({
@@ -517,6 +550,8 @@ class PackagePreviewParser {
     final claimedLocalTagIds = <int>{};
     final finalDimensionByTagId = <int, int>{};
     final unmatchedTags = <PackageTagData>[];
+    final pendingSlotSyncs =
+        <({int mapId, Tag localByUuid, PackageTagData shared})>[];
     for (final tag in tags) {
       final normMap = normalizeMapNameKey(tag.mapName);
       final uuid = tag.tagUuid.trim();
@@ -542,12 +577,11 @@ class PackagePreviewParser {
       resolvedTagDimensionByScopedKey[scopedKey] = finalDim;
       finalDimensionByTagId[localByUuid.id] = finalDim;
       if (willApplyShared) {
-        _syncSimulatedSemanticSlot(
-          context: previewTagContext,
+        pendingSlotSyncs.add((
           mapId: map.id,
           localByUuid: localByUuid,
           shared: tag,
-        );
+        ));
         final lowerName = tag.name.trim().toLowerCase();
         if (tag.dimension == TagDimension.area && lowerName.isNotEmpty) {
           creatableTagsByMapAndSemantic[
@@ -555,6 +589,7 @@ class PackagePreviewParser {
         }
       }
     }
+    _syncSimulatedSemanticSlots(previewTagContext, pendingSlotSyncs);
 
     for (final tag in unmatchedTags) {
       final normMap = normalizeMapNameKey(tag.mapName);
@@ -675,6 +710,8 @@ class PackagePreviewParser {
     var count = 0;
     final claimedLocalTagIds = <int>{};
     final unmatchedTags = <PackageTagData>[];
+    final pendingSlotSyncs =
+        <({int mapId, Tag localByUuid, PackageTagData shared})>[];
     for (final shared in tags) {
       final sharedUuid = shared.tagUuid.trim();
       final normMap = normalizeMapNameKey(shared.mapName);
@@ -705,14 +742,14 @@ class PackagePreviewParser {
         _recordMapMetadataChange(byMap, shared.mapName);
       }
       if (willUpdate) {
-        _syncSimulatedSemanticSlot(
-          context: context,
+        pendingSlotSyncs.add((
           mapId: map.id,
           localByUuid: localByUuid,
           shared: shared,
-        );
+        ));
       }
     }
+    _syncSimulatedSemanticSlots(context, pendingSlotSyncs);
 
     for (final shared in unmatchedTags) {
       final sharedUuid = shared.tagUuid.trim();
@@ -776,11 +813,15 @@ class PackagePreviewParser {
     final sharedTagByScopedKey = <String, PackageTagData>{
       for (final tag in tags) scopedTagUuidKey(tag.mapName, tag.tagUuid): tag,
     };
-    final mapNames = dedupedShared.values
-        .map((e) => e.mapName.trim())
-        .where((e) => e.isNotEmpty)
-        .toSet();
+    final mapNames = <String>{
+      for (final area in dedupedShared.values)
+        if (area.mapName.trim().isNotEmpty) area.mapName.trim(),
+      for (final tag in tags)
+        if (tag.mapName.trim().isNotEmpty) tag.mapName.trim(),
+    };
     final tagContext = await buildLocalTagContext(isar, mapNames);
+    final pendingSlotSyncs =
+        <({int mapId, Tag localByUuid, PackageTagData shared})>[];
     for (final shared in tags) {
       final uuid = shared.tagUuid.trim();
       final map = tagContext.mapByName[shared.mapName.trim()];
@@ -789,14 +830,14 @@ class PackagePreviewParser {
       if (localByUuid == null) continue;
       if (shared.updatedAt > localByUuid.updatedAt.millisecondsSinceEpoch &&
           isTagDifferent(localByUuid, shared)) {
-        _syncSimulatedSemanticSlot(
-          context: tagContext,
+        pendingSlotSyncs.add((
           mapId: map.id,
           localByUuid: localByUuid,
           shared: shared,
-        );
+        ));
       }
     }
+    _syncSimulatedSemanticSlots(tagContext, pendingSlotSyncs);
     final layerIdByMapAndName = <String, int>{};
     final layerIdByNormMapAndLowerName = <String, int>{};
     final seenMapIds = <int>{};
@@ -1084,7 +1125,11 @@ class PackagePreviewParser {
           local.impactXRatio != shared.impactXRatio ||
           local.impactYRatio != shared.impactYRatio;
       if (contentDifferent &&
-          shared.updatedAt > local.updatedAt.millisecondsSinceEpoch) {
+          shouldApplyIncomingUpdate(
+            sharedUpdatedAtMs: shared.updatedAt,
+            localUpdatedAtMs: local.updatedAt.millisecondsSinceEpoch,
+            contentDifferent: contentDifferent,
+          )) {
         count++;
         _recordMapMetadataChange(byMap, shared.mapName);
       }

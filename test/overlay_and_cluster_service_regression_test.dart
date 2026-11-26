@@ -1648,4 +1648,180 @@ void main() {
       expect(zoneErrors, isEmpty);
     });
   });
+
+  group('第十四轮 OverlayIpcServer 发送隔离、关闭帧与 showOverlay 校验回归', () {
+    test(
+        'trySendCommand 遇不可 JSON 编码载荷返回 false 且保持连接健康，半关闭读端触发 _closeWebSocketQuietly 发送关闭帧，showOverlay 失败抛 StateError',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      await _initIsarCoreForOverlayTest();
+      SharedPreferences.setMockInitialValues({});
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_ipc_send_guard_');
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+      final isar = await Isar.open(
+        [
+          GameMapSchema,
+          MapLayerSchema,
+          GrenadeSchema,
+          GrenadeStepSchema,
+          StepMediaSchema,
+          ImportHistorySchema,
+          ImpactGroupSchema,
+          FavoriteFolderSchema,
+          TagSchema,
+          GrenadeTagSchema,
+          MapAreaSchema,
+        ],
+        directory: tempDir.path,
+        name: 'ipc_send_guard_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      final settings = SettingsService();
+      await settings.init();
+      final ipcServer = OverlayIpcServer(
+        isar: isar,
+        settingsService: settings,
+      );
+      addTearDown(() async {
+        await ipcServer.dispose();
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        if (isar.isOpen) {
+          await isar.close(deleteFromDisk: true);
+        }
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final info = await ipcServer.startServerForTesting();
+
+      // 1) 不可 JSON 编码对象触发 _sendRaw 编码异常隔离：返回 false 且保持健康连接，后续命令照常送达
+      final ws = await WebSocket.connect(
+        'ws://127.0.0.1:${info.port}/?token=${info.token}',
+      );
+      addTearDown(() => ws.close().catchError((Object _) {}));
+      final received = <Map<String, dynamic>>[];
+      final sub = ws.listen((raw) {
+        if (raw is String) {
+          received.add(jsonDecode(raw) as Map<String, dynamic>);
+        }
+      });
+      addTearDown(sub.cancel);
+      for (var i = 0; i < 40 && !ipcServer.isConnected; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(ipcServer.isConnected, isTrue);
+
+      expect(
+        ipcServer.trySendCommand('bad_cmd', {'bad': Object()}),
+        isFalse,
+      );
+      expect(ipcServer.isConnected, isTrue);
+      expect(ipcServer.trySendCommand('next_step'), isTrue);
+      expect(ipcServer.trySendCommand('reload_data'), isTrue);
+      for (var i = 0;
+          i < 60 && !received.any((m) => m['cmd'] == 'clear_map');
+          i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(received.any((m) => m['cmd'] == 'next_step'), isTrue);
+      expect(received.any((m) => m['cmd'] == 'clear_map'), isTrue);
+
+      await ipcServer.closeSocketQuietlyForTesting();
+      await ws.close();
+
+      // 2) 使用底层 RawSocket 建立 WebSocket 并仅半关闭写端，验证服务端 _handleSocketClosed 主动回送 Close 帧 (opcode 0x8)
+      final rawSocket =
+          await RawSocket.connect(InternetAddress.loopbackIPv4, info.port);
+      addTearDown(() => rawSocket.close());
+      final responseBytes = <int>[];
+      final closedWithFrame = Completer<bool>();
+      rawSocket.listen(
+        (event) {
+          if (event == RawSocketEvent.read) {
+            final chunk = rawSocket.read();
+            if (chunk != null) {
+              responseBytes.addAll(chunk);
+              final rawText = latin1.decode(responseBytes, allowInvalid: true);
+              final hdrEnd = rawText.indexOf('\r\n\r\n');
+              if (hdrEnd >= 0) {
+                var offset = hdrEnd + 4;
+                while (offset + 2 <= responseBytes.length) {
+                  final b0 = responseBytes[offset];
+                  final b1 = responseBytes[offset + 1];
+                  final opcode = b0 & 0x0f;
+                  var len = b1 & 0x7f;
+                  var hdrLen = 2;
+                  if (len == 126) {
+                    if (offset + 4 > responseBytes.length) break;
+                    len = (responseBytes[offset + 2] << 8) |
+                        responseBytes[offset + 3];
+                    hdrLen = 4;
+                  } else if (len == 127) {
+                    if (offset + 10 > responseBytes.length) break;
+                    hdrLen = 10;
+                  }
+                  if (offset + hdrLen + len > responseBytes.length) break;
+                  if (opcode == 0x8 && !closedWithFrame.isCompleted) {
+                    closedWithFrame.complete(true);
+                  }
+                  offset += hdrLen + len;
+                }
+              }
+            }
+          } else if (event == RawSocketEvent.readClosed &&
+              !closedWithFrame.isCompleted) {
+            closedWithFrame.complete(false);
+          }
+        },
+      );
+      final handshake = 'GET /?token=${info.token} HTTP/1.1\r\n'
+          'Host: 127.0.0.1:${info.port}\r\n'
+          'Upgrade: websocket\r\n'
+          'Connection: Upgrade\r\n'
+          'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n'
+          'Sec-WebSocket-Version: 13\r\n\r\n';
+      rawSocket.write(utf8.encode(handshake));
+      for (var i = 0; i < 60 && !ipcServer.isConnected; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(ipcServer.isConnected, isTrue);
+
+      rawSocket.shutdown(SocketDirection.send);
+      final gotCloseFrame = await closedWithFrame.future
+          .timeout(const Duration(seconds: 2), onTimeout: () => false);
+      expect(gotCloseFrame, isTrue);
+      expect(ipcServer.isConnected, isFalse);
+
+      // 3) showOverlay() 在 trySendCommand('show_overlay') 返回 false 时抛出 StateError
+      final failShowServer = _FailingShowOverlayIpcServer(
+        isar: isar,
+        settingsService: settings,
+      );
+      addTearDown(failShowServer.dispose);
+      await expectLater(
+        failShowServer.showOverlay(),
+        throwsA(isA<StateError>()),
+      );
+    });
+  });
+}
+
+class _FailingShowOverlayIpcServer extends OverlayIpcServer {
+  _FailingShowOverlayIpcServer({
+    required super.isar,
+    required super.settingsService,
+  });
+
+  @override
+  bool get isConnected => true;
+
+  @override
+  Future<void> ensureRunning() async {}
+
+  @override
+  bool trySendCommand(String command, [Map<String, dynamic>? args]) => false;
 }

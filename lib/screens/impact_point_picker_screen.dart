@@ -48,6 +48,7 @@ class ImpactPointPickerScreen extends ConsumerStatefulWidget {
 class _ImpactPointPickerScreenState
     extends ConsumerState<ImpactPointPickerScreen> {
   late final PhotoViewController _photoViewController;
+  bool _photoViewDetached = false;
   final GlobalKey _stackKey = GlobalKey();
 
   double? _selectedX;
@@ -239,11 +240,13 @@ class _ImpactPointPickerScreenState
   @override
   Widget build(BuildContext context) {
     if (_isLoadingLayer) {
+      _photoViewDetached = true;
       return const Scaffold(
         body: Center(child: CircularProgressIndicator()),
       );
     }
     if (_layer == null) {
+      _photoViewDetached = true;
       return Scaffold(
         appBar: AppBar(
           leading: BackButton(
@@ -289,7 +292,14 @@ class _ImpactPointPickerScreenState
               child: LayoutBuilder(
                 builder: (context, constraints) {
                   if (constraints.maxWidth <= 0 || constraints.maxHeight <= 0) {
+                    _photoViewDetached = true;
                     return const ColoredBox(color: Colors.black);
+                  }
+                  if (_photoViewDetached) {
+                    _photoViewDetached = false;
+                    // 重挂前复位控制器并同步 prevValue，避免首帧沿用旧缩放
+                    _photoViewController.reset();
+                    _photoViewController.prevValue = _photoViewController.value;
                   }
                   final imageBounds = computePickerImageBounds(
                       constraints.maxWidth, constraints.maxHeight);
@@ -311,6 +321,7 @@ class _ImpactPointPickerScreenState
                       initialScale: PhotoViewComputedScale.contained,
                       child: StreamBuilder<PhotoViewControllerValue>(
                         stream: _photoViewController.outputStateStream,
+                        initialData: _photoViewController.value,
                         builder: (context, snapshot) {
                           final double scale = snapshot.data?.scale ?? 1.0;
                           final double markerScale = 1.0 / scale;

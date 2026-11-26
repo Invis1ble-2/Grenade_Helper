@@ -152,6 +152,7 @@ class PackageImportApplier {
             await tombstoneAndMapImporter.applyEntityTombstones(
           preview,
           allowedMapNames: allowedMapNames,
+          selectedUniqueIds: selectedUniqueIds,
         );
       }
 

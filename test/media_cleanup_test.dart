@@ -716,4 +716,69 @@ void main() {
       isFalse,
     );
   });
+
+  test('MediaCleanupDelegate.deleteStepMedia 与 deleteStep 在道具已被删除时不复活已删道具',
+      () async {
+    final tempDir =
+        await Directory.systemTemp.createTemp('gh_no_revive_grenade_');
+    final isar = await _openTestIsar(tempDir, 'no_revive_grenade');
+    addTearDown(() async {
+      await isar.close(deleteFromDisk: true);
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    final grenade = Grenade(
+      title: '已并发删除道具',
+      type: GrenadeType.smoke,
+      xRatio: 0.4,
+      yRatio: 0.4,
+      uniqueId: 'no-revive-g1',
+    );
+    final step0 = GrenadeStep(title: 'S0', description: 'D0', stepIndex: 0);
+    final step1 = GrenadeStep(title: 'S1', description: 'D1', stepIndex: 1);
+    final mediaFile = File(p.join(tempDir.path, 'step_media.png'))
+      ..writeAsBytesSync(const [1, 2, 3]);
+    final media = StepMedia(
+      localPath: mediaFile.path,
+      type: MediaType.image,
+      sortOrder: 0,
+    );
+
+    await isar.writeTxn(() async {
+      await isar.grenades.put(grenade);
+      await isar.grenadeSteps.putAll([step0, step1]);
+      for (final s in [step0, step1]) {
+        s.grenade.value = grenade;
+        await s.grenade.save();
+      }
+      grenade.steps.addAll([step0, step1]);
+      await grenade.steps.save();
+
+      media.step.value = step0;
+      await isar.stepMedias.put(media);
+      await media.step.save();
+      step0.medias.add(media);
+      await step0.medias.save();
+    });
+
+    // 先加载关联关系，随后模拟另一异步路径已从 Isar 删除该 Grenade
+    await media.step.load();
+    await media.step.value!.grenade.load();
+    await step1.grenade.load();
+    await isar.writeTxn(() async {
+      await isar.grenades.delete(grenade.id);
+    });
+    expect(await isar.grenades.get(grenade.id), isNull);
+
+    final delegate = MediaCleanupDelegate(isar);
+    await delegate.deleteStepMedia(media);
+    expect(await isar.stepMedias.get(media.id), isNull);
+    expect(await isar.grenades.get(grenade.id), isNull);
+
+    await delegate.deleteStep(step1);
+    expect(await isar.grenadeSteps.get(step1.id), isNull);
+    expect(await isar.grenades.get(grenade.id), isNull);
+  });
 }

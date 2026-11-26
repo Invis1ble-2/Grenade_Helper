@@ -23,6 +23,7 @@ import 'package:grenade_helper/screens/grenade_detail/video_player_widget.dart';
 import 'package:grenade_helper/screens/grenade_preview_screen.dart';
 import 'package:grenade_helper/screens/import_preview/import_preview_items.dart';
 import 'package:grenade_helper/screens/import_preview_screen.dart';
+import 'package:grenade_helper/screens/overlay/overlay_footer.dart';
 import 'package:grenade_helper/screens/overlay/overlay_hotkey_helper.dart';
 import 'package:grenade_helper/screens/overlay/overlay_media_preview.dart';
 import 'package:grenade_helper/screens/overlay/overlay_window_shared.dart';
@@ -3251,6 +3252,72 @@ void main() {
       final expectedSize0 = SettingsService.calculateSizePixels(0);
       expect(setSizeCalls, contains(Size(expectedSize0.$1, expectedSize0.$2)));
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('OverlayFooter 空步骤时显示 0/0 而非 1/0', (tester) async {
+      const emptyStepGrenade = OverlayGrenadeItem(
+        id: 1,
+        title: '无步骤道具',
+        type: GrenadeType.smoke,
+        xRatio: 0.5,
+        yRatio: 0.5,
+        steps: [],
+      );
+      const oneStepGrenade = OverlayGrenadeItem(
+        id: 2,
+        title: '单步骤道具',
+        type: GrenadeType.flash,
+        xRatio: 0.5,
+        yRatio: 0.5,
+        steps: [
+          OverlayStepItem(
+            stepIndex: 0,
+            title: '投掷点',
+            description: '站位描述',
+            medias: [],
+          ),
+        ],
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Column(
+              children: [
+                OverlayFooter(
+                  hasMap: true,
+                  currentGrenade: emptyStepGrenade,
+                  clusterIndex: 0,
+                  clusterTotal: 2,
+                  currentStepIndex: 0,
+                  hotkeys: _createTestHotkeys(),
+                  onPrevGrenade: () {},
+                  onNextGrenade: () {},
+                  onPrevStep: () {},
+                  onNextStep: () {},
+                ),
+                OverlayFooter(
+                  hasMap: true,
+                  currentGrenade: oneStepGrenade,
+                  clusterIndex: 1,
+                  clusterTotal: 2,
+                  currentStepIndex: 0,
+                  hotkeys: _createTestHotkeys(),
+                  onPrevGrenade: () {},
+                  onNextGrenade: () {},
+                  onPrevStep: () {},
+                  onNextStep: () {},
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('步骤 0/0'), findsOneWidget);
+      expect(find.textContaining('1/0'), findsNothing);
+      expect(find.text('投掷点 1/1'), findsOneWidget);
     });
   });
 }

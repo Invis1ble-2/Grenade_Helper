@@ -32,6 +32,7 @@ class _AreaAutoTagPreviewScreenState
     extends ConsumerState<AreaAutoTagPreviewScreen> {
   late final PhotoViewController _photoViewController;
   late final AreaService _areaService;
+  bool _photoViewDetached = false;
 
   bool _isLoading = true;
   bool _isSyncing = false;
@@ -201,45 +202,51 @@ class _AreaAutoTagPreviewScreenState
         title: Text('区域可视化标注 - ${widget.area.name}'),
         actions: [
           IconButton(
-            onPressed: (_isLoading || _isSyncing) ? null : _loadData,
+            onPressed: (_isLoading || _isSyncing)
+                ? null
+                : () => _loadData(showLoading: _layer == null),
             icon: const Icon(Icons.refresh),
             tooltip: '刷新数据',
           ),
         ],
       ),
-      body: _isLoading
-          ? const Center(child: CircularProgressIndicator())
-          : _layer == null
-              ? const Center(child: Text('区域关联楼层不存在，无法预览'))
-              : Column(
-                  children: [
-                    AreaPreviewHeader(
-                      displayMatched: _displayMatched,
-                      displayTotal: _displayTotal,
-                      showImpact: _showImpact,
-                      tagByImpact: _tagByImpact,
-                      showOnlyMatched: _showOnlyMatched,
-                      isSyncing: _isSyncing,
-                      onShowImpactChanged: (v) =>
-                          setState(() => _showImpact = v),
-                      onTagByImpactChanged: (v) =>
-                          setState(() => _tagByImpact = v),
-                      onShowOnlyMatchedChanged: (v) =>
-                          setState(() => _showOnlyMatched = v),
-                    ),
-                    _buildSyncDiffBanner(context),
-                    if (widget.area.layerId == null &&
-                        _availableLayers.length > 1)
-                      _buildLayerSwitcherBar(context),
-                    Expanded(child: _buildMapPreview()),
-                    AreaPreviewBottomBar(
-                      isLoading: _isLoading,
-                      isSyncing: _isSyncing,
-                      onRefresh: _loadData,
-                      onSync: _syncAreaTag,
-                    ),
-                  ],
-                ),
+      body: _buildPreviewBody(context),
+    );
+  }
+
+  Widget _buildPreviewBody(BuildContext context) {
+    if (_isLoading) {
+      _photoViewDetached = true;
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (_layer == null) {
+      _photoViewDetached = true;
+      return const Center(child: Text('区域关联楼层不存在，无法预览'));
+    }
+    return Column(
+      children: [
+        AreaPreviewHeader(
+          displayMatched: _displayMatched,
+          displayTotal: _displayTotal,
+          showImpact: _showImpact,
+          tagByImpact: _tagByImpact,
+          showOnlyMatched: _showOnlyMatched,
+          isSyncing: _isSyncing,
+          onShowImpactChanged: (v) => setState(() => _showImpact = v),
+          onTagByImpactChanged: (v) => setState(() => _tagByImpact = v),
+          onShowOnlyMatchedChanged: (v) => setState(() => _showOnlyMatched = v),
+        ),
+        _buildSyncDiffBanner(context),
+        if (widget.area.layerId == null && _availableLayers.length > 1)
+          _buildLayerSwitcherBar(context),
+        Expanded(child: _buildMapPreview()),
+        AreaPreviewBottomBar(
+          isLoading: _isLoading,
+          isSyncing: _isSyncing,
+          onRefresh: () => _loadData(showLoading: _layer == null),
+          onSync: _syncAreaTag,
+        ),
+      ],
     );
   }
 
@@ -307,7 +314,14 @@ class _AreaAutoTagPreviewScreenState
       child: LayoutBuilder(
         builder: (context, constraints) {
           if (constraints.maxWidth <= 0 || constraints.maxHeight <= 0) {
+            _photoViewDetached = true;
             return const ColoredBox(color: Colors.black);
+          }
+          if (_photoViewDetached) {
+            _photoViewDetached = false;
+            // 重挂前复位控制器并同步 prevValue，避免 PhotoView 首帧沿用旧缩放
+            _photoViewController.reset();
+            _photoViewController.prevValue = _photoViewController.value;
           }
           final imageBounds = computeAreaPreviewImageBounds(
               constraints.maxWidth, constraints.maxHeight);

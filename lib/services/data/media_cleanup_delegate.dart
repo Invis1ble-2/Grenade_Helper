@@ -172,9 +172,13 @@ class MediaCleanupDelegate {
 
     await isar.writeTxn(() async {
       await isar.stepMedias.delete(media.id);
-      if (grenade != null) {
-        grenade.updatedAt = DateTime.now();
-        await isar.grenades.put(grenade);
+      final freshGrenade =
+          grenade == null ? null : await isar.grenades.get(grenade.id);
+      if (freshGrenade != null) {
+        final now = DateTime.now();
+        freshGrenade.updatedAt = now;
+        await isar.grenades.put(freshGrenade);
+        grenade!.updatedAt = now;
       }
     });
 
@@ -199,9 +203,10 @@ class MediaCleanupDelegate {
       await isar.grenadeSteps.delete(step.id);
       if (grenade != null) {
         final freshGrenade = await isar.grenades.get(grenade.id);
-        final targetGrenade = freshGrenade ?? grenade;
-        await targetGrenade.steps.load(overrideChanges: true);
-        final remainingSteps = targetGrenade.steps
+        // 道具已并发删除时跳过重排与回写，避免将内存对象复活入库
+        if (freshGrenade == null) return;
+        await freshGrenade.steps.load(overrideChanges: true);
+        final remainingSteps = freshGrenade.steps
             .where((item) => item.id != step.id)
             .toList(growable: false)
           ..sort((a, b) {
@@ -220,8 +225,8 @@ class MediaCleanupDelegate {
           await isar.grenadeSteps.putAll(reindexedSteps);
         }
         final now = DateTime.now();
-        targetGrenade.updatedAt = now;
-        await isar.grenades.put(targetGrenade);
+        freshGrenade.updatedAt = now;
+        await isar.grenades.put(freshGrenade);
         grenade.updatedAt = now;
       }
     });
