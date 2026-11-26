@@ -2002,16 +2002,354 @@ void main() {
       expect(controller.position.dy, closeTo(expectedPos.dy, 1e-4));
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets(
+        'AreaAutoTagPreviewScreen 切楼层抛错不泄露 Zone 异常且回滚选层可重试，同步期间禁切模式与重算且尾刷新失败仍报成功恢复可点',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      tester.view.physicalSize = const Size(1280, 960);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory dir;
+      late Isar isar;
+      late GameMap map;
+      late MapArea area;
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_area_err_retry_');
+        isar = await _openTestIsar(
+          dir,
+          'area_err_retry_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer1 = MapLayer(name: '1楼', assetPath: '', sortOrder: 0);
+        final layer2 = MapLayer(name: '2楼', assetPath: '', sortOrder: 1);
+        final g1 = Grenade(
+          title: '1楼点位',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          xRatio: 0.2,
+          yRatio: 0.2,
+        );
+        final g2a = Grenade(
+          title: '2楼点位A',
+          type: GrenadeType.flash,
+          team: TeamType.t,
+          xRatio: 0.2,
+          yRatio: 0.2,
+        );
+        final g2b = Grenade(
+          title: '2楼点位B',
+          type: GrenadeType.flash,
+          team: TeamType.t,
+          xRatio: 0.22,
+          yRatio: 0.22,
+        );
+        final strokes = AreaDrawCodec.encodeStrokes([
+          DrawStroke(
+            points: const [
+              Offset(0.1, 0.1),
+              Offset(0.3, 0.1),
+              Offset(0.3, 0.3),
+              Offset(0.1, 0.3),
+              Offset(0.1, 0.1),
+            ],
+            widthRatio: 0.04,
+            isEraser: false,
+            isShape: true,
+          ),
+        ]);
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.putAll([layer1, layer2]);
+          for (final l in [layer1, layer2]) {
+            l.map.value = map;
+            await l.map.save();
+          }
+          map.layers.addAll([layer1, layer2]);
+          await map.layers.save();
+          final tag = Tag(
+            tagUuid: 'tag-uuid-preview-r12',
+            name: 'A1烟',
+            colorValue: Colors.teal.toARGB32(),
+            dimension: TagDimension.area,
+            mapId: map.id,
+          );
+          await isar.tags.put(tag);
+          await isar.grenades.putAll([g1, g2a, g2b]);
+          g1.layer.value = layer1;
+          g2a.layer.value = layer2;
+          g2b.layer.value = layer2;
+          for (final g in [g1, g2a, g2b]) {
+            await g.layer.save();
+          }
+          area = MapArea(
+            name: 'A1烟',
+            colorValue: Colors.teal.toARGB32(),
+            strokes: strokes,
+            mapId: map.id,
+            layerId: null,
+            tagId: tag.id,
+            createdAt: DateTime(2026, 1, 1),
+          );
+          await isar.mapAreas.put(area);
+        });
+      });
+      addTearDown(() async {
+        if (isar.isOpen) {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+        }
+      });
+
+      var throwOnNextGetMap = false;
+      var enteredWriteTxn = false;
+      Completer<void>? syncWriteGate;
+      final interceptIsar = _AreaPreviewInterceptIsar(
+        isar,
+        onGetMap: (fetch) async {
+          if (throwOnNextGetMap) {
+            throwOnNextGetMap = false;
+            throw StateError('楼层或刷新查询失败');
+          }
+          return fetch();
+        },
+        onWriteTxn: <T>(Future<T> Function() run) async {
+          final gate = syncWriteGate;
+          if (gate != null) {
+            syncWriteGate = null;
+            enteredWriteTxn = true;
+            await gate.future;
+          }
+          return run();
+        },
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(interceptIsar)],
+          child: MaterialApp(
+            home: AreaAutoTagPreviewScreen(gameMap: map, area: area),
+          ),
+        ),
+      );
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.text('1楼').evaluate().isNotEmpty,
+      );
+      expect(find.byIcon(Icons.place), findsOneWidget);
+
+      // 1) 切 2 楼抛错：不逃逸 Zone 异常，弹出错误提示，且回滚 _selectedPreviewLayerId 允许再次点击重试
+      throwOnNextGetMap = true;
+      await tester.tap(find.widgetWithText(ChoiceChip, '2楼'));
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.textContaining('加载区域预览失败:').evaluate().isNotEmpty,
+      );
+      expect(tester.takeException(), isNull);
+      expect(
+        tester
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '1楼'))
+            .selected,
+        isTrue,
+      );
+      expect(
+        tester
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '2楼'))
+            .selected,
+        isFalse,
+      );
+
+      ScaffoldMessenger.of(
+        tester.element(find.byType(AreaAutoTagPreviewScreen)),
+      ).clearSnackBars();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      await tester.tap(find.widgetWithText(ChoiceChip, '2楼'));
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => tester
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '2楼'))
+            .selected,
+      );
+      expect(find.byIcon(Icons.place), findsNWidgets(2));
+
+      // 2) 点击同步期间禁止切模式、重算、刷新与切层；放行写库后若尾刷新失败仍保留同步成功并恢复按钮可点
+      final gate = Completer<void>();
+      addTearDown(() {
+        if (!gate.isCompleted) gate.complete();
+      });
+      syncWriteGate = gate;
+      enteredWriteTxn = false;
+      await tester.tap(find.text('同步该区域标签'));
+      await tester.pump();
+      await _pumpUntilSettledSafely(
+        tester,
+        frames: 30,
+        extraFramesAfterMatch: 0,
+        until: () => enteredWriteTxn,
+      );
+      expect(enteredWriteTxn, isTrue);
+
+      final modeSegButtons = tester
+          .widgetList<SegmentedButton<bool>>(
+            find.byType(SegmentedButton<bool>),
+          )
+          .toList();
+      expect(modeSegButtons, hasLength(2));
+      expect(modeSegButtons[1].onSelectionChanged, isNull);
+      final recalcBtn = tester.widget<OutlinedButton>(
+        find.ancestor(
+          of: find.text('重新计算'),
+          matching: find.byWidgetPredicate((w) => w is OutlinedButton),
+        ),
+      );
+      expect(recalcBtn.onPressed, isNull);
+      final refreshIconBtn = tester.widget<IconButton>(
+        find.widgetWithIcon(IconButton, Icons.refresh),
+      );
+      expect(refreshIconBtn.onPressed, isNull);
+      expect(
+        tester
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '1楼'))
+            .onSelected,
+        isNull,
+      );
+
+      throwOnNextGetMap = true;
+      gate.complete();
+      await _pumpUntilSettledSafely(
+        tester,
+        frames: 30,
+        extraFramesAfterMatch: 10,
+        until: () => find.textContaining('按站位同步：处理').evaluate().isNotEmpty,
+      );
+      expect(find.textContaining('按站位同步：处理'), findsOneWidget);
+      expect(find.textContaining('同步区域标签失败:'), findsNothing);
+
+      final modeSegAfter = tester
+          .widgetList<SegmentedButton<bool>>(
+            find.byType(SegmentedButton<bool>),
+          )
+          .toList();
+      expect(modeSegAfter[1].onSelectionChanged, isNotNull);
+      final recalcBtnAfter = tester.widget<OutlinedButton>(
+        find.ancestor(
+          of: find.text('重新计算'),
+          matching: find.byWidgetPredicate((w) => w is OutlinedButton),
+        ),
+      );
+      expect(recalcBtnAfter.onPressed, isNotNull);
+      final syncBtnAfter = tester.widget<ElevatedButton>(
+        find.ancestor(
+          of: find.text('同步该区域标签'),
+          matching: find.byWidgetPredicate((w) => w is ElevatedButton),
+        ),
+      );
+      expect(syncBtnAfter.onPressed, isNotNull);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('AreaDrawScreen 滚轮放大超过 3.0 后切换移动工具并拖拽松手保持倍率不弹回 3.0',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory dir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layer;
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_draw_over3x_keep_');
+        isar = await _openTestIsar(
+          dir,
+          'draw_over3x_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        map = GameMap(name: 'Dust2', backgroundPath: '');
+        layer = MapLayer(name: 'Main', assetPath: '', sortOrder: 0);
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.put(layer);
+          layer.map.value = map;
+          await layer.map.save();
+          map.layers.add(layer);
+          await map.layers.save();
+        });
+      });
+      addTearDown(() async {
+        if (isar.isOpen) {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+        }
+      });
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            home: AreaDrawScreen(
+              gameMap: map,
+              layer: layer,
+              initialName: '大倍数区域',
+            ),
+          ),
+        ),
+      );
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.byType(PhotoView).evaluate().isNotEmpty,
+      );
+
+      final canvasRect = tester.getRect(find.byType(PhotoView));
+      final controller = tester
+          .widget<PhotoView>(find.byType(PhotoView))
+          .controller! as PhotoViewController;
+
+      for (var i = 0; i < 15; i++) {
+        await tester.sendEventToBinding(
+          PointerScrollEvent(
+            position: canvasRect.center,
+            scrollDelta: const Offset(0, -120),
+          ),
+        );
+        await tester.pump();
+      }
+      final zoomedScale = controller.scale!;
+      expect(zoomedScale, greaterThan(3.8));
+      expect(zoomedScale, lessThanOrEqualTo(5.0));
+
+      // 切换至移动工具并在画布拖拽松手，再切回画笔，倍率必须保持而不回弹到 3.0
+      await tester.tap(find.text('移动'));
+      await tester.pump();
+      await tester.drag(find.byType(PhotoView), const Offset(32, 24));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(controller.scale!, closeTo(zoomedScale, 0.05));
+      expect(controller.scale!, greaterThan(3.5));
+
+      await tester.tap(find.text('画笔'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(controller.scale!, closeTo(zoomedScale, 0.05));
+      expect(controller.scale!, greaterThan(3.5));
+      expect(tester.takeException(), isNull);
+    });
   });
 }
 
 class _AreaPreviewInterceptIsar implements Isar {
   final Isar _real;
   final Future<GameMap?> Function(Future<GameMap?> Function() fetch) onGetMap;
+  final Future<T> Function<T>(Future<T> Function() run)? onWriteTxn;
 
   _AreaPreviewInterceptIsar(
     this._real, {
     required this.onGetMap,
+    this.onWriteTxn,
   });
 
   @override
@@ -2032,8 +2370,13 @@ class _AreaPreviewInterceptIsar implements Isar {
   Future<T> writeTxn<T>(
     Future<T> Function() callback, {
     bool silent = false,
-  }) =>
-      _real.writeTxn(callback, silent: silent);
+  }) {
+    final handler = onWriteTxn;
+    if (handler != null) {
+      return handler<T>(() => _real.writeTxn(callback, silent: silent));
+    }
+    return _real.writeTxn(callback, silent: silent);
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

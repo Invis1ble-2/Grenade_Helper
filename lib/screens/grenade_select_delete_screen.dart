@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:isar_community/isar.dart';
@@ -122,28 +124,24 @@ class _GrenadeSelectDeleteScreenState
 
       if (confirmed != true || !mounted) return;
 
-      ModalRoute<dynamic>? progressRoute;
-      NavigatorState? progressNav;
-      showDialog<void>(
+      final progressNav = Navigator.of(context, rootNavigator: true);
+      final progressRoute = DialogRoute<void>(
         context: context,
         barrierDismissible: false,
-        builder: (dialogCtx) {
-          progressRoute ??= ModalRoute.of(dialogCtx);
-          progressNav ??= Navigator.maybeOf(dialogCtx);
-          return const PopScope(
-            canPop: false,
-            child: AlertDialog(
-              content: Row(
-                children: [
-                  CircularProgressIndicator(),
-                  SizedBox(width: 16),
-                  Text('正在删除...'),
-                ],
-              ),
+        builder: (_) => const PopScope(
+          canPop: false,
+          child: AlertDialog(
+            content: Row(
+              children: [
+                CircularProgressIndicator(),
+                SizedBox(width: 16),
+                Text('正在删除...'),
+              ],
             ),
-          );
-        },
+          ),
+        ),
       );
+      unawaited(progressNav.push(progressRoute));
 
       var deletedCount = 0;
       Object? deleteError;
@@ -158,15 +156,12 @@ class _GrenadeSelectDeleteScreenState
       } catch (e) {
         deleteError = e;
       } finally {
-        // 按捕获到的自身路由精确关闭进度条，避免误关闭后续路由
-        if (progressRoute != null &&
-            progressRoute!.isActive &&
-            progressNav != null &&
-            progressNav!.mounted) {
-          if (progressRoute!.isCurrent) {
-            progressNav!.pop();
+        // 同步推入后按路由状态精确关闭进度框，防止快速删除或早抛错时锁死界面
+        if (progressRoute.isActive && progressNav.mounted) {
+          if (progressRoute.isCurrent) {
+            progressNav.pop();
           } else {
-            progressNav!.removeRoute(progressRoute!);
+            progressNav.removeRoute(progressRoute);
           }
         }
       }

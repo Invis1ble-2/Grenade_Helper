@@ -73,6 +73,8 @@ class AreaDrawScreen extends ConsumerStatefulWidget {
 
 class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
   static const String _lastUsedColorKey = 'area_draw_last_used_color';
+  static const double _minZoomScale = 0.8;
+  static const double _maxZoomScale = 5.0;
 
   late final PhotoViewController _photoViewController;
   List<MapLayer> _availableLayers = [];
@@ -496,10 +498,8 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
     final double currentScale = _photoViewController.scale ?? 1.0;
     final Offset currentPosition = _photoViewController.position;
 
-    const minScale = 0.8;
-    const maxScale = 5.0;
     final double newScale =
-        (currentScale * zoomFactor).clamp(minScale, maxScale);
+        (currentScale * zoomFactor).clamp(_minZoomScale, _maxZoomScale);
 
     if ((newScale - currentScale).abs() < 0.0001) return;
 
@@ -1242,8 +1242,10 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
                               controller: _photoViewController,
                               backgroundDecoration:
                                   const BoxDecoration(color: Colors.black),
-                              minScale: PhotoViewComputedScale.contained * 0.8,
-                              maxScale: PhotoViewComputedScale.covered * 3,
+                              minScale: PhotoViewComputedScale.contained *
+                                  _minZoomScale,
+                              maxScale: PhotoViewComputedScale.covered *
+                                  _maxZoomScale,
                               initialScale: PhotoViewComputedScale.contained,
                               child: StreamBuilder<PhotoViewControllerValue>(
                                 stream: _photoViewController.outputStateStream,

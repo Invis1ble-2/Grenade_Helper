@@ -461,14 +461,14 @@ class ImpactAreaPainter extends CustomPainter {
     bool isShape = false,
   }) {
     if (points.isEmpty) return;
+    if (isShape && points.length < 3) return;
 
     final paint = Paint()
       ..color = isEraser ? Colors.transparent : color.withValues(alpha: 1.0)
       ..strokeWidth = width
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round
-      ..style =
-          isShape && !isEraser ? PaintingStyle.fill : PaintingStyle.stroke;
+      ..style = isShape ? PaintingStyle.fill : PaintingStyle.stroke;
 
     if (isEraser) {
       paint.blendMode = BlendMode.clear;
@@ -487,7 +487,7 @@ class ImpactAreaPainter extends CustomPainter {
       path.lineTo(p.dx, p.dy);
     }
 
-    if (isShape && !isEraser) {
+    if (isShape) {
       path.close();
     }
 
@@ -506,8 +506,11 @@ class ImpactAreaPainter extends CustomPainter {
   bool shouldRepaint(covariant ImpactAreaPainter oldDelegate) {
     return oldDelegate.strokes != strokes ||
         oldDelegate.currentStroke != currentStroke ||
+        oldDelegate.currentStrokeWidth != currentStrokeWidth ||
+        oldDelegate.isCurrentEraser != isCurrentEraser ||
         oldDelegate.opacity != opacity ||
-        oldDelegate.color != color;
+        oldDelegate.color != color ||
+        oldDelegate.imageBounds != imageBounds;
   }
 }
 

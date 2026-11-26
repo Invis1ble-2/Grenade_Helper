@@ -330,8 +330,6 @@ class OverlayIpcServer {
     if (identical(_readyCompleter, ready)) {
       _readyCompleter = null;
     }
-    if (_disposed) return;
-    _rebindGrenadeWatcher();
   }
 
   void _attachDebugLogPipes(Process process) {
@@ -358,41 +356,52 @@ class OverlayIpcServer {
 
   void _handleClientMessage(dynamic raw) {
     if (raw is! String) return;
-    final dynamic decoded = jsonDecode(raw);
-    if (decoded is! Map) return;
-    final event = decoded['event'] as String?;
-    final args = decoded['args'] is Map
-        ? Map<String, dynamic>.from(decoded['args'] as Map)
-        : null;
+    try {
+      final dynamic decoded = jsonDecode(raw);
+      if (decoded is! Map) return;
+      final rawEvent = decoded['event'];
+      if (rawEvent is! String) return;
+      final rawArgs = decoded['args'];
+      final args = rawArgs is Map ? Map<String, dynamic>.from(rawArgs) : null;
 
-    switch (event) {
-      case 'ready':
-        if (_readyCompleter != null && !_readyCompleter!.isCompleted) {
-          _readyCompleter!.complete();
-        }
-      case 'hidden':
-        onOverlayHidden?.call();
-      case 'bounds_changed':
-        final x = (args?['x'] as num?)?.toDouble();
-        final y = (args?['y'] as num?)?.toDouble();
-        if (x != null && y != null && x.isFinite && y.isFinite) {
-          _enqueuePersistence(() => settingsService.setOverlayPosition(x, y));
-        }
-      case 'nav_speed_changed':
-        final speed = (args?['speed'] as num?)?.toInt();
-        if (speed != null) {
-          _enqueuePersistence(
-            () => settingsService.setOverlayNavSpeed(speed.clamp(1, 5)),
-          );
-        }
-      case 'media_released':
-        final requestId = (args?['requestId'] as num?)?.toInt();
-        if (requestId != null) {
-          final completer = _pendingReleaseAcks.remove(requestId);
-          if (completer != null && !completer.isCompleted) {
-            completer.complete();
+      switch (rawEvent) {
+        case 'ready':
+          if (_readyCompleter != null && !_readyCompleter!.isCompleted) {
+            _readyCompleter!.complete();
           }
-        }
+        case 'hidden':
+          onOverlayHidden?.call();
+        case 'bounds_changed':
+          final rawX = args?['x'];
+          final rawY = args?['y'];
+          if (rawX is num && rawY is num) {
+            final x = rawX.toDouble();
+            final y = rawY.toDouble();
+            if (x.isFinite && y.isFinite) {
+              _enqueuePersistence(
+                () => settingsService.setOverlayPosition(x, y),
+              );
+            }
+          }
+        case 'nav_speed_changed':
+          final rawSpeed = args?['speed'];
+          if (rawSpeed is num && rawSpeed.isFinite) {
+            final speed = rawSpeed.toInt().clamp(1, 5);
+            _enqueuePersistence(
+              () => settingsService.setOverlayNavSpeed(speed),
+            );
+          }
+        case 'media_released':
+          final rawRequestId = args?['requestId'];
+          if (rawRequestId is num && rawRequestId.isFinite) {
+            final completer = _pendingReleaseAcks.remove(rawRequestId.toInt());
+            if (completer != null && !completer.isCompleted) {
+              completer.complete();
+            }
+          }
+      }
+    } catch (e) {
+      debugPrint('[OverlayIpcServer] Invalid client message: $e');
     }
   }
 
@@ -401,6 +410,8 @@ class OverlayIpcServer {
     _socket = null;
     _completePendingReleaseAcks();
     _cancelGrenadeWatcher();
+    _snapshotDebounce?.cancel();
+    _snapshotDebounce = null;
     if (_readyCompleter != null && !_readyCompleter!.isCompleted) {
       _readyCompleter!.completeError(StateError('Overlay socket closed'));
     }
@@ -444,6 +455,8 @@ class OverlayIpcServer {
     _socket = null;
     _completePendingReleaseAcks();
     _cancelGrenadeWatcher();
+    _snapshotDebounce?.cancel();
+    _snapshotDebounce = null;
     await _closeWebSocketQuietly(socket);
   }
 

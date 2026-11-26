@@ -9,7 +9,7 @@ import '../services/data_service.dart';
 import '../widgets/grenade_type_icon.dart';
 
 /// 道具导入预览页面。
-class GrenadePreviewScreen extends StatelessWidget {
+class GrenadePreviewScreen extends StatefulWidget {
   final GrenadePreviewItem grenade;
   final Map<String, List<int>> memoryImages;
   final String? packageFilePath;
@@ -24,6 +24,37 @@ class GrenadePreviewScreen extends StatelessWidget {
     this.packageFileHashes,
     this.packageFileSizes,
   });
+
+  @override
+  State<GrenadePreviewScreen> createState() => _GrenadePreviewScreenState();
+}
+
+class _GrenadePreviewScreenState extends State<GrenadePreviewScreen> {
+  final Map<String, Future<Uint8List?>> _packageImageFutures =
+      <String, Future<Uint8List?>>{};
+
+  @override
+  void didUpdateWidget(covariant GrenadePreviewScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.packageFilePath != widget.packageFilePath ||
+        oldWidget.grenade != widget.grenade) {
+      _packageImageFutures.clear();
+    }
+  }
+
+  Future<Uint8List?> _getPackageImageFuture(String lookupKey, String path) {
+    final cacheKey = '$lookupKey|$path';
+    return _packageImageFutures.putIfAbsent(cacheKey, () async {
+      final bytes = await DataService.readPackageMediaBytes(
+        packageFilePath: widget.packageFilePath!,
+        packageMediaPath: path,
+        expectedSha256: widget.packageFileHashes?[lookupKey],
+        expectedSizeBytes: widget.packageFileSizes?[lookupKey],
+      );
+      if (bytes == null || bytes.isEmpty) return null;
+      return Uint8List.fromList(bytes);
+    });
+  }
 
   String _readString(Object? value) => value is String ? value : '';
 
@@ -70,14 +101,14 @@ class GrenadePreviewScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final rawSteps = grenade.rawData['steps'];
+    final rawSteps = widget.grenade.rawData['steps'];
     final steps = _sortSteps(rawSteps is List ? rawSteps : const []);
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(grenade.title),
+        title: Text(widget.grenade.title),
         actions: [
-          _buildStatusBadge(grenade.status),
+          _buildStatusBadge(widget.grenade.status),
           const SizedBox(width: 16),
         ],
       ),
@@ -108,17 +139,17 @@ class GrenadePreviewScreen extends StatelessWidget {
       color: Theme.of(context).colorScheme.surfaceContainerHighest,
       child: Row(
         children: [
-          GrenadeTypeIcon(type: grenade.type, size: 26),
+          GrenadeTypeIcon(type: widget.grenade.type, size: 26),
           const SizedBox(width: 8),
           Text(
-            _getTypeName(grenade.type),
+            _getTypeName(widget.grenade.type),
             style: const TextStyle(fontWeight: FontWeight.bold),
           ),
           const Spacer(),
           Icon(Icons.map, size: 16, color: Colors.grey[600]),
           const SizedBox(width: 4),
           Text(
-            "${grenade.mapName} - ${grenade.layerName}",
+            "${widget.grenade.mapName} - ${widget.grenade.layerName}",
             style: TextStyle(fontSize: 12, color: Colors.grey[600]),
           ),
         ],
@@ -198,21 +229,21 @@ class GrenadePreviewScreen extends StatelessWidget {
     final path = _readString(mediaData['path']);
     final lookupKey = extractArchiveFileNameFromPackagePath(path);
     final type = _readInt(mediaData['type']) ?? 0;
-    final imageBytes = memoryImages[path] ??
-        (lookupKey.isEmpty ? null : memoryImages[lookupKey]);
-    final isLocalPreview = packageFilePath == null;
+    final imageBytes = widget.memoryImages[path] ??
+        (lookupKey.isEmpty ? null : widget.memoryImages[lookupKey]);
+    final isLocalPreview = widget.packageFilePath == null;
 
     if (type == MediaType.video) {
       // 预览外部包时禁止探测宿主机本地路径
       final hasLocalFile =
           isLocalPreview && path.isNotEmpty && File(path).existsSync();
       final hasManifestMetadata =
-          packageFileHashes != null || packageFileSizes != null;
-      final hasPackageEntry = packageFilePath != null &&
+          widget.packageFileHashes != null || widget.packageFileSizes != null;
+      final hasPackageEntry = widget.packageFilePath != null &&
           lookupKey.isNotEmpty &&
           (!hasManifestMetadata ||
-              (packageFileHashes?.containsKey(lookupKey) ?? false) ||
-              (packageFileSizes?.containsKey(lookupKey) ?? false));
+              (widget.packageFileHashes?.containsKey(lookupKey) ?? false) ||
+              (widget.packageFileSizes?.containsKey(lookupKey) ?? false));
       if (imageBytes != null || hasLocalFile || hasPackageEntry) {
         return _buildMediaPlaceholder(
           icon: Icons.videocam,
@@ -238,19 +269,14 @@ class GrenadePreviewScreen extends StatelessWidget {
             );
           }
         } else if (lookupKey.isNotEmpty) {
-          return FutureBuilder<List<int>?>(
-            future: DataService.readPackageMediaBytes(
-              packageFilePath: packageFilePath!,
-              packageMediaPath: path,
-              expectedSha256: packageFileHashes?[lookupKey],
-              expectedSizeBytes: packageFileSizes?[lookupKey],
-            ),
+          return FutureBuilder<Uint8List?>(
+            future: _getPackageImageFuture(lookupKey, path),
             builder: (context, snapshot) {
               final packageImageBytes = snapshot.data;
               if (packageImageBytes != null && packageImageBytes.isNotEmpty) {
                 return _buildImageContainer(
                   Image.memory(
-                    Uint8List.fromList(packageImageBytes),
+                    packageImageBytes,
                     fit: BoxFit.contain,
                     width: double.infinity,
                     errorBuilder: _buildBrokenImageError,
@@ -367,7 +393,7 @@ class GrenadePreviewScreen extends StatelessWidget {
           const Icon(Icons.person, size: 14, color: Colors.grey),
           const SizedBox(width: 4),
           Text(
-            "作者: ${grenade.author ?? '匿名作者'}",
+            "作者: ${widget.grenade.author ?? '匿名作者'}",
             style: const TextStyle(color: Colors.grey, fontSize: 12),
           ),
         ],

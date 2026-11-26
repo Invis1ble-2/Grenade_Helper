@@ -113,8 +113,7 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
         _consumedKeyPendingUp = null;
         return KeyEventResult.handled;
       }
-      if ((event is KeyRepeatEvent || event is KeyDownEvent) &&
-          _matchesConsumedKey(event.logicalKey)) {
+      if (event is KeyRepeatEvent && _matchesConsumedKey(event.logicalKey)) {
         return KeyEventResult.handled;
       }
       if (event is KeyDownEvent) {
@@ -188,6 +187,9 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
             Focus(
               focusNode: _focusNode,
               autofocus: true,
+              onFocusChange: (hasFocus) {
+                if (!hasFocus) _consumedKeyPendingUp = null;
+              },
               onKeyEvent: _handleKeyEvent,
               child: GestureDetector(
                 onTap: _isSaving

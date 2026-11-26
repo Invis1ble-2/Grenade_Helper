@@ -186,6 +186,7 @@ class _MapClusterListPanelContentState
   bool _isMultiSelectMode = false;
   final Set<int> _selectedIds = <int>{};
   final Set<int> _dismissedIds = <int>{};
+  final Map<int, int> _dismissRetryEpochs = <int, int>{};
   Future<List<ImpactGroup>>? _groupsFuture;
 
   @override
@@ -198,21 +199,25 @@ class _MapClusterListPanelContentState
   void didUpdateWidget(covariant MapClusterListPanelContent oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.layerId != widget.layerId ||
-        !isSameCluster(oldWidget.cluster, widget.cluster) ||
-        oldWidget.cluster.xRatio != widget.cluster.xRatio ||
-        oldWidget.cluster.yRatio != widget.cluster.yRatio) {
+        !isSameCluster(oldWidget.cluster, widget.cluster)) {
       _isMultiSelectMode = false;
       _selectedIds.clear();
       _dismissedIds.clear();
+      _dismissRetryEpochs.clear();
       _reloadGroups();
     } else {
       final validIds = widget.grenades.map((g) => g.id).toSet();
       _dismissedIds.retainWhere(validIds.contains);
+      _dismissRetryEpochs.removeWhere((id, _) => !validIds.contains(id));
       if (!widget.isEditMode) {
         _isMultiSelectMode = false;
         _selectedIds.clear();
       } else {
         _selectedIds.removeWhere((id) => !validIds.contains(id));
+      }
+      if (oldWidget.cluster.xRatio != widget.cluster.xRatio ||
+          oldWidget.cluster.yRatio != widget.cluster.yRatio) {
+        _reloadGroups();
       }
     }
   }
@@ -908,7 +913,9 @@ class _MapClusterListPanelContentState
 
                                 if (widget.isEditMode && !_isMultiSelectMode) {
                                   return Dismissible(
-                                    key: Key('grenade_${g.id}'),
+                                    key: ValueKey(
+                                      'grenade_${g.id}_${_dismissRetryEpochs[g.id] ?? 0}',
+                                    ),
                                     direction: DismissDirection.endToStart,
                                     background: Container(
                                       alignment: Alignment.centerRight,
@@ -952,11 +959,8 @@ class _MapClusterListPanelContentState
                                       );
                                     },
                                     onDismissed: (_) async {
-                                      final wasLastOne = !widget.grenades.any(
-                                        (item) =>
-                                            item.id != g.id &&
-                                            !_dismissedIds.contains(item.id),
-                                      );
+                                      final originLayerId = widget.layerId;
+                                      final originCluster = widget.cluster;
                                       // 同步剔除已滑出条目，防止父级异步删除期间并发重建报错
                                       _updatePanelState(() {
                                         _dismissedIds.add(g.id);
@@ -965,16 +969,31 @@ class _MapClusterListPanelContentState
                                       try {
                                         await widget
                                             .onDeleteGrenadesInBatch([g]);
-                                        if (mounted && wasLastOne) {
+                                        if (mounted &&
+                                            widget.layerId == originLayerId &&
+                                            isSameCluster(
+                                              widget.cluster,
+                                              originCluster,
+                                            ) &&
+                                            _activeGrenades.isEmpty) {
                                           widget.onClosePanel();
                                         }
-                                      } catch (_) {
-                                        if (mounted) {
-                                          _updatePanelState(
-                                            () => _dismissedIds.remove(g.id),
-                                          );
-                                        }
-                                        rethrow;
+                                      } catch (e) {
+                                        if (!mounted) return;
+                                        _updatePanelState(() {
+                                          // 递增重试代际重建 Dismissible，防止恢复展示时触发状态断言
+                                          _dismissRetryEpochs[g.id] =
+                                              (_dismissRetryEpochs[g.id] ?? 0) +
+                                                  1;
+                                          _dismissedIds.remove(g.id);
+                                        });
+                                        ScaffoldMessenger.maybeOf(this.context)
+                                            ?.showSnackBar(
+                                          SnackBar(
+                                            content: Text('删除失败: $e'),
+                                            backgroundColor: Colors.red,
+                                          ),
+                                        );
                                       }
                                     },
                                     child: listItem,

@@ -17,6 +17,7 @@ class WindowService with TrayListener, WindowListener {
   bool _isOverlayVisible = false;
   bool _targetOverlayVisible = false;
   bool _isMainWindowVisible = true;
+  bool _isExiting = false;
   int _overlayOpEpoch = 0;
   Future<void> _overlaySyncQueue = Future<void>.value();
   Future<void>? _exitFuture;
@@ -135,6 +136,11 @@ class WindowService with TrayListener, WindowListener {
   }
 
   Future<void> _handleWindowClose() async {
+    if (_exitFuture != null) return;
+    if (_isExiting) {
+      await forceExitApp();
+      return;
+    }
     if (_settings.getCloseToTray()) {
       await windowManager.hide();
       _isMainWindowVisible = false;
@@ -144,6 +150,7 @@ class WindowService with TrayListener, WindowListener {
   }
 
   Future<void> showMainWindow() async {
+    if (_isExiting || _exitFuture != null) return;
     await windowManager.show();
     await windowManager.focus();
     _isMainWindowVisible = true;
@@ -156,7 +163,7 @@ class WindowService with TrayListener, WindowListener {
   }
 
   Future<void> showOverlay() {
-    if (_exitFuture != null) return Future<void>.value();
+    if (_isExiting || _exitFuture != null) return Future<void>.value();
     final epoch = ++_overlayOpEpoch;
     _targetOverlayVisible = true;
     _isOverlayVisible = true;
@@ -195,17 +202,18 @@ class WindowService with TrayListener, WindowListener {
     if (_targetOverlayVisible != expectedVisible || _overlayOpEpoch != epoch) {
       return;
     }
-    if (expectedVisible && _exitFuture != null) return;
+    if (expectedVisible && (_isExiting || _exitFuture != null)) return;
     _isOverlayVisible = expectedVisible;
     await _updateTrayMenu();
     if (_targetOverlayVisible != expectedVisible || _overlayOpEpoch != epoch) {
       return;
     }
     if (expectedVisible) {
-      if (_exitFuture != null) return;
+      if (_isExiting || _exitFuture != null) return;
       await _hotkeyService?.registerOverlayHotkeys();
       if (_targetOverlayVisible != expectedVisible ||
           _overlayOpEpoch != epoch ||
+          _isExiting ||
           _exitFuture != null) {
         return;
       }
@@ -236,6 +244,7 @@ class WindowService with TrayListener, WindowListener {
   }
 
   Future<void> forceExitApp() {
+    _isExiting = true;
     final existing = _exitFuture;
     if (existing != null) return existing;
     final future = _performForceExit();
@@ -244,6 +253,7 @@ class WindowService with TrayListener, WindowListener {
   }
 
   Future<void> _performForceExit() async {
+    _isExiting = true;
     try {
       await onExitApp?.call();
     } catch (e) {

@@ -73,7 +73,7 @@ class DesktopVideoBottomBar extends StatelessWidget {
                     children: <Widget>[
                       _PlayPauseButton(
                         barHeight: barHeight,
-                        isPlaying: controller.value.isPlaying,
+                        isPlaying: latestValue.isPlaying,
                         onTap: onPlayPause,
                       ),
                       if (chewieController.allowMuting)

@@ -142,9 +142,12 @@ class _InstantHideDesktopVideoControlsState
           const Center(child: Icon(Icons.error, color: Colors.white, size: 42));
     }
 
-    final canMutate = _canMutateNotifier;
-    // 宿主失活后不再读写共享 PlayerNotifier，保持控件隐藏并拦截交互
-    final hideStuff = canMutate ? notifier.hideStuff : true;
+    // 宿主失活后立即卸载控件与进度条手势子树，不再触碰已销毁控制器或共享 Notifier
+    if (!_canMutateNotifier) {
+      return const SizedBox.shrink();
+    }
+
+    final hideStuff = notifier.hideStuff;
     final isFinished = _latestValue.position >= _latestValue.duration &&
         _latestValue.duration.inSeconds > 0;
     final showPlayButton = widget.showPlayButton && !_dragging && !hideStuff;
@@ -176,9 +179,7 @@ class _InstantHideDesktopVideoControlsState
                       const Center(child: CircularProgressIndicator())
                 else
                   DesktopVideoHitArea(
-                    isPlaying: canMutate
-                        ? controller.value.isPlaying
-                        : _latestValue.isPlaying,
+                    isPlaying: controller.value.isPlaying,
                     isFinished: isFinished,
                     showPlayButton: showPlayButton,
                     onTap: _onHitAreaTap,

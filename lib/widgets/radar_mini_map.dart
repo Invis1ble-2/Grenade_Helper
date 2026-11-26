@@ -112,6 +112,11 @@ class _RadarMiniMapState extends State<RadarMiniMap>
     final dx = (widget.crosshairX - _animatedX).abs();
     final dy = (widget.crosshairY - _animatedY).abs();
     final showPulsingDot = widget.isSnapped && dx < 0.005 && dy < 0.005;
+    const double outerBorderWidth = 2.0;
+    final innerWidth =
+        (widget.width - outerBorderWidth * 2).clamp(0.0, double.infinity);
+    final innerHeight =
+        (widget.height - outerBorderWidth * 2).clamp(0.0, double.infinity);
 
     return Container(
       width: widget.width,
@@ -120,7 +125,7 @@ class _RadarMiniMapState extends State<RadarMiniMap>
         borderRadius: BorderRadius.circular(12),
         border: Border.all(
           color: Colors.orange.withValues(alpha: 0.5),
-          width: 2,
+          width: outerBorderWidth,
         ),
         boxShadow: [
           BoxShadow(
@@ -134,15 +139,15 @@ class _RadarMiniMapState extends State<RadarMiniMap>
         borderRadius: BorderRadius.circular(10),
         child: Stack(
           children: [
-            _buildZoomedMap(_animatedX, _animatedY),
+            _buildZoomedMap(_animatedX, _animatedY, innerWidth, innerHeight),
             ...buildRadarPointWidgets(
               clusters: _cachedClusters,
               currentGrenade: widget.currentGrenade,
               isSnapped: widget.isSnapped,
               centerX: _animatedX,
               centerY: _animatedY,
-              width: widget.width,
-              height: widget.height,
+              width: innerWidth,
+              height: innerHeight,
               zoomLevel: widget.zoomLevel,
             ),
             if (showPulsingDot)
@@ -161,7 +166,7 @@ class _RadarMiniMapState extends State<RadarMiniMap>
               ),
             ),
             CustomPaint(
-              size: Size(widget.width, widget.height),
+              size: Size(innerWidth, innerHeight),
               painter: RadarCrosshairPainter(isSnapped: widget.isSnapped),
             ),
           ],
@@ -170,16 +175,21 @@ class _RadarMiniMapState extends State<RadarMiniMap>
     );
   }
 
-  Widget _buildZoomedMap(double centerX, double centerY) {
-    final mapSize = widget.width > widget.height ? widget.width : widget.height;
+  Widget _buildZoomedMap(
+    double centerX,
+    double centerY,
+    double innerWidth,
+    double innerHeight,
+  ) {
+    final mapSize = innerWidth > innerHeight ? innerWidth : innerHeight;
     final zoomedSize = mapSize * widget.zoomLevel;
     final offsetX = (0.5 - centerX) * zoomedSize;
     final offsetY = (0.5 - centerY) * zoomedSize;
     final mapImageProvider = _cachedMapImageProvider;
 
     return SizedBox(
-      width: widget.width,
-      height: widget.height,
+      width: innerWidth,
+      height: innerHeight,
       child: ClipRect(
         child: OverflowBox(
           maxWidth: zoomedSize,

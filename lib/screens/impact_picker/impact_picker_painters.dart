@@ -96,6 +96,7 @@ class ImpactAreaPainter extends CustomPainter {
     bool isShape,
   ) {
     if (points.isEmpty) return;
+    if (isShape && points.length < 3) return;
     final paint = Paint()
       ..color = isEraser ? Colors.transparent : color.withValues(alpha: 1.0)
       ..strokeWidth = width

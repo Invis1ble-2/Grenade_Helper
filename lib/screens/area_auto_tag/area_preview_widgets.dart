@@ -9,6 +9,7 @@ class AreaPreviewHeader extends StatelessWidget {
   final bool showImpact;
   final bool tagByImpact;
   final bool showOnlyMatched;
+  final bool isSyncing;
   final ValueChanged<bool> onShowImpactChanged;
   final ValueChanged<bool> onTagByImpactChanged;
   final ValueChanged<bool> onShowOnlyMatchedChanged;
@@ -20,6 +21,7 @@ class AreaPreviewHeader extends StatelessWidget {
     required this.showImpact,
     required this.tagByImpact,
     required this.showOnlyMatched,
+    this.isSyncing = false,
     required this.onShowImpactChanged,
     required this.onTagByImpactChanged,
     required this.onShowOnlyMatchedChanged,
@@ -79,8 +81,9 @@ class AreaPreviewHeader extends StatelessWidget {
                     ),
                   ],
                   selected: {tagByImpact},
-                  onSelectionChanged: (value) =>
-                      onTagByImpactChanged(value.first),
+                  onSelectionChanged: isSyncing
+                      ? null
+                      : (value) => onTagByImpactChanged(value.first),
                 ),
               ],
             ),
@@ -155,7 +158,7 @@ class AreaPreviewBottomBar extends StatelessWidget {
           children: [
             Expanded(
               child: OutlinedButton.icon(
-                onPressed: isLoading ? null : onRefresh,
+                onPressed: (isLoading || isSyncing) ? null : onRefresh,
                 icon: const Icon(Icons.refresh),
                 label: const Text('重新计算'),
               ),

@@ -1183,6 +1183,196 @@ void main() {
       expect(savedConfig?.key, LogicalKeyboardKey.escape);
       expect(tester.takeException(), isNull);
     });
+
+    test(
+        'WindowService 在 close_to_tray 为 true 退出进行中与首轮关窗失败后触发 onWindowClose 不误走 hide 且禁止 showOverlay',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({'close_to_tray': true});
+      final tmpDir =
+          await Directory.systemTemp.createTemp('gh_win_exit_tray_guard_');
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      const trayChannel = MethodChannel('tray_manager');
+      const winChannel = MethodChannel('window_manager');
+
+      var hideCalls = 0;
+      var closeCalls = 0;
+      var throwOnClose = true;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(trayChannel, (call) async => true);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(winChannel, (call) async {
+        if (call.method == 'hide') {
+          hideCalls++;
+          return true;
+        }
+        if (call.method == 'close') {
+          closeCalls++;
+          if (throwOnClose) {
+            throw PlatformException(code: 'close_failed');
+          }
+          return true;
+        }
+        return true;
+      });
+
+      final settings = SettingsService();
+      await settings.init();
+      final windowService = WindowService(settings);
+      final exitGate = Completer<void>();
+      var exitStageCalls = 0;
+      var showOverlayCalls = 0;
+      windowService.onShowOverlay = () {
+        showOverlayCalls++;
+      };
+      windowService.onExitApp = () async {
+        exitStageCalls++;
+        if (exitStageCalls == 1) {
+          await exitGate.future;
+        }
+      };
+
+      addTearDown(() async {
+        if (!exitGate.isCompleted) {
+          exitGate.complete();
+        }
+        await windowService.dispose();
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(trayChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(winChannel, null);
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+
+      final zoneErrors = <Object>[];
+      Object? bodyError;
+      await runZonedGuarded(() async {
+        try {
+          // 1) 退出异步未完成时触发 onWindowClose 与 showOverlay，均不得走 hide 或显示悬浮窗
+          final firstExit = windowService.forceExitApp();
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          windowService.onWindowClose();
+          await windowService.showOverlay();
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          expect(hideCalls, 0);
+          expect(showOverlayCalls, 0);
+          expect(windowService.isOverlayVisible, isFalse);
+          expect(closeCalls, 0);
+
+          // 2) 放行第一轮退出并令 close() 首轮抛错复位 _exitFuture，再次触发 onWindowClose 仍走退出
+          exitGate.complete();
+          await firstExit;
+          expect(closeCalls, 1);
+          expect(hideCalls, 0);
+
+          await windowService.showOverlay();
+          expect(showOverlayCalls, 0);
+          expect(windowService.isOverlayVisible, isFalse);
+
+          throwOnClose = false;
+          windowService.onWindowClose();
+          for (var i = 0; i < 30 && closeCalls < 2; i++) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          expect(closeCalls, 2);
+          expect(hideCalls, 0);
+          expect(showOverlayCalls, 0);
+        } catch (e) {
+          bodyError = e;
+        }
+      }, (error, _) {
+        zoneErrors.add(error);
+      });
+
+      expect(bodyError, isNull);
+      expect(zoneErrors, isEmpty);
+    });
+
+    testWidgets(
+        'HotkeyEditorDialog 录制态按下 Esc 后失焦丢 KeyUp，再获焦按 Esc 可正常关闭；不失焦长按 Repeat 仍拦截',
+        (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () => showDialog<void>(
+                  context: ctx,
+                  builder: (_) => HotkeyEditorDialog(
+                    action: HotkeyAction.toggleOverlay,
+                    label: '呼出',
+                    currentConfig: null,
+                    onSave: (_) async => null,
+                  ),
+                ),
+                child: const Text('打开弹窗'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('打开弹窗'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('点击此处开始设置'));
+      await tester.pump();
+      final focusWidget = tester.widget<Focus>(
+        find.descendant(
+          of: find.byType(HotkeyEditorDialog),
+          matching: find.byWidgetPredicate(
+            (w) => w is Focus && w.onKeyEvent != null && w.autofocus,
+          ),
+        ),
+      );
+      final recordingNode = focusWidget.focusNode!;
+      expect(recordingNode.hasFocus, isTrue);
+
+      // 1) 不失焦长按 Esc 时 KeyRepeatEvent 仍应被拦截不关闭弹窗
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      await tester.sendKeyRepeatEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      expect(find.byType(HotkeyEditorDialog), findsOneWidget);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+
+      // 2) 再次录键按下 Esc 后模拟失焦（在失焦态抬起 Esc 使其丢失 KeyUp），再获焦按 Esc 正常关窗
+      await tester.tap(find.text('Esc'));
+      await tester.pump();
+      expect(find.text('请按下新的快捷键组合...'), findsOneWidget);
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      expect(find.byType(HotkeyEditorDialog), findsOneWidget);
+
+      recordingNode.unfocus();
+      await tester.pump();
+      expect(recordingNode.hasFocus, isFalse);
+
+      // 失焦期间发送 KeyUpEvent 复位底层键盘状态，录键框本身未收到该 KeyUpEvent
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+
+      recordingNode.requestFocus();
+      await tester.pump();
+      expect(recordingNode.hasFocus, isTrue);
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+
+      expect(find.byType(HotkeyEditorDialog), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
   });
 }
 

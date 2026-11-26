@@ -6483,6 +6483,542 @@ void main() {
         await _closeTestIsarSafely(tester, isar, tempDir);
       }
     });
+
+    testWidgets('GrenadeSelectDeleteScreen 极快删除无媒体道具时立即关闭进度框且不锁死页面',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      late Directory tempDir;
+      late Isar isar;
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_sel_fast_del_');
+        isar = await _openTestIsar(tempDir, 'sel_fast_del_test');
+        final map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        final g1 = Grenade(
+          title: '无媒体极速删除烟',
+          type: GrenadeType.smoke,
+          xRatio: 0.25,
+          yRatio: 0.25,
+        );
+        final g2 = Grenade(
+          title: '保留无媒体闪',
+          type: GrenadeType.flash,
+          xRatio: 0.5,
+          yRatio: 0.5,
+        );
+        isar.writeTxnSync(() {
+          isar.gameMaps.putSync(map);
+          isar.mapLayers.putSync(layer);
+          layer.map.value = map;
+          layer.map.saveSync();
+          map.layers.add(layer);
+          map.layers.saveSync();
+          isar.grenades.putAllSync([g1, g2]);
+          g1.layer.value = layer;
+          g2.layer.value = layer;
+          g1.layer.saveSync();
+          g2.layer.saveSync();
+        });
+      });
+
+      try {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: const GrenadeSelectDeleteScreen(),
+            ),
+          ),
+        );
+        await _pumpUntil(
+          tester,
+          () => find.text('Mirage').evaluate().isNotEmpty,
+        );
+        await tester.tap(find.byType(DropdownButtonFormField<GameMap>));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Mirage').last);
+        await _pumpUntil(
+          tester,
+          () => find.text('无媒体极速删除烟').evaluate().isNotEmpty,
+        );
+
+        await tester.tap(find.text('无媒体极速删除烟'));
+        await tester.pump();
+        await tester.tap(find.text('删除选中 (1)'));
+        await tester.pumpAndSettle();
+        expect(find.text('确认删除'), findsOneWidget);
+
+        await tester.tap(find.text('删除'));
+        await tester.pump();
+        await _pumpUntil(
+          tester,
+          () =>
+              find.text('已删除 1 个道具').evaluate().isNotEmpty &&
+              find.text('保留无媒体闪').evaluate().isNotEmpty &&
+              find.text('正在删除...').evaluate().isEmpty,
+        );
+        await tester.pump(const Duration(milliseconds: 350));
+
+        expect(find.text('正在删除...'), findsNothing);
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+        expect(find.text('已删除 1 个道具'), findsOneWidget);
+        expect(isar.grenades.countSync(), 1);
+        expect(find.text('保留无媒体闪'), findsOneWidget);
+
+        // 验证路由清理干净后界面仍可响应交互
+        await tester.tap(find.byType(DropdownButtonFormField<GameMap>));
+        await tester.pumpAndSettle();
+        expect(find.text('Mirage'), findsAtLeastNWidgets(2));
+        expect(tester.takeException(), isNull);
+      } finally {
+        await _closeTestIsarSafely(tester, isar, tempDir);
+      }
+    });
+
+    testWidgets('MapClusterListPanelContent 左滑删除同步或微任务抛错不崩溃、弹 SnackBar 并恢复可重滑',
+        (tester) async {
+      late Directory tempDir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layer;
+      late Grenade g1;
+      late Grenade g2;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_dismiss_err_rec_');
+        isar = await _openTestIsar(tempDir, 'dismiss_err_rec_test');
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        g1 = Grenade(
+          title: '左滑报错烟一',
+          type: GrenadeType.smoke,
+          xRatio: 0.5,
+          yRatio: 0.5,
+        );
+        g2 = Grenade(
+          title: '同簇保留闪二',
+          type: GrenadeType.flash,
+          xRatio: 0.5,
+          yRatio: 0.5,
+        );
+        isar.writeTxnSync(() {
+          isar.gameMaps.putSync(map);
+          isar.mapLayers.putSync(layer);
+          layer.map.value = map;
+          layer.map.saveSync();
+          map.layers.add(layer);
+          map.layers.saveSync();
+          isar.grenades.putAllSync([g1, g2]);
+          g1.layer.value = layer;
+          g2.layer.value = layer;
+          g1.layer.saveSync();
+          g2.layer.saveSync();
+        });
+      });
+
+      try {
+        var attempt = 0;
+        var closePanelCalls = 0;
+        var currentGrenades = [g1, g2];
+        late StateSetter rebuildHost;
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: Scaffold(
+                body: StatefulBuilder(
+                  builder: (_, setState) {
+                    rebuildHost = setState;
+                    return MapClusterListPanelContent(
+                      cluster: GrenadeCluster(
+                        xRatio: 0.5,
+                        yRatio: 0.5,
+                        grenades: currentGrenades,
+                      ),
+                      grenades: currentGrenades,
+                      layerId: layer.id,
+                      isEditMode: true,
+                      isImpactMode: false,
+                      useLegacyMarkers: false,
+                      selectedImpactTypeFilter: null,
+                      selectedImpactGroupId: null,
+                      onSelectImpactFilter: (_, __) {},
+                      onTapGrenade: (_) {},
+                      onStartMoveSingleGrenade: (_) {},
+                      onStartMoveSingleGrenadeImpact: (_) {},
+                      onClearWallbangLine: (_, __) async {},
+                      onOpenImpactAreaDrawing: (_) async {},
+                      onOpenGroupImpactAreaDrawing: (_, __, ___) async {},
+                      onParentRefresh: () {},
+                      onDeleteGrenadesInBatch: (_) {
+                        attempt++;
+                        if (attempt == 1) {
+                          return Future<void>.error(StateError('微任务删库失败'));
+                        }
+                        if (attempt == 2) {
+                          throw StateError('同步删库失败');
+                        }
+                        rebuildHost(() {
+                          currentGrenades = [g2];
+                        });
+                        return Future<void>.value();
+                      },
+                      onStartMoveCluster: () {},
+                      onStartMoveImpactCluster: () {},
+                      onCreateGrenadeAtCluster: () {},
+                      onClosePanel: () => closePanelCalls++,
+                    );
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        Future<void> swipeAndConfirm(String title) async {
+          await tester.drag(find.text(title), const Offset(-450, 0));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('删除'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 350));
+        }
+
+        // 1) 微任务立即抛错：恢复显示、弹红框 SnackBar 且无 Dismissible 断言崩溃
+        await swipeAndConfirm('左滑报错烟一');
+        expect(tester.takeException(), isNull);
+        expect(find.text('左滑报错烟一'), findsOneWidget);
+        expect(find.textContaining('微任务删库失败'), findsOneWidget);
+
+        ScaffoldMessenger.of(tester.element(find.byType(Scaffold)))
+            .clearSnackBars();
+        await tester.pump();
+
+        // 2) 同步抛错：再次恢复显示且可重滑
+        await swipeAndConfirm('左滑报错烟一');
+        expect(tester.takeException(), isNull);
+        expect(find.text('左滑报错烟一'), findsOneWidget);
+        expect(find.textContaining('同步删库失败'), findsOneWidget);
+
+        // 3) 第三次重试成功删除
+        await swipeAndConfirm('左滑报错烟一');
+        expect(tester.takeException(), isNull);
+        expect(find.text('左滑报错烟一'), findsNothing);
+        expect(find.text('同簇保留闪二'), findsOneWidget);
+        expect(closePanelCalls, 0);
+      } finally {
+        await _closeTestIsarSafely(tester, isar, tempDir);
+      }
+    });
+
+    testWidgets('MapClusterListPanelContent 异步删末条期间切簇不误关新面板，同簇连滑因质心变化不复活 B',
+        (tester) async {
+      late Directory tempDir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layer;
+      late Grenade gA;
+      late Grenade gB;
+      late Grenade gC;
+      late Grenade gOther;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_dismiss_cluster_');
+        isar = await _openTestIsar(tempDir, 'dismiss_cluster_test');
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        gA = Grenade(
+          title: '连滑条目A',
+          type: GrenadeType.smoke,
+          xRatio: 0.48,
+          yRatio: 0.48,
+        );
+        gB = Grenade(
+          title: '连滑条目B',
+          type: GrenadeType.flash,
+          xRatio: 0.50,
+          yRatio: 0.50,
+        );
+        gC = Grenade(
+          title: '保留条目C',
+          type: GrenadeType.molotov,
+          xRatio: 0.52,
+          yRatio: 0.52,
+        );
+        gOther = Grenade(
+          title: '另一点位簇道具',
+          type: GrenadeType.he,
+          xRatio: 0.85,
+          yRatio: 0.85,
+        );
+        isar.writeTxnSync(() {
+          isar.gameMaps.putSync(map);
+          isar.mapLayers.putSync(layer);
+          layer.map.value = map;
+          layer.map.saveSync();
+          map.layers.add(layer);
+          map.layers.saveSync();
+          isar.grenades.putAllSync([gA, gB, gC, gOther]);
+          for (final g in [gA, gB, gC, gOther]) {
+            g.layer.value = layer;
+            g.layer.saveSync();
+          }
+        });
+      });
+
+      final deleteCompleters = <int, Completer<void>>{};
+      addTearDown(() {
+        for (final c in deleteCompleters.values) {
+          if (!c.isCompleted) c.complete();
+        }
+      });
+
+      try {
+        var closePanelCalls = 0;
+        var activeCluster = GrenadeCluster(
+          xRatio: 0.50,
+          yRatio: 0.50,
+          grenades: [gA, gB, gC],
+        );
+        var activeGrenades = [gA, gB, gC];
+        late StateSetter rebuildHost;
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: Scaffold(
+                body: StatefulBuilder(
+                  builder: (_, setState) {
+                    rebuildHost = setState;
+                    return MapClusterListPanelContent(
+                      cluster: activeCluster,
+                      grenades: activeGrenades,
+                      layerId: layer.id,
+                      isEditMode: true,
+                      isImpactMode: false,
+                      useLegacyMarkers: false,
+                      selectedImpactTypeFilter: null,
+                      selectedImpactGroupId: null,
+                      onSelectImpactFilter: (_, __) {},
+                      onTapGrenade: (_) {},
+                      onStartMoveSingleGrenade: (_) {},
+                      onStartMoveSingleGrenadeImpact: (_) {},
+                      onClearWallbangLine: (_, __) async {},
+                      onOpenImpactAreaDrawing: (_) async {},
+                      onOpenGroupImpactAreaDrawing: (_, __, ___) async {},
+                      onParentRefresh: () {},
+                      onDeleteGrenadesInBatch: (items) {
+                        final c = Completer<void>();
+                        deleteCompleters[items.single.id] = c;
+                        return c.future;
+                      },
+                      onStartMoveCluster: () {},
+                      onStartMoveImpactCluster: () {},
+                      onCreateGrenadeAtCluster: () {},
+                      onClosePanel: () => closePanelCalls++,
+                    );
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        Future<void> swipeConfirm(String title) async {
+          await tester.drag(find.text(title), const Offset(-450, 0));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('删除'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 350));
+        }
+
+        // 1) 同簇 3 点位连滑 A、B；A 完成后质心变为 (0.51, 0.51)，B 不得复活闪现
+        await swipeConfirm('连滑条目A');
+        await swipeConfirm('连滑条目B');
+        expect(find.text('连滑条目A'), findsNothing);
+        expect(find.text('连滑条目B'), findsNothing);
+        expect(find.text('保留条目C'), findsOneWidget);
+
+        deleteCompleters[gA.id]!.complete();
+        await tester.pump();
+        rebuildHost(() {
+          activeCluster = GrenadeCluster(
+            xRatio: 0.51,
+            yRatio: 0.51,
+            grenades: [gB, gC],
+          );
+          activeGrenades = [gB, gC];
+        });
+        await tester.pump();
+        expect(find.text('连滑条目B'), findsNothing);
+        expect(find.text('保留条目C'), findsOneWidget);
+        expect(closePanelCalls, 0);
+
+        deleteCompleters[gB.id]!.complete();
+        await tester.pump();
+        rebuildHost(() {
+          activeCluster = GrenadeCluster(
+            xRatio: 0.52,
+            yRatio: 0.52,
+            grenades: [gC],
+          );
+          activeGrenades = [gC];
+        });
+        await tester.pump();
+
+        // 2) 异步删除末条 C 期间外部切换至另一点位簇 gOther，C 完成后不误关新簇面板
+        await swipeConfirm('保留条目C');
+        expect(find.text('保留条目C'), findsNothing);
+
+        rebuildHost(() {
+          activeCluster = GrenadeCluster(
+            xRatio: 0.85,
+            yRatio: 0.85,
+            grenades: [gOther],
+          );
+          activeGrenades = [gOther];
+        });
+        await tester.pump();
+        expect(find.text('另一点位簇道具'), findsOneWidget);
+
+        deleteCompleters[gC.id]!.complete();
+        await tester.pump();
+        expect(closePanelCalls, 0);
+        expect(find.text('另一点位簇道具'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await _closeTestIsarSafely(tester, isar, tempDir);
+      }
+    });
+
+    test('ImpactAreaPainter 闭合多边形橡皮擦彻底清除内部填充且退化点安全，shouldRepaint 覆盖关键参数',
+        () async {
+      final baseFill = DrawStroke(
+        points: const [
+          Offset(0.1, 0.1),
+          Offset(0.9, 0.1),
+          Offset(0.9, 0.9),
+          Offset(0.1, 0.9),
+        ],
+        widthRatio: 0.04,
+        isEraser: false,
+        isShape: true,
+      );
+      final shapeEraser = DrawStroke(
+        points: const [
+          Offset(0.3, 0.3),
+          Offset(0.7, 0.3),
+          Offset(0.7, 0.7),
+          Offset(0.3, 0.7),
+        ],
+        widthRatio: 0.04,
+        isEraser: true,
+        isShape: true,
+      );
+      final degenerateEraser = DrawStroke(
+        points: const [Offset(0.15, 0.15), Offset(0.20, 0.20)],
+        widthRatio: 0.04,
+        isEraser: true,
+        isShape: true,
+      );
+      final strokes = [baseFill, shapeEraser, degenerateEraser];
+
+      Future<void> verifyClearedCenter(CustomPainter painter) async {
+        final rec = ui.PictureRecorder();
+        final canvas = Canvas(rec);
+        painter.paint(canvas, const Size(100, 100));
+        final picture = rec.endRecording();
+        final image = await picture.toImage(100, 100);
+        try {
+          final byteData =
+              await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+          expect(byteData, isNotNull);
+          int alphaAt(int x, int y) =>
+              byteData!.getUint8((y * 100 + x) * 4 + 3);
+          // 未被擦除底色及退化点位置仍保留绘制透明度，闭合橡皮擦中心内部被完全擦空
+          expect(alphaAt(20, 20), greaterThan(0));
+          expect(alphaAt(15, 15), greaterThan(0));
+          expect(alphaAt(50, 50), 0);
+        } finally {
+          image.dispose();
+          picture.dispose();
+        }
+      }
+
+      final mapBounds1 = computeMapImageBounds(100, 100);
+      final mapPainter = ImpactAreaPainter(
+        strokes: strokes,
+        currentStroke: const [],
+        currentStrokeWidth: 8,
+        isCurrentEraser: false,
+        color: Colors.red,
+        imageBounds: mapBounds1,
+        opacity: 1.0,
+      );
+      await verifyClearedCenter(mapPainter);
+
+      final pickerBounds = impact_picker.computePickerImageBounds(100, 100);
+      final pickerPainter = impact_picker.ImpactAreaPainter(
+        strokes: strokes,
+        color: Colors.red,
+        imageBounds: pickerBounds,
+        opacity: 1.0,
+      );
+      await verifyClearedCenter(pickerPainter);
+
+      final samePainter = ImpactAreaPainter(
+        strokes: strokes,
+        currentStroke: mapPainter.currentStroke,
+        currentStrokeWidth: 8,
+        isCurrentEraser: false,
+        color: Colors.red,
+        imageBounds: mapBounds1,
+        opacity: 1.0,
+      );
+      expect(mapPainter.shouldRepaint(samePainter), isFalse);
+
+      final changedBoundsPainter = ImpactAreaPainter(
+        strokes: strokes,
+        currentStroke: mapPainter.currentStroke,
+        currentStrokeWidth: 8,
+        isCurrentEraser: false,
+        color: Colors.red,
+        imageBounds: computeMapImageBounds(200, 100),
+        opacity: 1.0,
+      );
+      expect(mapPainter.shouldRepaint(changedBoundsPainter), isTrue);
+
+      final changedWidthPainter = ImpactAreaPainter(
+        strokes: strokes,
+        currentStroke: mapPainter.currentStroke,
+        currentStrokeWidth: 16,
+        isCurrentEraser: false,
+        color: Colors.red,
+        imageBounds: mapBounds1,
+        opacity: 1.0,
+      );
+      expect(mapPainter.shouldRepaint(changedWidthPainter), isTrue);
+
+      final changedEraserPainter = ImpactAreaPainter(
+        strokes: strokes,
+        currentStroke: mapPainter.currentStroke,
+        currentStrokeWidth: 8,
+        isCurrentEraser: true,
+        color: Colors.red,
+        imageBounds: mapBounds1,
+        opacity: 1.0,
+      );
+      expect(mapPainter.shouldRepaint(changedEraserPainter), isTrue);
+    });
   });
 }
 

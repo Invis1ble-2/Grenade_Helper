@@ -163,14 +163,14 @@ class PackageImportApplier {
         allowedMapNames: allowedMapNames,
       );
 
-      final tagSyncedAreaIds = <int>{};
+      final areaSyncTagIds = <int>{};
       tagIdByUuid = await entityUpserter.upsertTagsForImport(
         preview,
         selectedTagUuids,
         tagResolutions: tagResolutions,
         allowedMapNames: allowedMapNames,
         selectedUniqueIds: scopedSelectionIds,
-        outSyncedAreaIds: tagSyncedAreaIds,
+        outAreaSyncTagIds: areaSyncTagIds,
         onChangedCount: (count) => syncedTagCount = count,
       );
       await entityUpserter.upsertAreasForImport(
@@ -179,7 +179,7 @@ class PackageImportApplier {
         tagIdByUuid: tagIdByUuid,
         areaResolutions: areaResolutions,
         allowedMapNames: allowedMapNames,
-        tagSyncedAreaIds: tagSyncedAreaIds,
+        areaSyncTagIds: areaSyncTagIds,
         onChangedCount: (count) => syncedAreaCount = count,
       );
       favoriteFolderIdByRef =

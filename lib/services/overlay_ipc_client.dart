@@ -66,6 +66,8 @@ class OverlayIpcClient {
     final socket = await WebSocket.connect(uri.toString());
     _socket = socket;
     final initCompleter = Completer<OverlayInitConfig>();
+    // 防止超时后断连回调向无人监听的 Future 抛出未捕获错误
+    initCompleter.future.ignore();
 
     socket.listen(
       (raw) => _handleServerMessage(raw, initCompleter),
@@ -77,7 +79,17 @@ class OverlayIpcClient {
       cancelOnError: true,
     );
 
-    return initCompleter.future.timeout(_initTimeout);
+    try {
+      return await initCompleter.future.timeout(_initTimeout);
+    } catch (_) {
+      if (identical(_socket, socket)) {
+        _socket = null;
+      }
+      try {
+        await socket.close();
+      } catch (_) {}
+      rethrow;
+    }
   }
 
   void sendEvent(String event, [Map<String, dynamic>? args]) {
@@ -103,24 +115,38 @@ class OverlayIpcClient {
     Completer<OverlayInitConfig> initCompleter,
   ) {
     if (_closed || raw is! String) return;
-    final dynamic decoded = jsonDecode(raw);
-    if (decoded is! Map) return;
-    final cmd = decoded['cmd'] as String?;
-    if (cmd == null) return;
+    try {
+      final dynamic decoded = jsonDecode(raw);
+      if (decoded is! Map) return;
+      final rawCmd = decoded['cmd'];
+      if (rawCmd is! String) return;
 
-    final args = decoded['args'] is Map
-        ? Map<String, dynamic>.from(decoded['args'] as Map)
-        : null;
-    if (cmd == 'init') {
-      if (!initCompleter.isCompleted && args != null) {
-        initCompleter.complete(OverlayInitConfig.fromJson(args));
+      final rawArgs = decoded['args'];
+      final args = rawArgs is Map ? Map<String, dynamic>.from(rawArgs) : null;
+      if (rawCmd == 'init') {
+        if (!initCompleter.isCompleted) {
+          if (args == null) {
+            _failInitAndDisconnect(
+              initCompleter,
+              StateError('Missing init args'),
+            );
+          } else {
+            initCompleter.complete(OverlayInitConfig.fromJson(args));
+          }
+        }
+        return;
       }
-      return;
-    }
-    // 所有非 init 指令统一入队串行执行，防止异步指令并发交错
-    _pendingCommands.add((cmd, args));
-    if (_onCommand != null) {
-      _scheduleDrain();
+      // 所有非 init 指令统一入队串行执行，防止异步指令并发交错
+      _pendingCommands.add((rawCmd, args));
+      if (_onCommand != null) {
+        _scheduleDrain();
+      }
+    } catch (e) {
+      if (!initCompleter.isCompleted) {
+        _failInitAndDisconnect(initCompleter, e);
+      } else {
+        debugPrint('[OverlayIpcClient] Invalid server message: $e');
+      }
     }
   }
 

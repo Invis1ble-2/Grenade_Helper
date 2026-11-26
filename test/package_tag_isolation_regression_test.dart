@@ -4602,6 +4602,330 @@ void main() {
       expect(images, hasLength(1));
       expect(images.single.image, isA<MemoryImage>());
     });
+
+    test('同包内 sharedTag 更新且改名时不污染待判定区域时间戳，且 overwriteShared 生效', () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_area_two_phase_');
+      final isar = await _openTestIsar(tempDir, 'area_two_phase');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final (map, layer) = await _createMapWithDefaultLayer(isar, 'Mirage');
+      final t100 = DateTime.fromMillisecondsSinceEpoch(1700000000100);
+      final t200 = DateTime.fromMillisecondsSinceEpoch(1700000000200);
+      final t300 = DateTime.fromMillisecondsSinceEpoch(1700000000300);
+
+      const localStrokesA =
+          '[{"points":[{"x":0.1,"y":0.1},{"x":0.2,"y":0.2}]}]';
+      const sharedStrokesA =
+          '[{"points":[{"x":0.3,"y":0.3},{"x":0.4,"y":0.4}]}]';
+      const localStrokesB =
+          '[{"points":[{"x":0.5,"y":0.5},{"x":0.6,"y":0.6}]}]';
+      const sharedStrokesB =
+          '[{"points":[{"x":0.7,"y":0.7},{"x":0.8,"y":0.8}]}]';
+
+      late MapArea localAreaA;
+      late MapArea localAreaB;
+      await isar.writeTxn(() async {
+        final tagA = Tag(
+          tagUuid: 'two-phase-area-a',
+          name: '旧区A',
+          colorValue: 0xFF607D8B,
+          dimension: TagDimension.area,
+          mapId: map.id,
+          updated: t100,
+        );
+        final tagB = Tag(
+          tagUuid: 'two-phase-area-b',
+          name: '旧区B',
+          colorValue: 0xFF795548,
+          dimension: TagDimension.area,
+          mapId: map.id,
+          updated: t200,
+        );
+        await isar.tags.putAll([tagA, tagB]);
+
+        localAreaA = MapArea(
+          name: '旧区A',
+          colorValue: 0xFF607D8B,
+          strokes: localStrokesA,
+          mapId: map.id,
+          layerId: layer.id,
+          tagId: tagA.id,
+          createdAt: t100,
+          updated: t100,
+        );
+        localAreaB = MapArea(
+          name: '旧区B',
+          colorValue: 0xFF795548,
+          strokes: localStrokesB,
+          mapId: map.id,
+          layerId: layer.id,
+          tagId: tagB.id,
+          createdAt: t100,
+          updated: t200,
+        );
+        await isar.mapAreas.putAll([localAreaA, localAreaB]);
+      });
+
+      final pkgPath = p.join(tempDir.path, 'area_two_phase.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_two_phase'),
+          zipPath: pkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            'tags': [
+              {
+                'tagUuid': 'two-phase-area-a',
+                'mapName': 'Mirage',
+                'name': '新区A',
+                'dimension': TagDimension.area,
+                'colorValue': 0xFF4CAF50,
+                'isSystem': false,
+                'updatedAt': t300.millisecondsSinceEpoch,
+              },
+              {
+                'tagUuid': 'two-phase-area-b',
+                'mapName': 'Mirage',
+                'name': '改名新区B',
+                'dimension': TagDimension.area,
+                'colorValue': 0xFFFF9800,
+                'isSystem': false,
+                'updatedAt': t300.millisecondsSinceEpoch,
+              },
+            ],
+            'areas': [
+              {
+                'tagUuid': 'two-phase-area-a',
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'name': '新区A',
+                'colorValue': 0xFF4CAF50,
+                'strokes': sharedStrokesA,
+                'createdAt': t100.millisecondsSinceEpoch,
+                'updatedAt': t200.millisecondsSinceEpoch,
+              },
+              {
+                'tagUuid': 'two-phase-area-b',
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'name': '改名新区B',
+                'colorValue': 0xFFFF9800,
+                'strokes': sharedStrokesB,
+                'createdAt': t100.millisecondsSinceEpoch,
+                'updatedAt': t200.millisecondsSinceEpoch,
+              },
+            ],
+            'grenades': [
+              {
+                'uniqueId': 'two-phase-g1',
+                'title': '两阶段区域验证烟',
+                'type': GrenadeType.smoke,
+                'team': TeamType.t,
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'x': 0.35,
+                'y': 0.35,
+                'tagUuids': ['two-phase-area-a', 'two-phase-area-b'],
+                'createdAt': t300.millisecondsSinceEpoch,
+                'updatedAt': t300.millisecondsSinceEpoch,
+                'steps': const [],
+              },
+            ],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+
+      final dataService = DataService(isar);
+      final preview = await dataService.previewPackage(
+        pkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(preview, isNotNull);
+
+      final conflicts = await dataService.collectAreaConflicts(
+        preview!,
+        const {'two-phase-g1'},
+        tagResolutions: const {},
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(
+        conflicts.map((e) => e.tagUuid).toSet(),
+        equals({'two-phase-area-b'}),
+      );
+
+      await dataService.importFromPreview(
+        preview,
+        const {'two-phase-g1'},
+        areaResolutions: {
+          scopedTagUuidKey('Mirage', 'two-phase-area-b'):
+              ImportAreaConflictResolution.overwriteShared,
+        },
+        mode: ImportPackageMode.lanSync,
+      );
+
+      final savedA = await isar.mapAreas.get(localAreaA.id);
+      expect(savedA, isNotNull);
+      expect(savedA!.strokes, sharedStrokesA);
+      expect(savedA.name, '新区A');
+      expect(savedA.colorValue, 0xFF4CAF50);
+      expect(
+        savedA.updatedAt.millisecondsSinceEpoch,
+        t300.millisecondsSinceEpoch,
+      );
+
+      final savedB = await isar.mapAreas.get(localAreaB.id);
+      expect(savedB, isNotNull);
+      expect(savedB!.strokes, sharedStrokesB);
+      expect(savedB.name, '改名新区B');
+      expect(savedB.colorValue, 0xFFFF9800);
+      expect(
+        savedB.updatedAt.millisecondsSinceEpoch,
+        t300.millisecondsSinceEpoch,
+      );
+    });
+
+    testWidgets('GrenadePreviewScreen 复用包内图片 Future，重建与滚出再滚回均不重读包文件或闪回加载',
+        (tester) async {
+      tester.view.physicalSize = const Size(900, 700);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory tempDir;
+      late File pkgFile;
+      late List<int> pngBytes;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_preview_cache_');
+        pngBytes = base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+        );
+        final imgFile = File(p.join(tempDir.path, 'cached_step_1.png'));
+        await imgFile.writeAsBytes(pngBytes);
+        pkgFile = File(p.join(tempDir.path, 'preview_cache.cs2pkg'));
+        await packageFilesInIsolate(
+          PackageParams(
+            exportDirPath: p.join(tempDir.path, 'stage_cache'),
+            zipPath: pkgFile.path,
+            jsonData: jsonEncode({'schemaVersion': 3}),
+            filesToCopy: [imgFile.path],
+            schemaVersion: exportSchemaVersion,
+            packageType: packageTypeExport,
+          ),
+        );
+      });
+      addTearDown(() async {
+        await tester.runAsync(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      final fillerDesc = List.filled(18, '填充描述行，用于拉高步骤卡片以便滚出视口').join('\n');
+      final item = GrenadePreviewItem(
+        uniqueId: 'pkg-cache-1',
+        title: '包内图片缓存复用验证',
+        type: GrenadeType.smoke,
+        mapName: 'Mirage',
+        layerName: 'Default',
+        status: ImportStatus.newItem,
+        updatedAt: DateTime(2026, 11, 26),
+        rawData: {
+          'steps': [
+            {
+              'index': 0,
+              'title': '首步含图',
+              'description': '包内图片步骤',
+              'medias': [
+                {'sortOrder': 0, 'path': 'media/cached_step_1.png', 'type': 0},
+              ],
+            },
+            for (var i = 1; i <= 10; i++)
+              {
+                'index': i,
+                'title': '占位步骤 $i',
+                'description': fillerDesc,
+                'medias': const [],
+              },
+          ],
+        },
+      );
+
+      final rebuildTick = ValueNotifier<int>(0);
+      addTearDown(rebuildTick.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ValueListenableBuilder<int>(
+            valueListenable: rebuildTick,
+            builder: (context, tick, _) => GrenadePreviewScreen(
+              grenade: item,
+              memoryImages: const {},
+              packageFilePath: pkgFile.path,
+            ),
+          ),
+        ),
+      );
+
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+        if (find.byType(Image).evaluate().isNotEmpty &&
+            find.byType(CircularProgressIndicator).evaluate().isEmpty) {
+          break;
+        }
+      }
+
+      expect(find.byType(Image), findsOneWidget);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      final initialImg = tester.widget<Image>(find.byType(Image)).image;
+      expect(initialImg, isA<MemoryImage>());
+      expect((initialImg as MemoryImage).bytes, equals(pngBytes));
+
+      // 删除磁盘包文件后验证重建与滚出再滚回仍完全依赖缓存 Future
+      await tester.runAsync(() => pkgFile.delete());
+      expect(pkgFile.existsSync(), isFalse);
+
+      for (var round = 1; round <= 3; round++) {
+        rebuildTick.value = round;
+        await tester.pump();
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+        expect(find.text('无法加载媒体'), findsNothing);
+        expect(find.byType(Image), findsOneWidget);
+      }
+
+      final scrollable = find.byType(Scrollable);
+      await tester.drag(scrollable, const Offset(0, -3500));
+      await tester.pump();
+      await tester.drag(scrollable, const Offset(0, -3500));
+      await tester.pump();
+      expect(find.byType(Image), findsNothing);
+
+      await tester.drag(scrollable, const Offset(0, 3500));
+      await tester.pump();
+      await tester.drag(scrollable, const Offset(0, 3500));
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.text('无法加载媒体'), findsNothing);
+      expect(find.byType(Image), findsOneWidget);
+      final restoredImg = tester.widget<Image>(find.byType(Image)).image;
+      expect(restoredImg, isA<MemoryImage>());
+      expect((restoredImg as MemoryImage).bytes, equals(pngBytes));
+      expect(tester.takeException(), isNull);
+    });
   });
 }
 

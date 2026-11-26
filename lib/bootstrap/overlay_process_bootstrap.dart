@@ -248,6 +248,9 @@ Future<void> runOverlayProcess(List<String> args) async {
       closeOverlayProcess: closeOverlayProcess,
       enqueueVisibilityOp: enqueueVisibilityOp,
       blocksDirectionalNavigation: blocksDirectionalNavigation,
+      isClosing: () => isClosingProcess,
+      isDesiredVisible: () => desiredVisible,
+      isOverlayVisibleNotifier: isOverlayVisibleNotifier,
     );
   };
 
@@ -266,6 +269,9 @@ Future<void> _handleOverlayCommand({
   required Future<void> Function(Future<void> Function() task)
       enqueueVisibilityOp,
   required bool Function() blocksDirectionalNavigation,
+  required bool Function() isClosing,
+  required bool Function() isDesiredVisible,
+  required ValueListenable<bool> isOverlayVisibleNotifier,
 }) async {
   switch (command) {
     case 'set_map_snapshot':
@@ -352,6 +358,11 @@ Future<void> _handleOverlayCommand({
       break;
     case 'toggle_media_fullscreen_preview':
       await enqueueVisibilityOp(() async {
+        if (isClosing() ||
+            !isDesiredVisible() ||
+            !isOverlayVisibleNotifier.value) {
+          return;
+        }
         await overlayAppKey.currentState?.overlayWindowKey.currentState
             ?.toggleMediaFullscreenPreview();
       });

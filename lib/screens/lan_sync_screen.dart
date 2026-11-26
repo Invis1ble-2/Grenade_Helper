@@ -952,6 +952,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       filesToZip.addAll(entry.value.filesToZip);
       archiveNameBySourcePath.addAll(entry.value.archiveNameBySourcePath);
     }
+    final sentFavoriteFolderKeys = <String>{};
     for (final entry in localManifest.favoriteFolders.entries) {
       if (_shouldSendIncrementalItem(
         entry.value,
@@ -960,6 +961,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         favoriteFolderPayloads.add(
           Map<String, dynamic>.from(entry.value.rawData),
         );
+        sentFavoriteFolderKeys.add(entry.key);
       }
     }
     for (final entry in localManifest.impactGroups.entries) {
@@ -1182,6 +1184,20 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
           break;
         }
         appendEntityTombstone(next);
+        // 放行纯删除终点墓碑时，若本地曾重建同名收藏夹则补发实体载荷以防远端只删不建
+        final nextRenamedTo = normalizeFolderNameKey(
+          next.payload['renamedToNameKey'] as String? ?? '',
+        );
+        if (nextRenamedTo.isEmpty) {
+          final rebuiltFolder = localManifest.favoriteFolders[nextEntityKey];
+          if (rebuiltFolder != null &&
+              rebuiltFolder.updatedAtMs >= next.deletedAt &&
+              sentFavoriteFolderKeys.add(nextEntityKey)) {
+            favoriteFolderPayloads.add(
+              Map<String, dynamic>.from(rebuiltFolder.rawData),
+            );
+          }
+        }
         current = next;
       }
     }

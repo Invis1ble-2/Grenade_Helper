@@ -287,9 +287,16 @@ class LanSyncReceiveController extends ChangeNotifier {
     if (index < 0) return;
     final task = _tasks.removeAt(index);
     if (deleteFile) {
-      final file = File(task.filePath);
-      if (await file.exists()) {
-        await file.delete();
+      final path = task.filePath.trim();
+      if (path.isNotEmpty) {
+        try {
+          final file = File(path);
+          if (await file.exists()) {
+            await file.delete();
+          }
+        } catch (e) {
+          debugPrint('[LanSync] Failed to delete task file: $e');
+        }
       }
     }
     notifyListeners();

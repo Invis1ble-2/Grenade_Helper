@@ -8,6 +8,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:grenade_helper/bootstrap/overlay_process_bootstrap.dart'
+    show OverlayWindowApp, OverlayWindowAppState;
 import 'package:grenade_helper/models.dart';
 import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
@@ -2338,5 +2340,493 @@ void main() {
 
     expect(bodyError, isNull);
     expect(zoneErrors, isEmpty);
+  });
+
+  testWidgets(
+      '悬浮窗隐藏命令后同帧排队 toggle_media_fullscreen_preview 不进入全屏且 navigationLocked 保持 false',
+      (tester) async {
+    tester.view.physicalSize = const Size(1200, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    TestWidgetsFlutterBinding.ensureInitialized();
+    SharedPreferences.setMockInitialValues({});
+    const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+    const winChannel = MethodChannel('window_manager');
+    var enterFullscreenCalls = 0;
+
+    late Directory tmpDir;
+    late Isar isar;
+    late SettingsService settings;
+    await tester.runAsync(() async {
+      await _initIsarCoreForWidgetTest();
+      tmpDir = await Directory.systemTemp.createTemp('gh_ovl_hide_fs_');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(winChannel, (call) async {
+        if (call.method == 'setFullScreen') {
+          final args = call.arguments;
+          final isFull =
+              args is Map ? args['isFullScreen'] == true : args == true;
+          if (isFull) enterFullscreenCalls++;
+        }
+        if (call.method == 'getBounds') {
+          return <String, dynamic>{
+            'x': 200.0,
+            'y': 120.0,
+            'width': 550.0,
+            'height': 850.0,
+          };
+        }
+        return null;
+      });
+
+      isar = await _openWidgetTestIsar(
+        tmpDir,
+        'ovl_hide_fs_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      settings = SettingsService();
+      await settings.init();
+    });
+    final ipcServer = OverlayIpcServer(
+      isar: isar,
+      settingsService: settings,
+    );
+    final overlayAppKey = GlobalKey<OverlayWindowAppState>();
+    final overlayState = OverlayStateService();
+    final isVisibleNotifier = ValueNotifier<bool>(true);
+
+    overlayState.applyMapSnapshot(
+      const OverlayMapSnapshot(
+        mapId: 1,
+        mapName: 'Mirage',
+        layerId: 10,
+        layerAssetPath: '',
+        grenades: [
+          OverlayGrenadeItem(
+            id: 1,
+            title: 'A1烟',
+            type: GrenadeType.smoke,
+            xRatio: 0.4,
+            yRatio: 0.4,
+            steps: [
+              OverlayStepItem(
+                stepIndex: 0,
+                title: '瞄点',
+                description: '对准窗框',
+                medias: [
+                  OverlayMediaItem(
+                    localPath: 'missing_preview.png',
+                    type: MediaType.image,
+                    sortOrder: 0,
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+
+    late OverlayIpcClient ipcClient;
+    var clientCreated = false;
+    try {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: OverlayWindowApp(
+            key: overlayAppKey,
+            initialHotkeys: _createTestHotkeys(),
+            overlayState: overlayState,
+            isVisibleListenable: isVisibleNotifier,
+            onClose: () async {},
+            onMinimize: () async {},
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final receivedCmds = <String>[];
+      final commandsHandled = <String>[];
+      await tester.runAsync(() async {
+        var desiredVisible = true;
+        var visibilityQueue = Future<void>.value();
+        Future<void> enqueueVisibilityOp(Future<void> Function() task) {
+          final next = visibilityQueue.then((_) => task());
+          visibilityQueue = next.catchError((Object _) {});
+          return next;
+        }
+
+        final info = await ipcServer.startServerForTesting();
+        ipcClient = OverlayIpcClient(port: info.port, token: info.token);
+        clientCreated = true;
+        await ipcClient.connectAndAwaitInit();
+        ipcClient.onCommand = (cmd, _) async {
+          receivedCmds.add(cmd);
+          if (cmd == 'hide_overlay') {
+            desiredVisible = false;
+            await enqueueVisibilityOp(() async {
+              isVisibleNotifier.value = false;
+            });
+            commandsHandled.add(cmd);
+          } else if (cmd == 'toggle_media_fullscreen_preview') {
+            await enqueueVisibilityOp(() async {
+              if (!desiredVisible || !isVisibleNotifier.value) {
+                commandsHandled.add('toggle_skipped');
+                return;
+              }
+              await overlayAppKey.currentState?.overlayWindowKey.currentState
+                  ?.toggleMediaFullscreenPreview();
+              commandsHandled.add('toggle_executed');
+            });
+          }
+        };
+
+        ipcServer.sendCommand('hide_overlay');
+        ipcServer.sendCommand('toggle_media_fullscreen_preview');
+        final deadline = DateTime.now().add(const Duration(seconds: 3));
+        while (commandsHandled.length < 2) {
+          if (DateTime.now().isAfter(deadline)) {
+            throw TimeoutException(
+              'Timed out waiting overlay commands: received=$receivedCmds handled=$commandsHandled',
+            );
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+      });
+
+      await tester.pump();
+      expect(commandsHandled, equals(['hide_overlay', 'toggle_skipped']));
+      expect(isVisibleNotifier.value, isFalse);
+      expect(enterFullscreenCalls, 0);
+      expect(overlayState.isFullscreenPreviewActive, isFalse);
+      expect(overlayState.navigationLocked, isFalse);
+      expect(find.byType(OverlayFullscreenPreview), findsNothing);
+
+      await overlayAppKey.currentState!.overlayWindowKey.currentState!
+          .toggleMediaFullscreenPreview();
+      await tester.pump();
+      expect(enterFullscreenCalls, 0);
+      expect(overlayState.isFullscreenPreviewActive, isFalse);
+      expect(overlayState.navigationLocked, isFalse);
+      expect(tester.takeException(), isNull);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() async {
+        if (clientCreated) {
+          await ipcClient.close();
+        }
+        await ipcServer.dispose();
+        if (isar.isOpen) {
+          await isar.close(deleteFromDisk: true);
+        }
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+      overlayState.dispose();
+      isVisibleNotifier.dispose();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, null);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(winChannel, null);
+    }
+  });
+
+  test(
+      'OverlayIpcServer 与 OverlayIpcClient 收到畸形 JSON、非数字坐标帧及缺失 args 的 init 时不崩溃且立即拒绝 init',
+      () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    await _initIsarCoreForWidgetTest();
+    SharedPreferences.setMockInitialValues({});
+    final tmpDir = await Directory.systemTemp.createTemp('gh_ovl_malformed_');
+    const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+    final isar = await _openWidgetTestIsar(
+      tmpDir,
+      'ovl_malformed_${DateTime.now().microsecondsSinceEpoch}',
+    );
+    final settings = SettingsService();
+    await settings.init();
+    final ipcServer = OverlayIpcServer(
+      isar: isar,
+      settingsService: settings,
+    );
+
+    addTearDown(() async {
+      await ipcServer.dispose();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, null);
+      if (isar.isOpen) {
+        await isar.close(deleteFromDisk: true);
+      }
+      if (await tmpDir.exists()) {
+        await tmpDir.delete(recursive: true);
+      }
+    });
+
+    final zoneErrors = <Object>[];
+    Object? bodyError;
+    await runZonedGuarded(() async {
+      try {
+        // 1) 服务端接收畸形 JSON、非数字坐标/速度帧后仍可正常处理后续合法消息
+        final info = await ipcServer.startServerForTesting();
+        final ws = await WebSocket.connect(
+          'ws://127.0.0.1:${info.port}/?token=${info.token}',
+        );
+        addTearDown(() => ws.close().catchError((Object _) {}));
+        final serverMsgs = <String>[];
+        final sub = ws.listen((raw) {
+          if (raw is String) serverMsgs.add(raw);
+        });
+        addTearDown(sub.cancel);
+        for (var i = 0; i < 100 && serverMsgs.isEmpty; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+
+        ws.add('not-valid-json{');
+        ws.add('[]');
+        ws.add(jsonEncode({'event': 123, 'args': 'bad'}));
+        ws.add(jsonEncode({
+          'event': 'bounds_changed',
+          'args': {'x': 'abc', 'y': 10},
+        }));
+        ws.add(jsonEncode({
+          'event': 'nav_speed_changed',
+          'args': {'speed': 'fast'},
+        }));
+        ws.add(jsonEncode({
+          'event': 'media_released',
+          'args': {'requestId': 'nan'},
+        }));
+        ws.add(jsonEncode({
+          'event': 'bounds_changed',
+          'args': {'x': 333, 'y': 222},
+        }));
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+        await ipcServer.closeSocketQuietlyForTesting();
+        expect(settings.getOverlayX(), 333.0);
+        expect(settings.getOverlayY(), 222.0);
+
+        // 2) 客户端对缺失 args 或畸形 JSON 的 init 立即抛错断连，不等 10s 超时
+        var mode = 'missing_args';
+        final mockServer =
+            await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => mockServer.close(force: true));
+        WebSocket? serverWs;
+        addTearDown(() async => serverWs?.close().catchError((Object _) {}));
+        mockServer.listen((req) async {
+          final socket = await WebSocketTransformer.upgrade(req);
+          unawaited(socket.drain<void>());
+          serverWs = socket;
+          if (mode == 'missing_args') {
+            socket.add(jsonEncode({'cmd': 'init'}));
+          } else if (mode == 'bad_json') {
+            socket.add('{not-json');
+          } else {
+            socket.add(jsonEncode({
+              'cmd': 'init',
+              'args': OverlayInitConfig(
+                x: 10,
+                y: 20,
+                sizeIndex: 1,
+                opacity: 0.9,
+                navSpeedLevel: 2,
+                useLegacyIcons: false,
+                hotkeys: const {},
+                mapSnapshot: null,
+              ).toJson(),
+            }));
+          }
+        });
+
+        final missingArgsClient =
+            OverlayIpcClient(port: mockServer.port, token: 't1');
+        var disconnectedMissing = false;
+        missingArgsClient.onDisconnected = () => disconnectedMissing = true;
+        addTearDown(missingArgsClient.close);
+        final swMissing = Stopwatch()..start();
+        await expectLater(
+          missingArgsClient.connectAndAwaitInit(),
+          throwsA(isA<StateError>()),
+        );
+        swMissing.stop();
+        expect(swMissing.elapsedMilliseconds, lessThan(1500));
+        expect(disconnectedMissing, isTrue);
+
+        mode = 'bad_json';
+        final badJsonClient =
+            OverlayIpcClient(port: mockServer.port, token: 't2');
+        var disconnectedBadJson = false;
+        badJsonClient.onDisconnected = () => disconnectedBadJson = true;
+        addTearDown(badJsonClient.close);
+        final swBad = Stopwatch()..start();
+        await expectLater(
+          badJsonClient.connectAndAwaitInit(),
+          throwsA(isA<FormatException>()),
+        );
+        swBad.stop();
+        expect(swBad.elapsedMilliseconds, lessThan(1500));
+        expect(disconnectedBadJson, isTrue);
+
+        mode = 'ok';
+        final okClient = OverlayIpcClient(port: mockServer.port, token: 't3');
+        addTearDown(okClient.close);
+        final receivedCmds = <String>[];
+        okClient.onCommand = (cmd, _) => receivedCmds.add(cmd);
+        await okClient.connectAndAwaitInit();
+        serverWs!.add('{broken-after-init');
+        serverWs!.add('[]');
+        serverWs!.add(jsonEncode({'cmd': 42}));
+        serverWs!.add(jsonEncode({'cmd': 'next_step'}));
+        for (var i = 0; i < 40 && receivedCmds.isEmpty; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(receivedCmds, equals(['next_step']));
+      } catch (e) {
+        bodyError = e;
+      }
+    }, (error, _) {
+      zoneErrors.add(error);
+    });
+
+    expect(bodyError, isNull);
+    expect(zoneErrors, isEmpty);
+  });
+
+  test(
+      'OverlayIpcServer.closeSocketQuietlyForTesting 取消防抖器，快速与 50ms 后重连新客户端均不误推过期防抖快照',
+      () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    await _initIsarCoreForWidgetTest();
+    SharedPreferences.setMockInitialValues({});
+    final tmpDir = await Directory.systemTemp.createTemp('gh_ovl_debounce_');
+    const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+    final isar = await _openWidgetTestIsar(
+      tmpDir,
+      'ovl_debounce_${DateTime.now().microsecondsSinceEpoch}',
+    );
+    final settings = SettingsService();
+    await settings.init();
+    late GameMap map;
+    late MapLayer layer;
+    await isar.writeTxn(() async {
+      map = GameMap(name: 'Mirage', backgroundPath: '');
+      layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      await isar.gameMaps.put(map);
+      await isar.mapLayers.put(layer);
+      layer.map.value = map;
+      await layer.map.save();
+      map.layers.add(layer);
+      await map.layers.save();
+    });
+
+    final ipcServer = OverlayIpcServer(
+      isar: isar,
+      settingsService: settings,
+    );
+    ipcServer.setActiveMap(map, layer);
+
+    addTearDown(() async {
+      await ipcServer.dispose();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, null);
+      if (isar.isOpen) {
+        await isar.close(deleteFromDisk: true);
+      }
+      if (await tmpDir.exists()) {
+        await tmpDir.delete(recursive: true);
+      }
+    });
+
+    final info = await ipcServer.startServerForTesting();
+    Future<void> waitInit(List<Map<String, dynamic>> msgs) async {
+      final deadline = DateTime.now().add(const Duration(seconds: 3));
+      while (!msgs.any((m) => m['cmd'] == 'init')) {
+        if (DateTime.now().isAfter(deadline)) {
+          throw TimeoutException('Timed out waiting init');
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+    }
+
+    // 1) 写库触发防抖后立即静默断连，在防抖期内快速重连新客户端不误推过期快照
+    final ws1 = await WebSocket.connect(
+      'ws://127.0.0.1:${info.port}/?token=${info.token}',
+    );
+    addTearDown(() => ws1.close().catchError((Object _) {}));
+    final msgs1 = <Map<String, dynamic>>[];
+    final sub1 = ws1.listen((raw) {
+      if (raw is String) msgs1.add(jsonDecode(raw) as Map<String, dynamic>);
+    });
+    addTearDown(sub1.cancel);
+    await waitInit(msgs1);
+
+    await isar.writeTxn(() async {
+      final g = Grenade(
+        title: '断连防抖道具1',
+        type: GrenadeType.smoke,
+        team: TeamType.t,
+        xRatio: 0.2,
+        yRatio: 0.2,
+      );
+      await isar.grenades.put(g);
+      g.layer.value = layer;
+      await g.layer.save();
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    await ipcServer.closeSocketQuietlyForTesting();
+
+    final ws2 = await WebSocket.connect(
+      'ws://127.0.0.1:${info.port}/?token=${info.token}',
+    );
+    addTearDown(() => ws2.close().catchError((Object _) {}));
+    final msgs2 = <Map<String, dynamic>>[];
+    final sub2 = ws2.listen((raw) {
+      if (raw is String) msgs2.add(jsonDecode(raw) as Map<String, dynamic>);
+    });
+    addTearDown(sub2.cancel);
+    await waitInit(msgs2);
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+    expect(
+      msgs2.where((m) => m['cmd'] == 'set_map_snapshot'),
+      isEmpty,
+    );
+
+    // 2) 再次触发防抖后静默断连，等待 60ms（超过 50ms 防抖期）后重连同样无过期快照
+    await isar.writeTxn(() async {
+      final g = Grenade(
+        title: '断连防抖道具2',
+        type: GrenadeType.flash,
+        team: TeamType.ct,
+        xRatio: 0.6,
+        yRatio: 0.6,
+      );
+      await isar.grenades.put(g);
+      g.layer.value = layer;
+      await g.layer.save();
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    await ipcServer.closeSocketQuietlyForTesting();
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+
+    final ws3 = await WebSocket.connect(
+      'ws://127.0.0.1:${info.port}/?token=${info.token}',
+    );
+    addTearDown(() => ws3.close().catchError((Object _) {}));
+    final msgs3 = <Map<String, dynamic>>[];
+    final sub3 = ws3.listen((raw) {
+      if (raw is String) msgs3.add(jsonDecode(raw) as Map<String, dynamic>);
+    });
+    addTearDown(sub3.cancel);
+    await waitInit(msgs3);
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+    expect(
+      msgs3.where((m) => m['cmd'] == 'set_map_snapshot'),
+      isEmpty,
+    );
   });
 }

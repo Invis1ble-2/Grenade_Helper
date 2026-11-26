@@ -67,7 +67,7 @@ class _AreaAutoTagPreviewScreenState
     super.dispose();
   }
 
-  Future<void> _loadData({bool showLoading = true}) async {
+  Future<bool> _loadData({bool showLoading = true}) async {
     final generation = ++_loadGeneration;
     if (showLoading) {
       setState(() => _isLoading = true);
@@ -77,7 +77,7 @@ class _AreaAutoTagPreviewScreenState
         widget.area,
         previewLayerId: _selectedPreviewLayerId,
       );
-      if (!mounted || generation != _loadGeneration) return;
+      if (!mounted || generation != _loadGeneration) return false;
       setState(() {
         _layer = evaluation.previewLayer;
         _availableLayers = evaluation.availableLayers;
@@ -89,6 +89,18 @@ class _AreaAutoTagPreviewScreenState
         _existingTagGrenadeIds = evaluation.existingTagGrenadeIds;
         _strokeGroups = evaluation.previewLayerStrokeGroups;
       });
+      return true;
+    } catch (e) {
+      if (mounted && generation == _loadGeneration) {
+        setState(() => _selectedPreviewLayerId = _layer?.id);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('加载区域预览失败: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+      return false;
     } finally {
       if (mounted && generation == _loadGeneration && _isLoading) {
         setState(() => _isLoading = false);
@@ -98,19 +110,21 @@ class _AreaAutoTagPreviewScreenState
 
   Future<void> _syncAreaTag() async {
     if (_isSyncing) return;
+    final useImpactPoint = _tagByImpact;
     setState(() => _isSyncing = true);
 
     try {
-      final result = await _areaService.syncAreaTag(widget.area,
-          useImpactPoint: _tagByImpact);
+      final result = await _areaService.syncAreaTag(
+        widget.area,
+        useImpactPoint: useImpactPoint,
+      );
       sendOverlayCommand('reload_data');
 
       if (!mounted) return;
-      setState(() => _isSyncing = false);
 
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: Text(
-            '${_tagByImpact ? "按爆点" : "按站位"}同步：处理${result.processedGrenades}个，命中${result.matchedGrenades}个，新增${result.addedLinks}条，移除${result.removedLinks}条'),
+            '${useImpactPoint ? "按爆点" : "按站位"}同步：处理${result.processedGrenades}个，命中${result.matchedGrenades}个，新增${result.addedLinks}条，移除${result.removedLinks}条'),
         backgroundColor: Colors.green,
       ));
       await _loadData(showLoading: false);
@@ -187,7 +201,7 @@ class _AreaAutoTagPreviewScreenState
         title: Text('区域可视化标注 - ${widget.area.name}'),
         actions: [
           IconButton(
-            onPressed: _isLoading ? null : _loadData,
+            onPressed: (_isLoading || _isSyncing) ? null : _loadData,
             icon: const Icon(Icons.refresh),
             tooltip: '刷新数据',
           ),
@@ -205,6 +219,7 @@ class _AreaAutoTagPreviewScreenState
                       showImpact: _showImpact,
                       tagByImpact: _tagByImpact,
                       showOnlyMatched: _showOnlyMatched,
+                      isSyncing: _isSyncing,
                       onShowImpactChanged: (v) =>
                           setState(() => _showImpact = v),
                       onTagByImpactChanged: (v) =>
@@ -251,13 +266,16 @@ class _AreaAutoTagPreviewScreenState
                 child: ChoiceChip(
                   label: Text(layer.name),
                   selected: layer.id == _layer?.id,
-                  onSelected: (selected) {
-                    if (!selected || layer.id == _selectedPreviewLayerId) {
-                      return;
-                    }
-                    setState(() => _selectedPreviewLayerId = layer.id);
-                    _loadData(showLoading: false);
-                  },
+                  onSelected: _isSyncing
+                      ? null
+                      : (selected) {
+                          if (!selected ||
+                              layer.id == _selectedPreviewLayerId) {
+                            return;
+                          }
+                          setState(() => _selectedPreviewLayerId = layer.id);
+                          _loadData(showLoading: false);
+                        },
                 ),
               ),
             ),
