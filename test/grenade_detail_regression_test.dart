@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' show Abi;
 import 'dart:io';
@@ -1094,4 +1095,212 @@ void main() {
       }
     });
   });
+
+  group('第十三轮 GrenadeDetailScreen 删库挂起态安全回归', () {
+    testWidgets('异步删除挂起期间禁用删除按钮、拦截返回弹窗，顶层覆盖弹窗时删毕仍精确移除详情页自身路由',
+        timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory tempDir;
+      late Isar realIsar;
+      late int grenadeId;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_detail_del_gate_');
+        realIsar = await _openTestIsar(
+          tempDir,
+          'detail_del_gate_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        final map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        final grenade = Grenade(
+          title: '待删详情道具',
+          type: GrenadeType.smoke,
+          xRatio: 0.4,
+          yRatio: 0.4,
+        );
+        await realIsar.writeTxn(() async {
+          await realIsar.gameMaps.put(map);
+          await realIsar.mapLayers.put(layer);
+          layer.map.value = map;
+          await layer.map.save();
+          map.layers.add(layer);
+          await map.layers.save();
+          grenadeId = await realIsar.grenades.put(grenade);
+          grenade.layer.value = layer;
+          await grenade.layer.save();
+        });
+      });
+
+      final deleteGate = Completer<void>();
+      final deleteEntered = Completer<void>();
+      var gateEnabled = false;
+      final proxyIsar = _DetailGateWriteTxnIsar(
+        realIsar,
+        onWriteTxn: () async {
+          if (!gateEnabled) return;
+          if (!deleteEntered.isCompleted) deleteEntered.complete();
+          await deleteGate.future;
+        },
+      );
+
+      try {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(proxyIsar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: Scaffold(
+                body: Builder(
+                  builder: (ctx) => Center(
+                    child: ElevatedButton(
+                      onPressed: () {
+                        Navigator.of(ctx).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => GrenadeDetailScreen(
+                              grenadeId: grenadeId,
+                              isEditing: true,
+                            ),
+                          ),
+                        );
+                      },
+                      child: const Text('打开待删详情'),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('打开待删详情'));
+        await tester.pump();
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+          if (find.byIcon(Icons.delete_outline).evaluate().isNotEmpty) break;
+        }
+        expect(find.byType(GrenadeDetailScreen), findsOneWidget);
+
+        // 先改动标题使 _hasTitleChanges 为真，以验证删除挂起期间不会弹出未保存提示
+        await tester.enterText(find.byType(TextField), '修改后待删标题');
+        await tester.pump();
+
+        gateEnabled = true;
+        await tester.tap(find.byIcon(Icons.delete_outline));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.tap(find.text('删除'));
+        await tester.pump();
+
+        for (var i = 0; i < 40 && !deleteEntered.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        expect(deleteEntered.isCompleted, isTrue);
+
+        final delBtn = tester.widget<IconButton>(
+          find.ancestor(
+            of: find.byIcon(Icons.delete_outline),
+            matching: find.byType(IconButton),
+          ),
+        );
+        expect(delBtn.onPressed, isNull);
+
+        // 删除挂起期间触发系统返回，必须被拦截而不弹出未保存标题询问框
+        await tester.binding.handlePopRoute();
+        await tester.pump();
+        expect(find.textContaining('未保存'), findsNothing);
+        expect(find.byType(GrenadeDetailScreen), findsOneWidget);
+
+        // 再在详情页上方推入独立弹窗覆盖，验证删毕精确 removeRoute 移除详情页自身
+        final detailCtx = tester.element(find.byType(GrenadeDetailScreen));
+        unawaited(
+          showDialog<void>(
+            context: detailCtx,
+            builder: (dialogCtx) => AlertDialog(
+              title: const Text('删除期间上层弹窗'),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogCtx),
+                  child: const Text('关闭上层弹窗'),
+                ),
+              ],
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.text('删除期间上层弹窗'), findsOneWidget);
+
+        deleteGate.complete();
+        for (var i = 0; i < 50; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+          if (find.byType(GrenadeDetailScreen).evaluate().isEmpty) break;
+        }
+        expect(find.byType(GrenadeDetailScreen), findsNothing);
+        expect(find.text('删除期间上层弹窗'), findsOneWidget);
+
+        await tester.tap(find.text('关闭上层弹窗'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.text('打开待删详情'), findsOneWidget);
+        expect(realIsar.grenades.getSync(grenadeId), isNull);
+        expect(tester.takeException(), isNull);
+      } finally {
+        if (!deleteGate.isCompleted) deleteGate.complete();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 100));
+        await tester.runAsync(() async {
+          if (realIsar.isOpen) {
+            await realIsar.close(deleteFromDisk: true);
+          }
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      }
+    });
+  });
+}
+
+class _DetailGateWriteTxnIsar implements Isar {
+  final Isar _real;
+  final Future<void> Function() onWriteTxn;
+
+  _DetailGateWriteTxnIsar(this._real, {required this.onWriteTxn});
+
+  @override
+  IsarCollection<T> collection<T>() => _real.collection<T>();
+
+  @override
+  Future<T> writeTxn<T>(
+    Future<T> Function() callback, {
+    bool silent = false,
+  }) async {
+    await onWriteTxn();
+    return _real.writeTxn(callback, silent: silent);
+  }
+
+  @override
+  bool get isOpen => _real.isOpen;
+
+  @override
+  String get name => _real.name;
+
+  @override
+  String? get directory => _real.directory;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

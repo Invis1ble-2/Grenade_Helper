@@ -255,6 +255,9 @@ MapImageBounds computeMapImageBounds(
   double containerWidth,
   double containerHeight,
 ) {
+  if (containerWidth <= 0 || containerHeight <= 0) {
+    return (width: 0.0, height: 0.0, offsetX: 0.0, offsetY: 0.0);
+  }
   const double imageAspectRatio = 1.0;
   final double containerAspectRatio = containerWidth / containerHeight;
 
@@ -285,6 +288,9 @@ MapVisibleRatioRect computeVisibleImageRatioRect({
   required Offset position,
   required MapImageBounds imageBounds,
 }) {
+  if (imageBounds.width <= 0 || imageBounds.height <= 0) {
+    return (left: 0.0, top: 0.0, right: 1.0, bottom: 1.0);
+  }
   final safeScale = scale <= 0 ? 1.0 : scale;
   final viewportCenter =
       Offset(constraints.maxWidth / 2, constraints.maxHeight / 2);

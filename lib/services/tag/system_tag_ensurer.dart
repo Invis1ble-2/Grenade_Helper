@@ -74,6 +74,32 @@ class SystemTagEnsurer {
     await prefs.setStringList(prefsKey, current.toList()..sort());
   }
 
+  Future<void> clearDeletedBuiltinAreaKeys(
+    int mapId,
+    Iterable<({String tagUuid, String layerName})> entries,
+  ) async {
+    final targets = entries
+        .map((e) => buildDeletedBuiltinAreaKey(e.tagUuid, e.layerName))
+        .where((e) => e.isNotEmpty)
+        .toSet();
+    if (targets.isEmpty) return;
+
+    final prefs = await SharedPreferences.getInstance();
+    final key = _deletedBuiltinAreaPrefsKey(mapId);
+    final current = (prefs.getStringList(key) ?? const <String>[])
+        .map(_normalizeBuiltinAreaKeyEntry)
+        .where((e) => e.isNotEmpty)
+        .toSet();
+    final before = current.length;
+    current.removeAll(targets);
+    if (current.length == before) return;
+    if (current.isEmpty) {
+      await prefs.remove(key);
+      return;
+    }
+    await prefs.setStringList(key, current.toList()..sort());
+  }
+
   Future<void> clearDeletedBuiltinAreaKeysForMap(int mapId) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_deletedBuiltinAreaPrefsKey(mapId));

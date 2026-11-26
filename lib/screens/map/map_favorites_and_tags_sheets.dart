@@ -738,6 +738,7 @@ Future<void> showDeleteFavoriteFolderDialog({
   final folder = folderData.folder;
   final count = folderData.grenades.length;
 
+  final FavoriteFolderDeleteStrategy? strategy;
   if (count == 0) {
     final confirmed = await showDialog<bool>(
       context: hostContext,
@@ -755,37 +756,34 @@ Future<void> showDeleteFavoriteFolderDialog({
       ),
     );
     if (confirmed != true) return;
-    await folderService.deleteFolder(
-        folder.id, FavoriteFolderDeleteStrategy.unfavorite);
-    return;
-  }
-
-  final strategy = await showDialog<FavoriteFolderDeleteStrategy>(
-    context: hostContext,
-    builder: (ctx) => AlertDialog(
-      title: const Text('删除非空收藏夹'),
-      content: Text('收藏夹「${folder.name}」中有 $count 个道具。\n请选择删除后如何处理这些收藏道具：'),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(ctx, null),
-          child: const Text('取消'),
-        ),
-        TextButton(
-          onPressed: () =>
-              Navigator.pop(ctx, FavoriteFolderDeleteStrategy.unfavorite),
-          child: const Text('取消收藏'),
-        ),
-        if (!folderService.isDefaultFolder(folder))
-          ElevatedButton(
-            onPressed: () =>
-                Navigator.pop(ctx, FavoriteFolderDeleteStrategy.moveToDefault),
-            child: const Text('迁移到默认夹'),
+    strategy = FavoriteFolderDeleteStrategy.unfavorite;
+  } else {
+    strategy = await showDialog<FavoriteFolderDeleteStrategy>(
+      context: hostContext,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除非空收藏夹'),
+        content: Text('收藏夹「${folder.name}」中有 $count 个道具。\n请选择删除后如何处理这些收藏道具：'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, null),
+            child: const Text('取消'),
           ),
-      ],
-    ),
-  );
-
-  if (strategy == null) return;
+          TextButton(
+            onPressed: () =>
+                Navigator.pop(ctx, FavoriteFolderDeleteStrategy.unfavorite),
+            child: const Text('取消收藏'),
+          ),
+          if (!folderService.isDefaultFolder(folder))
+            ElevatedButton(
+              onPressed: () => Navigator.pop(
+                  ctx, FavoriteFolderDeleteStrategy.moveToDefault),
+              child: const Text('迁移到默认夹'),
+            ),
+        ],
+      ),
+    );
+    if (strategy == null) return;
+  }
 
   try {
     await folderService.deleteFolder(folder.id, strategy);

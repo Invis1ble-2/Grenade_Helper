@@ -25,6 +25,7 @@ class OverlayIpcClient {
   bool _isReplaying = false;
   bool _drainScheduled = false;
   bool _closed = false;
+  bool _disconnectNotified = false;
   VoidCallback? onDisconnected;
 
   OverlayCommandHandler? get onCommand => _onCommand;
@@ -56,6 +57,9 @@ class OverlayIpcClient {
   }
 
   Future<OverlayInitConfig> connectAndAwaitInit() async {
+    if (_closed) {
+      throw StateError('OverlayIpcClient closed');
+    }
     final uri = Uri(
       scheme: 'ws',
       host: '127.0.0.1',
@@ -64,6 +68,12 @@ class OverlayIpcClient {
     );
 
     final socket = await WebSocket.connect(uri.toString());
+    if (_closed) {
+      try {
+        await socket.close();
+      } catch (_) {}
+      throw StateError('OverlayIpcClient closed');
+    }
     _socket = socket;
     final initCompleter = Completer<OverlayInitConfig>();
     // 防止超时后断连回调向无人监听的 Future 抛出未捕获错误
@@ -93,12 +103,17 @@ class OverlayIpcClient {
   }
 
   void sendEvent(String event, [Map<String, dynamic>? args]) {
+    if (_closed) return;
     final socket = _socket;
     if (socket == null || socket.readyState != WebSocket.open) return;
-    socket.add(jsonEncode({
-      'event': event,
-      if (args != null) 'args': args,
-    }));
+    try {
+      socket.add(jsonEncode({
+        'event': event,
+        if (args != null) 'args': args,
+      }));
+    } catch (e) {
+      debugPrint('[OverlayIpcClient] Failed to send event $event: $e');
+    }
   }
 
   Future<void> close() async {
@@ -189,6 +204,8 @@ class OverlayIpcClient {
     if (!initCompleter.isCompleted) {
       initCompleter.completeError(error);
     }
+    if (_closed || _disconnectNotified) return;
+    _disconnectNotified = true;
     onDisconnected?.call();
   }
 }

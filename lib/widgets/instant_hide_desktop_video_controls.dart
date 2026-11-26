@@ -8,7 +8,9 @@ import 'package:chewie/src/material/widgets/options_dialog.dart';
 import 'package:chewie/src/material/widgets/playback_speed_dialog.dart';
 import 'package:chewie/src/models/option_item.dart';
 import 'package:chewie/src/notifiers/index.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:video_player/video_player.dart';
@@ -21,11 +23,13 @@ class InstantHideDesktopVideoControls extends StatefulWidget {
   const InstantHideDesktopVideoControls({
     this.showPlayButton = true,
     this.isHostActive,
+    this.hostActiveListenable,
     super.key,
   });
 
   final bool showPlayButton;
   final bool Function()? isHostActive;
+  final ValueListenable<bool>? hostActiveListenable;
 
   @override
   State<StatefulWidget> createState() {
@@ -58,15 +62,63 @@ class _InstantHideDesktopVideoControlsState
   VideoPlayerController? _controller;
   ChewieController? _chewieController;
   late final FocusNode _focusNode;
+  final Set<ModalRoute<dynamic>> _activeModalRoutes = <ModalRoute<dynamic>>{};
 
   VideoPlayerController get controller => _controller!;
   ChewieController get chewieController => _chewieController!;
   bool get _canMutateNotifier =>
-      mounted && (widget.isHostActive?.call() ?? true);
+      mounted &&
+      (widget.hostActiveListenable?.value ?? true) &&
+      (widget.isHostActive?.call() ?? true);
 
   void _setHideStuff(bool value) {
     if (!_canMutateNotifier) return;
     notifier.hideStuff = value;
+  }
+
+  void _trackModalRoute(BuildContext sheetContext) {
+    final route = ModalRoute.of(sheetContext);
+    if (route == null || !_activeModalRoutes.add(route)) return;
+    route.completed.whenComplete(() => _activeModalRoutes.remove(route));
+  }
+
+  void _dismissActiveModalRoutes({required bool defer}) {
+    if (_activeModalRoutes.isEmpty) return;
+    final routes = _activeModalRoutes.toList(growable: false);
+    void dismiss() {
+      for (final route in routes.reversed) {
+        if (!route.isActive) continue;
+        final navigator = route.navigator;
+        if (navigator == null || !navigator.mounted) continue;
+        if (route.isCurrent) {
+          navigator.pop();
+        } else {
+          navigator.removeRoute(route);
+        }
+      }
+    }
+
+    if (defer) {
+      Timer.run(dismiss);
+    } else {
+      dismiss();
+    }
+  }
+
+  void _handleHostActiveChanged() {
+    if (_canMutateNotifier) return;
+    _cancelTimers();
+    final isLockedPhase = SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks;
+    _dismissActiveModalRoutes(defer: isLockedPhase);
+    if (!mounted) return;
+    if (isLockedPhase) {
+      scheduleMicrotask(() {
+        if (mounted) setState(() {});
+      });
+    } else {
+      setState(() {});
+    }
   }
 
   @override
@@ -74,6 +126,17 @@ class _InstantHideDesktopVideoControlsState
     super.initState();
     _focusNode = FocusNode();
     notifier = Provider.of<PlayerNotifier>(context, listen: false);
+    widget.hostActiveListenable?.addListener(_handleHostActiveChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant InstantHideDesktopVideoControls oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.hostActiveListenable != widget.hostActiveListenable) {
+      oldWidget.hostActiveListenable?.removeListener(_handleHostActiveChanged);
+      widget.hostActiveListenable?.addListener(_handleHostActiveChanged);
+      _handleHostActiveChanged();
+    }
   }
 
   @override
@@ -94,7 +157,9 @@ class _InstantHideDesktopVideoControlsState
 
   @override
   void dispose() {
+    widget.hostActiveListenable?.removeListener(_handleHostActiveChanged);
     _dispose();
+    _dismissActiveModalRoutes(defer: true);
     _focusNode.dispose();
     super.dispose();
   }
@@ -133,6 +198,11 @@ class _InstantHideDesktopVideoControlsState
 
   @override
   Widget build(BuildContext context) {
+    // 宿主失活后立即卸载控件与进度条手势子树，不再触碰已销毁控制器或共享 Notifier
+    if (!_canMutateNotifier) {
+      return const SizedBox.shrink();
+    }
+
     if (_latestValue.hasError) {
       return chewieController.errorBuilder?.call(
             context,
@@ -140,11 +210,6 @@ class _InstantHideDesktopVideoControlsState
                 '视频播放出错',
           ) ??
           const Center(child: Icon(Icons.error, color: Colors.white, size: 42));
-    }
-
-    // 宿主失活后立即卸载控件与进度条手势子树，不再触碰已销毁控制器或共享 Notifier
-    if (!_canMutateNotifier) {
-      return const SizedBox.shrink();
     }
 
     final hideStuff = notifier.hideStuff;
@@ -300,8 +365,12 @@ class _InstantHideDesktopVideoControlsState
     if (!_canMutateNotifier) return;
     final options = <OptionItem>[
       OptionItem(
-        onTap: (context) async {
-          Navigator.pop(context);
+        onTap: (sheetContext) async {
+          if (!_canMutateNotifier) return;
+          final route = ModalRoute.of(sheetContext);
+          if (route != null && (!route.isActive || !route.isCurrent)) return;
+          Navigator.pop(sheetContext);
+          if (!_canMutateNotifier) return;
           _onSpeedButtonTap();
         },
         iconData: Icons.speed,
@@ -323,11 +392,18 @@ class _InstantHideDesktopVideoControlsState
         context: context,
         isScrollControlled: true,
         useRootNavigator: chewieController.useRootNavigator,
-        builder: (context) => OptionsDialog(
-          options: options,
-          cancelButtonText:
-              chewieController.optionsTranslation?.cancelButtonText,
-        ),
+        builder: (sheetContext) {
+          _trackModalRoute(sheetContext);
+          if (!_canMutateNotifier) {
+            _dismissActiveModalRoutes(defer: true);
+            return const SizedBox.shrink();
+          }
+          return OptionsDialog(
+            options: options,
+            cancelButtonText:
+                chewieController.optionsTranslation?.cancelButtonText,
+          );
+        },
       );
     }
 
@@ -345,10 +421,17 @@ class _InstantHideDesktopVideoControlsState
       context: context,
       isScrollControlled: true,
       useRootNavigator: chewieController.useRootNavigator,
-      builder: (context) => PlaybackSpeedDialog(
-        speeds: chewieController.playbackSpeeds,
-        selected: _latestValue.playbackSpeed,
-      ),
+      builder: (sheetContext) {
+        _trackModalRoute(sheetContext);
+        if (!_canMutateNotifier) {
+          _dismissActiveModalRoutes(defer: true);
+          return const SizedBox.shrink();
+        }
+        return PlaybackSpeedDialog(
+          speeds: chewieController.playbackSpeeds,
+          selected: _latestValue.playbackSpeed,
+        );
+      },
     );
 
     if (!_canMutateNotifier) return;

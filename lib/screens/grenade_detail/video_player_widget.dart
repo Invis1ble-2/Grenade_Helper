@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:chewie/chewie.dart';
+import 'package:chewie/src/material/widgets/playback_speed_dialog.dart';
 import 'package:chewie/src/notifiers/index.dart';
 import 'package:chewie/src/player_with_controls.dart';
 import 'package:flutter/material.dart';
@@ -41,6 +42,9 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
       _fullScreenClosingNotifiers = {};
   final Map<ValueNotifier<bool>, int> _closingNotifierRefCounts = {};
   final Set<ModalRoute<dynamic>> _pendingAutoPopRoutes = {};
+  final Set<ModalRoute<dynamic>> _activeOptionRoutes = {};
+  final Expando<bool> _disposedActiveNotifiers = Expando<bool>();
+  ValueNotifier<bool>? _controllerActiveNotifier;
   final Object _pendingMediaHandleToken = Object();
   String? _inflightInitPath;
   Future<void>? _inflightInitFuture;
@@ -305,7 +309,35 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
     final chewie = _chewieController;
     final video = _videoController;
     final fullScreenRoute = _fullScreenRoute;
-    if (chewie == null && video == null && fullScreenRoute == null) return;
+    final activeNotifier = _controllerActiveNotifier;
+    _controllerActiveNotifier = null;
+    final shouldDeferUiUpdates = !mounted ||
+        _disposed ||
+        SchedulerBinding.instance.schedulerPhase ==
+            SchedulerPhase.persistentCallbacks;
+    if (activeNotifier != null && activeNotifier.value) {
+      if (shouldDeferUiUpdates) {
+        scheduleMicrotask(() {
+          if (_disposedActiveNotifiers[activeNotifier] != true &&
+              activeNotifier.value) {
+            activeNotifier.value = false;
+          }
+        });
+      } else {
+        activeNotifier.value = false;
+      }
+    }
+    _dismissActiveOptionRoutes(defer: shouldDeferUiUpdates);
+    if (chewie == null && video == null && fullScreenRoute == null) {
+      if (activeNotifier != null) {
+        if (shouldDeferUiUpdates) {
+          scheduleMicrotask(() => _disposeActiveNotifier(activeNotifier));
+        } else {
+          _disposeActiveNotifier(activeNotifier);
+        }
+      }
+      return;
+    }
 
     try {
       final isFullScreen =
@@ -384,11 +416,101 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
         await _waitForEndOfFrame();
       }
       chewie?.dispose();
+      _disposeActiveNotifier(activeNotifier);
       if (video != null) {
         await video.dispose();
       }
     } finally {
+      _disposeActiveNotifier(activeNotifier);
       _disposingControllerPath = null;
+    }
+  }
+
+  void _disposeActiveNotifier(ValueNotifier<bool>? notifier) {
+    if (notifier == null || _disposedActiveNotifiers[notifier] == true) {
+      return;
+    }
+    _disposedActiveNotifiers[notifier] = true;
+    if (notifier.value) {
+      notifier.value = false;
+    }
+    notifier.dispose();
+  }
+
+  void _trackOptionRoute(BuildContext sheetContext) {
+    final route = ModalRoute.of(sheetContext);
+    if (route == null || !_activeOptionRoutes.add(route)) return;
+    route.completed.whenComplete(() => _activeOptionRoutes.remove(route));
+  }
+
+  void _dismissActiveOptionRoutes({required bool defer}) {
+    if (_activeOptionRoutes.isEmpty) return;
+    final routes = _activeOptionRoutes.toList(growable: false);
+    void dismiss() {
+      for (final route in routes.reversed) {
+        if (!route.isActive) continue;
+        final navigator = route.navigator ?? _rootNavigator;
+        if (navigator == null || !navigator.mounted) continue;
+        if (route.isCurrent) {
+          navigator.pop();
+        } else {
+          navigator.removeRoute(route);
+        }
+      }
+    }
+
+    if (defer) {
+      Timer.run(dismiss);
+    } else {
+      dismiss();
+    }
+  }
+
+  Future<void> _showMobileOptionsSheet(
+    BuildContext sheetParentContext,
+    ChewieController chewie,
+    VideoPlayerController controller,
+  ) async {
+    bool isHostStillActive() =>
+        mounted &&
+        !_disposed &&
+        _activeDisposeFuture == null &&
+        identical(_chewieController, chewie) &&
+        identical(_videoController, controller);
+
+    if (!isHostStillActive()) {
+      await Completer<void>().future;
+      return;
+    }
+
+    final chosenSpeed = await showModalBottomSheet<double>(
+      context: sheetParentContext,
+      isScrollControlled: true,
+      useRootNavigator: chewie.useRootNavigator,
+      builder: (sheetCtx) {
+        _trackOptionRoute(sheetCtx);
+        if (!isHostStillActive()) {
+          _dismissActiveOptionRoutes(defer: true);
+          return const SizedBox.shrink();
+        }
+        return PlaybackSpeedDialog(
+          speeds: chewie.playbackSpeeds,
+          selected: controller.value.playbackSpeed,
+        );
+      },
+    );
+
+    if (!isHostStillActive()) {
+      // 宿主已失活时保持挂起，阻止原生 MaterialControls 恢复后重建 3 秒隐藏定时器
+      await Completer<void>().future;
+      return;
+    }
+    if (chosenSpeed != null) {
+      await controller.setPlaybackSpeed(chosenSpeed);
+      if (!isHostStillActive()) {
+        await Completer<void>().future;
+        return;
+      }
     }
   }
 
@@ -445,6 +567,7 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
     _inflightInitPath = normalizedPath;
     _inflightInitFuture = initAttempt.future;
     VideoPlayerController? controller;
+    ValueNotifier<bool>? createdActiveNotifier;
     try {
       controller = VideoPlayerController.file(targetFile);
       await controller.initialize();
@@ -452,16 +575,23 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
         await controller.dispose();
         return;
       }
+      final videoController = controller;
+      final activeNotifier = ValueNotifier<bool>(true);
+      createdActiveNotifier = activeNotifier;
+      _disposeActiveNotifier(_controllerActiveNotifier);
+      _controllerActiveNotifier = activeNotifier;
       late final ChewieController chewie;
       chewie = ChewieController(
-        videoPlayerController: controller,
+        videoPlayerController: videoController,
         autoPlay: false,
         looping: true,
         allowMuting: true,
         allowFullScreen: widget.allowFullScreen,
-        aspectRatio: controller.value.aspectRatio,
+        allowPlaybackSpeedChanging: SettingsService.isDesktop,
+        aspectRatio: videoController.value.aspectRatio,
         customControls: SettingsService.isDesktop
             ? InstantHideDesktopVideoControls(
+                hostActiveListenable: activeNotifier,
                 isHostActive: () =>
                     mounted &&
                     !_disposed &&
@@ -469,6 +599,10 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
                     identical(_chewieController, chewie),
               )
             : null,
+        optionsBuilder: SettingsService.isDesktop
+            ? null
+            : (ctx, extraOptions) =>
+                _showMobileOptionsSheet(ctx, chewie, videoController),
         routePageBuilder: _buildFullScreenRoutePage,
         errorBuilder: (context, errorMessage) {
           return Center(
@@ -479,7 +613,7 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
           );
         },
       );
-      _videoController = controller;
+      _videoController = videoController;
       _activeControllerPath = normalizedPath;
       _chewieController = chewie;
       _wasControllerFullScreen = chewie.isFullScreen;
@@ -489,6 +623,11 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
       }
       setState(() {});
     } catch (e) {
+      if (createdActiveNotifier != null &&
+          identical(_controllerActiveNotifier, createdActiveNotifier)) {
+        _controllerActiveNotifier = null;
+        _disposeActiveNotifier(createdActiveNotifier);
+      }
       if (controller != null) {
         if (controller.value.hasError || controller.value.isInitialized) {
           await controller.dispose();
@@ -536,6 +675,16 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
   @override
   void dispose() {
     _disposed = true;
+    final activeNotifierOnDispose = _controllerActiveNotifier;
+    if (activeNotifierOnDispose != null && activeNotifierOnDispose.value) {
+      scheduleMicrotask(() {
+        if (_disposedActiveNotifiers[activeNotifierOnDispose] != true &&
+            activeNotifierOnDispose.value) {
+          activeNotifierOnDispose.value = false;
+        }
+      });
+    }
+    _dismissActiveOptionRoutes(defer: true);
     final closingPaths = <String>{
       if (_activeControllerPath != null && _activeControllerPath!.isNotEmpty)
         _activeControllerPath!,

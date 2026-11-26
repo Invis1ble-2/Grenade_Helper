@@ -131,6 +131,7 @@ class _ImpactPointPickerScreenState
     final localPosition = box.globalToLocal(globalPosition);
     final size = box.size;
     final bounds = computePickerImageBounds(size.width, size.height);
+    if (bounds.width <= 0 || bounds.height <= 0) return null;
     final tapX = localPosition.dx - bounds.offsetX;
     final tapY = localPosition.dy - bounds.offsetY;
     return Offset(tapX / bounds.width, tapY / bounds.height);
@@ -287,6 +288,9 @@ class _ImpactPointPickerScreenState
             child: ClipRect(
               child: LayoutBuilder(
                 builder: (context, constraints) {
+                  if (constraints.maxWidth <= 0 || constraints.maxHeight <= 0) {
+                    return const ColoredBox(color: Colors.black);
+                  }
                   final imageBounds = computePickerImageBounds(
                       constraints.maxWidth, constraints.maxHeight);
                   final viewportSize =

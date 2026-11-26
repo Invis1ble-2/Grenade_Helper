@@ -184,6 +184,7 @@ class MapClusterListPanelContent extends ConsumerStatefulWidget {
 class _MapClusterListPanelContentState
     extends ConsumerState<MapClusterListPanelContent> {
   bool _isMultiSelectMode = false;
+  bool _isBatchDeleting = false;
   final Set<int> _selectedIds = <int>{};
   final Set<int> _dismissedIds = <int>{};
   final Map<int, int> _dismissRetryEpochs = <int, int>{};
@@ -201,6 +202,7 @@ class _MapClusterListPanelContentState
     if (oldWidget.layerId != widget.layerId ||
         !isSameCluster(oldWidget.cluster, widget.cluster)) {
       _isMultiSelectMode = false;
+      _isBatchDeleting = false;
       _selectedIds.clear();
       _dismissedIds.clear();
       _dismissRetryEpochs.clear();
@@ -430,9 +432,13 @@ class _MapClusterListPanelContentState
                           children: [
                             if (_isMultiSelectMode)
                               TextButton.icon(
-                                onPressed: _selectedIds.isEmpty
+                                onPressed: (_isBatchDeleting ||
+                                        _selectedIds.isEmpty)
                                     ? null
                                     : () async {
+                                        if (_isBatchDeleting) return;
+                                        final originLayerId = widget.layerId;
+                                        final originCluster = widget.cluster;
                                         final confirm = await showDialog<bool>(
                                           context: context,
                                           builder: (ctx) => AlertDialog(
@@ -466,36 +472,67 @@ class _MapClusterListPanelContentState
                                             ],
                                           ),
                                         );
-                                        if (confirm == true) {
-                                          final selectedSet =
-                                              _selectedIds.toSet();
-                                          final toDelete = activeGrenades
-                                              .where((g) =>
-                                                  selectedSet.contains(g.id))
-                                              .toList();
-                                          if (toDelete.isEmpty) {
-                                            _updatePanelState(() {
-                                              _isMultiSelectMode = false;
-                                              _selectedIds.clear();
-                                            });
-                                            return;
-                                          }
-                                          final toDeleteIds =
-                                              toDelete.map((g) => g.id).toSet();
+                                        if (confirm != true) return;
+                                        if (!mounted ||
+                                            _isBatchDeleting ||
+                                            widget.layerId != originLayerId ||
+                                            !isSameCluster(widget.cluster,
+                                                originCluster)) {
+                                          return;
+                                        }
+                                        final selectedSet =
+                                            Set<int>.from(_selectedIds);
+                                        final toDelete = _activeGrenades
+                                            .where((g) =>
+                                                selectedSet.contains(g.id))
+                                            .toList();
+                                        if (toDelete.isEmpty) {
+                                          _updatePanelState(() {
+                                            _isMultiSelectMode = false;
+                                            _selectedIds.clear();
+                                          });
+                                          return;
+                                        }
+                                        final toDeleteIds =
+                                            toDelete.map((g) => g.id).toSet();
+                                        _updatePanelState(
+                                            () => _isBatchDeleting = true);
+                                        try {
                                           await widget.onDeleteGrenadesInBatch(
                                               toDelete);
-                                          if (!mounted) return;
-                                          final remainingGrenades =
-                                              _activeGrenades;
-                                          if (remainingGrenades.isEmpty ||
-                                              remainingGrenades.every((g) =>
-                                                  toDeleteIds.contains(g.id))) {
-                                            widget.onClosePanel();
-                                          } else {
-                                            _updatePanelState(() {
-                                              _isMultiSelectMode = false;
-                                              _selectedIds.clear();
-                                            });
+                                          if (mounted &&
+                                              widget.layerId == originLayerId &&
+                                              isSameCluster(widget.cluster,
+                                                  originCluster)) {
+                                            final remainingGrenades =
+                                                _activeGrenades;
+                                            if (remainingGrenades.isEmpty ||
+                                                remainingGrenades.every((g) =>
+                                                    toDeleteIds
+                                                        .contains(g.id))) {
+                                              widget.onClosePanel();
+                                            } else {
+                                              _updatePanelState(() {
+                                                _isMultiSelectMode = false;
+                                                _selectedIds.clear();
+                                              });
+                                            }
+                                          }
+                                        } catch (e) {
+                                          if (mounted) {
+                                            ScaffoldMessenger.maybeOf(
+                                                    this.context)
+                                                ?.showSnackBar(
+                                              SnackBar(
+                                                content: Text('批量删除失败: $e'),
+                                                backgroundColor: Colors.red,
+                                              ),
+                                            );
+                                          }
+                                        } finally {
+                                          if (mounted) {
+                                            _updatePanelState(
+                                                () => _isBatchDeleting = false);
                                           }
                                         }
                                       },
@@ -521,12 +558,14 @@ class _MapClusterListPanelContentState
                               ),
                             if (_isMultiSelectMode)
                               IconButton(
-                                onPressed: () {
-                                  _updatePanelState(() {
-                                    _isMultiSelectMode = false;
-                                    _selectedIds.clear();
-                                  });
-                                },
+                                onPressed: _isBatchDeleting
+                                    ? null
+                                    : () {
+                                        _updatePanelState(() {
+                                          _isMultiSelectMode = false;
+                                          _selectedIds.clear();
+                                        });
+                                      },
                                 icon: const Icon(Icons.close),
                                 color: Colors.grey,
                                 iconSize: 18,
@@ -706,15 +745,17 @@ class _MapClusterListPanelContentState
                                       if (_isMultiSelectMode)
                                         Checkbox(
                                           value: isSelected,
-                                          onChanged: (val) {
-                                            _updatePanelState(() {
-                                              if (val == true) {
-                                                _selectedIds.add(g.id);
-                                              } else {
-                                                _selectedIds.remove(g.id);
-                                              }
-                                            });
-                                          },
+                                          onChanged: _isBatchDeleting
+                                              ? null
+                                              : (val) {
+                                                  _updatePanelState(() {
+                                                    if (val == true) {
+                                                      _selectedIds.add(g.id);
+                                                    } else {
+                                                      _selectedIds.remove(g.id);
+                                                    }
+                                                  });
+                                                },
                                           activeColor: Colors.red,
                                           visualDensity: VisualDensity.compact,
                                         ),
@@ -896,15 +937,17 @@ class _MapClusterListPanelContentState
                                     ],
                                   ),
                                   onTap: _isMultiSelectMode
-                                      ? () {
-                                          _updatePanelState(() {
-                                            if (isSelected) {
-                                              _selectedIds.remove(g.id);
-                                            } else {
-                                              _selectedIds.add(g.id);
-                                            }
-                                          });
-                                        }
+                                      ? (_isBatchDeleting
+                                          ? null
+                                          : () {
+                                              _updatePanelState(() {
+                                                if (isSelected) {
+                                                  _selectedIds.remove(g.id);
+                                                } else {
+                                                  _selectedIds.add(g.id);
+                                                }
+                                              });
+                                            })
                                       : () {
                                           widget.onClosePanel();
                                           widget.onTapGrenade(g);

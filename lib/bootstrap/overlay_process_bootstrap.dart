@@ -257,6 +257,95 @@ Future<void> runOverlayProcess(List<String> args) async {
   client.sendEvent('ready');
 }
 
+const Set<String> _interactiveOverlayCommands = {
+  'prev_grenade',
+  'next_grenade',
+  'prev_step',
+  'next_step',
+  'toggle_smoke',
+  'toggle_flash',
+  'toggle_molotov',
+  'toggle_he',
+  'toggle_wallbang',
+  'navigate_up',
+  'navigate_down',
+  'navigate_left',
+  'navigate_right',
+  'toggle_play_pause',
+  'increase_nav_speed',
+  'decrease_nav_speed',
+  'scroll_up',
+  'scroll_down',
+};
+
+const Set<String> _configSyncOverlayCommands = {
+  'set_map_snapshot',
+  'clear_map',
+  'update_opacity',
+  'update_nav_speed',
+  'update_size',
+  'set_legacy_icons',
+  'reload_hotkeys',
+};
+
+class _AlwaysTrueListenable implements ValueListenable<bool> {
+  const _AlwaysTrueListenable();
+
+  @override
+  bool get value => true;
+
+  @override
+  void addListener(VoidCallback listener) {}
+
+  @override
+  void removeListener(VoidCallback listener) {}
+}
+
+Future<void> _noopAsync() async {}
+
+Future<void> _noopHideOverlay({bool notifyMain = false}) async {}
+
+Future<void> _directVisibilityOp(Future<void> Function() task) => task();
+
+bool _returnFalse() => false;
+
+bool _returnTrue() => true;
+
+// 供单测直接验证真实命令分发与显隐关闭态守卫逻辑
+@visibleForTesting
+Future<void> handleOverlayCommandForTesting({
+  required String command,
+  Map<String, dynamic>? cmdArgs,
+  OverlayIpcClient? client,
+  required OverlayStateService overlayState,
+  GlobalKey<OverlayWindowAppState>? overlayAppKey,
+  Future<void> Function()? showOverlay,
+  Future<void> Function({bool notifyMain})? hideOverlay,
+  Future<void> Function()? closeOverlayProcess,
+  Future<void> Function(Future<void> Function() task)? enqueueVisibilityOp,
+  bool Function()? blocksDirectionalNavigation,
+  bool Function()? isClosing,
+  bool Function()? isDesiredVisible,
+  ValueListenable<bool>? isOverlayVisibleNotifier,
+}) {
+  return _handleOverlayCommand(
+    command: command,
+    cmdArgs: cmdArgs,
+    client: client ?? OverlayIpcClient(port: 0, token: 'test'),
+    overlayState: overlayState,
+    overlayAppKey: overlayAppKey ?? GlobalKey<OverlayWindowAppState>(),
+    showOverlay: showOverlay ?? _noopAsync,
+    hideOverlay: hideOverlay ?? _noopHideOverlay,
+    closeOverlayProcess: closeOverlayProcess ?? _noopAsync,
+    enqueueVisibilityOp: enqueueVisibilityOp ?? _directVisibilityOp,
+    blocksDirectionalNavigation: blocksDirectionalNavigation ?? _returnFalse,
+    isClosing: isClosing ?? _returnFalse,
+    isDesiredVisible: isDesiredVisible ?? _returnTrue,
+    isOverlayVisibleNotifier:
+        isOverlayVisibleNotifier ?? const _AlwaysTrueListenable(),
+  );
+}
+
 Future<void> _handleOverlayCommand({
   required String command,
   required Map<String, dynamic>? cmdArgs,
@@ -273,6 +362,15 @@ Future<void> _handleOverlayCommand({
   required bool Function() isDesiredVisible,
   required ValueListenable<bool> isOverlayVisibleNotifier,
 }) async {
+  bool isInteractiveReady() =>
+      !isClosing() && isDesiredVisible() && isOverlayVisibleNotifier.value;
+  if (_interactiveOverlayCommands.contains(command) && !isInteractiveReady()) {
+    return;
+  }
+  if (_configSyncOverlayCommands.contains(command) && isClosing()) {
+    return;
+  }
+
   switch (command) {
     case 'set_map_snapshot':
       if (cmdArgs != null) {
@@ -339,10 +437,12 @@ Future<void> _handleOverlayCommand({
       }
       break;
     case 'start_navigation':
-      final dir = _parseDirection(cmdArgs?['direction'] as String?);
-      if (blocksDirectionalNavigation()) {
+      if (!isInteractiveReady() || blocksDirectionalNavigation()) {
         overlayState.stopAllNavigation();
-      } else if (dir != null) {
+        return;
+      }
+      final dir = _parseDirection(cmdArgs?['direction'] as String?);
+      if (dir != null) {
         overlayState.startNavigation(dir);
       }
       break;

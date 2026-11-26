@@ -368,6 +368,37 @@ class PackageTombstoneAndMapImporter {
           final newerFavorites = folderGrenades
               .where((g) => g.isFavorite && g.updatedAt.isAfter(deletedAt))
               .toList(growable: false);
+          if (folderService.isDefaultFolder(folder) &&
+              newerFavorites.isNotEmpty) {
+            final olderFavorites = folderGrenades
+                .where((g) => !g.updatedAt.isAfter(deletedAt))
+                .toList(growable: false);
+            if (olderFavorites.isEmpty) {
+              markSkipped(entityType);
+              skipped = true;
+              break;
+            }
+            var latestUpdatedAt = newerFavorites.first.updatedAt;
+            for (final grenade in newerFavorites.skip(1)) {
+              if (grenade.updatedAt.isAfter(latestUpdatedAt)) {
+                latestUpdatedAt = grenade.updatedAt;
+              }
+            }
+            // 默认收藏夹存在较新收藏时仅解绑较旧道具并推进夹时间戳，避免误删较新收藏
+            await isar.writeTxn(() async {
+              for (final grenade in olderFavorites) {
+                grenade.isFavorite = false;
+                grenade.favoriteFolderId = null;
+              }
+              await isar.grenades.putAll(olderFavorites);
+              if (latestUpdatedAt.isAfter(folder.updatedAt)) {
+                folder.updatedAt = latestUpdatedAt;
+                await isar.favoriteFolders.put(folder);
+              }
+            });
+            markDeleted(entityType);
+            break;
+          }
           if (newerFavorites.isNotEmpty &&
               !folderService.isDefaultFolder(folder)) {
             final defaultFolder =

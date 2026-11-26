@@ -2339,6 +2339,188 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+
+  group('第十三轮区域画布与预览零视口边界回归', () {
+    test(
+        'AreaDrawCodec.computeImageBounds 与 computeAreaPreviewImageBounds 零宽高清零返回',
+        () {
+      for (final size in const [
+        Size(400, 0),
+        Size(0, 400),
+        Size(0, 0),
+        Size(-20, 100),
+        Size(100, -20),
+      ]) {
+        final drawBounds =
+            AreaDrawCodec.computeImageBounds(size.width, size.height);
+        expect(drawBounds.width, 0.0);
+        expect(drawBounds.height, 0.0);
+        expect(drawBounds.offsetX, 0.0);
+        expect(drawBounds.offsetY, 0.0);
+        expect(drawBounds.width.isNaN || drawBounds.offsetX.isNaN, isFalse);
+
+        final previewBounds =
+            computeAreaPreviewImageBounds(size.width, size.height);
+        expect(previewBounds.width, 0.0);
+        expect(previewBounds.height, 0.0);
+        expect(previewBounds.offsetX, 0.0);
+        expect(previewBounds.offsetY, 0.0);
+        expect(
+          previewBounds.width.isNaN || previewBounds.offsetY.isNaN,
+          isFalse,
+        );
+      }
+
+      final normalDraw = AreaDrawCodec.computeImageBounds(400, 200);
+      expect(normalDraw.width, 200.0);
+      expect(normalDraw.height, 200.0);
+      expect(normalDraw.offsetX, 100.0);
+      expect(normalDraw.offsetY, 0.0);
+    });
+
+    testWidgets(
+        'AreaDrawScreen 与 AreaAutoTagPreviewScreen 在零视口与压缩视口约束下不抛 ArgumentError(NaN)',
+        (tester) async {
+      late Directory dir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layer;
+      late MapArea area;
+
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_area_zero_viewport_');
+        isar = await _openTestIsar(
+          dir,
+          'area_zero_vp_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        map = GameMap(name: 'ZeroVpMap', backgroundPath: '');
+        layer = MapLayer(name: '1楼', assetPath: '', sortOrder: 0);
+        final strokes = AreaDrawCodec.encodeStrokes([
+          DrawStroke(
+            points: const [
+              Offset(0.1, 0.1),
+              Offset(0.3, 0.1),
+              Offset(0.3, 0.3),
+            ],
+            widthRatio: 0.04,
+            isEraser: false,
+            isShape: true,
+          ),
+        ]);
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.put(layer);
+          layer.map.value = map;
+          await layer.map.save();
+          map.layers.add(layer);
+          await map.layers.save();
+          final tag = Tag(
+            tagUuid: 'tag-zero-vp-uuid',
+            name: '零视口区域',
+            colorValue: Colors.teal.toARGB32(),
+            dimension: TagDimension.area,
+            mapId: map.id,
+          );
+          await isar.tags.put(tag);
+          area = MapArea(
+            name: '零视口区域',
+            colorValue: Colors.teal.toARGB32(),
+            strokes: strokes,
+            mapId: map.id,
+            layerId: layer.id,
+            tagId: tag.id,
+            createdAt: DateTime(2026, 1, 1),
+          );
+          await isar.mapAreas.put(area);
+        });
+      });
+
+      try {
+        for (final constraint in const [Size(400, 0), Size(400, 120)]) {
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: MaterialApp(
+                home: Align(
+                  alignment: Alignment.topLeft,
+                  child: SizedBox(
+                    width: constraint.width,
+                    height: constraint.height,
+                    child: AreaDrawScreen(
+                      gameMap: map,
+                      layer: layer,
+                      initialName: '零视口测试',
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 30)),
+          );
+          await tester.pump();
+          expect(find.byType(AreaDrawScreen), findsOneWidget);
+          expect(find.byType(PhotoView), findsNothing);
+          // 极小固定高度下工具栏自身可能触发 RenderFlex 溢出，但严禁出现 NaN 等异常
+          while (true) {
+            final err = tester.takeException();
+            if (err == null) break;
+            expect(err, isNot(isA<ArgumentError>()));
+            expect(err.toString(), contains('A RenderFlex overflowed'));
+          }
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: MaterialApp(
+                home: Align(
+                  alignment: Alignment.topLeft,
+                  child: SizedBox(
+                    width: constraint.width,
+                    height: constraint.height,
+                    child: AreaAutoTagPreviewScreen(gameMap: map, area: area),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 30)),
+          );
+          await tester.pump();
+          expect(find.byType(AreaAutoTagPreviewScreen), findsOneWidget);
+          expect(find.byType(PhotoView), findsNothing);
+          while (true) {
+            final err = tester.takeException();
+            if (err == null) break;
+            expect(err, isNot(isA<ArgumentError>()));
+            expect(err.toString(), contains('A RenderFlex overflowed'));
+          }
+        }
+      } finally {
+        await tester.runAsync(() => isar.writeTxn(() async {}));
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 500));
+        for (var i = 0; i < 10; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 40)),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        await tester.runAsync(() async {
+          if (isar.isOpen) {
+            await isar.close(deleteFromDisk: false);
+          }
+          if (await dir.exists()) {
+            await dir.delete(recursive: true);
+          }
+        });
+      }
+    });
+  });
 }
 
 class _AreaPreviewInterceptIsar implements Isar {

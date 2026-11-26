@@ -1471,4 +1471,181 @@ void main() {
       expect(zoneErrors, isEmpty);
     });
   });
+
+  group('第十三轮 OverlayIpc 断连发送错与状态机边界回归', () {
+    test('OverlayIpcClient 主动 close 不触发断连回调、缺失 args 的 init 仅单次断连且已关客户端拒绝重连',
+        () async {
+      final hits = <String>[];
+      var mode = 'valid_init';
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      server.listen((req) async {
+        hits.add(req.uri.path);
+        if (!WebSocketTransformer.isUpgradeRequest(req)) {
+          req.response.statusCode = HttpStatus.badRequest;
+          await req.response.close();
+          return;
+        }
+        final ws = await WebSocketTransformer.upgrade(req);
+        if (mode == 'valid_init') {
+          ws.add(jsonEncode({
+            'cmd': 'init',
+            'args': {
+              'x': 120.0,
+              'y': 140.0,
+              'sizeIndex': 1,
+              'opacity': 0.9,
+              'navSpeedLevel': 3,
+              'useLegacyIcons': false,
+              'hotkeys': <String, dynamic>{},
+            },
+          }));
+        } else if (mode == 'missing_args_init') {
+          ws.add(jsonEncode({'cmd': 'init'}));
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          await ws.close();
+        }
+      });
+
+      // 1) 主动 close() 不触发 onDisconnected
+      final clientA = OverlayIpcClient(port: server.port, token: 'tok-close');
+      var disconnectsA = 0;
+      clientA.onDisconnected = () => disconnectsA++;
+      await clientA.connectAndAwaitInit();
+      await clientA.close();
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(disconnectsA, 0);
+
+      // 2) 握手收到缺失 args 的 init 时仅触发单次 onDisconnected，不因后续 onDone 重复触发
+      mode = 'missing_args_init';
+      final clientB =
+          OverlayIpcClient(port: server.port, token: 'tok-bad-init');
+      addTearDown(() => clientB.close());
+      var disconnectsB = 0;
+      clientB.onDisconnected = () => disconnectsB++;
+      await expectLater(clientB.connectAndAwaitInit(), throwsStateError);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(disconnectsB, 1);
+
+      // 3) connectAndAwaitInit 前已调用 close() 时直接抛错且不发起网络连接
+      final hitsBefore = hits.length;
+      final clientC =
+          OverlayIpcClient(port: server.port, token: 'tok-preclose');
+      await clientC.close();
+      await expectLater(
+        clientC.connectAndAwaitInit(),
+        throwsA(isA<StateError>()),
+      );
+      expect(hits.length, hitsBefore);
+    });
+
+    test(
+        'OverlayIpcServer 与 OverlayIpcClient 在底层 socket 异常断连发送出错时正常完成 releaseMediaFiles、dispose 与 sendEvent',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      await _initIsarCoreForOverlayTest();
+      SharedPreferences.setMockInitialValues({});
+      final tempDir = await Directory.systemTemp.createTemp('gh_ipc_sock_err_');
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+      final isar = await Isar.open(
+        [
+          GameMapSchema,
+          MapLayerSchema,
+          GrenadeSchema,
+          GrenadeStepSchema,
+          StepMediaSchema,
+          ImportHistorySchema,
+          ImpactGroupSchema,
+          FavoriteFolderSchema,
+          TagSchema,
+          GrenadeTagSchema,
+          MapAreaSchema,
+        ],
+        directory: tempDir.path,
+        name: 'ipc_sock_err_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      final settings = SettingsService();
+      await settings.init();
+
+      final ipcServer = OverlayIpcServer(
+        isar: isar,
+        settingsService: settings,
+      );
+      final upstreamSockets = <Socket>[];
+      final downstreamSockets = <Socket>[];
+      final tcpProxy = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+
+      addTearDown(() async {
+        for (final s in upstreamSockets) {
+          s.destroy();
+        }
+        for (final s in downstreamSockets) {
+          s.destroy();
+        }
+        await tcpProxy.close();
+        await ipcServer.dispose();
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final zoneErrors = <Object>[];
+      await runZonedGuarded(() async {
+        final info = await ipcServer.startServerForTesting();
+        final proxySub = tcpProxy.listen((clientSide) async {
+          downstreamSockets.add(clientSide);
+          final serverSide =
+              await Socket.connect(InternetAddress.loopbackIPv4, info.port);
+          upstreamSockets.add(serverSide);
+          unawaited(clientSide.addStream(serverSide).catchError((Object _) {}));
+          unawaited(serverSide.addStream(clientSide).catchError((Object _) {}));
+        });
+        addTearDown(proxySub.cancel);
+
+        final client = OverlayIpcClient(
+          port: tcpProxy.port,
+          token: info.token,
+        );
+        addTearDown(() => client.close());
+
+        await client.connectAndAwaitInit();
+        client.sendEvent('ready');
+        for (var i = 0; i < 40 && !ipcServer.isConnected; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(ipcServer.isConnected, isTrue);
+
+        // 强行撕毁底层 TCP 隧道再立即并发触发服务端与客户端发送、释放媒体及销毁
+        for (final s in upstreamSockets) {
+          s.destroy();
+        }
+        for (final s in downstreamSockets) {
+          s.destroy();
+        }
+        final sw = Stopwatch()..start();
+        final releaseFuture =
+            ipcServer.releaseMediaFiles(['/locked_video.mp4']);
+        client.sendEvent('bounds_changed', {'x': 10.0, 'y': 20.0});
+        await Future.wait([
+          releaseFuture,
+          ipcServer.dispose(),
+          client.close(),
+        ]).timeout(const Duration(seconds: 3));
+        sw.stop();
+
+        expect(ipcServer.isConnected, isFalse);
+        expect(sw.elapsedMilliseconds, lessThan(1500));
+      }, (error, _) {
+        zoneErrors.add(error);
+      });
+
+      expect(zoneErrors, isEmpty);
+    });
+  });
 }

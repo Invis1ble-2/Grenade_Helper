@@ -1204,6 +1204,10 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
                   autofocus: true,
                   child: ClipRect(
                     child: LayoutBuilder(builder: (context, constraints) {
+                      if (constraints.maxWidth <= 0 ||
+                          constraints.maxHeight <= 0) {
+                        return const ColoredBox(color: Colors.black);
+                      }
                       final imageBounds = AreaDrawCodec.computeImageBounds(
                         constraints.maxWidth,
                         constraints.maxHeight,

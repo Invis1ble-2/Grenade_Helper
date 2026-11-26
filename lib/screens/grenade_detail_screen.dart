@@ -55,6 +55,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   Grenade? grenade;
   bool _isLoading = true;
   bool _isHandlingPop = false;
+  bool _isDeleting = false;
   final _titleController = TextEditingController();
   final _stepScrollController = ScrollController();
   final Map<int, GlobalKey> _stepKeys = <int, GlobalKey>{};
@@ -614,17 +615,46 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _deleteGrenade() async {
-    if (grenade == null) return;
-    final confirm = await showDetailDeleteConfirmDialog(
-      context,
-      title: '确认删除',
-      content: '删除后无法恢复，确定要删除这个道具吗？',
-    );
-    if (confirm != true) return;
+    final targetGrenade = grenade;
+    if (targetGrenade == null || _isDeleting) return;
+    setState(() => _isDeleting = true);
+    final pageRoute = ModalRoute.of(context);
+    final nav = Navigator.of(context);
+    var deletedSuccessfully = false;
+    try {
+      final confirm = await showDetailDeleteConfirmDialog(
+        context,
+        title: '确认删除',
+        content: '删除后无法恢复，确定要删除这个道具吗？',
+      );
+      if (confirm != true || !mounted) return;
 
-    await DataService(_isar).deleteGrenades([grenade!]);
-    sendOverlayCommand('reload_data');
-    if (mounted) Navigator.pop(context);
+      await DataService(_isar).deleteGrenades([targetGrenade]);
+      sendOverlayCommand('reload_data');
+      deletedSuccessfully = true;
+      if (pageRoute != null && nav.mounted && pageRoute.isActive) {
+        if (pageRoute.isCurrent) {
+          nav.pop();
+        } else {
+          nav.removeRoute(pageRoute);
+        }
+      } else if (mounted) {
+        Navigator.pop(context);
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          SnackBar(
+            content: Text('删除失败: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    } finally {
+      if (!deletedSuccessfully && mounted) {
+        setState(() => _isDeleting = false);
+      }
+    }
   }
 
   Future<void> _startAddStep() async {
@@ -956,7 +986,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
   }
 
   Future<void> _handlePopInvoked(bool didPop) async {
-    if (didPop || _isHandlingPop) return;
+    if (didPop || _isHandlingPop || _isDeleting) return;
     _isHandlingPop = true;
     var popped = false;
     try {
@@ -1034,7 +1064,7 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
             if (isEditing)
               IconButton(
                 icon: const Icon(Icons.delete_outline, color: Colors.red),
-                onPressed: _deleteGrenade,
+                onPressed: _isDeleting ? null : _deleteGrenade,
               ),
           ],
         ),

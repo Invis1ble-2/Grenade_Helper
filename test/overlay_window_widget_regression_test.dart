@@ -9,7 +9,10 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grenade_helper/bootstrap/overlay_process_bootstrap.dart'
-    show OverlayWindowApp, OverlayWindowAppState;
+    show
+        OverlayWindowApp,
+        OverlayWindowAppState,
+        handleOverlayCommandForTesting;
 import 'package:grenade_helper/models.dart';
 import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
@@ -2829,4 +2832,439 @@ void main() {
       isEmpty,
     );
   });
+
+  group('第十三轮悬浮窗命令门禁与全屏尺寸补偿回归', () {
+    testWidgets(
+        'handleOverlayCommandForTesting 在隐藏态与 closing 态拦截交互指令并按态放行配置与媒体释放',
+        (tester) async {
+      const winChannel = MethodChannel('window_manager');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(winChannel, (call) async {
+        if (call.method == 'setSize') return true;
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(winChannel, null);
+      });
+
+      final tempDir = await tester.runAsync(
+        () => Directory.systemTemp.createTemp('gh_ov_cmd_gate_'),
+      );
+      final mediaFile = File(p.join(tempDir!.path, 'gate_step.png'))
+        ..writeAsBytesSync(const [1, 2, 3, 4]);
+      addTearDown(() async {
+        await tester.runAsync(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      final receivedEvents = <Map<String, dynamic>>[];
+      final ipcClient = _RecordingOverlayIpcClient(receivedEvents);
+      addTearDown(ipcClient.close);
+
+      final state = OverlayStateService();
+      addTearDown(state.dispose);
+      final initialSnapshot = OverlayMapSnapshot(
+        mapId: 1,
+        mapName: 'Mirage',
+        layerId: 10,
+        layerAssetPath: '',
+        grenades: [
+          OverlayGrenadeItem(
+            id: 1,
+            title: 'G1',
+            type: GrenadeType.smoke,
+            xRatio: 0.5,
+            yRatio: 0.5,
+            steps: [
+              OverlayStepItem(
+                stepIndex: 0,
+                title: 'Step0',
+                description: 'Desc0',
+                medias: [
+                  OverlayMediaItem(
+                    localPath: mediaFile.path,
+                    type: MediaType.image,
+                    sortOrder: 0,
+                  ),
+                ],
+              ),
+              OverlayStepItem(
+                stepIndex: 1,
+                title: 'Step1',
+                description: 'Desc1',
+                medias: const [],
+              ),
+            ],
+          ),
+          const OverlayGrenadeItem(
+            id: 2,
+            title: 'G2',
+            type: GrenadeType.smoke,
+            xRatio: 0.5,
+            yRatio: 0.5,
+            steps: [
+              OverlayStepItem(
+                  stepIndex: 0, title: 'S0', description: 'D0', medias: []),
+              OverlayStepItem(
+                  stepIndex: 1, title: 'S1', description: 'D1', medias: []),
+            ],
+          ),
+        ],
+      );
+      state.applyMapSnapshot(initialSnapshot);
+      state.nextGrenade();
+      expect(state.currentClusterIndex, 1);
+
+      var togglePlayCalls = 0;
+      state.setVideoTogglePlayPauseCallback(() => togglePlayCalls++);
+
+      final overlayAppKey = GlobalKey<OverlayWindowAppState>();
+      final isVisibleNotifier = ValueNotifier<bool>(true);
+      addTearDown(isVisibleNotifier.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: OverlayWindowApp(
+            key: overlayAppKey,
+            initialHotkeys: _createTestHotkeys(),
+            overlayState: state,
+            isVisibleListenable: isVisibleNotifier,
+            onClose: () async {},
+            onMinimize: () async {},
+          ),
+        ),
+      );
+      await tester.pump();
+
+      var desiredVisible = false;
+      var closing = false;
+      isVisibleNotifier.value = false;
+      await tester.pump();
+
+      Future<void> dispatch(String cmd, [Map<String, dynamic>? args]) {
+        return handleOverlayCommandForTesting(
+          command: cmd,
+          cmdArgs: args,
+          client: ipcClient,
+          overlayState: state,
+          overlayAppKey: overlayAppKey,
+          showOverlay: () async {},
+          hideOverlay: ({bool notifyMain = false}) async {},
+          closeOverlayProcess: () async {},
+          enqueueVisibilityOp: (task) => task(),
+          blocksDirectionalNavigation: () => false,
+          isClosing: () => closing,
+          isDesiredVisible: () => desiredVisible,
+          isOverlayVisibleNotifier: isVisibleNotifier,
+        );
+      }
+
+      var releaseHandleCalls = 0;
+      MediaHandleService.register('gate-handle', mediaFile.path, () async {
+        releaseHandleCalls++;
+      });
+      addTearDown(() => MediaHandleService.unregister('gate-handle'));
+
+      // 1) 隐藏态下先注入导航方向再发交互指令，验证全部拦截且 start_navigation 清理残留导航
+      state.startNavigation(NavigationDirection.left, useHeartbeat: false);
+      expect(state.activeNavigationDirections, isNotEmpty);
+
+      await dispatch('prev_grenade');
+      await dispatch('next_step');
+      await dispatch('toggle_play_pause');
+      await dispatch('start_navigation', {'direction': 'up'});
+      await dispatch('increase_nav_speed');
+      await dispatch('scroll_down');
+
+      expect(state.currentClusterIndex, 1);
+      expect(state.currentStepIndex, 0);
+      expect(togglePlayCalls, 0);
+      expect(state.activeNavigationDirections, isEmpty);
+      expect(state.navSpeedLevel, 3);
+      expect(receivedEvents.where((e) => e['event'] == 'nav_speed_changed'),
+          isEmpty);
+
+      // 隐藏态放行配置同步与媒体释放回执
+      const updatedSnapshot = OverlayMapSnapshot(
+        mapId: 2,
+        mapName: 'Inferno',
+        layerId: 20,
+        layerAssetPath: '',
+        grenades: [],
+      );
+      await dispatch('set_map_snapshot', updatedSnapshot.toJson());
+      await dispatch('update_opacity', {'opacity': 0.45});
+      await dispatch('update_size', {'sizeIndex': 2});
+      await tester.runAsync(() => dispatch('release_media', {
+            'requestId': 101,
+            'paths': [mediaFile.path],
+          }));
+      expect(state.mapName, 'Inferno');
+      expect(state.overlayOpacity, closeTo(0.45, 0.001));
+      expect(state.overlaySizeIndex, 2);
+      expect(releaseHandleCalls, 1);
+      expect(
+        receivedEvents.any((e) =>
+            e['event'] == 'media_released' && e['args']?['requestId'] == 101),
+        isTrue,
+      );
+
+      // 2) closing 态下交互与配置同步均拦截，仅 release_media 正常回执
+      state.applyMapSnapshot(initialSnapshot);
+      state.nextGrenade();
+      desiredVisible = true;
+      isVisibleNotifier.value = true;
+      closing = true;
+      await tester.pump();
+      state.startNavigation(NavigationDirection.right, useHeartbeat: false);
+
+      await dispatch('prev_grenade');
+      await dispatch('next_step');
+      await dispatch('toggle_play_pause');
+      await dispatch('start_navigation', {'direction': 'down'});
+      await dispatch('increase_nav_speed');
+      await dispatch('scroll_down');
+      await dispatch('set_map_snapshot', updatedSnapshot.toJson());
+      await dispatch('update_opacity', {'opacity': 0.2});
+      await dispatch('update_size', {'sizeIndex': 0});
+
+      expect(state.currentClusterIndex, 1);
+      expect(state.currentStepIndex, 0);
+      expect(togglePlayCalls, 0);
+      expect(state.activeNavigationDirections, isEmpty);
+      expect(state.navSpeedLevel, 3);
+      expect(state.mapName, 'Mirage');
+      expect(state.overlayOpacity, closeTo(0.45, 0.001));
+      expect(state.overlaySizeIndex, 2);
+
+      await tester.runAsync(() => dispatch('release_media', {
+            'requestId': 202,
+            'paths': [mediaFile.path],
+          }));
+      expect(releaseHandleCalls, 2);
+      expect(
+        receivedEvents.any((e) =>
+            e['event'] == 'media_released' && e['args']?['requestId'] == 202),
+        isTrue,
+      );
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('OverlayWindow 全屏预览退出挂起及入屏失败回滚期间并发 update_size 自动补偿对齐新尺寸',
+        (tester) async {
+      const winChannel = MethodChannel('window_manager');
+      final setSizeCalls = <Size>[];
+      var isFullScreen = false;
+      var throwOnEnterFullscreen = false;
+      Completer<void>? setBoundsGate;
+      Completer<void>? setBoundsEntered;
+      Completer<void>? enterFullscreenGate;
+      Completer<void>? enterFullscreenEntered;
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(winChannel, (call) async {
+        final args = call.arguments as Map<dynamic, dynamic>?;
+        switch (call.method) {
+          case 'getBounds':
+            return {'x': 100.0, 'y': 100.0, 'width': 320.0, 'height': 480.0};
+          case 'isFullScreen':
+            return isFullScreen;
+          case 'setFullScreen':
+            final next = args?['isFullScreen'] == true;
+            if (next && enterFullscreenGate != null) {
+              final gate = enterFullscreenGate!;
+              enterFullscreenGate = null;
+              if (enterFullscreenEntered != null &&
+                  !enterFullscreenEntered.isCompleted) {
+                enterFullscreenEntered.complete();
+              }
+              await gate.future;
+            }
+            if (next && throwOnEnterFullscreen) {
+              throw PlatformException(code: 'enter_fullscreen_failed');
+            }
+            isFullScreen = next;
+            return true;
+          case 'setBounds':
+            if (setBoundsGate != null) {
+              final gate = setBoundsGate!;
+              setBoundsGate = null;
+              if (setBoundsEntered != null && !setBoundsEntered.isCompleted) {
+                setBoundsEntered.complete();
+              }
+              await gate.future;
+            }
+            final bw = (args?['width'] as num?)?.toDouble();
+            final bh = (args?['height'] as num?)?.toDouble();
+            if (bw != null && bh != null) {
+              setSizeCalls.add(Size(bw, bh));
+            }
+            return true;
+          case 'setSize':
+            final w = (args?['width'] as num).toDouble();
+            final h = (args?['height'] as num).toDouble();
+            setSizeCalls.add(Size(w, h));
+            return true;
+          default:
+            return null;
+        }
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(winChannel, null);
+      });
+
+      final tempDir = await tester.runAsync(
+        () => Directory.systemTemp.createTemp('gh_ov_fs_comp_'),
+      );
+      final imgFile = File(p.join(tempDir!.path, 'fs_preview.png'))
+        ..writeAsBytesSync(const [1, 2, 3]);
+      addTearDown(() async {
+        await tester.runAsync(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      final state = OverlayStateService();
+      addTearDown(state.dispose);
+      state.applyMapSnapshot(
+        OverlayMapSnapshot(
+          mapId: 1,
+          mapName: 'Mirage',
+          layerId: 10,
+          layerAssetPath: '',
+          grenades: [
+            OverlayGrenadeItem(
+              id: 1,
+              title: 'G1',
+              type: GrenadeType.smoke,
+              xRatio: 0.5,
+              yRatio: 0.5,
+              steps: [
+                OverlayStepItem(
+                  stepIndex: 0,
+                  title: 'Step0',
+                  description: 'Desc0',
+                  medias: [
+                    OverlayMediaItem(
+                      localPath: imgFile.path,
+                      type: MediaType.image,
+                      sortOrder: 0,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+
+      final overlayKey = GlobalKey<OverlayWindowState>();
+      await tester.pumpWidget(
+        _wrapOverlayApp(
+          overlayKey: overlayKey,
+          overlayState: state,
+          hotkeys: _createTestHotkeys(),
+        ),
+      );
+      await tester.pump();
+
+      // 1) 进入全屏后触发退出，挂起在 setBounds 期间并发 update_size 到索引 2
+      await overlayKey.currentState!.toggleMediaFullscreenPreview();
+      await tester.pump();
+      expect(state.isFullscreenPreviewActive, isTrue);
+
+      final sbGate = Completer<void>();
+      setBoundsGate = sbGate;
+      setBoundsEntered = Completer<void>();
+      setSizeCalls.clear();
+      var exitDone = false;
+      unawaited(
+        overlayKey.currentState!
+            .toggleMediaFullscreenPreview()
+            .whenComplete(() => exitDone = true),
+      );
+      for (var i = 0; i < 40 && !setBoundsEntered.isCompleted; i++) {
+        await tester.pump(const Duration(milliseconds: 10));
+      }
+      expect(setBoundsEntered.isCompleted, isTrue);
+
+      await handleOverlayCommandForTesting(
+        command: 'update_size',
+        cmdArgs: const {'sizeIndex': 2},
+        overlayState: state,
+        enqueueVisibilityOp: (task) => task(),
+        isClosing: () => false,
+        isDesiredVisible: () => true,
+      );
+      sbGate.complete();
+      for (var i = 0; i < 40 && !exitDone; i++) {
+        await tester.pump(const Duration(milliseconds: 10));
+      }
+      expect(exitDone, isTrue);
+
+      final expectedSize2 = SettingsService.calculateSizePixels(2);
+      expect(setSizeCalls, contains(Size(expectedSize2.$1, expectedSize2.$2)));
+
+      // 2) 进入全屏失败回滚挂起期间并发 update_size 到索引 0，验证失败回滚后自动补偿为索引 0 尺寸
+      setBoundsGate = null;
+      setBoundsEntered = null;
+      setSizeCalls.clear();
+      throwOnEnterFullscreen = true;
+      final efGate = Completer<void>();
+      enterFullscreenGate = efGate;
+      enterFullscreenEntered = Completer<void>();
+
+      var failEnterDone = false;
+      unawaited(
+        overlayKey.currentState!
+            .toggleMediaFullscreenPreview()
+            .whenComplete(() => failEnterDone = true),
+      );
+      for (var i = 0; i < 40 && !enterFullscreenEntered.isCompleted; i++) {
+        await tester.pump(const Duration(milliseconds: 10));
+      }
+      expect(enterFullscreenEntered.isCompleted, isTrue);
+      await handleOverlayCommandForTesting(
+        command: 'update_size',
+        cmdArgs: const {'sizeIndex': 0},
+        overlayState: state,
+        enqueueVisibilityOp: (task) => task(),
+        isClosing: () => false,
+        isDesiredVisible: () => true,
+      );
+      efGate.complete();
+      for (var i = 0; i < 40 && !failEnterDone; i++) {
+        await tester.pump(const Duration(milliseconds: 10));
+      }
+      expect(failEnterDone, isTrue);
+
+      final expectedSize0 = SettingsService.calculateSizePixels(0);
+      expect(setSizeCalls, contains(Size(expectedSize0.$1, expectedSize0.$2)));
+      expect(tester.takeException(), isNull);
+    });
+  });
+}
+
+class _RecordingOverlayIpcClient extends OverlayIpcClient {
+  final List<Map<String, dynamic>> sentEvents;
+
+  _RecordingOverlayIpcClient(this.sentEvents) : super(port: 0, token: 'test');
+
+  @override
+  void sendEvent(String event, [Map<String, dynamic>? args]) {
+    sentEvents.add({
+      'event': event,
+      if (args != null) 'args': args,
+    });
+  }
 }

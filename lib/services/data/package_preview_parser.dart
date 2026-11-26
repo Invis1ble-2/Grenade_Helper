@@ -475,6 +475,23 @@ class PackagePreviewParser {
     }
   }
 
+  void _syncSimulatedSemanticSlot({
+    required LocalTagContext context,
+    required int mapId,
+    required Tag localByUuid,
+    required PackageTagData shared,
+  }) {
+    final oldKey =
+        semanticTagKey(mapId, localByUuid.dimension, localByUuid.name);
+    final newKey = semanticTagKey(mapId, shared.dimension, shared.name);
+    if (oldKey == newKey) return;
+    final existing = context.localBySemantic[oldKey];
+    if (existing != null && existing.id == localByUuid.id) {
+      context.localBySemantic.remove(oldKey);
+    }
+    context.localBySemantic[newKey] = localByUuid;
+  }
+
   Future<MetadataPreviewCounts> _buildMetadataPreviewCounts({
     required int schemaVersion,
     required List<PackageTagData> tags,
@@ -497,10 +514,51 @@ class PackagePreviewParser {
     final creatableTagsByScopedUuid = <String, PackageTagData>{};
     final creatableTagsByMapAndSemantic = <String, PackageTagData>{};
     final resolvedTagDimensionByScopedKey = <String, int>{};
+    final claimedLocalTagIds = <int>{};
+    final finalDimensionByTagId = <int, int>{};
+    final unmatchedTags = <PackageTagData>[];
     for (final tag in tags) {
       final normMap = normalizeMapNameKey(tag.mapName);
       final uuid = tag.tagUuid.trim();
       if (normMap.isEmpty || uuid.isEmpty) continue;
+      final scopedKey = scopedTagUuidKey(normMap, uuid);
+      final map = previewTagContext.mapByName[tag.mapName.trim()];
+      final localByUuid =
+          map == null ? null : previewTagContext.findByMapAndUuid(map.id, uuid);
+      if (map == null || localByUuid == null) {
+        unmatchedTags.add(tag);
+        continue;
+      }
+
+      if (localByUuid.id != Isar.autoIncrement) {
+        claimedLocalTagIds.add(localByUuid.id);
+      }
+      final rejectedByNewerLocal =
+          tag.updatedAt < localByUuid.updatedAt.millisecondsSinceEpoch;
+      final willApplyShared = !rejectedByNewerLocal &&
+          tag.updatedAt > localByUuid.updatedAt.millisecondsSinceEpoch &&
+          isTagDifferent(localByUuid, tag);
+      final finalDim = willApplyShared ? tag.dimension : localByUuid.dimension;
+      resolvedTagDimensionByScopedKey[scopedKey] = finalDim;
+      finalDimensionByTagId[localByUuid.id] = finalDim;
+      if (willApplyShared) {
+        _syncSimulatedSemanticSlot(
+          context: previewTagContext,
+          mapId: map.id,
+          localByUuid: localByUuid,
+          shared: tag,
+        );
+        final lowerName = tag.name.trim().toLowerCase();
+        if (tag.dimension == TagDimension.area && lowerName.isNotEmpty) {
+          creatableTagsByMapAndSemantic[
+              '$normMap|${tag.dimension}|$lowerName'] = tag;
+        }
+      }
+    }
+
+    for (final tag in unmatchedTags) {
+      final normMap = normalizeMapNameKey(tag.mapName);
+      final uuid = tag.tagUuid.trim();
       final scopedKey = scopedTagUuidKey(normMap, uuid);
       final lowerName = tag.name.trim().toLowerCase();
       final map = previewTagContext.mapByName[tag.mapName.trim()];
@@ -515,31 +573,14 @@ class PackagePreviewParser {
         continue;
       }
 
-      final localByUuid = previewTagContext.findByMapAndUuid(map.id, uuid);
-      if (localByUuid != null) {
-        final rejectedByNewerLocal =
-            tag.updatedAt < localByUuid.updatedAt.millisecondsSinceEpoch;
-        if (rejectedByNewerLocal) {
-          resolvedTagDimensionByScopedKey[scopedKey] = localByUuid.dimension;
-          continue;
-        }
-        final willApplyShared =
-            tag.updatedAt > localByUuid.updatedAt.millisecondsSinceEpoch &&
-                isTagDifferent(localByUuid, tag);
-        resolvedTagDimensionByScopedKey[scopedKey] =
-            willApplyShared ? tag.dimension : localByUuid.dimension;
-        if (willApplyShared &&
-            tag.dimension == TagDimension.area &&
-            lowerName.isNotEmpty) {
-          creatableTagsByMapAndSemantic[
-              '$normMap|${tag.dimension}|$lowerName'] = tag;
-        }
-        continue;
-      }
-
       final semanticTag = previewTagContext
           .localBySemantic[semanticTagKey(map.id, tag.dimension, tag.name)];
       if (semanticTag != null) {
+        if (claimedLocalTagIds.contains(semanticTag.id)) {
+          resolvedTagDimensionByScopedKey[scopedKey] =
+              finalDimensionByTagId[semanticTag.id] ?? semanticTag.dimension;
+          continue;
+        }
         final rejectedByNewerLocal =
             tag.updatedAt < semanticTag.updatedAt.millisecondsSinceEpoch;
         if (rejectedByNewerLocal) {
@@ -632,12 +673,50 @@ class PackagePreviewParser {
       tagMapIdsByUuid.putIfAbsent(uuid, () => <int>{}).add(tag.mapId);
     }
     var count = 0;
+    final claimedLocalTagIds = <int>{};
+    final unmatchedTags = <PackageTagData>[];
     for (final shared in tags) {
       final sharedUuid = shared.tagUuid.trim();
       final normMap = normalizeMapNameKey(shared.mapName);
       if (sharedUuid.isEmpty || normMap.isEmpty) {
         continue;
       }
+      final map = context.mapByName[shared.mapName.trim()];
+      final localByUuid =
+          map == null ? null : context.findByMapAndUuid(map.id, sharedUuid);
+      if (map == null || localByUuid == null) {
+        unmatchedTags.add(shared);
+        continue;
+      }
+      if (localByUuid.id != Isar.autoIncrement) {
+        claimedLocalTagIds.add(localByUuid.id);
+      }
+      final contentDifferent = isTagDifferent(localByUuid, shared);
+      final willUpdate =
+          shared.updatedAt > localByUuid.updatedAt.millisecondsSinceEpoch &&
+              contentDifferent;
+      if (requiresManualConflictResolution(
+            sharedUpdatedAtMs: shared.updatedAt,
+            localUpdatedAtMs: localByUuid.updatedAt.millisecondsSinceEpoch,
+            contentDifferent: contentDifferent,
+          ) ||
+          willUpdate) {
+        count++;
+        _recordMapMetadataChange(byMap, shared.mapName);
+      }
+      if (willUpdate) {
+        _syncSimulatedSemanticSlot(
+          context: context,
+          mapId: map.id,
+          localByUuid: localByUuid,
+          shared: shared,
+        );
+      }
+    }
+
+    for (final shared in unmatchedTags) {
+      final sharedUuid = shared.tagUuid.trim();
+      final normMap = normalizeMapNameKey(shared.mapName);
       final map = context.mapByName[shared.mapName.trim()];
       if (map == null) {
         if (creatableMapNames.contains(normMap)) {
@@ -646,24 +725,10 @@ class PackagePreviewParser {
         }
         continue;
       }
-      final localByUuid = context.findByMapAndUuid(map.id, sharedUuid);
-      if (localByUuid != null) {
-        final contentDifferent = isTagDifferent(localByUuid, shared);
-        if (requiresManualConflictResolution(
-              sharedUpdatedAtMs: shared.updatedAt,
-              localUpdatedAtMs: localByUuid.updatedAt.millisecondsSinceEpoch,
-              contentDifferent: contentDifferent,
-            ) ||
-            (shared.updatedAt > localByUuid.updatedAt.millisecondsSinceEpoch &&
-                contentDifferent)) {
-          count++;
-          _recordMapMetadataChange(byMap, shared.mapName);
-        }
-        continue;
-      }
       final semanticTag = context.localBySemantic[
           semanticTagKey(map.id, shared.dimension, shared.name)];
       if (semanticTag != null) {
+        if (claimedLocalTagIds.contains(semanticTag.id)) continue;
         final owners = tagMapIdsByUuid[sharedUuid];
         final canAdoptSharedUuid =
             !(owners != null && owners.any((id) => id != map.id));
@@ -716,6 +781,22 @@ class PackagePreviewParser {
         .where((e) => e.isNotEmpty)
         .toSet();
     final tagContext = await buildLocalTagContext(isar, mapNames);
+    for (final shared in tags) {
+      final uuid = shared.tagUuid.trim();
+      final map = tagContext.mapByName[shared.mapName.trim()];
+      if (uuid.isEmpty || map == null) continue;
+      final localByUuid = tagContext.findByMapAndUuid(map.id, uuid);
+      if (localByUuid == null) continue;
+      if (shared.updatedAt > localByUuid.updatedAt.millisecondsSinceEpoch &&
+          isTagDifferent(localByUuid, shared)) {
+        _syncSimulatedSemanticSlot(
+          context: tagContext,
+          mapId: map.id,
+          localByUuid: localByUuid,
+          shared: shared,
+        );
+      }
+    }
     final layerIdByMapAndName = <String, int>{};
     final layerIdByNormMapAndLowerName = <String, int>{};
     final seenMapIds = <int>{};
@@ -992,9 +1073,20 @@ class PackagePreviewParser {
         }
         continue;
       }
-      if (!localBySemanticKey.containsKey(entry.key)) {
+      final local = localBySemanticKey[entry.key];
+      if (local == null) {
         count++;
         _recordMapMetadataChange(byMap, entry.value.mapName);
+        continue;
+      }
+      final shared = entry.value;
+      final contentDifferent = local.name != shared.name ||
+          local.impactXRatio != shared.impactXRatio ||
+          local.impactYRatio != shared.impactYRatio;
+      if (contentDifferent &&
+          shared.updatedAt > local.updatedAt.millisecondsSinceEpoch) {
+        count++;
+        _recordMapMetadataChange(byMap, shared.mapName);
       }
     }
     return count;

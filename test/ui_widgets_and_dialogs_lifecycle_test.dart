@@ -5,6 +5,10 @@ import 'dart:io';
 
 import 'package:chewie/chewie.dart';
 // ignore: implementation_imports
+import 'package:chewie/src/material/widgets/options_dialog.dart';
+// ignore: implementation_imports
+import 'package:chewie/src/material/widgets/playback_speed_dialog.dart';
+// ignore: implementation_imports
 import 'package:chewie/src/notifiers/index.dart' show PlayerNotifier;
 import 'package:flutter/foundation.dart'
     show debugDefaultTargetPlatformOverride;
@@ -3750,6 +3754,443 @@ void main() {
       final markerCenter = tester.getCenter(markerPositioned);
       expect(markerCenter.dx, closeTo(outerCenter.dx, 0.01));
       expect(markerCenter.dy, closeTo(outerCenter.dy, 0.01));
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('第十三轮视频播放控件失活卸载与弹窗联动回归', () {
+    testWidgets(
+        'VideoPlayerWidget 全屏退场等待期切视频或释放句柄，以及 hostActiveListenable 失活均立即卸载进度条',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final prevPlatform = VideoPlayerPlatform.instance;
+      final fakePlatform = _FakeVideoPlayerPlatform();
+      VideoPlayerPlatform.instance = fakePlatform;
+      addTearDown(() async {
+        VideoPlayerPlatform.instance = prevPlatform;
+        await fakePlatform.closeAll();
+      });
+
+      late Directory tempDir;
+      late File fileA;
+      late File fileB;
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_vid_fs_exit_');
+        fileA = File(p.join(tempDir.path, 'video_a.mp4'))
+          ..writeAsBytesSync(const [1, 2, 3, 4]);
+        fileB = File(p.join(tempDir.path, 'video_b.mp4'))
+          ..writeAsBytesSync(const [5, 6, 7, 8]);
+      });
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.runAsync(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      // 1) 通过 VideoPlayerWidget 进入全屏并触发退场等待期，随即切视频与释放句柄
+      var showPlayer = true;
+      var activeFile = fileA;
+      late StateSetter rebuildHost;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 640,
+                height: 360,
+                child: StatefulBuilder(
+                  builder: (_, setState) {
+                    rebuildHost = setState;
+                    return showPlayer
+                        ? VideoPlayerWidget(file: activeFile)
+                        : const SizedBox.shrink();
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      for (var i = 0; i < 30; i++) {
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.pump(const Duration(milliseconds: 20));
+        if (find.byIcon(Icons.fullscreen).evaluate().isNotEmpty) break;
+      }
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.byType(MaterialVideoProgressBar), findsOneWidget);
+      final pidA = fakePlatform.createdPlayerIds.single;
+
+      // 进入全屏并等待全屏路由转场稳定
+      await tester.tap(find.byIcon(Icons.fullscreen));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byIcon(Icons.fullscreen_exit), findsOneWidget);
+
+      // 开始退出全屏但停留在退场动画异步等待期内
+      await tester.tap(find.byIcon(Icons.fullscreen_exit));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+
+      final playsBeforeSwitch = fakePlatform.playCountByPlayer[pidA] ?? 0;
+      final seeksBeforeSwitch = fakePlatform.seekCountByPlayer[pidA] ?? 0;
+
+      // 全屏退场等待期间切至 fileB，立即通过 hostActiveListenable 卸载所有进度条
+      rebuildHost(() => activeFile = fileB);
+      await tester.pump();
+      await tester.pump();
+      expect(
+        find.byType(MaterialVideoProgressBar, skipOffstage: false),
+        findsNothing,
+      );
+
+      // 等待退场与旧控制器销毁完毕并完成 fileB 初始化
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 30));
+        if (fakePlatform.disposedPlayerIds.contains(pidA) &&
+            find.byIcon(Icons.fullscreen).evaluate().isNotEmpty) {
+          break;
+        }
+      }
+      expect(fakePlatform.disposedPlayerIds, contains(pidA));
+      expect(fakePlatform.playCountByPlayer[pidA] ?? 0, playsBeforeSwitch);
+      expect(fakePlatform.seekCountByPlayer[pidA] ?? 0, seeksBeforeSwitch);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.byType(MaterialVideoProgressBar), findsOneWidget);
+      final pidB = fakePlatform.createdPlayerIds.last;
+      expect(pidB, isNot(pidA));
+
+      // fileB 同样进入全屏退场异步等待期并调用 MediaHandleService.releaseLocalPaths 释放句柄
+      await tester.tap(find.byIcon(Icons.fullscreen));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(find.byIcon(Icons.fullscreen_exit));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+
+      final playsBeforeRelease = fakePlatform.playCountByPlayer[pidB] ?? 0;
+      final seeksBeforeRelease = fakePlatform.seekCountByPlayer[pidB] ?? 0;
+      var releaseDone = false;
+      final releaseFuture =
+          MediaHandleService.releaseLocalPaths([fileB.path]).whenComplete(() {
+        releaseDone = true;
+      });
+      await tester.pump();
+      await tester.pump();
+      expect(
+        find.byType(MaterialVideoProgressBar, skipOffstage: false),
+        findsNothing,
+      );
+      for (var i = 0; i < 40 && !releaseDone; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 30));
+      }
+      await releaseFuture;
+      expect(fakePlatform.disposedPlayerIds, contains(pidB));
+      expect(fakePlatform.playCountByPlayer[pidB] ?? 0, playsBeforeRelease);
+      expect(fakePlatform.seekCountByPlayer[pidB] ?? 0, seeksBeforeRelease);
+
+      rebuildHost(() => showPlayer = false);
+      await tester.pump();
+
+      // 2) 直接验证 InstantHideDesktopVideoControls 仅靠 hostActiveListenable 失活即重建卸载
+      final vc = VideoPlayerController.file(fileA);
+      await tester.runAsync(() => vc.initialize());
+      final pidDirect = fakePlatform.createdPlayerIds.last;
+      final cc = ChewieController(
+        videoPlayerController: vc,
+        autoPlay: false,
+        showControlsOnInitialize: true,
+      );
+      final playerNotifier = PlayerNotifier.init();
+      final hostActiveNotifier = ValueNotifier<bool>(true);
+      addTearDown(() async {
+        hostActiveNotifier.dispose();
+        await tester.runAsync(() async {
+          cc.dispose();
+          await vc.dispose();
+          playerNotifier.dispose();
+        });
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: provider.ChangeNotifierProvider<PlayerNotifier>.value(
+              value: playerNotifier,
+              child: ChewieControllerProvider(
+                controller: cc,
+                child: SizedBox(
+                  width: 640,
+                  height: 360,
+                  child: InstantHideDesktopVideoControls(
+                    hostActiveListenable: hostActiveNotifier,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.byType(MaterialVideoProgressBar), findsOneWidget);
+
+      final gesture = await tester.startGesture(
+        tester.getCenter(find.byType(MaterialVideoProgressBar)),
+      );
+      await tester.pump();
+      await gesture.moveBy(const Offset(24, 0));
+      await tester.pump();
+
+      final playsBeforeInactive =
+          fakePlatform.playCountByPlayer[pidDirect] ?? 0;
+      final seeksBeforeInactive =
+          fakePlatform.seekCountByPlayer[pidDirect] ?? 0;
+      hostActiveNotifier.value = false;
+      await tester.pump();
+      expect(find.byType(MaterialVideoProgressBar), findsNothing);
+
+      await gesture.moveBy(const Offset(20, 0));
+      await gesture.up();
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await tester.pump(const Duration(milliseconds: 500));
+
+      expect(
+        fakePlatform.playCountByPlayer[pidDirect] ?? 0,
+        playsBeforeInactive,
+      );
+      expect(
+        fakePlatform.seekCountByPlayer[pidDirect] ?? 0,
+        seeksBeforeInactive,
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('内嵌播放打开选项与倍速弹窗期间切视频/释放句柄/卸载均自动关弹窗，移动端并发销毁无异常', (tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final prevPlatform = VideoPlayerPlatform.instance;
+      final fakePlatform = _FakeVideoPlayerPlatform();
+      VideoPlayerPlatform.instance = fakePlatform;
+      addTearDown(() async {
+        VideoPlayerPlatform.instance = prevPlatform;
+        await fakePlatform.closeAll();
+      });
+
+      late Directory tempDir;
+      late File fileA;
+      late File fileB;
+      late File fileC;
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_vid_opt_routes_');
+        fileA = File(p.join(tempDir.path, 'opt_a.mp4'))
+          ..writeAsBytesSync(const [1, 2, 3]);
+        fileB = File(p.join(tempDir.path, 'opt_b.mp4'))
+          ..writeAsBytesSync(const [4, 5, 6]);
+        fileC = File(p.join(tempDir.path, 'opt_c.mp4'))
+          ..writeAsBytesSync(const [7, 8, 9]);
+      });
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.runAsync(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      var showVideo = true;
+      var activeFile = fileA;
+      late StateSetter rebuildHost;
+      final navKey = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 640,
+                height: 360,
+                child: StatefulBuilder(
+                  builder: (_, setState) {
+                    rebuildHost = setState;
+                    return showVideo
+                        ? VideoPlayerWidget(file: activeFile)
+                        : const SizedBox.shrink();
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      Future<void> waitForSettingsIcon() async {
+        for (var i = 0; i < 30; i++) {
+          await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+          await tester.pump(const Duration(milliseconds: 20));
+          if (find.byIcon(Icons.settings).evaluate().isNotEmpty) break;
+        }
+        await tester.pump(const Duration(milliseconds: 250));
+      }
+
+      // 1) 桌面端打开 OptionsDialog 期间切视频，自动弹出选项弹窗无僵尸路由
+      await waitForSettingsIcon();
+      await tester.tap(find.byIcon(Icons.settings));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byType(OptionsDialog), findsOneWidget);
+      expect(navKey.currentState!.canPop(), isTrue);
+
+      rebuildHost(() => activeFile = fileB);
+      await tester.pump();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byType(OptionsDialog), findsNothing);
+      expect(navKey.currentState!.canPop(), isFalse);
+
+      // 2) 桌面端打开 PlaybackSpeedDialog 期间释放文件句柄，自动弹出倍速弹窗
+      await waitForSettingsIcon();
+      await tester.tap(find.byIcon(Icons.settings));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.text('Playback speed'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byType(PlaybackSpeedDialog), findsOneWidget);
+
+      var releaseDone = false;
+      final releaseFuture =
+          MediaHandleService.releaseLocalPaths([fileB.path]).whenComplete(() {
+        releaseDone = true;
+      });
+      for (var i = 0; i < 40 && !releaseDone; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 30));
+      }
+      await releaseFuture;
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byType(PlaybackSpeedDialog), findsNothing);
+      expect(navKey.currentState!.canPop(), isFalse);
+
+      // 3) 桌面端打开 OptionsDialog 期间卸载宿主，延迟微任务清理选项弹窗无异常
+      rebuildHost(() => activeFile = fileC);
+      await tester.pump();
+      await waitForSettingsIcon();
+      await tester.tap(find.byIcon(Icons.settings));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byType(OptionsDialog), findsOneWidget);
+
+      rebuildHost(() => showVideo = false);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.byType(OptionsDialog), findsNothing);
+      expect(navKey.currentState!.canPop(), isFalse);
+      expect(tester.takeException(), isNull);
+
+      // 4) 移动端平台仿真下打开选项倍速弹窗并执行关闭弹窗与宿主并发销毁
+      final prevTargetPlatform = debugDefaultTargetPlatformOverride;
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(
+        () => debugDefaultTargetPlatformOverride = prevTargetPlatform,
+      );
+
+      final mobileVc = VideoPlayerController.file(fileA);
+      await tester.runAsync(() => mobileVc.initialize());
+      var showMobileChewie = true;
+      var mobileDisposed = false;
+      late ChewieController mobileCc;
+      mobileCc = ChewieController(
+        videoPlayerController: mobileVc,
+        autoPlay: true,
+        customControls: const MaterialControls(),
+        optionsBuilder: (ctx, _) async {
+          await showModalBottomSheet<double>(
+            context: ctx,
+            isScrollControlled: true,
+            useRootNavigator: mobileCc.useRootNavigator,
+            builder: (_) => PlaybackSpeedDialog(
+              speeds: mobileCc.playbackSpeeds,
+              selected: mobileVc.value.playbackSpeed,
+            ),
+          );
+          if (mobileDisposed) {
+            await Completer<void>().future;
+          }
+        },
+      );
+      addTearDown(() async {
+        await tester.runAsync(() async {
+          mobileCc.dispose();
+          await mobileVc.dispose();
+        });
+      });
+
+      late StateSetter rebuildMobileHost;
+      final mobileNavKey = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: mobileNavKey,
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 640,
+                height: 360,
+                child: StatefulBuilder(
+                  builder: (_, setState) {
+                    rebuildMobileHost = setState;
+                    return showMobileChewie
+                        ? Chewie(controller: mobileCc)
+                        : const SizedBox.shrink();
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+
+      // 点击播放画面唤出控制栏再打开移动端选项菜单，打开期间并发卸载宿主与关弹窗
+      await tester.tap(find.byType(MaterialControls));
+      await tester.pump();
+      await tester.tap(find.byIcon(Icons.more_vert));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byType(PlaybackSpeedDialog), findsOneWidget);
+
+      mobileDisposed = true;
+      rebuildMobileHost(() => showMobileChewie = false);
+      mobileNavKey.currentState!.pop(1.5);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 4));
+
+      expect(find.byType(PlaybackSpeedDialog), findsNothing);
       expect(tester.takeException(), isNull);
     });
   });

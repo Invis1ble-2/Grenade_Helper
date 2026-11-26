@@ -4926,6 +4926,356 @@ void main() {
       expect((restoredImg as MemoryImage).bytes, equals(pngBytes));
       expect(tester.takeException(), isNull);
     });
+
+    test('同包先排异 UUID 标签复用待改名旧标签名称时两阶段匹配防夺舍，保留未变更本地道具原标签绑定', () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_tag_two_phase_hijack_');
+      final isar = await _openTestIsar(
+        tempDir,
+        'tag_two_phase_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final (map, layer) = await _createMapWithDefaultLayer(isar, 'Mirage');
+      final t100 = DateTime.fromMillisecondsSinceEpoch(1700000000100);
+      final t200 = DateTime.fromMillisecondsSinceEpoch(1700000000200);
+      const oldAreaStrokes =
+          '[{"points":[{"x":0.1,"y":0.1},{"x":0.2,"y":0.2}]}]';
+      const newAreaStrokes =
+          '[{"points":[{"x":0.6,"y":0.6},{"x":0.7,"y":0.7}]}]';
+
+      late Tag oldCustomTag;
+      late Tag oldAreaTag;
+      late MapArea oldArea;
+      late Grenade localGrenade;
+      await isar.writeTxn(() async {
+        oldCustomTag = Tag(
+          tagUuid: 'uuid-custom-old',
+          name: '原自定义标签',
+          colorValue: 0xFF111111,
+          dimension: TagDimension.custom,
+          mapId: map.id,
+          updated: t100,
+        );
+        oldAreaTag = Tag(
+          tagUuid: 'uuid-area-old',
+          name: '原区域名称',
+          colorValue: 0xFF222222,
+          dimension: TagDimension.area,
+          mapId: map.id,
+          updated: t100,
+        );
+        await isar.tags.putAll([oldCustomTag, oldAreaTag]);
+
+        oldArea = MapArea(
+          name: '原区域名称',
+          colorValue: 0xFF222222,
+          strokes: oldAreaStrokes,
+          mapId: map.id,
+          layerId: layer.id,
+          tagId: oldAreaTag.id,
+          createdAt: t100,
+          updated: t100,
+        );
+        await isar.mapAreas.put(oldArea);
+
+        localGrenade = Grenade(
+          title: '本地未变更绑定道具',
+          type: GrenadeType.smoke,
+          xRatio: 0.3,
+          yRatio: 0.3,
+          uniqueId: 'g-local-unchanged',
+          created: t100,
+          updated: t100,
+        );
+        await isar.grenades.put(localGrenade);
+        localGrenade.layer.value = layer;
+        await localGrenade.layer.save();
+        await isar.grenadeTags.putAll([
+          GrenadeTag(grenadeId: localGrenade.id, tagId: oldCustomTag.id),
+          GrenadeTag(grenadeId: localGrenade.id, tagId: oldAreaTag.id),
+        ]);
+      });
+
+      final pkgPath = p.join(tempDir.path, 'tag_two_phase_hijack.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_hijack'),
+          zipPath: pkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            // 刻意把复用旧名的异 UUID 标签排在同 UUID 改名标签之前
+            'tags': [
+              {
+                'tagUuid': 'uuid-custom-new',
+                'mapName': 'Mirage',
+                'name': '原自定义标签',
+                'dimension': TagDimension.custom,
+                'colorValue': 0xFF333333,
+                'isSystem': false,
+                'updatedAt': t200.millisecondsSinceEpoch,
+              },
+              {
+                'tagUuid': 'uuid-custom-old',
+                'mapName': 'Mirage',
+                'name': '新自定义标签',
+                'dimension': TagDimension.custom,
+                'colorValue': 0xFF111111,
+                'isSystem': false,
+                'updatedAt': t200.millisecondsSinceEpoch,
+              },
+              {
+                'tagUuid': 'uuid-area-new',
+                'mapName': 'Mirage',
+                'name': '原区域名称',
+                'dimension': TagDimension.area,
+                'colorValue': 0xFF444444,
+                'isSystem': false,
+                'updatedAt': t200.millisecondsSinceEpoch,
+              },
+              {
+                'tagUuid': 'uuid-area-old',
+                'mapName': 'Mirage',
+                'name': '新区域名称',
+                'dimension': TagDimension.area,
+                'colorValue': 0xFF222222,
+                'isSystem': false,
+                'updatedAt': t200.millisecondsSinceEpoch,
+              },
+            ],
+            'areas': [
+              {
+                'tagUuid': 'uuid-area-new',
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'name': '原区域名称',
+                'colorValue': 0xFF444444,
+                'strokes': newAreaStrokes,
+                'createdAt': t200.millisecondsSinceEpoch,
+                'updatedAt': t200.millisecondsSinceEpoch,
+              },
+              {
+                'tagUuid': 'uuid-area-old',
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'name': '新区域名称',
+                'colorValue': 0xFF222222,
+                'strokes': oldAreaStrokes,
+                'createdAt': t100.millisecondsSinceEpoch,
+                'updatedAt': t200.millisecondsSinceEpoch,
+              },
+            ],
+            'grenades': [
+              {
+                'uniqueId': 'g-shared-new',
+                'title': '远端复用旧名道具',
+                'type': GrenadeType.smoke,
+                'team': TeamType.t,
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'x': 0.7,
+                'y': 0.7,
+                'tagUuids': ['uuid-custom-new', 'uuid-area-new'],
+                'createdAt': t200.millisecondsSinceEpoch,
+                'updatedAt': t200.millisecondsSinceEpoch,
+                'steps': const [],
+              },
+            ],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+
+      final dataService = DataService(isar);
+      final preview = await dataService.previewPackage(
+        pkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(preview, isNotNull);
+      expect(preview!.changedTagCount, 4);
+      expect(preview.changedAreaCount, 2);
+      expect(preview.metadataChangeCount, 6);
+
+      final builder = LanSyncPackageBuilder(isar, PackageExportEngine(isar));
+      final collector = PackageConflictCollector(isar, builder);
+      final tagConflictBundle = await collector.collectTagConflicts(
+        preview,
+        const {'g-shared-new'},
+      );
+      expect(tagConflictBundle.tagConflicts, isEmpty);
+      final areaConflicts = await collector.collectAreaConflicts(
+        preview,
+        const {'g-shared-new'},
+        tagResolutions: const {},
+      );
+      expect(areaConflicts, isEmpty);
+
+      await dataService.importFromPreview(
+        preview,
+        const {'g-shared-new'},
+        mode: ImportPackageMode.lanSync,
+      );
+
+      final updatedOldCustom = await isar.tags.get(oldCustomTag.id);
+      final updatedOldAreaTag = await isar.tags.get(oldAreaTag.id);
+      expect(updatedOldCustom, isNotNull);
+      expect(updatedOldCustom!.tagUuid, 'uuid-custom-old');
+      expect(updatedOldCustom.name, '新自定义标签');
+      expect(updatedOldAreaTag, isNotNull);
+      expect(updatedOldAreaTag!.tagUuid, 'uuid-area-old');
+      expect(updatedOldAreaTag.name, '新区域名称');
+
+      final newCustomTag = await isar.tags
+          .filter()
+          .mapIdEqualTo(map.id)
+          .and()
+          .tagUuidEqualTo('uuid-custom-new')
+          .findFirst();
+      final newAreaTag = await isar.tags
+          .filter()
+          .mapIdEqualTo(map.id)
+          .and()
+          .tagUuidEqualTo('uuid-area-new')
+          .findFirst();
+      expect(newCustomTag, isNotNull);
+      expect(newCustomTag!.id, isNot(oldCustomTag.id));
+      expect(newCustomTag.name, '原自定义标签');
+      expect(newAreaTag, isNotNull);
+      expect(newAreaTag!.id, isNot(oldAreaTag.id));
+      expect(newAreaTag.name, '原区域名称');
+
+      final updatedOldArea = await isar.mapAreas.get(oldArea.id);
+      expect(updatedOldArea!.name, '新区域名称');
+      expect(updatedOldArea.tagId, oldAreaTag.id);
+      final createdNewArea = await isar.mapAreas
+          .filter()
+          .mapIdEqualTo(map.id)
+          .and()
+          .tagIdEqualTo(newAreaTag.id)
+          .findFirst();
+      expect(createdNewArea, isNotNull);
+      expect(createdNewArea!.strokes, newAreaStrokes);
+
+      final localLinks = await isar.grenadeTags
+          .filter()
+          .grenadeIdEqualTo(localGrenade.id)
+          .findAll();
+      expect(
+        localLinks.map((e) => e.tagId).toSet(),
+        equals({oldCustomTag.id, oldAreaTag.id}),
+      );
+
+      final sharedGrenade = await isar.grenades
+          .filter()
+          .uniqueIdEqualTo('g-shared-new')
+          .findFirst();
+      final sharedLinks = await isar.grenadeTags
+          .filter()
+          .grenadeIdEqualTo(sharedGrenade!.id)
+          .findAll();
+      expect(
+        sharedLinks.map((e) => e.tagId).toSet(),
+        equals({newCustomTag.id, newAreaTag.id}),
+      );
+    });
+
+    test('upsertTagsForImport 先排异 UUID 复用旧名后排同 UUID 改名时返回独立 tagId 映射不夺舍',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_upsert_tag_two_phase_');
+      final isar = await _openTestIsar(
+        tempDir,
+        'upsert_tag_two_phase_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final (map, _) = await _createMapWithDefaultLayer(isar, 'Mirage');
+      final t100 = DateTime.fromMillisecondsSinceEpoch(1700000000100);
+      final t200 = DateTime.fromMillisecondsSinceEpoch(1700000000200);
+      late Tag localOldTag;
+      await isar.writeTxn(() async {
+        localOldTag = Tag(
+          tagUuid: 'upsert-old-uuid',
+          name: '中路控制',
+          colorValue: 0xFF607D8B,
+          dimension: TagDimension.custom,
+          mapId: map.id,
+          updated: t100,
+        );
+        await isar.tags.put(localOldTag);
+      });
+
+      final preview = PackagePreviewResult(
+        filePath: 'dummy.cs2pkg',
+        memoryImages: const {},
+        schemaVersion: lanSyncSchemaVersion,
+        tags: [
+          PackageTagData(
+            tagUuid: 'upsert-new-uuid',
+            mapName: 'Mirage',
+            name: '中路控制',
+            dimension: TagDimension.custom,
+            colorValue: 0xFF4CAF50,
+            isSystem: false,
+            updatedAt: t200.millisecondsSinceEpoch,
+          ),
+          PackageTagData(
+            tagUuid: 'upsert-old-uuid',
+            mapName: 'Mirage',
+            name: '中路抢点',
+            dimension: TagDimension.custom,
+            colorValue: 0xFF607D8B,
+            isSystem: false,
+            updatedAt: t200.millisecondsSinceEpoch,
+          ),
+        ],
+        grenadesByMap: {
+          'Mirage': [
+            GrenadePreviewItem(
+              rawData: const {
+                'uniqueId': 'g-upsert-ref',
+                'mapName': 'Mirage',
+                'tagUuids': ['upsert-new-uuid', 'upsert-old-uuid'],
+              },
+              uniqueId: 'g-upsert-ref',
+              title: '两阶段验证',
+              type: GrenadeType.smoke,
+              mapName: 'Mirage',
+              layerName: 'Default',
+              status: ImportStatus.newItem,
+              updatedAt: t200,
+            ),
+          ],
+        },
+      );
+
+      final mapped =
+          await PackageImportEntityUpserter(isar).upsertTagsForImport(
+        preview,
+        const {'upsert-new-uuid', 'upsert-old-uuid'},
+        tagResolutions: const {},
+      );
+      final oldMappedId = mapped[scopedTagUuidKey('Mirage', 'upsert-old-uuid')];
+      final newMappedId = mapped[scopedTagUuidKey('Mirage', 'upsert-new-uuid')];
+      expect(oldMappedId, localOldTag.id);
+      expect(newMappedId, isNotNull);
+      expect(newMappedId, isNot(localOldTag.id));
+      expect((await isar.tags.get(oldMappedId!))!.name, '中路抢点');
+      expect((await isar.tags.get(newMappedId!))!.name, '中路控制');
+    });
   });
 }
 

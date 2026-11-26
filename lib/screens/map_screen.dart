@@ -115,6 +115,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   late final Isar _isar = ref.read(isarProvider);
   int _clusterSelectionEpoch = 0;
   bool _isOpeningJoystickSheet = false;
+  bool _isCreatingGrenade = false;
   VoidCallback? _dismissActiveJoystickSheet;
   int _joystickSessionToken = 0;
 
@@ -597,6 +598,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     final localPosition = box.globalToLocal(globalPosition);
     final size = box.size;
     final bounds = computeMapImageBounds(size.width, size.height);
+    if (bounds.width <= 0 || bounds.height <= 0) return null;
     final tapX = localPosition.dx - bounds.offsetX;
     final tapY = localPosition.dy - bounds.offsetY;
     return Offset(tapX / bounds.width, tapY / bounds.height);
@@ -680,7 +682,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   }
 
   void _tryCreateGrenadeAtGlobalPosition(Offset globalPosition, int layerId) {
-    if (_isInteractiveMoveOrPickActive) return;
+    if (_isInteractiveMoveOrPickActive || _isCreatingGrenade) return;
 
     final isEditMode = ref.read(isEditModeProvider);
     if (!isEditMode || _selectedClusterForImpact != null) return;
@@ -1476,48 +1478,73 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     }
   }
 
-  void _createGrenade(int layerId, {bool forceThrowMode = false}) async {
+  Future<void> _createGrenade(int layerId,
+      {bool forceThrowMode = false}) async {
+    if (_isCreatingGrenade) return;
     final tapPos = _tempTapPosition;
     if (tapPos == null) return;
-    final impactMode = !forceThrowMode && _isImpactMode;
-    final isar = _isar;
-    final layer = await isar.mapLayers.get(layerId);
-    if (layer == null) return;
-    final grenade = Grenade(
-      title: "新道具",
-      type: GrenadeType.smoke,
-      team: TeamType.all,
-      xRatio: tapPos.dx,
-      yRatio: tapPos.dy,
-      isNewImport: false,
-      uniqueId: const Uuid().v4(),
-    );
-    if (impactMode) {
-      grenade.impactXRatio = tapPos.dx;
-      grenade.impactYRatio = tapPos.dy;
-    }
-    int id = 0;
-    await isar.writeTxn(() async {
-      id = await isar.grenades.put(grenade);
-      grenade.layer.value = layer;
-      await grenade.layer.save();
-      await _bindDefaultRoleTagInTxn(isar, id, widget.gameMap.id);
-    });
-    sendOverlayCommand('reload_data');
-    if (!mounted) return;
-    setState(() {
-      _tempTapPosition = null;
-    });
-    await Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => GrenadeDetailScreen(
-          grenadeId: id,
-          isEditing: true,
-          pickThrowPoint: impactMode,
+    _isCreatingGrenade = true;
+    Future<dynamic>? pushFuture;
+    try {
+      final impactMode = !forceThrowMode && _isImpactMode;
+      final isar = _isar;
+      final layer = await isar.mapLayers.get(layerId);
+      if (layer == null) return;
+      final grenade = Grenade(
+        title: "新道具",
+        type: GrenadeType.smoke,
+        team: TeamType.all,
+        xRatio: tapPos.dx,
+        yRatio: tapPos.dy,
+        isNewImport: false,
+        uniqueId: const Uuid().v4(),
+      );
+      if (impactMode) {
+        grenade.impactXRatio = tapPos.dx;
+        grenade.impactYRatio = tapPos.dy;
+      }
+      int id = 0;
+      await isar.writeTxn(() async {
+        id = await isar.grenades.put(grenade);
+        grenade.layer.value = layer;
+        await grenade.layer.save();
+        await _bindDefaultRoleTagInTxn(isar, id, widget.gameMap.id);
+      });
+      sendOverlayCommand('reload_data');
+      if (!mounted) return;
+      setState(() {
+        _tempTapPosition = null;
+      });
+      pushFuture = Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => GrenadeDetailScreen(
+            grenadeId: id,
+            isEditing: true,
+            pickThrowPoint: impactMode,
+          ),
         ),
-      ),
-    );
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          SnackBar(
+            content: Text('创建道具失败: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    } finally {
+      _isCreatingGrenade = false;
+      if (mounted && _tempTapPosition != null) {
+        setState(() {
+          _tempTapPosition = null;
+        });
+      }
+    }
+    if (pushFuture != null) {
+      await pushFuture;
+    }
   }
 
   void _switchToLayerById(int? targetLayerId, {String? layerName}) {
@@ -1719,71 +1746,90 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     });
   }
 
-  void _createGrenadeAtCluster(
+  Future<void> _createGrenadeAtCluster(
     GrenadeCluster cluster,
     int layerId, {
     int? impactGroupId,
     int? impactTypeFilter,
   }) async {
-    final impactMode = _isImpactMode;
-    final selectedGroupId = impactGroupId ?? _selectedImpactGroupId;
-    final selectedTypeFilter = impactTypeFilter ?? _selectedImpactTypeFilter;
-    final isar = _isar;
-    final layer = await isar.mapLayers.get(layerId);
-    if (layer == null) return;
-    int? inheritedGroupId;
-    int inheritedType = GrenadeType.smoke;
-    var impactX = cluster.xRatio;
-    var impactY = cluster.yRatio;
-    if (impactMode) {
-      if (selectedGroupId != null && selectedGroupId > 0) {
-        final group = await isar.impactGroups.get(selectedGroupId);
-        if (group != null && group.layerId == layerId) {
-          inheritedGroupId = group.id;
-          inheritedType = group.type;
-          impactX = group.impactXRatio;
-          impactY = group.impactYRatio;
+    if (_isCreatingGrenade) return;
+    _isCreatingGrenade = true;
+    Future<dynamic>? pushFuture;
+    try {
+      final impactMode = _isImpactMode;
+      final selectedGroupId = impactGroupId ?? _selectedImpactGroupId;
+      final selectedTypeFilter = impactTypeFilter ?? _selectedImpactTypeFilter;
+      final isar = _isar;
+      final layer = await isar.mapLayers.get(layerId);
+      if (layer == null) return;
+      int? inheritedGroupId;
+      int inheritedType = GrenadeType.smoke;
+      var impactX = cluster.xRatio;
+      var impactY = cluster.yRatio;
+      if (impactMode) {
+        if (selectedGroupId != null && selectedGroupId > 0) {
+          final group = await isar.impactGroups.get(selectedGroupId);
+          if (group != null && group.layerId == layerId) {
+            inheritedGroupId = group.id;
+            inheritedType = group.type;
+            impactX = group.impactXRatio;
+            impactY = group.impactYRatio;
+          } else if (selectedTypeFilter != null) {
+            inheritedType = selectedTypeFilter;
+          }
         } else if (selectedTypeFilter != null) {
           inheritedType = selectedTypeFilter;
         }
-      } else if (selectedTypeFilter != null) {
-        inheritedType = selectedTypeFilter;
       }
-    }
-    // 爆点模式下先用爆点暂代投掷点坐标，再跳转详情页拾取真实投掷点
-    final grenade = Grenade(
-      title: "新道具",
-      type: inheritedType,
-      team: TeamType.all,
-      xRatio: impactMode ? impactX : cluster.xRatio,
-      yRatio: impactMode ? impactY : cluster.yRatio,
-      isNewImport: false,
-      uniqueId: const Uuid().v4(),
-    );
-    if (impactMode) {
-      grenade.impactXRatio = impactX;
-      grenade.impactYRatio = impactY;
-      grenade.impactGroupId = inheritedGroupId;
-    }
-    int id = 0;
-    await isar.writeTxn(() async {
-      id = await isar.grenades.put(grenade);
-      grenade.layer.value = layer;
-      await grenade.layer.save();
-      await _bindDefaultRoleTagInTxn(isar, id, widget.gameMap.id);
-    });
-    sendOverlayCommand('reload_data');
-    if (!mounted) return;
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => GrenadeDetailScreen(
-          grenadeId: id,
-          isEditing: true,
-          pickThrowPoint: impactMode,
+      // 爆点模式下先用爆点暂代投掷点坐标，再跳转详情页拾取真实投掷点
+      final grenade = Grenade(
+        title: "新道具",
+        type: inheritedType,
+        team: TeamType.all,
+        xRatio: impactMode ? impactX : cluster.xRatio,
+        yRatio: impactMode ? impactY : cluster.yRatio,
+        isNewImport: false,
+        uniqueId: const Uuid().v4(),
+      );
+      if (impactMode) {
+        grenade.impactXRatio = impactX;
+        grenade.impactYRatio = impactY;
+        grenade.impactGroupId = inheritedGroupId;
+      }
+      int id = 0;
+      await isar.writeTxn(() async {
+        id = await isar.grenades.put(grenade);
+        grenade.layer.value = layer;
+        await grenade.layer.save();
+        await _bindDefaultRoleTagInTxn(isar, id, widget.gameMap.id);
+      });
+      sendOverlayCommand('reload_data');
+      if (!mounted) return;
+      pushFuture = Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => GrenadeDetailScreen(
+            grenadeId: id,
+            isEditing: true,
+            pickThrowPoint: impactMode,
+          ),
         ),
-      ),
-    );
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          SnackBar(
+            content: Text('创建道具失败: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    } finally {
+      _isCreatingGrenade = false;
+    }
+    if (pushFuture != null) {
+      await pushFuture;
+    }
   }
 
   GrenadeCluster? _pickNearestCluster(
@@ -1821,6 +1867,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     if (!mounted) return;
 
     final selected = _selectedClusterForImpact;
+    final sampledSelectionEpoch = _clusterSelectionEpoch;
+    final sampledLayerId = _resolveCurrentLayerId();
     GrenadeCluster? updatedSelected;
     var clearTypeFilter = false;
     var clearGroupFilter = false;
@@ -1831,10 +1879,12 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         clearTypeFilter = true;
         clearGroupFilter = true;
       } else if (remaining.length != selected.grenades.length) {
-        final layerId = _resolveCurrentLayerId();
-        final filteredLayerGrenades = layerId == null
+        final filteredLayerGrenades = sampledLayerId == null
             ? null
-            : ref.read(mapFilteredGrenadesProvider(layerId)).asData?.value;
+            : ref
+                .read(mapFilteredGrenadesProvider(sampledLayerId))
+                .asData
+                ?.value;
         final threshold = _getAdaptiveClusterThreshold(
           scale: _photoViewController.scale ?? 1.0,
           grenadeCount: filteredLayerGrenades?.length ?? remaining.length,
@@ -1860,7 +1910,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
           if (_selectedImpactGroupId != null) {
             if (_selectedImpactGroupId == -1) {
               final groups =
-                  await loadImpactGroups(isar, updatedSelected, layerId);
+                  await loadImpactGroups(isar, updatedSelected, sampledLayerId);
               if (!mounted) return;
               final validGroupIds = groups.map((g) => g.id).toSet();
               if (!nextGrenades
@@ -1894,7 +1944,9 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       if (hasConflictingMove) {
         _cancelInteractiveMoveOrPick();
       }
-      if (_selectedClusterForImpact != null) {
+      if (_selectedClusterForImpact != null &&
+          _clusterSelectionEpoch == sampledSelectionEpoch &&
+          _resolveCurrentLayerId() == sampledLayerId) {
         _selectedClusterForImpact = updatedSelected;
         if (clearTypeFilter) {
           _selectedImpactTypeFilter = null;
@@ -2867,6 +2919,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         layerId: currentLayer.id,
         isCasual: isCasual,
         onCreateAtSpawn: (ratioPosition, targetLayerId) {
+          if (_isCreatingGrenade) return;
           setState(() {
             _tempTapPosition = ratioPosition;
           });
@@ -2980,6 +3033,9 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         children: [
           Expanded(
             child: LayoutBuilder(builder: (context, constraints) {
+              if (constraints.maxWidth <= 0 || constraints.maxHeight <= 0) {
+                return const ColoredBox(color: Colors.black);
+              }
               final viewportSize =
                   Size(constraints.maxWidth, constraints.maxHeight);
               return Stack(

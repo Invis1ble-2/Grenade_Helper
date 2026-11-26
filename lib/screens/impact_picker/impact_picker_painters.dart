@@ -18,6 +18,9 @@ PickerImageBounds computePickerImageBounds(
   double containerWidth,
   double containerHeight,
 ) {
+  if (containerWidth <= 0 || containerHeight <= 0) {
+    return (width: 0.0, height: 0.0, offsetX: 0.0, offsetY: 0.0);
+  }
   const imageAspectRatio = 1.0;
   final containerAspectRatio = containerWidth / containerHeight;
   if (containerAspectRatio > imageAspectRatio) {

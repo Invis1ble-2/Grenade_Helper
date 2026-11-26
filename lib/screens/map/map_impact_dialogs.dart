@@ -559,11 +559,13 @@ class _AddImpactGroupDialogState extends State<_AddImpactGroupDialog> {
       if (mounted) Navigator.pop(context);
       widget.setPanelState(() {});
       widget.onCreated();
-    } catch (_) {
+    } catch (e) {
       if (mounted) {
-        setState(() => _isSubmitting = false);
+        setState(() {
+          _isSubmitting = false;
+          _errorText = '创建失败: $e';
+        });
       }
-      rethrow;
     }
   }
 
@@ -818,11 +820,16 @@ void showAssignGrenadesToGroupDialog({
                       if (ctx.mounted) Navigator.pop(ctx);
                       setPanelState?.call(() {});
                       onSaved();
-                    } catch (_) {
+                    } catch (e) {
                       if (ctx.mounted) {
                         setDialogState(() => isSubmitting = false);
+                        ScaffoldMessenger.maybeOf(ctx)?.showSnackBar(
+                          SnackBar(
+                            content: Text('保存失败: $e'),
+                            backgroundColor: Colors.red,
+                          ),
+                        );
                       }
-                      rethrow;
                     }
                   },
             style: ElevatedButton.styleFrom(
@@ -864,10 +871,21 @@ Future<void> deleteImpactGroup({
     ),
   );
   if (confirm == true) {
-    await DataService(isar).deleteImpactGroup(group);
-    sendOverlayCommand('reload_data');
-    setPanelState?.call(() {});
-    onDeleted();
+    try {
+      await DataService(isar).deleteImpactGroup(group);
+      sendOverlayCommand('reload_data');
+      setPanelState?.call(() {});
+      onDeleted();
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          SnackBar(
+            content: Text('删除失败: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    }
   }
 }
 
@@ -1072,11 +1090,13 @@ class _RenameImpactPointDialogState extends State<_RenameImpactPointDialog> {
       widget.onSuccess();
       if (!mounted) return;
       Navigator.pop(context);
-    } catch (_) {
+    } catch (e) {
       if (mounted) {
-        setState(() => _isSubmitting = false);
+        setState(() {
+          _isSubmitting = false;
+          _errorText = '保存失败: $e';
+        });
       }
-      rethrow;
     }
   }
 

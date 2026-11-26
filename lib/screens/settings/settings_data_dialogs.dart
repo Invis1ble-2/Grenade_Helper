@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -31,22 +32,30 @@ class SettingsDataActions {
     final dataService = DataService(isar);
 
     if (!context.mounted) return;
-    _showBlockingProgressDialog(context, '正在扫描孤儿媒体文件...');
+    final closeScanProgress =
+        _showBlockingProgressDialog(context, '正在扫描孤儿媒体文件...');
 
-    late final OrphanMediaScanResult scanResult;
+    OrphanMediaScanResult? pendingScanResult;
+    Object? scanError;
     try {
-      scanResult = await dataService.scanOrphanMediaFiles();
+      pendingScanResult = await dataService.scanOrphanMediaFiles();
     } catch (e) {
-      if (!context.mounted) return;
-      Navigator.pop(context);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('扫描失败: $e'), backgroundColor: Colors.red),
-      );
-      return;
+      scanError = e;
+    } finally {
+      closeScanProgress();
     }
 
     if (!context.mounted) return;
-    Navigator.pop(context);
+    if (scanError != null || pendingScanResult == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('扫描失败: $scanError'),
+          backgroundColor: Colors.red,
+        ),
+      );
+      return;
+    }
+    final scanResult = pendingScanResult;
 
     if (!scanResult.hasAnythingToClean) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -124,9 +133,11 @@ class SettingsDataActions {
     );
 
     if (confirmed != true || !context.mounted) return;
-    _showBlockingProgressDialog(context, '正在清理孤儿媒体文件...');
+    final closeCleanupProgress =
+        _showBlockingProgressDialog(context, '正在清理孤儿媒体文件...');
 
-    late final OrphanMediaCleanupResult cleanupResult;
+    OrphanMediaCleanupResult? cleanupResult;
+    Object? cleanupError;
     try {
       cleanupResult = await dataService.cleanupOrphanMediaFiles(
         scanResult.orphanFiles,
@@ -134,16 +145,21 @@ class SettingsDataActions {
         orphanMediaIds: scanResult.orphanMediaIds,
       );
     } catch (e) {
-      if (!context.mounted) return;
-      Navigator.pop(context);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('清理失败: $e'), backgroundColor: Colors.red),
-      );
-      return;
+      cleanupError = e;
+    } finally {
+      closeCleanupProgress();
     }
 
     if (!context.mounted) return;
-    Navigator.pop(context);
+    if (cleanupError != null || cleanupResult == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('清理失败: $cleanupError'),
+          backgroundColor: Colors.red,
+        ),
+      );
+      return;
+    }
 
     final failedCount = cleanupResult.failedFiles.length;
     final successCount = cleanupResult.deletedFiles.length;
@@ -416,36 +432,42 @@ class SettingsDataActions {
     );
 
     if (confirmed != true || !context.mounted) return;
-    _showBlockingProgressDialog(context, '正在导入默认区域标签与区域数据...');
+    final closeProgress =
+        _showBlockingProgressDialog(context, '正在导入默认区域标签与区域数据...');
 
+    DefaultAreaTagReimportSummary? result;
+    Object? importError;
     try {
       final isar = ref.read(isarProvider);
       final tagService = TagService(isar);
-      final result = await tagService.initializeBuiltinAreaMetadataForAllMaps(
+      result = await tagService.initializeBuiltinAreaMetadataForAllMaps(
         forceOverwrite: true,
       );
-
-      if (!context.mounted) return;
-      Navigator.pop(context);
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            '已处理${result.processedMaps}张地图；标签预设${result.mapsWithPresets}张、区域预设${result.mapsWithAreaData}张；标签新增${result.addedTags}/更新${result.updatedTags}；区域新增${result.addedAreas}/更新${result.updatedAreas}/去重删除${result.removedDuplicateAreas}',
-          ),
-          backgroundColor: Colors.green,
-        ),
-      );
     } catch (e) {
-      if (!context.mounted) return;
-      Navigator.pop(context);
+      importError = e;
+    } finally {
+      closeProgress();
+    }
+
+    if (!context.mounted) return;
+    if (importError != null || result == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('重导入失败: $e'),
+          content: Text('重导入失败: $importError'),
           backgroundColor: Colors.red,
         ),
       );
+      return;
     }
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          '已处理${result.processedMaps}张地图；标签预设${result.mapsWithPresets}张、区域预设${result.mapsWithAreaData}张；标签新增${result.addedTags}/更新${result.updatedTags}；区域新增${result.addedAreas}/更新${result.updatedAreas}/去重删除${result.removedDuplicateAreas}',
+        ),
+        backgroundColor: Colors.green,
+      ),
+    );
   }
 
   static Future<void> changeDataDirectory({
@@ -641,7 +663,8 @@ class SettingsDataActions {
     if (choice == null || !context.mounted) return;
 
     if (choice == _DataMigrationChoice.migrate) {
-      _showBlockingProgressDialog(context, '正在迁移数据...');
+      final closeProgress = _showBlockingProgressDialog(context, '正在迁移数据...');
+      Object? migrateError;
       try {
         await _releaseMediaHandlesBeforeMigration(
           activeSourcePath,
@@ -653,19 +676,20 @@ class SettingsDataActions {
           activeIsar: activeIsar,
         );
       } catch (e) {
+        migrateError = e;
+      } finally {
+        closeProgress();
+      }
+      if (migrateError != null) {
         if (context.mounted) {
-          Navigator.pop(context);
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text('数据迁移失败，已中止切换: $e'),
+              content: Text('数据迁移失败，已中止切换: $migrateError'),
               backgroundColor: Colors.red,
             ),
           );
         }
         return;
-      }
-      if (context.mounted) {
-        Navigator.pop(context);
       }
     }
 
@@ -709,28 +733,35 @@ class SettingsDataActions {
     );
 
     if (confirmed != true || !context.mounted) return;
-    _showBlockingProgressDialog(context, '正在删除...');
+    final closeProgress = _showBlockingProgressDialog(context, '正在删除...');
 
+    var deletedCount = 0;
+    Object? deleteError;
     try {
-      final deletedCount = await dataService.deleteAllGrenadesForMap(map);
+      deletedCount = await dataService.deleteAllGrenadesForMap(map);
       sendOverlayCommand('reload_data');
-      if (context.mounted) {
-        Navigator.pop(context);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('已删除「${map.name}」的 $deletedCount 个道具'),
-            backgroundColor: Colors.green,
-          ),
-        );
-      }
     } catch (e) {
-      if (context.mounted) {
-        Navigator.pop(context);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('删除失败: $e'), backgroundColor: Colors.red),
-        );
-      }
+      deleteError = e;
+    } finally {
+      closeProgress();
     }
+
+    if (!context.mounted) return;
+    if (deleteError != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('删除失败: $deleteError'),
+          backgroundColor: Colors.red,
+        ),
+      );
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('已删除「${map.name}」的 $deletedCount 个道具'),
+        backgroundColor: Colors.green,
+      ),
+    );
   }
 
   static Future<void> _performDeleteCustomMaps({
@@ -765,28 +796,36 @@ class SettingsDataActions {
     );
     if (confirmed != true || !context.mounted) return;
 
-    _showBlockingProgressDialog(context, '正在删除地图...');
+    final closeProgress = _showBlockingProgressDialog(context, '正在删除地图...');
 
+    var deletedCount = 0;
+    Object? deleteError;
     try {
       final isar = ref.read(isarProvider);
-      final deletedCount =
-          await MapManagementService(isar).deleteCustomMaps(maps);
+      deletedCount = await MapManagementService(isar).deleteCustomMaps(maps);
       sendOverlayCommand('reload_data');
-      if (!context.mounted) return;
-      Navigator.pop(context);
+    } catch (e) {
+      deleteError = e;
+    } finally {
+      closeProgress();
+    }
+
+    if (!context.mounted) return;
+    if (deleteError != null) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('已删除 $deletedCount 张自定义地图'),
-          backgroundColor: Colors.green,
+          content: Text('删除失败: $deleteError'),
+          backgroundColor: Colors.red,
         ),
       );
-    } catch (e) {
-      if (!context.mounted) return;
-      Navigator.pop(context);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('删除失败: $e'), backgroundColor: Colors.red),
-      );
+      return;
     }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('已删除 $deletedCount 张自定义地图'),
+        backgroundColor: Colors.green,
+      ),
+    );
   }
 
   static Future<_DataMigrationChoice?> _showMigrationDialog(
@@ -844,12 +883,13 @@ class SettingsDataActions {
     );
   }
 
-  static void _showBlockingProgressDialog(
+  static VoidCallback _showBlockingProgressDialog(
       BuildContext context, String message) {
-    showDialog(
+    final nav = Navigator.of(context, rootNavigator: true);
+    final route = DialogRoute<void>(
       context: context,
       barrierDismissible: false,
-      builder: (ctx) => PopScope(
+      builder: (_) => PopScope(
         canPop: false,
         child: AlertDialog(
           content: Row(
@@ -862,6 +902,19 @@ class SettingsDataActions {
         ),
       ),
     );
+    unawaited(nav.push(route));
+    var closed = false;
+    return () {
+      if (closed) return;
+      closed = true;
+      if (route.isActive && nav.mounted) {
+        if (route.isCurrent) {
+          nav.pop();
+        } else {
+          nav.removeRoute(route);
+        }
+      }
+    };
   }
 
   static String _formatBytes(int bytes) {

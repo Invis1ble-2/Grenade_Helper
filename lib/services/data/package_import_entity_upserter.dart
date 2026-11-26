@@ -323,9 +323,25 @@ class PackageImportEntityUpserter {
     }
 
     final toCreate = <ImpactGroup>[];
+    final toUpdate = <ImpactGroup>[];
     for (final entry in sharedByKey.entries) {
-      if (localBySemanticKey.containsKey(entry.key)) continue;
       final shared = entry.value;
+      final local = localBySemanticKey[entry.key];
+      if (local != null) {
+        final contentDifferent = local.name != shared.name ||
+            local.impactXRatio != shared.impactXRatio ||
+            local.impactYRatio != shared.impactYRatio;
+        if (contentDifferent &&
+            shared.updatedAt > local.updatedAt.millisecondsSinceEpoch) {
+          local.name = shared.name;
+          local.impactXRatio = shared.impactXRatio;
+          local.impactYRatio = shared.impactYRatio;
+          local.updatedAt =
+              DateTime.fromMillisecondsSinceEpoch(shared.updatedAt);
+          toUpdate.add(local);
+        }
+        continue;
+      }
       final layer = resolveLayer(shared.mapName, shared.layerName);
       if (layer == null) continue;
       final created = ImpactGroup(
@@ -341,9 +357,14 @@ class PackageImportEntityUpserter {
       localBySemanticKey[entry.key] = created;
     }
 
-    if (toCreate.isNotEmpty) {
+    if (toCreate.isNotEmpty || toUpdate.isNotEmpty) {
       await isar.writeTxn(() async {
-        await isar.impactGroups.putAll(toCreate);
+        if (toCreate.isNotEmpty) {
+          await isar.impactGroups.putAll(toCreate);
+        }
+        if (toUpdate.isNotEmpty) {
+          await isar.impactGroups.putAll(toUpdate);
+        }
       });
     }
 
@@ -354,7 +375,7 @@ class PackageImportEntityUpserter {
         result[key] = local.id;
       }
     }
-    onChangedCount?.call(toCreate.length);
+    onChangedCount?.call(toCreate.length + toUpdate.length);
     return result;
   }
 
@@ -599,6 +620,45 @@ class PackageImportEntityUpserter {
       tagIdByUuid.putIfAbsent(trimmedUuid, () => tagId);
     }
 
+    void applySharedToLocalTag({
+      required Tag target,
+      required PackageTagData shared,
+      required int mapId,
+      required String prevUuid,
+      required bool uuidChanged,
+      required bool isPendingCreate,
+    }) {
+      final wasSystem = target.isSystem;
+      final wasArea = target.dimension == TagDimension.area;
+      final wasSystemArea = wasSystem && wasArea;
+      final nameOrColorChanged =
+          target.name != shared.name || target.colorValue != shared.colorValue;
+      applySharedFieldsAndSyncSemantic(target, shared, mapId);
+      final demotedFromArea = wasArea && target.dimension != TagDimension.area;
+      if (!isPendingCreate &&
+          wasSystem &&
+          (!target.isSystem || uuidChanged) &&
+          prevUuid.isNotEmpty) {
+        demotedSystemTags.add((mapId: mapId, oldUuid: prevUuid));
+      }
+      if (!isPendingCreate) {
+        toPut.add(target);
+        if (demotedFromArea) {
+          demotedAreaTags.add((
+            tag: target,
+            wasSystemArea: wasSystemArea,
+            prevUuid: prevUuid,
+          ));
+        } else if (nameOrColorChanged) {
+          tagsNeedingAreaSync.add(target);
+        }
+      }
+    }
+
+    final claimedLocalTagIds = <int>{};
+    final unmatchedTags = <PackageTagData>[];
+
+    // 第一遍优先匹配同地图同 UUID 标签并锁定归属，防止第二遍异 UUID 标签按原语义夺舍
     for (final shared in scopedTags) {
       final tagUuid = shared.tagUuid.trim();
       final mapName = shared.mapName.trim();
@@ -612,50 +672,53 @@ class PackageImportEntityUpserter {
 
       final localByUuid = context.findByMapAndUuid(map.id, tagUuid) ??
           tagsByMapAndUuid['${map.id}|$tagUuid'];
-      if (localByUuid != null) {
-        final shouldApplyShared =
-            resolution == ImportTagConflictResolution.shared ||
-                (resolution == null &&
-                    sharedUpdatedAt >
-                        localByUuid.updatedAt.millisecondsSinceEpoch &&
-                    isTagDifferent(localByUuid, shared));
-        if (shouldApplyShared &&
-            shouldApplyIncomingUpdate(
-              sharedUpdatedAtMs: sharedUpdatedAt,
-              localUpdatedAtMs: localByUuid.updatedAt.millisecondsSinceEpoch,
-              contentDifferent: isTagDifferent(localByUuid, shared),
-            )) {
-          final wasSystem = localByUuid.isSystem;
-          final wasArea = localByUuid.dimension == TagDimension.area;
-          final wasSystemArea = wasSystem && wasArea;
-          final prevUuid = localByUuid.tagUuid.trim();
-          final nameOrColorChanged = localByUuid.name != shared.name ||
-              localByUuid.colorValue != shared.colorValue;
-          applySharedFieldsAndSyncSemantic(localByUuid, shared, map.id);
-          final demotedFromArea =
-              wasArea && localByUuid.dimension != TagDimension.area;
-          if (wasSystem && !localByUuid.isSystem && prevUuid.isNotEmpty) {
-            demotedSystemTags.add((mapId: map.id, oldUuid: prevUuid));
-          }
-          toPut.add(localByUuid);
-          if (demotedFromArea) {
-            demotedAreaTags.add((
-              tag: localByUuid,
-              wasSystemArea: wasSystemArea,
-              prevUuid: prevUuid,
-            ));
-          } else if (nameOrColorChanged) {
-            tagsNeedingAreaSync.add(localByUuid);
-          }
-        }
-        recordTagIdMapping(mapName, tagUuid, localByUuid.id);
+      if (localByUuid == null) {
+        unmatchedTags.add(shared);
         continue;
       }
 
+      if (localByUuid.id != Isar.autoIncrement) {
+        claimedLocalTagIds.add(localByUuid.id);
+      }
+      final shouldApplyShared = resolution ==
+              ImportTagConflictResolution.shared ||
+          (resolution == null &&
+              sharedUpdatedAt > localByUuid.updatedAt.millisecondsSinceEpoch &&
+              isTagDifferent(localByUuid, shared));
+      if (shouldApplyShared &&
+          shouldApplyIncomingUpdate(
+            sharedUpdatedAtMs: sharedUpdatedAt,
+            localUpdatedAtMs: localByUuid.updatedAt.millisecondsSinceEpoch,
+            contentDifferent: isTagDifferent(localByUuid, shared),
+          )) {
+        applySharedToLocalTag(
+          target: localByUuid,
+          shared: shared,
+          mapId: map.id,
+          prevUuid: localByUuid.tagUuid.trim(),
+          uuidChanged: false,
+          isPendingCreate: false,
+        );
+      }
+      recordTagIdMapping(mapName, tagUuid, localByUuid.id);
+    }
+
+    for (final shared in unmatchedTags) {
+      final tagUuid = shared.tagUuid.trim();
+      final mapName = shared.mapName.trim();
+      final sharedUpdatedAt = shared.updatedAt;
+      final scopedKey = scopedTagUuidKey(mapName, tagUuid);
+      final resolution = tagResolutions[scopedKey] ?? tagResolutions[tagUuid];
+
+      final map = context.mapByName[mapName]!;
       final semanticKey = semanticTagKey(map.id, shared.dimension, shared.name);
       final semanticTag = context.localBySemantic[semanticKey];
       if (semanticTag != null) {
         final isPendingCreate = semanticTag.id == Isar.autoIncrement;
+        if (!isPendingCreate && claimedLocalTagIds.contains(semanticTag.id)) {
+          recordTagIdMapping(mapName, tagUuid, semanticTag.id);
+          continue;
+        }
         final canAdoptSharedUuid = !isOccupiedByOtherMap(tagUuid, map.id);
         final contentDifferent = isTagDifferent(semanticTag, shared) ||
             (canAdoptSharedUuid && semanticTag.tagUuid != tagUuid);
@@ -671,13 +734,8 @@ class PackageImportEntityUpserter {
               localUpdatedAtMs: semanticTag.updatedAt.millisecondsSinceEpoch,
               contentDifferent: contentDifferent,
             )) {
-          final wasSystem = semanticTag.isSystem;
-          final wasArea = semanticTag.dimension == TagDimension.area;
-          final wasSystemArea = wasSystem && wasArea;
           final oldTagUuid = semanticTag.tagUuid.trim();
           var uuidChanged = false;
-          final nameOrColorChanged = semanticTag.name != shared.name ||
-              semanticTag.colorValue != shared.colorValue;
           if (canAdoptSharedUuid) {
             uuidChanged = oldTagUuid != tagUuid;
             semanticTag.tagUuid = tagUuid;
@@ -701,27 +759,14 @@ class PackageImportEntityUpserter {
               }
             }
           }
-          applySharedFieldsAndSyncSemantic(semanticTag, shared, map.id);
-          final demotedFromArea =
-              wasArea && semanticTag.dimension != TagDimension.area;
-          if (!isPendingCreate &&
-              wasSystem &&
-              (!semanticTag.isSystem || uuidChanged) &&
-              oldTagUuid.isNotEmpty) {
-            demotedSystemTags.add((mapId: map.id, oldUuid: oldTagUuid));
-          }
-          if (!isPendingCreate) {
-            toPut.add(semanticTag);
-            if (demotedFromArea) {
-              demotedAreaTags.add((
-                tag: semanticTag,
-                wasSystemArea: wasSystemArea,
-                prevUuid: oldTagUuid,
-              ));
-            } else if (nameOrColorChanged) {
-              tagsNeedingAreaSync.add(semanticTag);
-            }
-          }
+          applySharedToLocalTag(
+            target: semanticTag,
+            shared: shared,
+            mapId: map.id,
+            prevUuid: oldTagUuid,
+            uuidChanged: uuidChanged,
+            isPendingCreate: isPendingCreate,
+          );
         }
         if (isPendingCreate) {
           createdMappings.add(
@@ -844,7 +889,25 @@ class PackageImportEntityUpserter {
       }
     }
 
-    if (demotedSystemTags.isNotEmpty || builtinAreaKeysToMark.isNotEmpty) {
+    final restoredSystemTagUuidsByMapId = <int, Set<String>>{};
+    for (final tag in toPut) {
+      if (tag.isSystem && tag.tagUuid.trim().isNotEmpty) {
+        restoredSystemTagUuidsByMapId
+            .putIfAbsent(tag.mapId, () => <String>{})
+            .add(tag.tagUuid.trim());
+      }
+    }
+    for (final tag in toCreate) {
+      if (tag.isSystem && tag.tagUuid.trim().isNotEmpty) {
+        restoredSystemTagUuidsByMapId
+            .putIfAbsent(tag.mapId, () => <String>{})
+            .add(tag.tagUuid.trim());
+      }
+    }
+
+    if (demotedSystemTags.isNotEmpty ||
+        builtinAreaKeysToMark.isNotEmpty ||
+        restoredSystemTagUuidsByMapId.isNotEmpty) {
       final ensurer = SystemTagEnsurer(isar);
       for (final entry in demotedSystemTags) {
         await ensurer.markDeletedSystemTagUuid(entry.mapId, entry.oldUuid);
@@ -855,6 +918,9 @@ class PackageImportEntityUpserter {
           entry.uuid,
           entry.layerName,
         );
+      }
+      for (final entry in restoredSystemTagUuidsByMapId.entries) {
+        await ensurer.clearDeletedSystemTagUuids(entry.key, entry.value);
       }
     }
 
@@ -926,7 +992,20 @@ class PackageImportEntityUpserter {
             await buildGameMapByNormalizedName(isar, mapNames);
         final putAreas = <MapArea>[];
         final phase1Entries = <({MapArea area, bool isNew})>[];
+        final restoredBuiltinAreasByMapId =
+            <int, List<({String tagUuid, String layerName})>>{};
         final tagById = <int, Tag>{};
+
+        void recordRestoredBuiltinArea(int mapId, Tag tag, MapLayer layer) {
+          if (!tag.isSystem) return;
+          final tagUuid = tag.tagUuid.trim();
+          final layerName = layer.name.trim();
+          if (tagUuid.isEmpty || layerName.isEmpty) return;
+          restoredBuiltinAreasByMapId
+              .putIfAbsent(
+                  mapId, () => <({String tagUuid, String layerName})>[])
+              .add((tagUuid: tagUuid, layerName: layerName));
+        }
 
         final dedupedShared = <String, PackageAreaData>{};
         for (final area in preview.areas) {
@@ -987,6 +1066,7 @@ class PackageImportEntityUpserter {
             );
             putAreas.add(created);
             phase1Entries.add((area: created, isNew: true));
+            recordRestoredBuiltinArea(map.id, finalTag, layer);
             continue;
           }
 
@@ -1006,6 +1086,7 @@ class PackageImportEntityUpserter {
                   DateTime.fromMillisecondsSinceEpoch(shared.updatedAt);
               putAreas.add(target);
               phase1Entries.add((area: target, isNew: false));
+              recordRestoredBuiltinArea(map.id, finalTag, layer);
               for (final duplicate in sameLayer.skip(1)) {
                 deleteAreaIds.add(duplicate.id);
               }
@@ -1034,6 +1115,7 @@ class PackageImportEntityUpserter {
               DateTime.fromMillisecondsSinceEpoch(shared.updatedAt);
           putAreas.add(target);
           phase1Entries.add((area: target, isNew: false));
+          recordRestoredBuiltinArea(map.id, finalTag, layer);
           for (final duplicate in sameLayer.skip(1)) {
             deleteAreaIds.add(duplicate.id);
           }
@@ -1055,6 +1137,12 @@ class PackageImportEntityUpserter {
               changedAreaIds.add(id);
             } else if (entry.isNew) {
               extraNewCount++;
+            }
+          }
+          if (restoredBuiltinAreasByMapId.isNotEmpty) {
+            final ensurer = SystemTagEnsurer(isar);
+            for (final entry in restoredBuiltinAreasByMapId.entries) {
+              await ensurer.clearDeletedBuiltinAreaKeys(entry.key, entry.value);
             }
           }
         }

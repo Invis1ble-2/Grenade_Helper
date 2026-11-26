@@ -22,6 +22,23 @@ class PackageConflictCollector {
     return resolveImportAllowedMapNames(preview, selectedUniqueIds);
   }
 
+  void _syncSimulatedSemanticSlot({
+    required LocalTagContext context,
+    required int mapId,
+    required Tag localByUuid,
+    required PackageTagData shared,
+  }) {
+    final oldKey =
+        semanticTagKey(mapId, localByUuid.dimension, localByUuid.name);
+    final newKey = semanticTagKey(mapId, shared.dimension, shared.name);
+    if (oldKey == newKey) return;
+    final existing = context.localBySemantic[oldKey];
+    if (existing != null && existing.id == localByUuid.id) {
+      context.localBySemantic.remove(oldKey);
+    }
+    context.localBySemantic[newKey] = localByUuid;
+  }
+
   Future<ImportConflictBundle> collectTagConflicts(
     PackagePreviewResult preview,
     Set<String> selectedUniqueIds, {
@@ -62,33 +79,54 @@ class PackageConflictCollector {
     }
     final conflicts = <TagConflictItem>[];
     final localTagByUuid = <String, Tag>{};
+    final claimedLocalTagIds = <int>{};
+    final unmatchedTags = <PackageTagData>[];
 
+    // 先扫描同地图同 UUID 认领并模拟改名释放旧语义槽位，避免异 UUID 误报夺舍冲突
     for (final shared in scopedTags) {
       final uuid = shared.tagUuid.trim();
       final map = context.mapByName[shared.mapName.trim()];
       if (map == null) continue;
       final localByUuid = context.findByMapAndUuid(map.id, uuid);
-      if (localByUuid != null) {
-        localTagByUuid[scopedTagUuidKey(shared.mapName, uuid)] = localByUuid;
-        localTagByUuid.putIfAbsent(uuid, () => localByUuid);
-        final contentDifferent = isTagDifferent(localByUuid, shared);
-        if (requiresManualConflictResolution(
-          sharedUpdatedAtMs: shared.updatedAt,
-          localUpdatedAtMs: localByUuid.updatedAt.millisecondsSinceEpoch,
-          contentDifferent: contentDifferent,
-        )) {
-          conflicts.add(TagConflictItem(
-            type: TagConflictType.uuidMismatch,
-            sharedTag: shared,
-            localTag: localByUuid,
-          ));
-        }
+      if (localByUuid == null) {
+        unmatchedTags.add(shared);
         continue;
       }
+      if (localByUuid.id != Isar.autoIncrement) {
+        claimedLocalTagIds.add(localByUuid.id);
+      }
+      localTagByUuid[scopedTagUuidKey(shared.mapName, uuid)] = localByUuid;
+      localTagByUuid.putIfAbsent(uuid, () => localByUuid);
+      final contentDifferent = isTagDifferent(localByUuid, shared);
+      if (requiresManualConflictResolution(
+        sharedUpdatedAtMs: shared.updatedAt,
+        localUpdatedAtMs: localByUuid.updatedAt.millisecondsSinceEpoch,
+        contentDifferent: contentDifferent,
+      )) {
+        conflicts.add(TagConflictItem(
+          type: TagConflictType.uuidMismatch,
+          sharedTag: shared,
+          localTag: localByUuid,
+        ));
+      } else if (shared.updatedAt >
+              localByUuid.updatedAt.millisecondsSinceEpoch &&
+          contentDifferent) {
+        _syncSimulatedSemanticSlot(
+          context: context,
+          mapId: map.id,
+          localByUuid: localByUuid,
+          shared: shared,
+        );
+      }
+    }
 
+    for (final shared in unmatchedTags) {
+      final uuid = shared.tagUuid.trim();
+      final map = context.mapByName[shared.mapName.trim()]!;
       final semanticKey = semanticTagKey(map.id, shared.dimension, shared.name);
       final semanticTag = context.localBySemantic[semanticKey];
       if (semanticTag != null) {
+        if (claimedLocalTagIds.contains(semanticTag.id)) continue;
         final owners = tagMapIdsByUuid[uuid];
         final canAdoptSharedUuid =
             !(owners != null && owners.any((id) => id != map.id));
@@ -165,6 +203,43 @@ class PackageConflictCollector {
         .where((e) => e.isNotEmpty)
         .toSet();
     final context = await buildLocalTagContext(isar, areaMapNames);
+    final finalDimensionByTagId = <int, int>{};
+    final scopedTags = collectScopedImportTags(
+      preview,
+      usedUuids,
+      allowedMapNames: allowedMapNames,
+    );
+    for (final shared in scopedTags) {
+      final uuid = shared.tagUuid.trim();
+      final map = context.mapByName[shared.mapName.trim()];
+      if (uuid.isEmpty || map == null) continue;
+      final localByUuid = context.findByMapAndUuid(map.id, uuid);
+      if (localByUuid == null) continue;
+      final scopedKey = scopedTagUuidKey(shared.mapName, uuid);
+      final resolution = tagResolutions[scopedKey] ?? tagResolutions[uuid];
+      final contentDifferent = isTagDifferent(localByUuid, shared);
+      final shouldApplyShared = resolution ==
+              ImportTagConflictResolution.shared ||
+          (resolution == null &&
+              shared.updatedAt > localByUuid.updatedAt.millisecondsSinceEpoch &&
+              contentDifferent);
+      final willApply = shouldApplyShared &&
+          shouldApplyIncomingUpdate(
+            sharedUpdatedAtMs: shared.updatedAt,
+            localUpdatedAtMs: localByUuid.updatedAt.millisecondsSinceEpoch,
+            contentDifferent: contentDifferent,
+          );
+      finalDimensionByTagId[localByUuid.id] =
+          willApply ? shared.dimension : localByUuid.dimension;
+      if (willApply) {
+        _syncSimulatedSemanticSlot(
+          context: context,
+          mapId: map.id,
+          localByUuid: localByUuid,
+          shared: shared,
+        );
+      }
+    }
 
     final layerIdByMapAndName = <String, int>{};
     final layerIdByNormMapAndLowerName = <String, int>{};
@@ -214,6 +289,8 @@ class PackageConflictCollector {
         }
       }
       if (localTag == null) continue;
+      final finalDim = finalDimensionByTagId[localTag.id] ?? localTag.dimension;
+      if (finalDim != TagDimension.area) continue;
 
       final normMap = normalizeMapNameKey(map.name);
       final trimmedLayer = area.layerName.trim();

@@ -306,6 +306,9 @@ class _AreaAutoTagPreviewScreenState
     return ClipRect(
       child: LayoutBuilder(
         builder: (context, constraints) {
+          if (constraints.maxWidth <= 0 || constraints.maxHeight <= 0) {
+            return const ColoredBox(color: Colors.black);
+          }
           final imageBounds = computeAreaPreviewImageBounds(
               constraints.maxWidth, constraints.maxHeight);
           return PhotoView.customChild(

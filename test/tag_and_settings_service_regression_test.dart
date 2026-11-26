@@ -3737,6 +3737,198 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+
+  group('第十三轮 SettingsDataActions 进度框路由精确关闭回归', () {
+    testWidgets('阻塞进度框执行期间根导航栈顶压入新弹窗，成功完成与抛异常均仅关闭进度框并保留顶层弹窗', (tester) async {
+      final dbDir = await tester.runAsync(
+        () => Directory.systemTemp.createTemp('gh_settings_prog_dialog_'),
+      );
+      late Isar realIsar;
+      await tester.runAsync(() async {
+        realIsar = await _openTestIsar(
+          dbDir!,
+          'settings_prog_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        await realIsar.writeTxn(() async {
+          await realIsar.gameMaps.put(
+            GameMap(
+              name: 'Mirage',
+              backgroundPath: 'assets/maps/mirage.png',
+              iconPath: 'assets/icons/mirage_icon.svg',
+            ),
+          );
+        });
+      });
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 100));
+        await tester.runAsync(() async {
+          if (realIsar.isOpen) {
+            await realIsar.close(deleteFromDisk: true);
+          }
+          if (await dbDir!.exists()) {
+            await dbDir.delete(recursive: true);
+          }
+        });
+      });
+
+      var txnGate = Completer<void>();
+      var txnEntered = Completer<void>();
+      var throwOnTxn = false;
+      final proxyIsar = _SettingsGateWriteTxnIsar(
+        realIsar,
+        onWriteTxn: () async {
+          if (!txnEntered.isCompleted) txnEntered.complete();
+          await txnGate.future;
+          if (throwOnTxn) {
+            throw StateError('simulated settings import error');
+          }
+        },
+      );
+
+      var actionClicks = 0;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(proxyIsar)],
+          child: MaterialApp(
+            home: Consumer(
+              builder: (ctx, ref, _) => Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    onPressed: () {
+                      actionClicks++;
+                      unawaited(
+                        SettingsDataActions
+                            .initializeBuiltinAreaMetadataForAllMaps(
+                          context: ctx,
+                          ref: ref,
+                        ),
+                      );
+                    },
+                    child: const Text('触发默认区域导入'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      Future<void> runCase({required bool failTxn}) async {
+        txnGate = Completer<void>();
+        txnEntered = Completer<void>();
+        throwOnTxn = failTxn;
+
+        await tester.tap(find.text('触发默认区域导入'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('开始导入'));
+        await tester.pump();
+        for (var i = 0; i < 60 && !txnEntered.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        expect(txnEntered.isCompleted, isTrue);
+        expect(find.text('正在导入默认区域标签与区域数据...'), findsOneWidget);
+
+        // 任务挂起期间向根导航压入上层更新提示弹窗，覆盖在进度框之上
+        final hostContext = tester.element(find.text('触发默认区域导入'));
+        unawaited(
+          showDialog<void>(
+            context: hostContext,
+            useRootNavigator: true,
+            builder: (dialogCtx) => AlertDialog(
+              title: const Text('发现新版本提示'),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogCtx),
+                  child: const Text('稍后处理'),
+                ),
+              ],
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('发现新版本提示'), findsOneWidget);
+
+        txnGate.complete();
+        for (var i = 0; i < 80; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+          if (find.text('正在导入默认区域标签与区域数据...').evaluate().isEmpty) {
+            break;
+          }
+        }
+
+        expect(find.text('正在导入默认区域标签与区域数据...'), findsNothing);
+        expect(find.text('发现新版本提示'), findsOneWidget);
+
+        await tester.tap(find.text('稍后处理'));
+        await tester.pumpAndSettle();
+        expect(find.text('发现新版本提示'), findsNothing);
+      }
+
+      await runCase(failTxn: false);
+      expect(find.textContaining('已处理1张地图'), findsOneWidget);
+
+      ScaffoldMessenger.of(tester.element(find.text('触发默认区域导入')))
+          .clearSnackBars();
+      await tester.pump();
+      await tester.runAsync(() async {
+        await realIsar.writeTxn(() async {
+          await realIsar.tags.clear();
+          await realIsar.mapAreas.clear();
+        });
+      });
+
+      await runCase(failTxn: true);
+      expect(find.textContaining('重导入失败:'), findsOneWidget);
+
+      // 验证界面未锁死，底层按钮可正常响应点击
+      final clicksBefore = actionClicks;
+      await tester.tap(find.text('触发默认区域导入'));
+      await tester.pumpAndSettle();
+      expect(actionClicks, clicksBefore + 1);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
+  });
+}
+
+class _SettingsGateWriteTxnIsar implements Isar {
+  final Isar _real;
+  final Future<void> Function() onWriteTxn;
+
+  _SettingsGateWriteTxnIsar(this._real, {required this.onWriteTxn});
+
+  @override
+  IsarCollection<T> collection<T>() => _real.collection<T>();
+
+  @override
+  Future<T> writeTxn<T>(
+    Future<T> Function() callback, {
+    bool silent = false,
+  }) async {
+    await onWriteTxn();
+    return _real.writeTxn(callback, silent: silent);
+  }
+
+  @override
+  bool get isOpen => _real.isOpen;
+
+  @override
+  String get name => _real.name;
+
+  @override
+  String? get directory => _real.directory;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _AsyncControlledSettingsService extends SettingsService {

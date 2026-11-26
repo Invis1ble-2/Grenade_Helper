@@ -926,20 +926,24 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       filesToZip.addAll(entry.value.filesToZip);
       archiveNameBySourcePath.addAll(entry.value.archiveNameBySourcePath);
     }
+    final sentTagCompareKeys = <String>{};
     for (final entry in localTagsByCompareKey.entries) {
       if (_shouldSendIncrementalItem(
         entry.value.item,
         remoteTagsByCompareKey[entry.key]?.item,
       )) {
         tagPayloads.add(Map<String, dynamic>.from(entry.value.item.rawData));
+        sentTagCompareKeys.add(entry.key);
       }
     }
+    final sentAreaCompareKeys = <String>{};
     for (final entry in localAreasByCompareKey.entries) {
       if (_shouldSendIncrementalItem(
         entry.value.item,
         remoteAreasByCompareKey[entry.key]?.item,
       )) {
         areaPayloads.add(Map<String, dynamic>.from(entry.value.item.rawData));
+        sentAreaCompareKeys.add(entry.key);
       }
     }
     for (final entry in localManifest.maps.entries) {
@@ -964,12 +968,14 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         sentFavoriteFolderKeys.add(entry.key);
       }
     }
+    final sentImpactGroupKeys = <String>{};
     for (final entry in localManifest.impactGroups.entries) {
       if (_shouldSendIncrementalItem(
         entry.value,
         manifestResp.impactGroups[entry.key],
       )) {
         impactGroupPayloads.add(Map<String, dynamic>.from(entry.value.rawData));
+        sentImpactGroupKeys.add(entry.key);
       }
     }
 
@@ -995,44 +1001,46 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         .whereType<PackageGrenadeTombstoneData>()
         .toList(growable: false);
 
-    final remoteOnlyEntityTargets = <({
+    // 扫描远端存在的全部四类实体（含本地已重建同键项），以还原删后同键重建的因果顺序
+    final remoteEntityTargets = <({
       String entityType,
       String normMap,
       String rawEntityKey,
       LanSyncRemoteManifestItem remote,
+      LanSyncManifestItem? local,
     })>[
       for (final entry in remoteTagsByCompareKey.entries)
-        if (!localTagsByCompareKey.containsKey(entry.key))
-          (
-            entityType: LanSyncEntityTombstoneType.tag,
-            normMap: entry.value.normMap,
-            rawEntityKey: entry.value.rawKey,
-            remote: entry.value.item,
-          ),
+        (
+          entityType: LanSyncEntityTombstoneType.tag,
+          normMap: entry.value.normMap,
+          rawEntityKey: entry.value.rawKey,
+          remote: entry.value.item,
+          local: localTagsByCompareKey[entry.key]?.item,
+        ),
       for (final entry in remoteAreasByCompareKey.entries)
-        if (!localAreasByCompareKey.containsKey(entry.key))
-          (
-            entityType: LanSyncEntityTombstoneType.area,
-            normMap: entry.value.normMap,
-            rawEntityKey: entry.value.rawKey,
-            remote: entry.value.item,
-          ),
+        (
+          entityType: LanSyncEntityTombstoneType.area,
+          normMap: entry.value.normMap,
+          rawEntityKey: entry.value.rawKey,
+          remote: entry.value.item,
+          local: localAreasByCompareKey[entry.key]?.item,
+        ),
       for (final entry in manifestResp.favoriteFolders.entries)
-        if (!localManifest.favoriteFolders.containsKey(entry.key))
-          (
-            entityType: LanSyncEntityTombstoneType.favoriteFolder,
-            normMap: normalizeMapNameKey(entry.value.mapName),
-            rawEntityKey: entry.key.trim(),
-            remote: entry.value,
-          ),
+        (
+          entityType: LanSyncEntityTombstoneType.favoriteFolder,
+          normMap: normalizeMapNameKey(entry.value.mapName),
+          rawEntityKey: entry.key.trim(),
+          remote: entry.value,
+          local: localManifest.favoriteFolders[entry.key],
+        ),
       for (final entry in manifestResp.impactGroups.entries)
-        if (!localManifest.impactGroups.containsKey(entry.key))
-          (
-            entityType: LanSyncEntityTombstoneType.impactGroup,
-            normMap: normalizeMapNameKey(entry.value.mapName),
-            rawEntityKey: entry.key.trim(),
-            remote: entry.value,
-          ),
+        (
+          entityType: LanSyncEntityTombstoneType.impactGroup,
+          normMap: normalizeMapNameKey(entry.value.mapName),
+          rawEntityKey: entry.key.trim(),
+          remote: entry.value,
+          local: localManifest.impactGroups[entry.key],
+        ),
     ];
 
     final entityTombstoneEntries = await _localStore.loadEntityTombstones(
@@ -1107,7 +1115,9 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         mapName: normMap,
         nameKey: renamedTo,
       );
-      if (localManifest.favoriteFolders.containsKey(targetManifestKey)) {
+      final localTarget = localManifest.favoriteFolders[targetManifestKey];
+      if (localTarget != null &&
+          localTarget.updatedAtMs >= candidate.deletedAt) {
         return true;
       }
       final next = entityTombstonesByScopedComposite[
@@ -1124,7 +1134,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       );
     }
 
-    for (final target in remoteOnlyEntityTargets) {
+    for (final target in remoteEntityTargets) {
       LanSyncEntityTombstoneEntry? tombstone;
       if (target.normMap.isNotEmpty) {
         tombstone = entityTombstonesByScopedComposite[
@@ -1138,19 +1148,39 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       }
       if (tombstone == null) continue;
       if (tombstone.deletedAt <= target.remote.updatedAtMs) continue;
+      if (target.local != null &&
+          target.local!.updatedAtMs < tombstone.deletedAt) {
+        continue;
+      }
+      final visited = <String>{};
+      if (tombstone.entityType == LanSyncEntityTombstoneType.favoriteFolder) {
+        final startNameKey = normalizeFolderNameKey(
+          tombstone.payload['nameKey'] as String? ?? '',
+        );
+        final startRenamedTo = normalizeFolderNameKey(
+          tombstone.payload['renamedToNameKey'] as String? ?? '',
+        );
+        if (startNameKey.isNotEmpty) {
+          visited.add(startNameKey);
+        }
+        // 仅当改名起点在本地被同键重建时拦截不完整下游链，未重建的合法上游仍可按跳下发
+        if (target.local != null &&
+            startRenamedTo.isNotEmpty &&
+            startRenamedTo != startNameKey &&
+            !isDownstreamFavoriteTombstoneConsistent(
+              tombstone,
+              tombstone.deletedAt,
+              Set<String>.from(visited),
+            )) {
+          continue;
+        }
+      }
       appendEntityTombstone(tombstone);
       if (tombstone.entityType != LanSyncEntityTombstoneType.favoriteFolder) {
         continue;
       }
       // 沿同地图下游改名链补齐后续收藏夹墓碑，避免远端改名停在中间状态
       var current = tombstone;
-      final visited = <String>{};
-      final startNameKey = normalizeFolderNameKey(
-        current.payload['nameKey'] as String? ?? '',
-      );
-      if (startNameKey.isNotEmpty) {
-        visited.add(startNameKey);
-      }
       while (true) {
         final currentNameKey = normalizeFolderNameKey(
           current.payload['nameKey'] as String? ?? '',
@@ -1184,21 +1214,67 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
           break;
         }
         appendEntityTombstone(next);
-        // 放行纯删除终点墓碑时，若本地曾重建同名收藏夹则补发实体载荷以防远端只删不建
-        final nextRenamedTo = normalizeFolderNameKey(
-          next.payload['renamedToNameKey'] as String? ?? '',
-        );
-        if (nextRenamedTo.isEmpty) {
-          final rebuiltFolder = localManifest.favoriteFolders[nextEntityKey];
-          if (rebuiltFolder != null &&
-              rebuiltFolder.updatedAtMs >= next.deletedAt &&
-              sentFavoriteFolderKeys.add(nextEntityKey)) {
+        current = next;
+      }
+    }
+
+    // 对所有实际下发的墓碑补发本地较新的同键存活实体，防止同摘要场景远端只删不建
+    for (final entry in entityTombstones) {
+      final type = entry.entityType.trim();
+      final normMap = normalizeMapNameKey(entry.mapName);
+      final rawKey = entry.entityKey.trim();
+      if (rawKey.isEmpty) continue;
+      switch (type) {
+        case LanSyncEntityTombstoneType.tag:
+          final compareKey = normMap.isEmpty ? rawKey : '$normMap|$rawKey';
+          final local = localTagsByCompareKey[compareKey]?.item;
+          if (local != null &&
+              local.updatedAtMs >= entry.deletedAt &&
+              sentTagCompareKeys.add(compareKey)) {
+            tagPayloads.add(Map<String, dynamic>.from(local.rawData));
+          }
+          break;
+        case LanSyncEntityTombstoneType.area:
+          final compareKey = normMap.isEmpty ? rawKey : '$normMap|$rawKey';
+          final local = localAreasByCompareKey[compareKey]?.item;
+          if (local != null &&
+              local.updatedAtMs >= entry.deletedAt &&
+              sentAreaCompareKeys.add(compareKey)) {
+            areaPayloads.add(Map<String, dynamic>.from(local.rawData));
+          }
+          break;
+        case LanSyncEntityTombstoneType.favoriteFolder:
+          final nameKey = normalizeFolderNameKey(
+            entry.payload['nameKey'] as String? ?? '',
+          );
+          final manifestKey =
+              localManifest.favoriteFolders.containsKey(rawKey) ||
+                      normMap.isEmpty ||
+                      nameKey.isEmpty
+                  ? rawKey
+                  : buildFavoriteFolderTombstoneKey(
+                      mapName: normMap,
+                      nameKey: nameKey,
+                    );
+          final local = localManifest.favoriteFolders[manifestKey];
+          if (local != null &&
+              local.updatedAtMs >= entry.deletedAt &&
+              sentFavoriteFolderKeys.add(manifestKey)) {
             favoriteFolderPayloads.add(
-              Map<String, dynamic>.from(rebuiltFolder.rawData),
+              Map<String, dynamic>.from(local.rawData),
             );
           }
-        }
-        current = next;
+          break;
+        case LanSyncEntityTombstoneType.impactGroup:
+          final local = localManifest.impactGroups[rawKey];
+          if (local != null &&
+              local.updatedAtMs >= entry.deletedAt &&
+              sentImpactGroupKeys.add(rawKey)) {
+            impactGroupPayloads.add(
+              Map<String, dynamic>.from(local.rawData),
+            );
+          }
+          break;
       }
     }
 
@@ -1691,9 +1767,13 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       );
     } finally {
       if (packagePath != null) {
-        final file = File(packagePath);
-        if (await file.exists()) {
-          await file.delete();
+        try {
+          final file = File(packagePath);
+          if (await file.exists()) {
+            await file.delete();
+          }
+        } catch (e) {
+          debugPrint('[LanSync] Failed to delete temp sync package: $e');
         }
       }
       if (mounted) {

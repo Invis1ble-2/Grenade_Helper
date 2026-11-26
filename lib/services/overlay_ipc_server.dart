@@ -105,7 +105,7 @@ class OverlayIpcServer {
   }
 
   void sendCommand(String command, [Map<String, dynamic>? args]) {
-    if (!isConnected) return;
+    if (_disposed || !isConnected) return;
     if (command == 'reload_data') {
       _pushCurrentMapSnapshot();
       return;
@@ -117,18 +117,19 @@ class OverlayIpcServer {
   }
 
   Future<void> releaseMediaFiles(List<String> paths) async {
-    if (!isConnected || paths.isEmpty) return;
+    if (_disposed || !isConnected || paths.isEmpty) return;
     final requestId = ++_nextRequestId;
     final completer = Completer<void>();
-    _pendingReleaseAcks[requestId] = completer;
-    _sendRaw({
-      'cmd': 'release_media',
-      'args': {
-        'requestId': requestId,
-        'paths': paths,
-      },
-    });
     try {
+      _pendingReleaseAcks[requestId] = completer;
+      final sent = _sendRaw({
+        'cmd': 'release_media',
+        'args': {
+          'requestId': requestId,
+          'paths': paths,
+        },
+      });
+      if (!sent) return;
       await completer.future.timeout(_releaseMediaTimeout, onTimeout: () {});
     } finally {
       _pendingReleaseAcks.remove(requestId);
@@ -467,7 +468,7 @@ class OverlayIpcServer {
   }
 
   void _pushCurrentMapSnapshot() {
-    if (!isConnected) return;
+    if (_disposed || !isConnected) return;
     final snapshot = _buildCurrentMapSnapshot();
     if (snapshot == null) {
       _sendRaw({'cmd': 'clear_map'});
@@ -530,10 +531,17 @@ class OverlayIpcServer {
     );
   }
 
-  void _sendRaw(Map<String, dynamic> payload) {
+  bool _sendRaw(Map<String, dynamic> payload) {
     final socket = _socket;
-    if (socket == null || socket.readyState != WebSocket.open) return;
-    socket.add(jsonEncode(payload));
+    if (socket == null || socket.readyState != WebSocket.open) return false;
+    try {
+      socket.add(jsonEncode(payload));
+      return true;
+    } catch (e) {
+      debugPrint('[OverlayIpcServer] Failed to send payload: $e');
+      _handleSocketClosed(socket);
+      return false;
+    }
   }
 
   static String _generateToken() {

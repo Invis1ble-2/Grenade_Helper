@@ -452,6 +452,9 @@ class OverlayWindowState extends State<OverlayWindow> {
       } else {
         _isMediaFullscreenPreview = false;
       }
+      final appliedSizeIndex =
+          restoreBounds != null ? currentSizeIndex : prevSizeIndex;
+      await _compensateOverlaySizeIfNeeded(appliedSizeIndex);
       return true;
     }
 
@@ -460,12 +463,14 @@ class OverlayWindowState extends State<OverlayWindow> {
       return false;
     }
 
+    final entrySizeIndex = widget.overlayState.overlaySizeIndex;
     try {
-      _sizeIndexBeforePreview = widget.overlayState.overlaySizeIndex;
+      _sizeIndexBeforePreview = entrySizeIndex;
       widget.overlayState.setFullscreenPreviewActive(true);
       _normalWindowBoundsBeforePreview ??= await windowManager.getBounds();
       if (!mounted || !widget.isVisible) {
         _resetFullscreenPreviewState();
+        await _compensateOverlaySizeIfNeeded(entrySizeIndex);
         return false;
       }
       widget.overlayState.setNavigationLocked(true);
@@ -475,6 +480,7 @@ class OverlayWindowState extends State<OverlayWindow> {
         // 异步等待原生全屏期间组件已卸载，立即回退原生全屏状态
         unawaited(windowManager.setFullScreen(false).catchError((Object _) {}));
         _resetFullscreenPreviewState();
+        await _compensateOverlaySizeIfNeeded(entrySizeIndex);
         return false;
       }
       setState(() {
@@ -491,7 +497,15 @@ class OverlayWindowState extends State<OverlayWindow> {
           _isMediaFullscreenPreview = false;
         });
       }
+      await _compensateOverlaySizeIfNeeded(entrySizeIndex);
       return false;
+    }
+  }
+
+  Future<void> _compensateOverlaySizeIfNeeded(int? expectedSizeIndex) async {
+    final latestSizeIndex = widget.overlayState.overlaySizeIndex;
+    if (expectedSizeIndex != latestSizeIndex) {
+      await widget.overlayState.setOverlaySize(latestSizeIndex);
     }
   }
 
