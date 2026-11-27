@@ -1,8 +1,8 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../main.dart' show globalHotkeyService, sendOverlayCommand;
@@ -83,8 +83,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   int _dataPathEpoch = 0;
   bool _isSwitchingDataDirectory = false;
 
-  bool get _isDesktop =>
-      Platform.isWindows || Platform.isMacOS || Platform.isLinux;
+  bool get _isDesktop => SettingsService.isDesktop;
 
   @override
   void initState() {
@@ -118,6 +117,37 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     setState(() {
       _applyServiceValues(service);
     });
+    _syncVisualProviders(service);
+    if (_isDesktop) {
+      unawaited(_loadDataPath());
+    }
+  }
+
+  void _syncVisualProviders(SettingsService service) {
+    GrenadeTypeIcon.useLegacy = _mapMarkerUseEmoji;
+    void applyProviders() {
+      if (!mounted) return;
+      final nextTheme = service.getThemeMode();
+      if (ref.read(themeModeProvider) != nextTheme) {
+        ref.read(themeModeProvider.notifier).state = nextTheme;
+      }
+      if (ref.read(mapLineColorProvider) != _mapLineColor) {
+        ref.read(mapLineColorProvider.notifier).state = _mapLineColor;
+      }
+      if (ref.read(mapLineOpacityProvider) != _mapLineOpacity) {
+        ref.read(mapLineOpacityProvider.notifier).state = _mapLineOpacity;
+      }
+      if (ref.read(impactAreaOpacityProvider) != _impactAreaOpacity) {
+        ref.read(impactAreaOpacityProvider.notifier).state = _impactAreaOpacity;
+      }
+    }
+
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => applyProviders());
+    } else {
+      applyProviders();
+    }
   }
 
   void _updateStateSetting(VoidCallback apply) {
@@ -129,6 +159,24 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     if (!mounted) return;
     _dataPathEpoch++;
     setState(() => _currentDataPath = path);
+    if (_defaultDataPath.isEmpty && _isDesktop) {
+      unawaited(_fillDefaultDataPathIfNeeded());
+    }
+  }
+
+  Future<void> _fillDefaultDataPathIfNeeded() async {
+    final service = widget.settingsService;
+    try {
+      final defaultPath = await SettingsService.getDefaultDataPath();
+      if (!mounted ||
+          widget.settingsService != service ||
+          _defaultDataPath.isNotEmpty) {
+        return;
+      }
+      setState(() => _defaultDataPath = defaultPath);
+    } catch (e) {
+      debugPrint('[Settings] Failed to load default data path: $e');
+    }
   }
 
   void _applyServiceValues(SettingsService service) {
@@ -183,6 +231,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       setState(() {
         _applyServiceValues(service);
       });
+      _syncVisualProviders(service);
     }
     if (_isDesktop) {
       await _loadDataPath();
@@ -193,17 +242,21 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final service = widget.settingsService;
     if (service == null) return;
     final epoch = ++_dataPathEpoch;
-    final effectivePath = await service.getEffectiveDataPath();
-    final defaultPath = await SettingsService.getDefaultDataPath();
-    if (!mounted ||
-        widget.settingsService != service ||
-        epoch != _dataPathEpoch) {
-      return;
+    try {
+      final effectivePath = await service.getEffectiveDataPath();
+      final defaultPath = await SettingsService.getDefaultDataPath();
+      if (!mounted ||
+          widget.settingsService != service ||
+          epoch != _dataPathEpoch) {
+        return;
+      }
+      setState(() {
+        _currentDataPath = effectivePath;
+        _defaultDataPath = defaultPath;
+      });
+    } catch (e) {
+      debugPrint('[Settings] Failed to load data path: $e');
     }
-    setState(() {
-      _currentDataPath = effectivePath;
-      _defaultDataPath = defaultPath;
-    });
   }
 
   @override

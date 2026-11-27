@@ -332,9 +332,10 @@ class _DefaultAreaTagDevEditorScreenState
   }
 
   Widget _buildTagAreaCard(Tag tag) {
-    final area = _findPrimaryAreaForTag(tag.id);
-    final done = _getAreasForTag(tag.id).isNotEmpty;
+    final areas = _getAreasForTag(tag.id);
+    final done = areas.isNotEmpty;
     final color = Color(tag.colorValue);
+    final layerNames = areas.map((e) => _layerNameById(e.layerId)).join('、');
 
     return Card(
       child: ListTile(
@@ -349,15 +350,23 @@ class _DefaultAreaTagDevEditorScreenState
         ),
         title: Text(tag.name),
         subtitle: Text(
-          done ? '已配置楼层：${_layerNameById(area?.layerId)}' : '未配置区域数据',
+          done ? '已配置楼层：$layerNames' : '未配置区域数据',
         ),
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (area != null)
+            if (done)
               IconButton(
                 tooltip: '可视化自动添加该区域标签',
-                onPressed: () => _openAreaAutoTag(area),
+                onPressed: () async {
+                  final target = await _pickAreaForTagAction(
+                    tag,
+                    '选择要预览标注的楼层区域',
+                  );
+                  if (target != null) {
+                    await _openAreaAutoTag(target);
+                  }
+                },
                 icon: const Icon(Icons.auto_awesome, color: Colors.greenAccent),
               ),
             IconButton(

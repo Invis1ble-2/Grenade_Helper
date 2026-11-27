@@ -12,6 +12,181 @@ import '../../models/tag.dart';
 import 'data_package_models.dart';
 import 'package_archive_codec.dart';
 
+typedef SimulatedTagSlotUpdate = ({
+  int mapId,
+  Tag localByUuid,
+  PackageTagData shared,
+});
+
+typedef IncomingFavoriteIntent = ({
+  int updatedAtMs,
+  bool isFavorite,
+  String? folderRefKey,
+});
+
+class SimulatedTagMergeState {
+  final Map<int, Tag> _mergedTargetByTagId;
+  final Map<int, Set<int>> _mergedSourceIdsByTargetId;
+
+  const SimulatedTagMergeState(
+    this._mergedTargetByTagId,
+    this._mergedSourceIdsByTargetId,
+  );
+
+  Tag effectiveTarget(Tag tag) {
+    var current = tag;
+    final visited = <int>{};
+    while (current.id != Isar.autoIncrement && visited.add(current.id)) {
+      final next = _mergedTargetByTagId[current.id];
+      if (next == null || next.id == current.id) break;
+      current = next;
+    }
+    return current;
+  }
+
+  Set<int> mergedGroupIds(int targetTagId) {
+    if (targetTagId == Isar.autoIncrement) return const <int>{};
+    final sources = _mergedSourceIdsByTargetId[targetTagId];
+    if (sources == null || sources.isEmpty) return <int>{targetTagId};
+    return <int>{targetTagId, ...sources};
+  }
+}
+
+SimulatedTagMergeState simulateTagSlotSyncAndMerges(
+  LocalTagContext context,
+  List<SimulatedTagSlotUpdate> updates,
+) {
+  if (updates.isEmpty) {
+    return const SimulatedTagMergeState({}, {});
+  }
+  final effectiveUpdatedAtById = <int, int>{
+    for (final item in updates) item.localByUuid.id: item.shared.updatedAt,
+  };
+  for (final item in updates) {
+    final oldKey = semanticTagKey(
+      item.mapId,
+      item.localByUuid.dimension,
+      item.localByUuid.name,
+    );
+    final newKey =
+        semanticTagKey(item.mapId, item.shared.dimension, item.shared.name);
+    if (oldKey == newKey) continue;
+    final existing = context.localBySemantic[oldKey];
+    if (existing != null && existing.id == item.localByUuid.id) {
+      context.localBySemantic.remove(oldKey);
+    }
+  }
+
+  final mergedTargetByTagId = <int, Tag>{};
+  final mergedSourceIdsByTargetId = <int, Set<int>>{};
+
+  Tag resolveRoot(Tag tag) {
+    var current = tag;
+    final visited = <int>{};
+    while (current.id != Isar.autoIncrement && visited.add(current.id)) {
+      final next = mergedTargetByTagId[current.id];
+      if (next == null || next.id == current.id) break;
+      current = next;
+    }
+    return current;
+  }
+
+  void recordMerge(Tag fromTag, Tag toTag) {
+    final fromId = fromTag.id;
+    final toId = toTag.id;
+    if (fromId == Isar.autoIncrement ||
+        toId == Isar.autoIncrement ||
+        fromId == toId) {
+      return;
+    }
+    mergedTargetByTagId[fromId] = toTag;
+    for (final key in mergedTargetByTagId.keys.toList(growable: false)) {
+      if (mergedTargetByTagId[key]?.id == fromId) {
+        mergedTargetByTagId[key] = toTag;
+      }
+    }
+    final sources = mergedSourceIdsByTargetId.putIfAbsent(toId, () => <int>{});
+    sources.add(fromId);
+    final movedSources = mergedSourceIdsByTargetId.remove(fromId);
+    if (movedSources != null) {
+      sources.addAll(movedSources);
+    }
+  }
+
+  final sorted = List<SimulatedTagSlotUpdate>.from(updates)
+    ..sort((a, b) => b.shared.updatedAt.compareTo(a.shared.updatedAt));
+  for (final item in sorted) {
+    final winner = item.localByUuid;
+    if (mergedTargetByTagId.containsKey(winner.id)) continue;
+    final newKey =
+        semanticTagKey(item.mapId, item.shared.dimension, item.shared.name);
+    final existing = context.localBySemantic[newKey];
+    if (existing == null) {
+      context.localBySemantic[newKey] = winner;
+      continue;
+    }
+    final occ = resolveRoot(existing);
+    if (occ.id == winner.id) {
+      context.localBySemantic[newKey] = winner;
+      continue;
+    }
+    final occUpdatedAtMs =
+        effectiveUpdatedAtById[occ.id] ?? occ.updatedAt.millisecondsSinceEpoch;
+    if (occUpdatedAtMs > item.shared.updatedAt) {
+      recordMerge(winner, occ);
+      context.localBySemantic[newKey] = occ;
+    } else {
+      recordMerge(occ, winner);
+      context.localBySemantic[newKey] = winner;
+    }
+  }
+  return SimulatedTagMergeState(
+    mergedTargetByTagId,
+    mergedSourceIdsByTargetId,
+  );
+}
+
+Map<String, IncomingFavoriteIntent> buildIncomingFavoriteIntentByUid(
+  PackagePreviewResult preview,
+  Set<String>? selectedUniqueIds,
+) {
+  final result = <String, IncomingFavoriteIntent>{};
+  if (selectedUniqueIds == null || selectedUniqueIds.isEmpty) {
+    return result;
+  }
+  for (final mapGrenades in preview.grenadesByMap.values) {
+    for (final item in mapGrenades) {
+      if (!selectedUniqueIds.contains(item.uniqueId)) continue;
+      if (!item.rawData.containsKey('isFavorite') &&
+          !item.rawData.containsKey('favoriteFolderRef')) {
+        continue;
+      }
+      final rawUid = (item.rawData['uniqueId'] as String? ?? '').trim();
+      final uid = rawUid.isNotEmpty ? rawUid : item.uniqueId.trim();
+      if (uid.isEmpty) continue;
+      final isFavorite = item.rawData['isFavorite'] == true;
+      final ref = isFavorite ? readFavoriteFolderRef(item.rawData) : null;
+      final folderRefKey = ref == null
+          ? null
+          : favoriteFolderRefKey(
+              mapName: ref.mapName,
+              nameKey: ref.nameKey,
+            );
+      final updatedAtMs = (item.rawData['updatedAt'] as num?)?.toInt() ??
+          item.updatedAt.millisecondsSinceEpoch;
+      final previous = result[uid];
+      if (previous == null || updatedAtMs >= previous.updatedAtMs) {
+        result[uid] = (
+          updatedAtMs: updatedAtMs,
+          isFavorite: isFavorite && folderRefKey != null,
+          folderRefKey: folderRefKey,
+        );
+      }
+    }
+  }
+  return result;
+}
+
 final RegExp _windowsReservedPackageStemPattern = RegExp(
   r'^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$',
   caseSensitive: false,
@@ -685,9 +860,14 @@ Future<LocalTagContext> buildLocalTagContext(
 
 String buildSharedGrenadeDigest(
   Map<String, dynamic> item,
-  Map<String, String> packageFileHashes,
-) {
+  Map<String, String> packageFileHashes, {
+  bool ignoreFavoriteFields = false,
+}) {
   final normalized = normalizeGrenadePayloadForSync(item);
+  if (ignoreFavoriteFields) {
+    normalized.remove('isFavorite');
+    normalized.remove('favoriteFolderRef');
+  }
   final sharedSteps = ((normalized['steps'] as List?) ?? const [])
       .map((e) => Map<String, dynamic>.from(e as Map))
       .toList(growable: false);
@@ -697,7 +877,8 @@ String buildSharedGrenadeDigest(
     final normalizedMedias = <Map<String, dynamic>>[];
     for (var j = 0; j < medias.length; j++) {
       final mediaMap = Map<String, dynamic>.from(medias[j] as Map);
-      final fileName = (mediaMap['path'] as String? ?? '').trim();
+      final fileName = extractArchiveFileNameFromPackagePath(
+          mediaMap['path'] as String? ?? '');
       final mediaHash =
           fileName.isNotEmpty && packageFileHashes.containsKey(fileName)
               ? packageFileHashes[fileName]!

@@ -30,6 +30,123 @@ NavigationDirection? _parseDirection(String? dirStr) {
   }
 }
 
+// 悬浮窗显隐串口队列与代次状态协调器
+@visibleForTesting
+class OverlayVisibilityCoordinator {
+  final ValueNotifier<bool> isVisibleNotifier;
+  final Future<void> Function()? _showNativeOverlay;
+  final Future<void> Function()? _hideNativeOverlay;
+  final Future<void> Function()? _pauseVideoPlayback;
+  final Future<void> Function()? _exitFullscreenPreview;
+  final Future<void> Function()? _persistBounds;
+  final VoidCallback? _stopAllNavigation;
+  final VoidCallback? _sendHiddenEvent;
+  final Future<void> Function()? _onCloseProcess;
+
+  Future<void> _visibilityQueue = Future<void>.value();
+  int _visibilityEpoch = 0;
+  bool _desiredVisible = false;
+  bool _isClosingProcess = false;
+
+  OverlayVisibilityCoordinator({
+    ValueNotifier<bool>? isVisibleNotifier,
+    Future<void> Function()? showNativeOverlay,
+    Future<void> Function()? hideNativeOverlay,
+    Future<void> Function()? pauseVideoPlayback,
+    Future<void> Function()? exitFullscreenPreview,
+    Future<void> Function()? persistBounds,
+    VoidCallback? stopAllNavigation,
+    VoidCallback? sendHiddenEvent,
+    Future<void> Function()? onCloseProcess,
+  })  : isVisibleNotifier = isVisibleNotifier ?? ValueNotifier<bool>(false),
+        _showNativeOverlay = showNativeOverlay,
+        _hideNativeOverlay = hideNativeOverlay,
+        _pauseVideoPlayback = pauseVideoPlayback,
+        _exitFullscreenPreview = exitFullscreenPreview,
+        _persistBounds = persistBounds,
+        _stopAllNavigation = stopAllNavigation,
+        _sendHiddenEvent = sendHiddenEvent,
+        _onCloseProcess = onCloseProcess;
+
+  bool get isClosingProcess => _isClosingProcess;
+  bool get desiredVisible => _desiredVisible;
+
+  Future<void> enqueueVisibilityOp(Future<void> Function() task) {
+    final next = _visibilityQueue.then((_) => task());
+    _visibilityQueue = next.catchError((Object _) {});
+    return next;
+  }
+
+  Future<void> hideOverlay({bool notifyMain = false}) {
+    if (_isClosingProcess) return Future<void>.value();
+    final epoch = ++_visibilityEpoch;
+    _desiredVisible = false;
+    return enqueueVisibilityOp(() async {
+      if (_isClosingProcess || epoch != _visibilityEpoch || _desiredVisible) {
+        return;
+      }
+      if (!isVisibleNotifier.value) {
+        if (notifyMain &&
+            !_isClosingProcess &&
+            epoch == _visibilityEpoch &&
+            !_desiredVisible) {
+          _sendHiddenEvent?.call();
+        }
+        return;
+      }
+      await _pauseVideoPlayback?.call();
+      await _exitFullscreenPreview?.call();
+      if (_isClosingProcess || epoch != _visibilityEpoch || _desiredVisible) {
+        return;
+      }
+      if (isVisibleNotifier.value) {
+        await _persistBounds?.call();
+      }
+      if (_isClosingProcess || epoch != _visibilityEpoch || _desiredVisible) {
+        return;
+      }
+      _stopAllNavigation?.call();
+      isVisibleNotifier.value = false;
+      await _hideNativeOverlay?.call();
+      if (notifyMain &&
+          !_isClosingProcess &&
+          epoch == _visibilityEpoch &&
+          !_desiredVisible) {
+        _sendHiddenEvent?.call();
+      }
+    });
+  }
+
+  Future<void> showOverlay() {
+    if (_isClosingProcess) return Future<void>.value();
+    final epoch = ++_visibilityEpoch;
+    _desiredVisible = true;
+    return enqueueVisibilityOp(() async {
+      if (_isClosingProcess || epoch != _visibilityEpoch || !_desiredVisible) {
+        return;
+      }
+      isVisibleNotifier.value = true;
+      await _showNativeOverlay?.call();
+    });
+  }
+
+  Future<void> closeOverlayProcess() {
+    _isClosingProcess = true;
+    ++_visibilityEpoch;
+    _desiredVisible = false;
+    return enqueueVisibilityOp(() async {
+      await _pauseVideoPlayback?.call();
+      await _exitFullscreenPreview?.call();
+      if (isVisibleNotifier.value) {
+        await _persistBounds?.call();
+      }
+      _stopAllNavigation?.call();
+      isVisibleNotifier.value = false;
+      await _onCloseProcess?.call();
+    });
+  }
+}
+
 // 运行悬浮窗独立子进程
 Future<void> runOverlayProcess(List<String> args) async {
   final ipcArgs = OverlayIpcClient.parseArgs(args);
@@ -77,17 +194,6 @@ Future<void> runOverlayProcess(List<String> args) async {
   final overlayAppKey = GlobalKey<OverlayWindowAppState>();
   final isOverlayVisibleNotifier = ValueNotifier<bool>(false);
   const overlayWindowChannel = MethodChannel('grenade_helper/overlay_window');
-  // 显隐串口队列与代次状态，保证 show/hide/close 与坐标落盘不并发交错
-  Future<void> visibilityQueue = Future<void>.value();
-  var visibilityEpoch = 0;
-  var desiredVisible = false;
-  var isClosingProcess = false;
-
-  Future<void> enqueueVisibilityOp(Future<void> Function() task) {
-    final next = visibilityQueue.then((_) => task());
-    visibilityQueue = next.catchError((Object _) {});
-    return next;
-  }
 
   Future<void> showNativeOverlay() async {
     try {
@@ -144,70 +250,24 @@ Future<void> runOverlayProcess(List<String> args) async {
         true;
   }
 
-  Future<void> hideOverlay({bool notifyMain = false}) {
-    if (isClosingProcess) return Future<void>.value();
-    final epoch = ++visibilityEpoch;
-    desiredVisible = false;
-    return enqueueVisibilityOp(() async {
-      if (isClosingProcess || epoch != visibilityEpoch || desiredVisible) {
-        return;
-      }
-      if (!isOverlayVisibleNotifier.value) return;
-      await pauseOverlayVideoPlayback();
+  final visibilityCoordinator = OverlayVisibilityCoordinator(
+    isVisibleNotifier: isOverlayVisibleNotifier,
+    showNativeOverlay: showNativeOverlay,
+    hideNativeOverlay: hideNativeOverlay,
+    pauseVideoPlayback: pauseOverlayVideoPlayback,
+    exitFullscreenPreview: () async {
       await overlayAppKey.currentState?.overlayWindowKey.currentState
           ?.exitFullscreenPreviewIfNeeded();
-      if (isClosingProcess || epoch != visibilityEpoch || desiredVisible) {
-        return;
-      }
-      if (isOverlayVisibleNotifier.value) {
-        await persistOverlayBounds();
-      }
-      if (isClosingProcess || epoch != visibilityEpoch || desiredVisible) {
-        return;
-      }
-      overlayState.stopAllNavigation();
-      isOverlayVisibleNotifier.value = false;
-      await hideNativeOverlay();
-      if (notifyMain &&
-          !isClosingProcess &&
-          epoch == visibilityEpoch &&
-          !desiredVisible) {
-        client.sendEvent('hidden');
-      }
-    });
-  }
-
-  Future<void> showOverlay() {
-    if (isClosingProcess) return Future<void>.value();
-    final epoch = ++visibilityEpoch;
-    desiredVisible = true;
-    return enqueueVisibilityOp(() async {
-      if (isClosingProcess || epoch != visibilityEpoch || !desiredVisible) {
-        return;
-      }
-      isOverlayVisibleNotifier.value = true;
-      await showNativeOverlay();
-    });
-  }
-
-  Future<void> closeOverlayProcess() {
-    isClosingProcess = true;
-    ++visibilityEpoch;
-    desiredVisible = false;
-    return enqueueVisibilityOp(() async {
-      await pauseOverlayVideoPlayback();
-      await overlayAppKey.currentState?.overlayWindowKey.currentState
-          ?.exitFullscreenPreviewIfNeeded();
-      if (isOverlayVisibleNotifier.value) {
-        await persistOverlayBounds();
-      }
-      overlayState.stopAllNavigation();
-      isOverlayVisibleNotifier.value = false;
+    },
+    persistBounds: persistOverlayBounds,
+    stopAllNavigation: overlayState.stopAllNavigation,
+    sendHiddenEvent: () => client.sendEvent('hidden'),
+    onCloseProcess: () async {
       await Future<void>.delayed(const Duration(milliseconds: 30));
       await client.close();
       exit(0);
-    });
-  }
+    },
+  );
 
   runApp(
     ExcludeSemantics(
@@ -224,9 +284,9 @@ Future<void> runOverlayProcess(List<String> args) async {
           key: overlayAppKey,
           initialHotkeys: initConfig.hotkeys,
           overlayState: overlayState,
-          isVisibleListenable: isOverlayVisibleNotifier,
-          onClose: () => hideOverlay(notifyMain: true),
-          onMinimize: () => hideOverlay(notifyMain: true),
+          isVisibleListenable: visibilityCoordinator.isVisibleNotifier,
+          onClose: () => visibilityCoordinator.hideOverlay(notifyMain: true),
+          onMinimize: () => visibilityCoordinator.hideOverlay(notifyMain: true),
           onNavSpeedChanged: (speed) => client.sendEvent(
             'nav_speed_changed',
             {'speed': speed},
@@ -243,14 +303,14 @@ Future<void> runOverlayProcess(List<String> args) async {
       client: client,
       overlayState: overlayState,
       overlayAppKey: overlayAppKey,
-      showOverlay: showOverlay,
-      hideOverlay: hideOverlay,
-      closeOverlayProcess: closeOverlayProcess,
-      enqueueVisibilityOp: enqueueVisibilityOp,
+      showOverlay: visibilityCoordinator.showOverlay,
+      hideOverlay: visibilityCoordinator.hideOverlay,
+      closeOverlayProcess: visibilityCoordinator.closeOverlayProcess,
+      enqueueVisibilityOp: visibilityCoordinator.enqueueVisibilityOp,
       blocksDirectionalNavigation: blocksDirectionalNavigation,
-      isClosing: () => isClosingProcess,
-      isDesiredVisible: () => desiredVisible,
-      isOverlayVisibleNotifier: isOverlayVisibleNotifier,
+      isClosing: () => visibilityCoordinator.isClosingProcess,
+      isDesiredVisible: () => visibilityCoordinator.desiredVisible,
+      isOverlayVisibleNotifier: visibilityCoordinator.isVisibleNotifier,
     );
   };
 

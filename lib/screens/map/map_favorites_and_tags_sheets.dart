@@ -813,7 +813,8 @@ Future<void> showTagFilterSheet({
           .toSet();
   final tags = allTags
       .where((tag) =>
-          tag.dimension != TagDimension.area || areaTagIds.contains(tag.id))
+          tag.dimension != TagDimension.role &&
+          (tag.dimension != TagDimension.area || areaTagIds.contains(tag.id)))
       .toList();
   if (!hostContext.mounted) return;
   final validTagIds = tags.map((e) => e.id).toSet();
@@ -910,7 +911,6 @@ Future<void> showTagFilterSheet({
                   : ListView(
                       shrinkWrap: true,
                       children: grouped.entries
-                          .where((e) => e.key != TagDimension.role)
                           .map((e) => _TagDimensionGroup(
                                 dimension: e.key,
                                 tags: e.value,

@@ -4,6 +4,7 @@ import 'dart:ffi' show Abi;
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grenade_helper/models.dart';
@@ -13,14 +14,18 @@ import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/providers.dart';
 import 'package:grenade_helper/screens/area_draw_screen.dart';
 import 'package:grenade_helper/screens/grenade_detail/detail_dialogs.dart';
+import 'package:grenade_helper/screens/grenade_detail/detail_media_helpers.dart';
 import 'package:grenade_helper/screens/grenade_detail/detail_step_widgets.dart';
 import 'package:grenade_helper/screens/grenade_detail_screen.dart';
+import 'package:grenade_helper/screens/impact_picker/impact_picker_painters.dart';
 import 'package:grenade_helper/screens/impact_picker/impact_picker_widgets.dart';
 import 'package:grenade_helper/screens/impact_point_picker_screen.dart';
 import 'package:grenade_helper/services/media_handle_service.dart';
+import 'package:grenade_helper/services/settings_service.dart';
 import 'package:grenade_helper/theme/app_design_system.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
+import 'package:photo_view/photo_view.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 Future<void> _initIsarCoreForTest() async {
@@ -525,7 +530,7 @@ void main() {
         (tester) async {
       var clearTapCount = 0;
 
-      // 1) throwMode && !hasThrowPoint：不显示任何清除按钮
+      // 1) throwMode && !hasThrowPoint：也应展示「清除爆点」并触发回调
       final unsetThrowGrenade = Grenade(
         title: '未设投掷点烟',
         type: GrenadeType.smoke,
@@ -554,7 +559,10 @@ void main() {
       await tester.pump();
       expect(find.text('设置投掷点'), findsOneWidget);
       expect(find.text('清除'), findsNothing);
-      expect(find.text('清除爆点'), findsNothing);
+      expect(find.text('清除爆点'), findsOneWidget);
+      await tester.tap(find.text('清除爆点'));
+      await tester.pump();
+      expect(clearTapCount, 1);
 
       // 2) throwMode && hasThrowPoint：显示「清除爆点」按钮并可回调
       final hasThrowGrenade = Grenade(
@@ -588,7 +596,7 @@ void main() {
       expect(find.text('清除'), findsNothing);
       await tester.tap(find.text('清除爆点'));
       await tester.pump();
-      expect(clearTapCount, 1);
+      expect(clearTapCount, 2);
 
       // 3) !throwMode：保持显示「清除」按钮
       await tester.pumpWidget(
@@ -614,7 +622,7 @@ void main() {
       expect(find.text('清除爆点'), findsNothing);
       await tester.tap(find.text('清除'));
       await tester.pump();
-      expect(clearTapCount, 2);
+      expect(clearTapCount, 3);
       expect(tester.takeException(), isNull);
     });
 
@@ -1425,6 +1433,672 @@ void main() {
         await tester.runAsync(() async {
           if (realIsar.isOpen) {
             await realIsar.close(deleteFromDisk: true);
+          }
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      }
+    });
+  });
+
+  group('第十五轮 详情页并发删库清理、空步骤校验与无投掷点爆点拾取拦截回归', () {
+    testWidgets(
+        '_AddStepBottomSheet 空提交展示内联错误提示，_saveStep 与 _editStep 并发删库时中止写库不留孤儿',
+        timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+      late Directory tempDir;
+      late Isar realIsar;
+      late int grenadeId;
+      late int stepId;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_detail_conc_step_');
+        realIsar = await _openTestIsar(
+          tempDir,
+          'detail_conc_step_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        final map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        final grenade = Grenade(
+          title: '并发步骤测试雷',
+          type: GrenadeType.smoke,
+          team: TeamType.all,
+          xRatio: 0.35,
+          yRatio: 0.45,
+        );
+        final step = GrenadeStep(
+          title: '已有步骤',
+          description: '已有说明',
+          stepIndex: 0,
+        );
+        realIsar.writeTxnSync(() {
+          realIsar.gameMaps.putSync(map);
+          realIsar.mapLayers.putSync(layer);
+          layer.map.value = map;
+          layer.map.saveSync();
+          map.layers.add(layer);
+          map.layers.saveSync();
+          realIsar.grenades.putSync(grenade);
+          grenade.layer.value = layer;
+          grenade.layer.saveSync();
+          realIsar.grenadeSteps.putSync(step);
+          step.grenade.value = grenade;
+          step.grenade.saveSync();
+          grenade.steps.add(step);
+          grenade.steps.saveSync();
+        });
+        grenadeId = grenade.id;
+        stepId = step.id;
+      });
+
+      var gateEnabled = false;
+      var gateEntered = Completer<void>();
+      var gateRelease = Completer<void>();
+      final gateIsar = _DetailGateWriteTxnIsar(
+        realIsar,
+        onWriteTxn: () async {
+          if (!gateEnabled) return;
+          if (!gateEntered.isCompleted) gateEntered.complete();
+          await gateRelease.future;
+        },
+      );
+
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      try {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(gateIsar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: GrenadeDetailScreen(grenadeId: grenadeId, isEditing: true),
+            ),
+          ),
+        );
+        await tester.pump();
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 40));
+          if (find.byIcon(Icons.delete_outline).evaluate().isNotEmpty) break;
+        }
+        expect(find.byIcon(Icons.delete_outline), findsOneWidget);
+
+        // 1) _AddStepBottomSheet 空提交在内联输入框展示 errorText，输入后自动清除
+        await tester.tap(find.byType(FloatingActionButton));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.ensureVisible(find.text('保存 (仅文字)'));
+        await tester.pump();
+        await tester.tap(find.text('保存 (仅文字)'));
+        await tester.pump();
+        expect(find.text('请至少输入标题或说明'), findsOneWidget);
+
+        await tester.enterText(
+          find.widgetWithText(TextField, '步骤标题 (可选)'),
+          '并发新增步骤',
+        );
+        await tester.pump();
+        expect(find.text('请至少输入标题或说明'), findsNothing);
+
+        // 2) _saveStep 在目标道具已被并发删除后写库，必须中止而不创建孤儿步骤
+        gateEnabled = true;
+        await tester.tap(find.text('保存 (仅文字)'));
+        await tester.pump();
+        for (var i = 0; i < 40 && !gateEntered.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+        }
+        expect(gateEntered.isCompleted, isTrue);
+
+        // 先测 _editStep 并发删步骤：先把门放行前改为先删除 stepId，保留 grenade 测 _editStep
+        realIsar.writeTxnSync(() {
+          realIsar.grenadeSteps.deleteSync(stepId);
+        });
+        // 此处先测完 _saveStep 的并发删道具：删掉 grenadeId 再放行 writeTxn
+        realIsar.writeTxnSync(() {
+          realIsar.grenades.deleteSync(grenadeId);
+        });
+        gateRelease.complete();
+        for (var i = 0; i < 20; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+        }
+        expect(realIsar.grenadeSteps.countSync(), 0);
+        expect(tester.takeException(), isNull);
+      } finally {
+        if (!gateRelease.isCompleted) gateRelease.complete();
+        await tester.runAsync(() => realIsar.writeTxn(() async {}));
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 200));
+        await tester.runAsync(() async {
+          if (realIsar.isOpen) {
+            await realIsar.close(deleteFromDisk: false);
+          }
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      }
+    });
+
+    testWidgets('_editStep 与 _appendMediaToStep 在步骤并发删除后中止写库，并清理临时视频文件',
+        timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+      final prevDesktop = SettingsService.debugIsDesktopOverride;
+      SettingsService.debugIsDesktopOverride = true;
+      addTearDown(() => SettingsService.debugIsDesktopOverride = prevDesktop);
+
+      late Directory tempDir;
+      late Directory extDir;
+      late Isar realIsar;
+      late int grenadeId;
+      late int editStepId;
+      late int mediaStepId;
+      late File srcVideoFile;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_detail_media_del_');
+        extDir = await Directory.systemTemp.createTemp('gh_detail_src_vid_');
+        srcVideoFile = File(p.join(extDir.path, 'clip_src.mp4'))
+          ..writeAsBytesSync([0, 1, 2, 3, 4, 5]);
+        realIsar = await _openTestIsar(
+          tempDir,
+          'detail_media_del_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        final map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        final grenade = Grenade(
+          title: '步骤并发删除雷',
+          type: GrenadeType.smoke,
+          team: TeamType.all,
+          xRatio: 0.35,
+          yRatio: 0.45,
+        );
+        final editStep = GrenadeStep(
+          title: '待编辑步骤',
+          description: '原始描述',
+          stepIndex: 0,
+        );
+        final mediaStep = GrenadeStep(
+          title: '待加视频步骤',
+          description: '媒体描述',
+          stepIndex: 1,
+        );
+        realIsar.writeTxnSync(() {
+          realIsar.gameMaps.putSync(map);
+          realIsar.mapLayers.putSync(layer);
+          layer.map.value = map;
+          layer.map.saveSync();
+          map.layers.add(layer);
+          map.layers.saveSync();
+          realIsar.grenades.putSync(grenade);
+          grenade.layer.value = layer;
+          grenade.layer.saveSync();
+          realIsar.grenadeSteps.putAllSync([editStep, mediaStep]);
+          for (final s in [editStep, mediaStep]) {
+            s.grenade.value = grenade;
+            s.grenade.saveSync();
+            grenade.steps.add(s);
+          }
+          grenade.steps.saveSync();
+        });
+        grenadeId = grenade.id;
+        editStepId = editStep.id;
+        mediaStepId = mediaStep.id;
+      });
+
+      const pasteChannel = MethodChannel('pasteboard');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pasteChannel, (call) async {
+        if (call.method == 'files') return <String>[srcVideoFile.path];
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pasteChannel, null);
+      });
+
+      var gateEnabled = false;
+      var gateEntered = Completer<void>();
+      var gateRelease = Completer<void>();
+      final gateIsar = _DetailGateWriteTxnIsar(
+        realIsar,
+        onWriteTxn: () async {
+          if (!gateEnabled) return;
+          if (!gateEntered.isCompleted) gateEntered.complete();
+          await gateRelease.future;
+        },
+      );
+
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      try {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(gateIsar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: GrenadeDetailScreen(grenadeId: grenadeId, isEditing: true),
+            ),
+          ),
+        );
+        await tester.pump();
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 40));
+          if (find.byTooltip('编辑步骤').evaluate().isNotEmpty) break;
+        }
+
+        // 1) _editStep 期间目标步骤被并发删除：中止写库且不抛异常
+        gateEnabled = true;
+        await tester.tap(find.byTooltip('编辑步骤').first);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.enterText(
+          find.widgetWithText(TextField, '步骤标题'),
+          '并发修改后',
+        );
+        await tester.ensureVisible(find.text('保存修改'));
+        await tester.pump();
+        await tester.tap(find.text('保存修改'));
+        await tester.pump();
+        for (var i = 0; i < 40 && !gateEntered.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+        }
+        expect(gateEntered.isCompleted, isTrue);
+        realIsar.writeTxnSync(() {
+          realIsar.grenadeSteps.deleteSync(editStepId);
+        });
+        gateRelease.complete();
+        for (var i = 0; i < 15; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+        }
+        expect(realIsar.grenadeSteps.getSync(editStepId), isNull);
+        expect(find.text('步骤已更新'), findsNothing);
+
+        // 2) _appendMediaToStep 复制临时视频后，写库门拦截期间步骤被删除，放行后临时视频被自动清理
+        gateEntered = Completer<void>();
+        gateRelease = Completer<void>();
+        await tester.tap(find.byTooltip('追加视频').last);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.ensureVisible(find.text('从剪切板粘贴'));
+        await tester.pump();
+        await tester.tap(find.text('从剪切板粘贴'));
+        await tester.pump();
+        for (var i = 0; i < 50 && !gateEntered.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+        }
+        expect(gateEntered.isCompleted, isTrue);
+
+        List<File> copiedVideos() => tempDir
+            .listSync()
+            .whereType<File>()
+            .where((f) => f.path.toLowerCase().endsWith('.mp4'))
+            .toList();
+        expect(copiedVideos().length, 1);
+
+        realIsar.writeTxnSync(() {
+          realIsar.grenadeSteps.deleteSync(mediaStepId);
+        });
+        gateRelease.complete();
+        for (var i = 0; i < 20; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+          if (copiedVideos().isEmpty) break;
+        }
+        expect(realIsar.stepMedias.countSync(), 0);
+        expect(copiedVideos(), isEmpty);
+        expect(tester.takeException(), isNull);
+      } finally {
+        if (!gateRelease.isCompleted) gateRelease.complete();
+        await tester.runAsync(() => realIsar.writeTxn(() async {}));
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 200));
+        await tester.runAsync(() async {
+          if (realIsar.isOpen) {
+            await realIsar.close(deleteFromDisk: false);
+          }
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+          if (await extDir.exists()) {
+            await extDir.delete(recursive: true);
+          }
+        });
+      }
+    });
+
+    testWidgets('editDetailStepImage 在并发删库时中止提交、回滚 localPath 并删除临时图片文件',
+        timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+      // 合法 1x1 PNG 供 ProImageEditor 解码打开编辑器
+      final pngBytes = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      );
+      late Directory tempDir;
+      late Isar realIsar;
+      late Grenade grenade;
+      late StepMedia media;
+      late String origPath;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_edit_img_conc_');
+        realIsar = await _openTestIsar(
+          tempDir,
+          'edit_img_conc_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        origPath = p.join(tempDir.path, 'orig_step.png');
+        await File(origPath).writeAsBytes(pngBytes);
+        final map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        grenade = Grenade(
+          title: '编图并发删除雷',
+          type: GrenadeType.smoke,
+          team: TeamType.all,
+          xRatio: 0.3,
+          yRatio: 0.3,
+        );
+        final step = GrenadeStep(title: '步骤', description: '', stepIndex: 0);
+        media = StepMedia(localPath: origPath, type: MediaType.image);
+        realIsar.writeTxnSync(() {
+          realIsar.gameMaps.putSync(map);
+          realIsar.mapLayers.putSync(layer);
+          layer.map.value = map;
+          layer.map.saveSync();
+          map.layers.add(layer);
+          map.layers.saveSync();
+          realIsar.grenades.putSync(grenade);
+          grenade.layer.value = layer;
+          grenade.layer.saveSync();
+          realIsar.grenadeSteps.putSync(step);
+          step.grenade.value = grenade;
+          step.grenade.saveSync();
+          grenade.steps.add(step);
+          grenade.steps.saveSync();
+          realIsar.stepMedias.putSync(media);
+          media.step.value = step;
+          media.step.saveSync();
+          step.medias.add(media);
+          step.medias.saveSync();
+        });
+      });
+
+      var gateEntered = Completer<void>();
+      var gateRelease = Completer<void>();
+      final gateIsar = _DetailGateWriteTxnIsar(
+        realIsar,
+        onWriteTxn: () async {
+          if (!gateEntered.isCompleted) gateEntered.complete();
+          await gateRelease.future;
+        },
+      );
+
+      var committedCalls = 0;
+      Future<bool>? editFuture;
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.dark(),
+            home: Builder(
+              builder: (ctx) => Scaffold(
+                body: ElevatedButton(
+                  onPressed: () {
+                    editFuture = editDetailStepImage(
+                      ctx,
+                      isar: gateIsar,
+                      grenade: grenade,
+                      media: media,
+                      onCommitted: () async => committedCalls++,
+                    );
+                  },
+                  child: const Text('打开图片编辑'),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('打开图片编辑'));
+        await tester.pump();
+        for (var i = 0; i < 50; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 40));
+          if (find.byIcon(Icons.done).evaluate().isNotEmpty) break;
+        }
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(find.byIcon(Icons.done), findsOneWidget);
+
+        await tester.tap(find.byIcon(Icons.done));
+        await tester.pump();
+        for (var i = 0; i < 60 && !gateEntered.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 30)),
+          );
+          await tester.pump(const Duration(milliseconds: 40));
+        }
+        expect(gateEntered.isCompleted, isTrue);
+
+        List<File> tempJpgs() => tempDir
+            .listSync()
+            .whereType<File>()
+            .where((f) => f.path.toLowerCase().endsWith('.jpg'))
+            .toList();
+        expect(tempJpgs().length, 1);
+
+        realIsar.writeTxnSync(() {
+          realIsar.stepMedias.deleteSync(media.id);
+        });
+        gateRelease.complete();
+
+        var editDone = false;
+        bool? result;
+        editFuture!.then((value) {
+          result = value;
+          editDone = true;
+        });
+        for (var i = 0; i < 60 && !editDone; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 40));
+        }
+        expect(editDone, isTrue);
+        expect(result, isFalse);
+        expect(committedCalls, 0);
+        expect(media.localPath, origPath);
+        expect(File(origPath).existsSync(), isTrue);
+        expect(tempJpgs(), isEmpty);
+        expect(tester.takeException(), isNull);
+      } finally {
+        if (!gateRelease.isCompleted) gateRelease.complete();
+        await tester.runAsync(() => realIsar.writeTxn(() async {}));
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 200));
+        await tester.runAsync(() async {
+          if (realIsar.isOpen) {
+            await realIsar.close(deleteFromDisk: false);
+          }
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      }
+    });
+
+    testWidgets('ImpactPointPickerScreen 普通模式下拾取与投掷点重合坐标时拦截并提示，不选中目标位置',
+        (tester) async {
+      late Directory tempDir;
+      late Isar realIsar;
+      late GameMap map;
+      late MapLayer layer;
+      late Grenade grenade;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_picker_overlap_');
+        realIsar = await _openTestIsar(
+          tempDir,
+          'picker_overlap_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        grenade = Grenade(
+          title: '重合拦截测试烟',
+          type: GrenadeType.smoke,
+          team: TeamType.all,
+          xRatio: 0.4,
+          yRatio: 0.5,
+        );
+        realIsar.writeTxnSync(() {
+          realIsar.gameMaps.putSync(map);
+          realIsar.mapLayers.putSync(layer);
+          layer.map.value = map;
+          layer.map.saveSync();
+          map.layers.add(layer);
+          map.layers.saveSync();
+          realIsar.grenades.putSync(grenade);
+          grenade.layer.value = layer;
+          grenade.layer.saveSync();
+        });
+      });
+
+      tester.view.physicalSize = const Size(900, 700);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      Offset? pickedResult;
+      try {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(realIsar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: Builder(
+                builder: (ctx) => Scaffold(
+                  body: ElevatedButton(
+                    onPressed: () async {
+                      pickedResult = await Navigator.push<Offset>(
+                        ctx,
+                        MaterialPageRoute(
+                          builder: (_) => ImpactPointPickerScreen(
+                            grenadeId: grenade.id,
+                            throwX: 0.4,
+                            throwY: 0.5,
+                            layerId: layer.id,
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('打开拾取'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('打开拾取'));
+        await tester.pump();
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump();
+          if (find.byType(PhotoView).evaluate().isNotEmpty &&
+              find.text('确认').evaluate().isNotEmpty) {
+            break;
+          }
+        }
+        await tester.pump(const Duration(milliseconds: 400));
+
+        final box = tester.renderObject<RenderBox>(
+          find.descendant(
+            of: find.byType(PhotoView),
+            matching:
+                find.byWidgetPredicate((w) => w is Stack && w.key is GlobalKey),
+          ),
+        );
+        final bounds = computePickerImageBounds(
+          box.size.width,
+          box.size.height,
+        );
+
+        // 1) 点击与投掷点 (0.4, 0.5) 重合位置，拦截并提示错误
+        await tester.tapAt(
+          box.localToGlobal(
+            Offset(
+              bounds.offsetX + 0.4 * bounds.width,
+              bounds.offsetY + 0.5 * bounds.height,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(find.text('爆点不能与投掷点重合，请选择其他位置'), findsOneWidget);
+
+        // 收起首个提示后点击确认，仍未选中有效位置
+        ScaffoldMessenger.of(
+          tester.element(find.byType(ImpactPointPickerScreen)),
+        ).hideCurrentSnackBar();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.tap(find.text('确认'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('请先点击地图选择爆点位置'), findsOneWidget);
+        expect(pickedResult, isNull);
+
+        // 2) 点击非重合位置 (0.7, 0.5) 后可确认返回
+        await tester.tapAt(
+          box.localToGlobal(
+            Offset(
+              bounds.offsetX + 0.7 * bounds.width,
+              bounds.offsetY + 0.5 * bounds.height,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.tap(find.text('确认'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(pickedResult, isNotNull);
+        expect(pickedResult!.dx, closeTo(0.7, 0.02));
+        expect(pickedResult!.dy, closeTo(0.5, 0.02));
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.runAsync(() => realIsar.writeTxn(() async {}));
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 200));
+        await tester.runAsync(() async {
+          if (realIsar.isOpen) {
+            await realIsar.close(deleteFromDisk: false);
           }
           if (await tempDir.exists()) {
             await tempDir.delete(recursive: true);

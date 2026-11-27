@@ -5,6 +5,8 @@ import 'dart:io';
 
 import 'package:chewie/chewie.dart';
 // ignore: implementation_imports
+import 'package:chewie/src/center_play_button.dart';
+// ignore: implementation_imports
 import 'package:chewie/src/material/widgets/options_dialog.dart';
 // ignore: implementation_imports
 import 'package:chewie/src/material/widgets/playback_speed_dialog.dart';
@@ -4538,6 +4540,165 @@ void main() {
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
+    });
+  });
+
+  group('第十五轮 SettingsScreen 路径补全同步与桌面视频外部暂停恢复回归', () {
+    testWidgets(
+        'SettingsScreen 在外部路径切换与 didUpdateWidget 更新时同步视觉 Provider 并补齐默认数据路径',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final prevDesktopOverride = SettingsService.debugIsDesktopOverride;
+      SettingsService.debugIsDesktopOverride = true;
+      addTearDown(() {
+        SettingsService.debugIsDesktopOverride = prevDesktopOverride;
+      });
+
+      late Directory rootA;
+      late Directory rootB;
+      late Isar isar;
+      await tester.runAsync(() async {
+        rootA = await Directory.systemTemp.createTemp('gh_ui_path_a_');
+        rootB = await Directory.systemTemp.createTemp('gh_ui_path_b_');
+        isar = await _openTestIsar(rootA, 'ui_path_sync');
+      });
+
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => rootA.path);
+      addTearDown(() async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        await tester.runAsync(() async {
+          if (isar.isOpen) await isar.close(deleteFromDisk: true);
+          if (await rootA.exists()) await rootA.delete(recursive: true);
+          if (await rootB.exists()) await rootB.delete(recursive: true);
+        });
+      });
+
+      final serviceA = SettingsService();
+      final serviceB = SettingsService();
+      await tester.runAsync(() async {
+        await serviceA.init();
+        await serviceB.init();
+        await serviceB.setThemeMode(1);
+        await serviceB.setMapLineColor(0xFF00BCD4);
+        await serviceB.setCustomDataPath(rootB.path);
+      });
+
+      var currentService = serviceA;
+      late StateSetter rebuildHost;
+      final container = ProviderContainer(
+        overrides: [isarProvider.overrideWithValue(isar)],
+      );
+      addTearDown(container.dispose);
+
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: StatefulBuilder(
+              builder: (_, setState) {
+                rebuildHost = setState;
+                return SettingsScreen(
+                  settingsService: currentService,
+                  isActiveTab: true,
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 10; i++) {
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+
+      // 切换 settingsService 到 serviceB 后立即同步主题/线条颜色 Provider 并显示新数据目录
+      rebuildHost(() => currentService = serviceB);
+      for (var i = 0; i < 15; i++) {
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(container.read(themeModeProvider), 1);
+      expect(container.read(mapLineColorProvider), 0xFF00BCD4);
+
+      await tester.tap(find.text('数据管理'));
+      await tester.pumpAndSettle();
+      expect(find.text(rootB.path), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    });
+
+    testWidgets(
+        'InstantHideDesktopVideoControls 在播放自动隐藏后由外部调用 pause() 时立即恢复显示控制栏',
+        (tester) async {
+      final videoController = _FakeVideoPlayerController();
+      final chewieController = ChewieController(
+        videoPlayerController: videoController,
+        autoInitialize: false,
+        autoPlay: false,
+        showControlsOnInitialize: true,
+        hideControlsTimer: const Duration(seconds: 2),
+        customControls: const InstantHideDesktopVideoControls(),
+      );
+      addTearDown(() async {
+        chewieController.dispose();
+        await videoController.dispose();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: SizedBox(
+              width: 640,
+              height: 360,
+              child: Chewie(controller: chewieController),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      double bottomBarOpacity() {
+        final bottomBar = find.byType(DesktopVideoBottomBar);
+        final animated = tester.widget<AnimatedOpacity>(
+          find
+              .descendant(
+                of: bottomBar,
+                matching: find.byType(AnimatedOpacity),
+              )
+              .first,
+        );
+        return animated.opacity;
+      }
+
+      await videoController.play();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(bottomBarOpacity(), 0.0);
+      expect(
+        tester.widget<CenterPlayButton>(find.byType(CenterPlayButton)).show,
+        isFalse,
+      );
+
+      // 模拟热键/切步直接调用 videoController.pause() 暂停，桌面控制栏与中心按钮均恢复显示
+      await videoController.pause();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(bottomBarOpacity(), 1.0);
+      expect(
+        tester.widget<CenterPlayButton>(find.byType(CenterPlayButton)).show,
+        isTrue,
+      );
     });
   });
 }

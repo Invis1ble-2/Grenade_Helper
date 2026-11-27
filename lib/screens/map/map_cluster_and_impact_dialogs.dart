@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -15,6 +17,7 @@ class MapClusterListPanel extends ConsumerWidget {
   final bool isEditMode;
   final bool isImpactMode;
   final bool useLegacyMarkers;
+  final double impactClusterThreshold;
   final int? selectedImpactTypeFilter;
   final int? selectedImpactGroupId;
   final VoidCallback onClosePanel;
@@ -45,6 +48,7 @@ class MapClusterListPanel extends ConsumerWidget {
     required this.isEditMode,
     required this.isImpactMode,
     required this.useLegacyMarkers,
+    this.impactClusterThreshold = 0.02,
     required this.selectedImpactTypeFilter,
     required this.selectedImpactGroupId,
     required this.onClosePanel,
@@ -93,6 +97,7 @@ class MapClusterListPanel extends ConsumerWidget {
           isEditMode: isEditMode,
           isImpactMode: isImpactMode,
           useLegacyMarkers: useLegacyMarkers,
+          impactClusterThreshold: impactClusterThreshold,
           selectedImpactTypeFilter: selectedImpactTypeFilter,
           selectedImpactGroupId: selectedImpactGroupId,
           onClosePanel: onClosePanel,
@@ -126,6 +131,7 @@ class MapClusterListPanelContent extends ConsumerStatefulWidget {
   final bool isEditMode;
   final bool isImpactMode;
   final bool useLegacyMarkers;
+  final double impactClusterThreshold;
   final int? selectedImpactTypeFilter;
   final int? selectedImpactGroupId;
   final VoidCallback onClosePanel;
@@ -158,6 +164,7 @@ class MapClusterListPanelContent extends ConsumerStatefulWidget {
     required this.isEditMode,
     required this.isImpactMode,
     required this.useLegacyMarkers,
+    this.impactClusterThreshold = 0.02,
     required this.selectedImpactTypeFilter,
     required this.selectedImpactGroupId,
     required this.onClosePanel,
@@ -190,11 +197,23 @@ class _MapClusterListPanelContentState
   final Map<int, int> _dismissRetryEpochs = <int, int>{};
   Future<List<ImpactGroup>>? _groupsFuture;
   List<ImpactGroup> _latestCustomGroups = const <ImpactGroup>[];
+  StreamSubscription<void>? _impactGroupWatchSubscription;
 
   @override
   void initState() {
     super.initState();
     _reloadGroups();
+    _impactGroupWatchSubscription =
+        ref.read(isarProvider).impactGroups.watchLazy().listen((_) {
+      if (!mounted) return;
+      setState(_reloadGroups);
+    });
+  }
+
+  @override
+  void dispose() {
+    _impactGroupWatchSubscription?.cancel();
+    super.dispose();
   }
 
   @override
@@ -227,7 +246,8 @@ class _MapClusterListPanelContentState
         _selectedIds.removeWhere((id) => !validIds.contains(id));
       }
       if (oldWidget.cluster.xRatio != widget.cluster.xRatio ||
-          oldWidget.cluster.yRatio != widget.cluster.yRatio) {
+          oldWidget.cluster.yRatio != widget.cluster.yRatio ||
+          oldWidget.impactClusterThreshold != widget.impactClusterThreshold) {
         _reloadGroups();
       }
     }
@@ -266,7 +286,12 @@ class _MapClusterListPanelContentState
 
   void _reloadGroups() {
     final isar = ref.read(isarProvider);
-    final future = loadImpactGroups(isar, widget.cluster, widget.layerId);
+    final future = loadImpactGroups(
+      isar,
+      widget.cluster,
+      widget.layerId,
+      threshold: widget.impactClusterThreshold,
+    );
     _groupsFuture = future;
     future.then((groups) {
       if (mounted && identical(_groupsFuture, future)) {
@@ -732,6 +757,7 @@ class _MapClusterListPanelContentState
                           layerId: widget.layerId,
                           isEditMode: widget.isEditMode,
                           useLegacyMarkers: widget.useLegacyMarkers,
+                          customGroups: customGroups,
                           setPanelState: _updatePanelState,
                           onSelectImpactFilter: widget.onSelectImpactFilter,
                           onOpenGroupImpactAreaDrawing:

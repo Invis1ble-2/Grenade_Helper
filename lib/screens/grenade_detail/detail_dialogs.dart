@@ -274,6 +274,7 @@ class _AddStepBottomSheet extends StatefulWidget {
 class _AddStepBottomSheetState extends State<_AddStepBottomSheet> {
   late final TextEditingController _titleController;
   late final TextEditingController _descController;
+  String? _errorText;
 
   @override
   void initState() {
@@ -313,6 +314,11 @@ class _AddStepBottomSheetState extends State<_AddStepBottomSheet> {
           const SizedBox(height: 15),
           TextField(
             controller: _titleController,
+            onChanged: (_) {
+              if (_errorText != null) {
+                setState(() => _errorText = null);
+              }
+            },
             decoration: InputDecoration(
               labelText: '步骤标题 (可选)',
               hintText: '例如：站位、瞄点',
@@ -326,9 +332,15 @@ class _AddStepBottomSheetState extends State<_AddStepBottomSheet> {
             controller: _descController,
             autofocus: true,
             maxLines: 3,
+            onChanged: (_) {
+              if (_errorText != null) {
+                setState(() => _errorText = null);
+              }
+            },
             decoration: InputDecoration(
               labelText: '说明文字',
               hintText: '在此输入详细操作说明...',
+              errorText: _errorText,
               border: const OutlineInputBorder(),
               filled: true,
               fillColor: Theme.of(context).colorScheme.surfaceContainerHighest,
@@ -339,9 +351,7 @@ class _AddStepBottomSheetState extends State<_AddStepBottomSheet> {
             onPressed: () {
               if (_descController.text.trim().isEmpty &&
                   _titleController.text.trim().isEmpty) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('请至少输入标题或说明')),
-                );
+                setState(() => _errorText = '请至少输入标题或说明');
                 return;
               }
               Navigator.pop(

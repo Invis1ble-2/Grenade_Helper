@@ -18,9 +18,12 @@ class WindowService with TrayListener, WindowListener {
   bool _targetOverlayVisible = false;
   bool _isMainWindowVisible = true;
   bool _isExiting = false;
+  bool _isDisposed = false;
   int _overlayOpEpoch = 0;
   Future<void> _overlaySyncQueue = Future<void>.value();
   Future<void>? _exitFuture;
+  final Set<Future<void> Function()> _beforeCloseDatabaseHooks =
+      <Future<void> Function()>{};
 
   void Function()? onShowMainWindow;
   FutureOr<void> Function()? onShowOverlay;
@@ -29,6 +32,15 @@ class WindowService with TrayListener, WindowListener {
   Future<void> Function()? onCloseDatabase;
 
   WindowService(this._settings);
+
+  void addBeforeCloseDatabaseHook(Future<void> Function() hook) {
+    if (_isDisposed) return;
+    _beforeCloseDatabaseHooks.add(hook);
+  }
+
+  void removeBeforeCloseDatabaseHook(Future<void> Function() hook) {
+    _beforeCloseDatabaseHooks.remove(hook);
+  }
 
   void setHotkeyService(HotkeyService service) {
     _hotkeyService = service;
@@ -44,9 +56,10 @@ class WindowService with TrayListener, WindowListener {
   bool get isMainWindowVisible => _isMainWindowVisible;
 
   Future<void> init() async {
-    if (!SettingsService.isDesktop) return;
+    if (!SettingsService.isDesktop || _isDisposed) return;
 
     await windowManager.ensureInitialized();
+    if (_isDisposed) return;
     const windowOptions = WindowOptions(
       size: Size(1200, 800),
       minimumSize: Size(800, 600),
@@ -60,11 +73,24 @@ class WindowService with TrayListener, WindowListener {
       await windowManager.show();
       await windowManager.focus();
     });
+    if (_isDisposed) return;
 
     // 拦截窗口关闭以支持最小化到托盘
     await windowManager.setPreventClose(true);
+    if (_isDisposed) {
+      try {
+        await windowManager.setPreventClose(false);
+      } catch (_) {}
+      return;
+    }
     windowManager.addListener(this);
     await _initTray();
+    if (_isDisposed) {
+      _removeListeners();
+      try {
+        await trayManager.destroy();
+      } catch (_) {}
+    }
   }
 
   Future<void> _initTray() async {
@@ -215,6 +241,10 @@ class WindowService with TrayListener, WindowListener {
           _overlayOpEpoch != epoch ||
           _isExiting ||
           _exitFuture != null) {
+        if (!_targetOverlayVisible || _isExiting || _exitFuture != null) {
+          await _hotkeyService?.unregisterOverlayHotkeys();
+          await _updateTrayMenu();
+        }
         return;
       }
       try {
@@ -264,6 +294,14 @@ class WindowService with TrayListener, WindowListener {
     } catch (e) {
       debugPrint('[WindowService] Error destroying tray: $e');
     }
+    for (final hook
+        in List<Future<void> Function()>.of(_beforeCloseDatabaseHooks)) {
+      try {
+        await hook();
+      } catch (e) {
+        debugPrint('[WindowService] Error in beforeCloseDatabaseHook: $e');
+      }
+    }
     try {
       await onCloseDatabase?.call();
       debugPrint('[WindowService] Database closed successfully.');
@@ -281,6 +319,8 @@ class WindowService with TrayListener, WindowListener {
   }
 
   Future<void> dispose() async {
+    _isDisposed = true;
+    _beforeCloseDatabaseHooks.clear();
     _removeListeners();
   }
 

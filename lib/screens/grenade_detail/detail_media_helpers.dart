@@ -490,16 +490,26 @@ Future<bool> editDetailStepImage(
 
       media.localPath = savePath;
       final now = DateTime.now();
+      var saved = false;
       try {
         await isar.writeTxn(() async {
-          await isar.stepMedias.put(media);
+          final freshMedia = await isar.stepMedias.get(media.id);
           final latest = await isar.grenades.get(grenade.id);
-          if (latest != null) {
-            latest.updatedAt = now;
-            await isar.grenades.put(latest);
-          }
+          if (freshMedia == null || latest == null) return;
+          freshMedia.localPath = savePath;
+          await isar.stepMedias.put(freshMedia);
+          latest.updatedAt = now;
+          latest.hasLocalEdits = true;
+          await isar.grenades.put(latest);
+          saved = true;
         });
+        if (!saved) {
+          media.localPath = previousPath;
+          await DataService.deleteMediaFile(savePath);
+          return;
+        }
         grenade.updatedAt = now;
+        grenade.hasLocalEdits = true;
       } catch (_) {
         media.localPath = previousPath;
         await DataService.deleteMediaFile(savePath);

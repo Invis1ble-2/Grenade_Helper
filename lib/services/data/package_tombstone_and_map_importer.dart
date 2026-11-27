@@ -108,44 +108,8 @@ class PackageTombstoneAndMapImporter {
       );
     }
 
-    final incomingGrenadeIntentByUid = <String,
-        ({
-      int updatedAtMs,
-      bool isFavorite,
-      String? folderRefKey,
-    })>{};
-    if (selectedUniqueIds != null && selectedUniqueIds.isNotEmpty) {
-      for (final mapGrenades in preview.grenadesByMap.values) {
-        for (final item in mapGrenades) {
-          if (!selectedUniqueIds.contains(item.uniqueId)) continue;
-          if (!item.rawData.containsKey('isFavorite') &&
-              !item.rawData.containsKey('favoriteFolderRef')) {
-            continue;
-          }
-          final rawUid = (item.rawData['uniqueId'] as String? ?? '').trim();
-          final uid = rawUid.isNotEmpty ? rawUid : item.uniqueId.trim();
-          if (uid.isEmpty) continue;
-          final isFavorite = item.rawData['isFavorite'] == true;
-          final ref = isFavorite ? readFavoriteFolderRef(item.rawData) : null;
-          final folderRefKey = ref == null
-              ? null
-              : favoriteFolderRefKey(
-                  mapName: ref.mapName,
-                  nameKey: ref.nameKey,
-                );
-          final updatedAtMs = (item.rawData['updatedAt'] as num?)?.toInt() ??
-              item.updatedAt.millisecondsSinceEpoch;
-          final previous = incomingGrenadeIntentByUid[uid];
-          if (previous == null || updatedAtMs >= previous.updatedAtMs) {
-            incomingGrenadeIntentByUid[uid] = (
-              updatedAtMs: updatedAtMs,
-              isFavorite: isFavorite && folderRefKey != null,
-              folderRefKey: folderRefKey,
-            );
-          }
-        }
-      }
-    }
+    final incomingGrenadeIntentByUid =
+        buildIncomingFavoriteIntentByUid(preview, selectedUniqueIds);
 
     final deletedByType = <String, int>{};
     final skippedByType = <String, int>{};
@@ -387,21 +351,6 @@ class PackageTombstoneAndMapImporter {
             break;
           }
 
-          final deleteStrategy =
-              (tombstone.payload['deleteStrategy'] as String? ?? '').trim();
-          if (deleteStrategy ==
-                  FavoriteFolderDeleteStrategy.moveToDefault.name &&
-              !folderService.isDefaultFolder(folder)) {
-            await folderService.deleteFolder(
-              folder.id,
-              FavoriteFolderDeleteStrategy.moveToDefault,
-              recordSyncTombstone: false,
-              touchUpdatedAt: false,
-            );
-            markDeleted(entityType);
-            break;
-          }
-
           final folderGrenades = await isar.grenades
               .filter()
               .favoriteFolderIdEqualTo(folder.id)
@@ -410,6 +359,47 @@ class PackageTombstoneAndMapImporter {
             mapName: map.name,
             nameKey: nameKey,
           );
+          final deleteStrategy =
+              (tombstone.payload['deleteStrategy'] as String? ?? '').trim();
+          if (deleteStrategy ==
+                  FavoriteFolderDeleteStrategy.moveToDefault.name &&
+              !folderService.isDefaultFolder(folder)) {
+            final grenadesToMove = folderGrenades.where((g) {
+              if (!g.isFavorite) return false;
+              final uid = (g.uniqueId ?? '').trim();
+              final incoming =
+                  uid.isEmpty ? null : incomingGrenadeIntentByUid[uid];
+              if (incoming != null &&
+                  incoming.updatedAtMs >= g.updatedAt.millisecondsSinceEpoch &&
+                  (!incoming.isFavorite ||
+                      incoming.folderRefKey != currentFolderRefKey)) {
+                return false;
+              }
+              return true;
+            }).toList(growable: false);
+            if (grenadesToMove.isNotEmpty) {
+              final defaultFolder =
+                  await folderService.getOrCreateDefaultFolder(
+                map.id,
+                timestamp: deletedAt,
+              );
+              await isar.writeTxn(() async {
+                for (final grenade in grenadesToMove) {
+                  grenade.isFavorite = true;
+                  grenade.favoriteFolderId = defaultFolder.id;
+                }
+                await isar.grenades.putAll(grenadesToMove);
+                await isar.favoriteFolders.delete(folder.id);
+              });
+            } else {
+              await isar.writeTxn(() async {
+                await isar.favoriteFolders.delete(folder.id);
+              });
+            }
+            markDeleted(entityType);
+            break;
+          }
+
           final newerFavorites = folderGrenades.where((g) {
             if (!g.isFavorite || !g.updatedAt.isAfter(deletedAt)) {
               return false;
@@ -460,14 +450,16 @@ class PackageTombstoneAndMapImporter {
           }
           if (newerFavorites.isNotEmpty &&
               !folderService.isDefaultFolder(folder)) {
-            final defaultFolder =
-                await folderService.getOrCreateDefaultFolder(map.id);
             var latestUpdatedAt = newerFavorites.first.updatedAt;
             for (final grenade in newerFavorites.skip(1)) {
               if (grenade.updatedAt.isAfter(latestUpdatedAt)) {
                 latestUpdatedAt = grenade.updatedAt;
               }
             }
+            final defaultFolder = await folderService.getOrCreateDefaultFolder(
+              map.id,
+              timestamp: latestUpdatedAt,
+            );
             await isar.writeTxn(() async {
               for (final grenade in newerFavorites) {
                 grenade.isFavorite = true;

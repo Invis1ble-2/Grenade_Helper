@@ -38,6 +38,7 @@ class SettingsService implements Listenable {
   Map<String, dynamic> _cache = {};
   File? _settingsFile;
   String? _customDataPath;
+  bool _startedWithCustomDataPath = false;
   int _writeVersion = 0;
   final Set<VoidCallback> _listeners = <VoidCallback>{};
 
@@ -82,6 +83,8 @@ class SettingsService implements Listenable {
       _cache.remove(_keyDataPath);
       _customDataPath =
           await DesktopSettingsStorage.readCustomDataPathFromConfigFile();
+      _startedWithCustomDataPath =
+          _customDataPath != null && _customDataPath!.trim().isNotEmpty;
       await DesktopSettingsStorage.migrateFromSharedPreferences(
         cache: _cache,
         settingsFile: _settingsFile,
@@ -118,6 +121,43 @@ class SettingsService implements Listenable {
     if (saved != null && _writeVersion == writeVersion) {
       _cache = saved;
     }
+    await _syncPendingSettingsFile(file, updates);
+  }
+
+  Future<void> _syncPendingSettingsFile(
+    File activeFile,
+    Map<String, dynamic> updates,
+  ) async {
+    try {
+      final customPath = _customDataPath?.trim();
+      final String pendingDirPath;
+      if (customPath != null && customPath.isNotEmpty) {
+        pendingDirPath = customPath;
+      } else if (_startedWithCustomDataPath) {
+        pendingDirPath = await getDefaultDataPath();
+      } else {
+        // 启动时即使用默认目录且当前未配置自定义路径，无需重复解析默认目录
+        return;
+      }
+      if (_normalizeDirPath(pendingDirPath) ==
+          _normalizeDirPath(activeFile.parent.path)) {
+        return;
+      }
+      final pendingSettingsFile =
+          File(path.join(pendingDirPath, 'settings.json'));
+      if (!await pendingSettingsFile.exists()) return;
+      await DesktopSettingsStorage.saveSettingsEntries(
+        pendingSettingsFile,
+        updates,
+      );
+    } catch (e) {
+      debugPrint('[Settings] Error syncing pending settings file: $e');
+    }
+  }
+
+  static String _normalizeDirPath(String rawPath) {
+    final normalized = path.normalize(Directory(rawPath.trim()).absolute.path);
+    return Platform.isWindows ? normalized.toLowerCase() : normalized;
   }
 
   Future<void> _saveValue(String key, dynamic value) =>
@@ -202,6 +242,7 @@ class SettingsService implements Listenable {
       _customDataPath = loadedCustomDataPath;
     } else {
       await _prefs?.reload();
+      if (_writeVersion != startVersion) return;
     }
     _notifyListeners();
   }

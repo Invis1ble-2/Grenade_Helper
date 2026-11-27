@@ -10,6 +10,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grenade_helper/bootstrap/overlay_process_bootstrap.dart'
     show
+        OverlayVisibilityCoordinator,
         OverlayWindowApp,
         OverlayWindowAppState,
         handleOverlayCommandForTesting;
@@ -3252,6 +3253,233 @@ void main() {
       final expectedSize0 = SettingsService.calculateSizePixels(0);
       expect(setSizeCalls, contains(Size(expectedSize0.$1, expectedSize0.$2)));
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'OverlayWindow 在 didUpdateWidget 切换 overlayState 解绑重绑、隐藏退出全屏及异步进屏不可见回退',
+        (tester) async {
+      const winChannel = MethodChannel('window_manager');
+      final setFullScreenCalls = <bool>[];
+      Completer<void>? enterFullscreenGate;
+      Completer<void>? enterFullscreenEntered;
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(winChannel, (call) async {
+        final args = call.arguments as Map<dynamic, dynamic>?;
+        switch (call.method) {
+          case 'getBounds':
+            return {'x': 100.0, 'y': 100.0, 'width': 320.0, 'height': 480.0};
+          case 'isFullScreen':
+            return false;
+          case 'setFullScreen':
+            final next = args?['isFullScreen'] == true;
+            setFullScreenCalls.add(next);
+            if (next && enterFullscreenGate != null) {
+              final gate = enterFullscreenGate!;
+              enterFullscreenGate = null;
+              if (enterFullscreenEntered != null &&
+                  !enterFullscreenEntered.isCompleted) {
+                enterFullscreenEntered.complete();
+              }
+              await gate.future;
+            }
+            return true;
+          case 'setBounds':
+          case 'setSize':
+            return true;
+          default:
+            return null;
+        }
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(winChannel, null);
+      });
+
+      final tempDir = await tester.runAsync(
+        () => Directory.systemTemp.createTemp('gh_ov_rebind_fs_'),
+      );
+      final imgFile = File(p.join(tempDir!.path, 'rebind_fs.png'))
+        ..writeAsBytesSync(const [1, 2, 3]);
+      addTearDown(() async {
+        await tester.runAsync(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      final stateA = OverlayStateService();
+      final stateB = OverlayStateService();
+      addTearDown(() {
+        stateA.dispose();
+        stateB.dispose();
+      });
+
+      OverlayMapSnapshot makeSnap(String title) => OverlayMapSnapshot(
+            mapId: 1,
+            mapName: 'Mirage',
+            layerId: 10,
+            layerAssetPath: '',
+            grenades: [
+              OverlayGrenadeItem(
+                id: 1,
+                title: title,
+                type: GrenadeType.smoke,
+                xRatio: 0.5,
+                yRatio: 0.5,
+                steps: [
+                  OverlayStepItem(
+                    stepIndex: 0,
+                    title: 'Step0',
+                    description: 'Desc0',
+                    medias: [
+                      OverlayMediaItem(
+                        localPath: imgFile.path,
+                        type: MediaType.image,
+                        sortOrder: 0,
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ],
+          );
+
+      stateA.applyMapSnapshot(makeSnap('道具A'));
+      stateB.applyMapSnapshot(makeSnap('道具B'));
+
+      var currentState = stateA;
+      var visible = true;
+      final overlayKey = GlobalKey<OverlayWindowState>();
+      late StateSetter rebuildHost;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (_, setState) {
+                rebuildHost = setState;
+                return OverlayWindow(
+                  key: overlayKey,
+                  initialHotkeys: _createTestHotkeys(),
+                  overlayState: currentState,
+                  isVisible: visible,
+                  onClose: () async {},
+                  onMinimize: () async {},
+                  onStartDrag: () async {},
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('道具A'), findsOneWidget);
+
+      // 1) didUpdateWidget 切换 overlayState 后解绑 stateA 并重绑 stateB
+      rebuildHost(() => currentState = stateB);
+      await tester.pump();
+      expect(find.text('道具B'), findsOneWidget);
+
+      stateA.applyMapSnapshot(makeSnap('旧状态突变'));
+      await tester.pump();
+      expect(find.text('旧状态突变'), findsNothing);
+      expect(find.text('道具B'), findsOneWidget);
+
+      stateB.applyMapSnapshot(makeSnap('新状态刷新'));
+      await tester.pump();
+      expect(find.text('新状态刷新'), findsOneWidget);
+
+      // 2) 全屏状态下将 isVisible 切为 false 时主动退出全屏预览
+      await overlayKey.currentState!.toggleMediaFullscreenPreview();
+      await tester.pump();
+      expect(stateB.isFullscreenPreviewActive, isTrue);
+
+      rebuildHost(() => visible = false);
+      await tester.pump();
+      for (var i = 0; i < 20 && stateB.isFullscreenPreviewActive; i++) {
+        await tester.pump(const Duration(milliseconds: 10));
+      }
+      expect(stateB.isFullscreenPreviewActive, isFalse);
+
+      // 3) 异步等待 setFullScreen(true) 期间 isVisible 变 false 时立即回退 setFullScreen(false)
+      rebuildHost(() => visible = true);
+      await tester.pump();
+      setFullScreenCalls.clear();
+      final gate = Completer<void>();
+      enterFullscreenGate = gate;
+      enterFullscreenEntered = Completer<void>();
+      var enterDone = false;
+      unawaited(
+        overlayKey.currentState!
+            .toggleMediaFullscreenPreview()
+            .whenComplete(() => enterDone = true),
+      );
+      for (var i = 0; i < 40 && !enterFullscreenEntered.isCompleted; i++) {
+        await tester.pump(const Duration(milliseconds: 10));
+      }
+      expect(enterFullscreenEntered.isCompleted, isTrue);
+
+      rebuildHost(() => visible = false);
+      await tester.pump();
+      gate.complete();
+      for (var i = 0; i < 40 && !enterDone; i++) {
+        await tester.pump(const Duration(milliseconds: 10));
+      }
+      expect(enterDone, isTrue);
+      expect(setFullScreenCalls, [true, false]);
+      expect(stateB.isFullscreenPreviewActive, isFalse);
+      expect(tester.takeException(), isNull);
+    });
+
+    test('OverlayVisibilityCoordinator 重复关闭与 hide 抢占 show 均最终隐藏并精确补发 hidden',
+        () async {
+      // 路径 A：可见状态下首次 hideOverlay 挂起于 hideNativeOverlay，期间再次 hideOverlay 后仍补发 hidden
+      final isVisibleA = ValueNotifier<bool>(true);
+      addTearDown(isVisibleA.dispose);
+      final hideGate = Completer<void>();
+      final hideEntered = Completer<void>();
+      var hiddenEventsA = 0;
+      late final OverlayVisibilityCoordinator coordA;
+      coordA = OverlayVisibilityCoordinator(
+        isVisibleNotifier: isVisibleA,
+        hideNativeOverlay: () async {
+          if (!hideEntered.isCompleted) hideEntered.complete();
+          await hideGate.future;
+        },
+        sendHiddenEvent: () => hiddenEventsA++,
+      );
+
+      final firstHide = coordA.hideOverlay(notifyMain: true);
+      await hideEntered.future;
+      final secondHide = coordA.hideOverlay(notifyMain: true);
+      hideGate.complete();
+      await Future.wait([firstHide, secondHide]);
+      expect(isVisibleA.value, isFalse);
+      expect(coordA.desiredVisible, isFalse);
+      expect(hiddenEventsA, greaterThanOrEqualTo(1));
+
+      // 路径 B：不可见状态下 showOverlay 入队挂起于前置任务期间被 hideOverlay(notifyMain: true) 抢占，最终隐藏且精确补发 1 次 hidden
+      final isVisibleB = ValueNotifier<bool>(false);
+      addTearDown(isVisibleB.dispose);
+      final queueGate = Completer<void>();
+      var showNativeCalls = 0;
+      var hiddenEventsB = 0;
+      final coordB = OverlayVisibilityCoordinator(
+        isVisibleNotifier: isVisibleB,
+        showNativeOverlay: () async => showNativeCalls++,
+        sendHiddenEvent: () => hiddenEventsB++,
+      );
+      final blockerTask = coordB.enqueueVisibilityOp(() => queueGate.future);
+      final pendingShow = coordB.showOverlay();
+      final preemptHide = coordB.hideOverlay(notifyMain: true);
+      queueGate.complete();
+      await Future.wait([blockerTask, pendingShow, preemptHide]);
+      expect(isVisibleB.value, isFalse);
+      expect(coordB.desiredVisible, isFalse);
+      expect(showNativeCalls, 0);
+      expect(hiddenEventsB, 1);
     });
 
     testWidgets('OverlayFooter 空步骤时显示 0/0 而非 1/0', (tester) async {

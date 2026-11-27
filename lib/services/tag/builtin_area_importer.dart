@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/services.dart';
 import 'package:isar_community/isar.dart';
 
 import '../../data/builtin_area_region_presets.dart';
@@ -7,6 +8,7 @@ import '../../data/map_area_presets.dart';
 import '../../models.dart';
 import '../../models/map_area.dart';
 import '../../models/tag.dart';
+import '../lan_sync/lan_sync_local_store.dart';
 import '../tag_uuid_service.dart';
 import 'system_tag_ensurer.dart';
 import 'tag_preset_resolver.dart';
@@ -61,6 +63,16 @@ class BuiltinAreaImporter {
       };
       if (requiredNames.isEmpty) continue;
 
+      final presetColorByName = <String, int>{};
+      for (final list in builtinAreaData.values) {
+        for (final preset in list) {
+          final key = preset.name.trim().toLowerCase();
+          if (key.isNotEmpty) {
+            presetColorByName.putIfAbsent(key, () => preset.colorValue);
+          }
+        }
+      }
+
       if (presetNames.isNotEmpty) mapsWithPresets++;
       if (builtinAreaData.isNotEmpty) mapsWithAreaData++;
 
@@ -82,10 +94,13 @@ class BuiltinAreaImporter {
           .where((tag) => !tag.isSystem)
           .map((tag) => tag.name.trim().toLowerCase())
           .toSet();
+      final restoredTagUuids = <String>{};
       if (forceOverwrite) {
         final uuidsToClear = expectedUuidByName.entries
             .where((e) => !customAreaNames.contains(e.key.trim().toLowerCase()))
-            .map((e) => e.value);
+            .map((e) => e.value)
+            .toList(growable: false);
+        restoredTagUuids.addAll(uuidsToClear);
         await systemEnsurer.clearDeletedSystemTagUuids(
           map.id,
           uuidsToClear,
@@ -105,11 +120,13 @@ class BuiltinAreaImporter {
 
       final toCreate = <Tag>[];
       final toUpdate = <Tag>[];
-      final colorResetTagIds = <int>{};
+      final colorResetExpectedByTagId = <int, int>{};
 
       for (final name in requiredNames) {
         final expectedUuid = expectedUuidByName[name]!;
         final normalizedExpectedUuid = normalizeTagUuid(expectedUuid);
+        final expectedColor =
+            presetColorByName[name.trim().toLowerCase()] ?? areaColor;
         final existing = _matchExistingAreaTag(
           existingAreaTags,
           name: name,
@@ -129,7 +146,7 @@ class BuiltinAreaImporter {
           final created = Tag(
             tagUuid: expectedUuid,
             name: name,
-            colorValue: areaColor,
+            colorValue: expectedColor,
             dimension: TagDimension.area,
             isSystem: true,
             sortOrder: nextOrder++,
@@ -138,6 +155,7 @@ class BuiltinAreaImporter {
           toCreate.add(created);
           allMapTags.add(created);
           existingAreaTags.add(created);
+          restoredTagUuids.add(created.tagUuid.trim());
           addedTagDetails.add(
             AreaTagSyncDetail(
               mapId: map.id,
@@ -155,7 +173,7 @@ class BuiltinAreaImporter {
 
         if (existing.isSystem) {
           if (forceOverwrite) {
-            colorResetTagIds.add(existing.id);
+            colorResetExpectedByTagId[existing.id] = expectedColor;
           }
           final uuidOccupiedByOther = allMapTags.any(
             (tag) =>
@@ -163,14 +181,14 @@ class BuiltinAreaImporter {
                 normalizeTagUuid(tag.tagUuid) == normalizedExpectedUuid,
           );
           final shouldResetColor =
-              forceOverwrite && existing.colorValue != areaColor;
+              forceOverwrite && existing.colorValue != expectedColor;
           final shouldFixUuid =
               !uuidOccupiedByOther && existing.tagUuid != expectedUuid;
           if (shouldResetColor || shouldFixUuid) {
             final oldTagUuid = existing.tagUuid;
             final oldColorValue = existing.colorValue;
             if (shouldResetColor) {
-              existing.colorValue = areaColor;
+              existing.colorValue = expectedColor;
             }
             if (shouldFixUuid) {
               existing.tagUuid = expectedUuid;
@@ -190,6 +208,7 @@ class BuiltinAreaImporter {
               ),
             );
           }
+          restoredTagUuids.add(existing.tagUuid.trim());
         }
       }
 
@@ -214,15 +233,16 @@ class BuiltinAreaImporter {
       updatedAreas += upsertSummary.updatedAreas;
       removedDuplicateAreas += upsertSummary.removedDuplicateAreas;
 
-      if (forceOverwrite && colorResetTagIds.isNotEmpty) {
+      if (forceOverwrite && colorResetExpectedByTagId.isNotEmpty) {
         final areasToAlign = <MapArea>[];
         final now = DateTime.now();
-        for (final tagId in colorResetTagIds) {
+        for (final entry in colorResetExpectedByTagId.entries) {
           final linked =
-              await isar.mapAreas.filter().tagIdEqualTo(tagId).findAll();
+              await isar.mapAreas.filter().tagIdEqualTo(entry.key).findAll();
           for (final area in linked) {
-            if (area.colorValue != areaColor) {
-              area.colorValue = areaColor;
+            if (upsertSummary.writtenAreaIds.contains(area.id)) continue;
+            if (area.colorValue != entry.value) {
+              area.colorValue = entry.value;
               area.updatedAt = now;
               areasToAlign.add(area);
             }
@@ -233,6 +253,40 @@ class BuiltinAreaImporter {
             await isar.mapAreas.putAll(areasToAlign);
           });
           updatedAreas += areasToAlign.length;
+        }
+      }
+
+      if (forceOverwrite && map.name.trim().isNotEmpty) {
+        final mapName = map.name.trim();
+        final tombstoneKeys =
+            <({String entityType, String entityKey, String mapName})>[];
+        final seenKeys = <String>{};
+        void addTombstoneKey(String entityType, String entityKey) {
+          final trimmedKey = entityKey.trim();
+          if (trimmedKey.isEmpty) return;
+          if (seenKeys.add('$entityType::$trimmedKey')) {
+            tombstoneKeys.add((
+              entityType: entityType,
+              entityKey: trimmedKey,
+              mapName: mapName,
+            ));
+          }
+        }
+
+        for (final uuid in restoredTagUuids) {
+          addTombstoneKey(LanSyncEntityTombstoneType.tag, uuid);
+        }
+        for (final areaKey in upsertSummary.restoredAreaKeys) {
+          final uuid = areaKey.tagUuid.trim();
+          final layer = areaKey.layerName.trim().toLowerCase();
+          if (uuid.isNotEmpty && layer.isNotEmpty) {
+            addTombstoneKey(LanSyncEntityTombstoneType.area, '$uuid|$layer');
+          }
+        }
+        if (tombstoneKeys.isNotEmpty) {
+          try {
+            await LanSyncLocalStore().removeEntityTombstones(tombstoneKeys);
+          } on MissingPluginException catch (_) {}
         }
       }
     }
@@ -347,6 +401,7 @@ class BuiltinAreaImporter {
     int updatedAreas = 0;
     final deleteIds = <int>{};
     final toPut = <MapArea>[];
+    final restoredAreaKeys = <({String tagUuid, String layerName})>[];
 
     MapLayer? resolveLayer(String rawFloorKey) {
       final lower = rawFloorKey.toLowerCase();
@@ -361,6 +416,12 @@ class BuiltinAreaImporter {
     }) {
       final tag = tagByName[preset.name.trim().toLowerCase()];
       if (tag == null) return;
+      if (overwriteExisting) {
+        restoredAreaKeys.add((
+          tagUuid: tag.tagUuid.trim(),
+          layerName: layer.name.trim(),
+        ));
+      }
 
       final key = '${tag.id}:${layer.id}';
       final currentList = grouped[key] ?? const <MapArea>[];
@@ -454,10 +515,12 @@ class BuiltinAreaImporter {
       }
     }
 
+    final writtenAreaIds = <int>{};
     if (toPut.isNotEmpty || deleteIds.isNotEmpty) {
       await isar.writeTxn(() async {
         for (final area in toPut) {
           await isar.mapAreas.put(area);
+          writtenAreaIds.add(area.id);
         }
         for (final id in deleteIds) {
           await isar.mapAreas.delete(id);
@@ -469,6 +532,8 @@ class BuiltinAreaImporter {
       addedAreas: addedAreas,
       updatedAreas: updatedAreas,
       removedDuplicateAreas: deleteIds.length,
+      writtenAreaIds: writtenAreaIds,
+      restoredAreaKeys: restoredAreaKeys,
     );
   }
 
@@ -506,10 +571,14 @@ class _BuiltinAreaUpsertSummary {
   final int addedAreas;
   final int updatedAreas;
   final int removedDuplicateAreas;
+  final Set<int> writtenAreaIds;
+  final List<({String tagUuid, String layerName})> restoredAreaKeys;
 
   const _BuiltinAreaUpsertSummary({
     required this.addedAreas,
     required this.updatedAreas,
     required this.removedDuplicateAreas,
+    this.writtenAreaIds = const <int>{},
+    this.restoredAreaKeys = const <({String tagUuid, String layerName})>[],
   });
 }

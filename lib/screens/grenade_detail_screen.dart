@@ -703,10 +703,13 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     );
     final now = DateTime.now();
 
+    var saved = false;
     try {
       await _isar.writeTxn(() async {
+        final freshGrenade = await _isar.grenades.get(currentGrenade.id);
+        if (freshGrenade == null) return;
         await _isar.grenadeSteps.put(step);
-        step.grenade.value = currentGrenade;
+        step.grenade.value = freshGrenade;
         await step.grenade.save();
 
         if (mediaPath != null && mediaType != null) {
@@ -722,15 +725,22 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
           await step.medias.save();
         }
 
-        currentGrenade.steps.add(step);
-        await currentGrenade.steps.save();
-        await _touchGrenadeInTxn(currentGrenade.id, now);
+        freshGrenade.steps.add(step);
+        await freshGrenade.steps.save();
+        await _touchGrenadeInTxn(freshGrenade.id, now);
+        saved = true;
       });
     } catch (_) {
       if (mediaPath != null) {
         await DataService.deleteMediaFile(mediaPath);
       }
       rethrow;
+    }
+    if (!saved) {
+      if (mediaPath != null) {
+        await DataService.deleteMediaFile(mediaPath);
+      }
+      return;
     }
     await _applyLocalEditAndRefresh(currentGrenade, now);
   }
@@ -787,20 +797,34 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
     );
     final currentGrenade = grenade;
     final now = DateTime.now();
+    var saved = false;
     try {
       await _isar.writeTxn(() async {
-        await _isar.stepMedias.put(media);
-        media.step.value = step;
-        await media.step.save();
-        step.medias.add(media);
-        await step.medias.save();
-        if (currentGrenade != null) {
-          await _touchGrenadeInTxn(currentGrenade.id, now);
+        final freshStep = await _isar.grenadeSteps.get(step.id);
+        final freshGrenade = currentGrenade == null
+            ? null
+            : await _isar.grenades.get(currentGrenade.id);
+        if (freshStep == null ||
+            (currentGrenade != null && freshGrenade == null)) {
+          return;
         }
+        await _isar.stepMedias.put(media);
+        media.step.value = freshStep;
+        await media.step.save();
+        freshStep.medias.add(media);
+        await freshStep.medias.save();
+        if (freshGrenade != null) {
+          await _touchGrenadeInTxn(freshGrenade.id, now);
+        }
+        saved = true;
       });
     } catch (_) {
       await DataService.deleteMediaFile(path);
       rethrow;
+    }
+    if (!saved) {
+      await DataService.deleteMediaFile(path);
+      return;
     }
     await _applyLocalEditAndRefresh(currentGrenade, now);
   }
@@ -816,14 +840,21 @@ class _GrenadeDetailScreenState extends ConsumerState<GrenadeDetailScreen> {
 
     final currentGrenade = grenade;
     final now = DateTime.now();
-    step.title = result.title;
-    step.description = result.description;
+    var saved = false;
     await _isar.writeTxn(() async {
-      await _isar.grenadeSteps.put(step);
+      final freshStep = await _isar.grenadeSteps.get(step.id);
+      if (freshStep == null) return;
+      freshStep.title = result.title;
+      freshStep.description = result.description;
+      await _isar.grenadeSteps.put(freshStep);
       if (currentGrenade != null) {
         await _touchGrenadeInTxn(currentGrenade.id, now);
       }
+      saved = true;
     });
+    if (!saved) return;
+    step.title = result.title;
+    step.description = result.description;
     await _applyLocalEditAndRefresh(currentGrenade, now);
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(

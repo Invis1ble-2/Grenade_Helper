@@ -9,10 +9,9 @@ import 'package:isar_community/isar.dart';
 
 import '../models.dart';
 import '../providers.dart';
-import '../services/data/lan_sync_package_builder.dart';
-import '../services/data/package_export_engine.dart';
 import '../services/data/package_sync_helpers.dart';
 import '../services/data_service.dart';
+import '../services/favorite_folder_service.dart';
 import '../services/lan_sync/lan_sync_discovery_service.dart';
 import '../services/lan_sync/lan_sync_local_store.dart';
 import '../services/lan_sync/lan_sync_receive_controller.dart';
@@ -1077,6 +1076,28 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       ));
     }
 
+    String nextFavoriteTargetKey(LanSyncEntityTombstoneEntry entry) {
+      final currentNameKey = normalizeFolderNameKey(
+        entry.payload['nameKey'] as String? ?? '',
+      );
+      final renamedTo = normalizeFolderNameKey(
+        entry.payload['renamedToNameKey'] as String? ?? '',
+      );
+      if (renamedTo.isNotEmpty) {
+        return renamedTo;
+      }
+      final deleteStrategy =
+          (entry.payload['deleteStrategy'] as String? ?? '').trim();
+      final defaultNameKey =
+          normalizeFolderNameKey(FavoriteFolderService.defaultFolderName);
+      if (deleteStrategy == FavoriteFolderDeleteStrategy.moveToDefault.name &&
+          currentNameKey.isNotEmpty &&
+          currentNameKey != defaultNameKey) {
+        return defaultNameKey;
+      }
+      return '';
+    }
+
     bool isLocalFavoriteRenameChainValid(
       LanSyncEntityTombstoneEntry candidate,
       int minDeletedAt,
@@ -1100,15 +1121,16 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       final renamedTo = normalizeFolderNameKey(
         candidate.payload['renamedToNameKey'] as String? ?? '',
       );
-      if (renamedTo.isEmpty) {
+      final nextTargetKey = nextFavoriteTargetKey(candidate);
+      if (nextTargetKey.isEmpty) {
         return true;
       }
-      if (renamedTo == nameKey || !branchVisited.add(renamedTo)) {
+      if (nextTargetKey == nameKey || !branchVisited.add(nextTargetKey)) {
         return false;
       }
       final targetManifestKey = buildFavoriteFolderTombstoneKey(
         mapName: normMap,
-        nameKey: renamedTo,
+        nameKey: nextTargetKey,
       );
       final localTarget = localManifest.favoriteFolders[targetManifestKey];
       final next = entityTombstonesByScopedComposite[
@@ -1125,6 +1147,9 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
           candidate.deletedAt,
           branchVisited,
         );
+      }
+      if (renamedTo.isEmpty) {
+        return true;
       }
       return localTarget != null &&
           localTarget.updatedAtMs >= candidate.deletedAt;
@@ -1158,18 +1183,20 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       final renamedTo = normalizeFolderNameKey(
         candidate.payload['renamedToNameKey'] as String? ?? '',
       );
-      if (renamedTo.isEmpty) {
+      final nextTargetKey = nextFavoriteTargetKey(candidate);
+      if (nextTargetKey.isEmpty) {
         return true;
       }
-      if (renamedTo == nameKey || !branchVisited.add(renamedTo)) {
+      if (nextTargetKey == nameKey || !branchVisited.add(nextTargetKey)) {
         return false;
       }
       final targetManifestKey = buildFavoriteFolderTombstoneKey(
         mapName: normMap,
-        nameKey: renamedTo,
+        nameKey: nextTargetKey,
       );
       final remoteTarget = manifestResp.favoriteFolders[targetManifestKey];
-      if (remoteTarget != null &&
+      if (renamedTo.isNotEmpty &&
+          remoteTarget != null &&
           candidate.deletedAt <= remoteTarget.updatedAtMs) {
         return false;
       }
@@ -1187,6 +1214,9 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
           candidate.deletedAt,
           branchVisited,
         );
+      }
+      if (renamedTo.isEmpty) {
+        return true;
       }
       return localTarget != null &&
           localTarget.updatedAtMs >= candidate.deletedAt;
@@ -1236,18 +1266,16 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       if (tombstone.entityType != LanSyncEntityTombstoneType.favoriteFolder) {
         continue;
       }
-      // 沿同地图下游改名链补齐后续收藏夹墓碑，避免远端改名停在中间状态
+      // 沿同地图下游改名与迁入默认夹链补齐后续收藏夹墓碑，避免远端停在中间状态
       var current = tombstone;
       while (true) {
         final currentNameKey = normalizeFolderNameKey(
           current.payload['nameKey'] as String? ?? '',
         );
-        final renamedTo = normalizeFolderNameKey(
-          current.payload['renamedToNameKey'] as String? ?? '',
-        );
-        if (renamedTo.isEmpty ||
-            renamedTo == currentNameKey ||
-            !visited.add(renamedTo)) {
+        final nextTargetNameKey = nextFavoriteTargetKey(current);
+        if (nextTargetNameKey.isEmpty ||
+            nextTargetNameKey == currentNameKey ||
+            !visited.add(nextTargetNameKey)) {
           break;
         }
         final currentNormMap = target.normMap.isNotEmpty
@@ -1256,7 +1284,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         if (currentNormMap.isEmpty) break;
         final nextEntityKey = buildFavoriteFolderTombstoneKey(
           mapName: currentNormMap,
-          nameKey: renamedTo,
+          nameKey: nextTargetNameKey,
         );
         final remoteNext = manifestResp.favoriteFolders[nextEntityKey];
         final next = entityTombstonesByScopedComposite[
@@ -1270,7 +1298,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         final localCurrentTarget = localManifest.favoriteFolders[nextEntityKey];
         // 仅当下一跳为改名墓碑且本地已落地同名存活夹时停止追踪，纯删除墓碑须继续下发
         if (nextRenamedTo.isNotEmpty &&
-            nextRenamedTo != renamedTo &&
+            nextRenamedTo != nextTargetNameKey &&
             localCurrentTarget != null &&
             localCurrentTarget.updatedAtMs > next.deletedAt) {
           break;
@@ -1465,8 +1493,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
                     .toSet() ??
                 const <String>{}),
           };
-    final builder = LanSyncPackageBuilder(isar, PackageExportEngine(isar));
-    return builder.buildLanSyncPackageToTemp(
+    return dataService.buildLanSyncPackageToTemp(
       scopeType: isSingleMapFull ? 1 : 2,
       singleMap: isSingleMapFull ? selectedMap : null,
       explicitGrenadePayloads: explicitGrenadePayloads,
@@ -1691,16 +1718,30 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       final requestId = reqResp.requestId.trim();
       var approved = false;
       var rejectedMessage = '';
+      var approvalPollErrors = 0;
       final deadline = DateTime.now().add(const Duration(minutes: 2));
       while (!_disposed && mounted && DateTime.now().isBefore(deadline)) {
         await Future<void>.delayed(const Duration(milliseconds: 700));
         if (!mounted || _disposed) break;
-        final statusResp = await LanSyncTransferClient.getTransferRequestStatus(
-          host: host,
-          port: port,
-          requestId: requestId,
-        );
+        final LanSyncTransferRequestResponse statusResp;
+        try {
+          statusResp = await LanSyncTransferClient.getTransferRequestStatus(
+            host: host,
+            port: port,
+            requestId: requestId,
+          );
+          approvalPollErrors = 0;
+        } catch (_) {
+          approvalPollErrors++;
+          if (approvalPollErrors >= 5) rethrow;
+          continue;
+        }
         if (!mounted || _disposed) break;
+        if (statusResp.statusCode == HttpStatus.notFound) {
+          final msg = (statusResp.message ?? '').trim();
+          rejectedMessage = msg.isNotEmpty ? msg : '传输请求已失效或不存在';
+          break;
+        }
         if (!statusResp.ok) {
           continue;
         }
@@ -1710,8 +1751,16 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
           break;
         }
         if (statusResp.status ==
-            LanIncomingTransferRequestStatus.rejected.name) {
-          rejectedMessage = (statusResp.message ?? '').trim();
+                LanIncomingTransferRequestStatus.rejected.name ||
+            statusResp.status ==
+                LanIncomingTransferRequestStatus.expired.name) {
+          final msg = (statusResp.message ?? '').trim();
+          rejectedMessage = msg.isNotEmpty
+              ? msg
+              : (statusResp.status ==
+                      LanIncomingTransferRequestStatus.expired.name
+                  ? '传输请求已过期'
+                  : '');
           break;
         }
       }
@@ -1762,15 +1811,29 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       final importDeadline = DateTime.now().add(const Duration(minutes: 5));
       var importSucceeded = false;
       String? importFailedMessage;
+      var importPollErrors = 0;
       while (!_disposed && mounted && DateTime.now().isBefore(importDeadline)) {
         await Future<void>.delayed(const Duration(milliseconds: 700));
         if (!mounted || _disposed) break;
-        final statusResp = await LanSyncTransferClient.getTransferRequestStatus(
-          host: host,
-          port: port,
-          requestId: requestId,
-        );
+        final LanSyncTransferRequestResponse statusResp;
+        try {
+          statusResp = await LanSyncTransferClient.getTransferRequestStatus(
+            host: host,
+            port: port,
+            requestId: requestId,
+          );
+          importPollErrors = 0;
+        } catch (_) {
+          importPollErrors++;
+          if (importPollErrors >= 5) rethrow;
+          continue;
+        }
         if (!mounted || _disposed) break;
+        if (statusResp.statusCode == HttpStatus.notFound) {
+          final msg = (statusResp.message ?? '').trim();
+          importFailedMessage = msg.isNotEmpty ? msg : '传输请求已失效或不存在';
+          break;
+        }
         if (!statusResp.ok) continue;
         if (statusResp.status ==
             LanIncomingTransferRequestStatus.imported.name) {

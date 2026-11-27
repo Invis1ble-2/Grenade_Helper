@@ -24,6 +24,7 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
   String? _error;
   String _selectedMap = 'all';
   final Set<String> _downloadingIds = {};
+  bool _isOpeningPreview = false;
   final Map<String, ({String url, String taskKey, int token})>
       _activeDownloads = {};
   final Map<String, int> _latestDownloadTokenById = {};
@@ -84,7 +85,7 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
   }
 
   Future<void> _downloadAndImport(CloudPackage pkg) async {
-    if (_downloadingIds.contains(pkg.id)) return;
+    if (_downloadingIds.isNotEmpty || _isOpeningPreview) return;
     final downloadUrl = pkg.getDownloadUrl(CloudPackageService.isUsingCDN);
     final token = ++_downloadTokenSeq;
     final taskKey = '${pkg.id}#$token';
@@ -128,8 +129,14 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
         return;
       }
 
+      if (_isOpeningPreview || !(ModalRoute.of(context)?.isCurrent ?? true)) {
+        await CloudPackageService.cleanupDownloadedFile(filePath);
+        return;
+      }
+
       String? result;
       PackagePreviewResult? postPreview;
+      setState(() => _isOpeningPreview = true);
       try {
         result = await Navigator.push<String>(
           context,
@@ -144,6 +151,11 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
           }
         } catch (_) {}
       } finally {
+        if (mounted) {
+          setState(() => _isOpeningPreview = false);
+        } else {
+          _isOpeningPreview = false;
+        }
         await CloudPackageService.cleanupDownloadedFile(filePath);
       }
 
@@ -419,6 +431,7 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
 
   Widget _buildPackageCard(CloudPackage pkg) {
     final isDownloading = _downloadingIds.contains(pkg.id);
+    final hasBusyTask = _downloadingIds.isNotEmpty || _isOpeningPreview;
     final lastImportedVersion = _lastImportedDates[pkg.id];
     final isUpToDate = lastImportedVersion != null &&
         CloudPackageService.compareVersion(lastImportedVersion, pkg.version) >=
@@ -518,7 +531,7 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
             else ...[
               if (lastImportedVersion != null)
                 IconButton(
-                  onPressed: () => _downloadAndImport(pkg),
+                  onPressed: hasBusyTask ? null : () => _downloadAndImport(pkg),
                   icon: const Icon(Icons.refresh, color: Colors.grey),
                   tooltip: '重新下载',
                   iconSize: 20,
@@ -526,7 +539,9 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
                       const BoxConstraints(minWidth: 32, minHeight: 32),
                 ),
               IconButton(
-                onPressed: isUpToDate ? null : () => _downloadAndImport(pkg),
+                onPressed: (isUpToDate || hasBusyTask)
+                    ? null
+                    : () => _downloadAndImport(pkg),
                 icon: Icon(
                   isUpToDate ? Icons.check_circle : Icons.download,
                   color: isUpToDate ? Colors.green : Colors.orange,

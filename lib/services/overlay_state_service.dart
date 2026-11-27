@@ -31,7 +31,7 @@ class OverlayStateService extends ChangeNotifier {
 
   final OverlaySnapCoordinator _snapCoordinator = OverlaySnapCoordinator();
   final OverlayNavigationRunner _navigationRunner = OverlayNavigationRunner();
-  final Map<int, int> _lastViewedGrenadeByMap = {};
+  final Map<(int, int), int> _lastViewedGrenadeByLayer = {};
 
   int _navSpeedLevel = 3;
   bool _navigationLocked = false;
@@ -184,12 +184,13 @@ class OverlayStateService extends ChangeNotifier {
       return;
     }
 
-    _rememberCurrentGrenadeForMap();
+    _rememberCurrentGrenadeForLayer();
     _snapshot = snapshot;
     _allGrenades = snapshot.grenades;
     _applyFilters();
 
-    final lastGrenadeId = _lastViewedGrenadeByMap[snapshot.mapId];
+    final lastGrenadeId =
+        _lastViewedGrenadeByLayer[(snapshot.mapId, snapshot.layerId)];
     if (lastGrenadeId != null) {
       final idx = _filteredGrenades.indexWhere((g) => g.id == lastGrenadeId);
       _currentGrenadeIndex = idx >= 0 ? idx : 0;
@@ -202,7 +203,7 @@ class OverlayStateService extends ChangeNotifier {
   }
 
   void clearMap() {
-    _rememberCurrentGrenadeForMap();
+    _rememberCurrentGrenadeForLayer();
     _snapshot = null;
     _allGrenades = const [];
     _filteredGrenades = const [];
@@ -284,9 +285,10 @@ class OverlayStateService extends ChangeNotifier {
     }
   }
 
-  void _rememberCurrentGrenadeForMap() {
+  void _rememberCurrentGrenadeForLayer() {
     if (_snapshot != null && currentGrenade != null) {
-      _lastViewedGrenadeByMap[_snapshot!.mapId] = currentGrenade!.id;
+      _lastViewedGrenadeByLayer[(_snapshot!.mapId, _snapshot!.layerId)] =
+          currentGrenade!.id;
     }
   }
 
@@ -294,6 +296,7 @@ class OverlayStateService extends ChangeNotifier {
     final wasSnapped = _snapCoordinator.isSnapped;
     final wasEmpty = _filteredGrenades.isEmpty;
     final currentGrenadeId = currentGrenade?.id;
+    final prevClusterIds = currentClusterGrenades.map((g) => g.id).toSet();
     final previousStepIndex = _currentStepIndex;
 
     _filteredGrenades = GrenadeClusterService.sortGrenades(
@@ -315,7 +318,20 @@ class OverlayStateService extends ChangeNotifier {
         ? -1
         : _filteredGrenades.indexWhere((g) => g.id == currentGrenadeId);
     final previousGrenadeFound = currentGrenadeId != null && idx >= 0;
-    _currentGrenadeIndex = previousGrenadeFound ? idx : 0;
+    var fallbackClusterMemberFound = false;
+    if (previousGrenadeFound) {
+      _currentGrenadeIndex = idx;
+    } else {
+      final clusterIdx = prevClusterIds.isEmpty
+          ? -1
+          : _filteredGrenades.indexWhere((g) => prevClusterIds.contains(g.id));
+      if (clusterIdx >= 0) {
+        _currentGrenadeIndex = clusterIdx;
+        fallbackClusterMemberFound = true;
+      } else {
+        _currentGrenadeIndex = 0;
+      }
+    }
 
     if (preserveStep && previousGrenadeFound) {
       final stepCount = _filteredGrenades[idx].steps.length;
@@ -325,7 +341,7 @@ class OverlayStateService extends ChangeNotifier {
       _currentStepIndex = 0;
     }
 
-    if (previousGrenadeFound) {
+    if (previousGrenadeFound || fallbackClusterMemberFound) {
       _snapCoordinator.syncWithClusters(
         _clusters,
         currentGrenade,

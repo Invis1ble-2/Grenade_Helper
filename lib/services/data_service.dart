@@ -267,6 +267,7 @@ class DataService {
     List<Map<String, dynamic>> explicitFavoriteFolderPayloads = const [],
     List<Map<String, dynamic>> explicitImpactGroupPayloads = const [],
     Set<String> explicitFilesToZip = const <String>{},
+    Map<String, String> explicitArchiveNameBySourcePath = const {},
     List<PackageGrenadeTombstoneData> grenadeTombstones = const [],
     List<PackageEntityTombstoneData> entityTombstones = const [],
   }) =>
@@ -282,6 +283,7 @@ class DataService {
         explicitFavoriteFolderPayloads: explicitFavoriteFolderPayloads,
         explicitImpactGroupPayloads: explicitImpactGroupPayloads,
         explicitFilesToZip: explicitFilesToZip,
+        explicitArchiveNameBySourcePath: explicitArchiveNameBySourcePath,
         grenadeTombstones: grenadeTombstones,
         entityTombstones: entityTombstones,
       );

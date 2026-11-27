@@ -61,6 +61,22 @@ class OverlayWindowState extends State<OverlayWindow> {
     widget.overlayState.setVideoTogglePlayPauseCallback(_handleVideoToggle);
   }
 
+  @override
+  void didUpdateWidget(OverlayWindow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.overlayState != widget.overlayState) {
+      oldWidget.overlayState.removeListener(_onStateChanged);
+      oldWidget.overlayState.setVideoTogglePlayPauseCallback(null);
+      widget.overlayState.addListener(_onStateChanged);
+      widget.overlayState.setVideoTogglePlayPauseCallback(_handleVideoToggle);
+    }
+    if (oldWidget.isVisible &&
+        !widget.isVisible &&
+        (_isMediaFullscreenPreview || _fullscreenTransitionFuture != null)) {
+      unawaited(exitFullscreenPreviewIfNeeded());
+    }
+  }
+
   void _onFocusChanged() {
     if (!_focusNode.hasFocus &&
         widget.overlayState.activeNavigationDirections.isNotEmpty) {
@@ -402,7 +418,7 @@ class OverlayWindowState extends State<OverlayWindow> {
     if (succeeded &&
         mounted &&
         _isMediaFullscreenPreview &&
-        !_canShowFullscreenPreview) {
+        (!widget.isVisible || !_canShowFullscreenPreview)) {
       unawaited(exitFullscreenPreviewIfNeeded());
     }
   }
@@ -476,8 +492,8 @@ class OverlayWindowState extends State<OverlayWindow> {
       widget.overlayState.setNavigationLocked(true);
       await windowManager.setFullScreen(true);
 
-      if (!mounted) {
-        // 异步等待原生全屏期间组件已卸载，立即回退原生全屏状态
+      if (!mounted || !widget.isVisible) {
+        // 异步等待原生全屏期间组件已卸载或不可见，立即回退原生全屏状态
         unawaited(windowManager.setFullScreen(false).catchError((Object _) {}));
         _resetFullscreenPreviewState();
         await _compensateOverlaySizeIfNeeded(entrySizeIndex);

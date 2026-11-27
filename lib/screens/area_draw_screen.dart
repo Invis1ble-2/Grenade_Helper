@@ -110,6 +110,14 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
   bool _isLoadingLayer = false;
   bool _isLoadingTagAreas = false;
   bool _isSaving = false;
+  String _initialName = '';
+  int _initialColor = 0xFF4CAF50;
+  String _initialSingleLayerStrokesJson = '[]';
+  Map<int, String> _initialLayerStrokesByLayerId = {};
+  bool _hasInitializedUnsavedBaseline = false;
+  bool _allowPopBypass = false;
+  bool _isConfirmingDiscard = false;
+  bool _lastReportedUnsaved = false;
 
   bool get _isTagBoundMultiLayerMode =>
       !widget.isImpactAreaMode && widget.existingTagId != null;
@@ -128,6 +136,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
     super.initState();
     _photoViewController = PhotoViewController();
     _canvasFocusNode = FocusNode();
+    _nameController.addListener(_handleNameChanged);
 
     if (widget.isImpactAreaMode) {
       _selectedColor = _resolveImpactColor(widget.grenadeType).toARGB32();
@@ -135,6 +144,8 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
           widget.existingStrokes!.isNotEmpty) {
         _loadStrokes(widget.existingStrokes!);
       }
+      _initialSingleLayerStrokesJson = AreaDrawCodec.encodeStrokes(_strokes);
+      _hasInitializedUnsavedBaseline = true;
       if (widget.layer != null) {
         _selectedLayer = widget.layer;
       } else if (widget.layerId != null) {
@@ -170,7 +181,12 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
       }
     }
 
-    if (_isTagBoundMultiLayerMode && _selectedLayer != null) {
+    _initialName = _nameController.text.trim();
+    _initialColor = _selectedColor;
+    if (!_isTagBoundMultiLayerMode) {
+      _initialSingleLayerStrokesJson = AreaDrawCodec.encodeStrokes(_strokes);
+      _hasInitializedUnsavedBaseline = true;
+    } else if (_selectedLayer != null) {
       _isLoadingTagAreas = true;
       _loadTagBoundAreas(preferredLayerId: _selectedLayer!.id);
     }
@@ -179,6 +195,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
 
   @override
   void dispose() {
+    _nameController.removeListener(_handleNameChanged);
     _photoViewController.dispose();
     _canvasFocusNode.dispose();
     _nameFocusNode.dispose();
@@ -198,7 +215,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
         !HardwareKeyboard.instance.isShiftPressed &&
         !HardwareKeyboard.instance.isAltPressed &&
         !HardwareKeyboard.instance.isMetaPressed;
-    if (!isPlainCtrl || _isLoadingTagAreas) {
+    if (!isPlainCtrl || _isLoadingTagAreas || _isSaving) {
       return KeyEventResult.ignored;
     }
     if (event.logicalKey == LogicalKeyboardKey.keyZ) {
@@ -256,6 +273,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
 
       setState(() {
         _selectedColor = savedColor;
+        _initialColor = savedColor;
       });
     } catch (_) {}
   }
@@ -355,12 +373,107 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
           preserveCurrentName: preserveEditedName,
         );
       }
+      if (mounted) {
+        if (!preserveEditedName) {
+          _initialName = _nameController.text.trim();
+        }
+        if (!_hasPickedColor) {
+          _initialColor = _selectedColor;
+        }
+        _initialLayerStrokesByLayerId = {
+          for (final entry in _draftByLayerId.entries)
+            entry.key: AreaDrawCodec.encodeStrokes(entry.value.strokes),
+        };
+        _hasInitializedUnsavedBaseline = true;
+        _lastReportedUnsaved = _hasUnsavedChanges;
+      }
     } finally {
       if (mounted) {
         setState(() => _isLoadingTagAreas = false);
       } else {
         _isLoadingTagAreas = false;
       }
+    }
+  }
+
+  bool get _hasUnsavedChanges {
+    if (_allowPopBypass) return false;
+    if (widget.isImpactAreaMode) {
+      if (!_hasInitializedUnsavedBaseline) return false;
+      if (_currentStroke.isNotEmpty || _penPoints.isNotEmpty) return true;
+      return AreaDrawCodec.encodeStrokes(_strokes) !=
+          _initialSingleLayerStrokesJson;
+    }
+    if (_isTagBoundMultiLayerMode) {
+      if (!_hasInitializedUnsavedBaseline || _isLoadingTagAreas) return false;
+      if (_currentStroke.isNotEmpty || _penPoints.isNotEmpty) return true;
+      if (!widget.lockName && _nameController.text.trim() != _initialName) {
+        return true;
+      }
+      if (_selectedColor != _initialColor) return true;
+      final currentLayerId = _selectedLayer?.id;
+      if (currentLayerId != null) {
+        final currentEncoded = AreaDrawCodec.encodeStrokes(_strokes);
+        final initialEncoded =
+            _initialLayerStrokesByLayerId[currentLayerId] ?? '[]';
+        if (currentEncoded != initialEncoded) return true;
+      }
+      for (final entry in _draftByLayerId.entries) {
+        if (entry.key == currentLayerId) continue;
+        final encoded = AreaDrawCodec.encodeStrokes(entry.value.strokes);
+        final initialEncoded = _initialLayerStrokesByLayerId[entry.key] ?? '[]';
+        if (encoded != initialEncoded) return true;
+      }
+      return false;
+    }
+    if (!_hasInitializedUnsavedBaseline) return false;
+    if (_currentStroke.isNotEmpty || _penPoints.isNotEmpty) return true;
+    if (!widget.lockName && _nameController.text.trim() != _initialName) {
+      return true;
+    }
+    if (_selectedColor != _initialColor) return true;
+    return AreaDrawCodec.encodeStrokes(_strokes) !=
+        _initialSingleLayerStrokesJson;
+  }
+
+  void _handleNameChanged() {
+    if (!mounted) return;
+    final dirty = _hasUnsavedChanges;
+    if (dirty != _lastReportedUnsaved) {
+      setState(() => _lastReportedUnsaved = dirty);
+    }
+  }
+
+  Future<void> _handlePopInvoked(bool didPop, Object? result) async {
+    if (didPop || _isSaving || _isConfirmingDiscard || !_hasUnsavedChanges) {
+      return;
+    }
+    _isConfirmingDiscard = true;
+    try {
+      final discard = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('放弃未保存的更改？'),
+          content: const Text('当前绘制或编辑内容尚未保存，退出后将丢失这些更改。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('继续编辑'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              style: TextButton.styleFrom(foregroundColor: Colors.red),
+              child: const Text('放弃更改'),
+            ),
+          ],
+        ),
+      );
+      if (discard == true && mounted) {
+        _allowPopBypass = true;
+        Navigator.of(context).pop();
+      }
+    } finally {
+      _isConfirmingDiscard = false;
     }
   }
 
@@ -784,6 +897,9 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
 
   void _switchTool(DrawTool nextTool) {
     if (_activeTool == nextTool) return;
+    if (_currentStroke.isNotEmpty) {
+      _finishFreehandStroke();
+    }
     setState(() {
       _draggingPenPointIndex = null;
       if (_activeTool == DrawTool.pen) {
@@ -838,6 +954,9 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
 
   Future<void> _selectLayer() async {
     if (_availableLayers.length <= 1 || _selectedLayer == null) return;
+    if (_currentStroke.isNotEmpty) {
+      _finishFreehandStroke();
+    }
     final selected = await showDialog<MapLayer>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -859,6 +978,9 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
       ),
     );
     if (selected == null || selected.id == _selectedLayer!.id) return;
+    if (_currentStroke.isNotEmpty) {
+      _finishFreehandStroke();
+    }
     if (_penPoints.isNotEmpty) {
       _commitPenPolygon();
     }
@@ -898,6 +1020,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
       }
 
       if (widget.isImpactAreaMode) {
+        _allowPopBypass = true;
         Navigator.pop(context, {
           'strokes': _hasValidStrokes(_strokes)
               ? AreaDrawCodec.encodeStrokes(_strokes)
@@ -1122,6 +1245,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
         );
       }
 
+      _allowPopBypass = true;
       Navigator.pop(context, true);
     } catch (e) {
       if (!mounted) return;
@@ -1159,216 +1283,232 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
     final overlayOpacity =
         widget.isImpactAreaMode ? ref.watch(impactAreaOpacityProvider) : 0.5;
     final drawColor = Color(_selectedColor);
+    final hasUnsaved = _hasUnsavedChanges;
+    _lastReportedUnsaved = hasUnsaved;
+    final isActionLocked = _isSaving || _isLoadingTagAreas;
 
-    return Focus(
-      canRequestFocus: false,
-      skipTraversal: true,
-      onKeyEvent: _handlePageKeyEvent,
-      child: FocusScope(
-        child: Scaffold(
-          backgroundColor: Theme.of(context).scaffoldBackgroundColor,
-          appBar: AppBar(
-            title: Text(
-              widget.isImpactAreaMode
-                  ? '绘制爆点区域'
-                  : '绘制区域 - ${_selectedLayer!.name}',
-            ),
-            actions: [
-              if (!widget.isImpactAreaMode && _availableLayers.length > 1)
+    return PopScope(
+      canPop: !_isSaving && !hasUnsaved,
+      onPopInvokedWithResult: _handlePopInvoked,
+      child: Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onKeyEvent: _handlePageKeyEvent,
+        child: FocusScope(
+          child: Scaffold(
+            backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+            appBar: AppBar(
+              title: Text(
+                widget.isImpactAreaMode
+                    ? '绘制爆点区域'
+                    : '绘制区域 - ${_selectedLayer!.name}',
+              ),
+              actions: [
+                if (!widget.isImpactAreaMode && _availableLayers.length > 1)
+                  IconButton(
+                    icon: const Icon(Icons.layers_outlined),
+                    tooltip: '切换所属楼层',
+                    onPressed: isActionLocked ? null : _selectLayer,
+                  ),
                 IconButton(
-                  icon: const Icon(Icons.layers_outlined),
-                  tooltip: '切换所属楼层',
-                  onPressed: _isLoadingTagAreas ? null : _selectLayer,
+                  icon: const Icon(Icons.undo),
+                  onPressed: (_canUndo && !isActionLocked) ? _undo : null,
+                  tooltip: '撤销 (Ctrl+Z)',
                 ),
-              IconButton(
-                icon: const Icon(Icons.undo),
-                onPressed: (_canUndo && !_isLoadingTagAreas) ? _undo : null,
-                tooltip: '撤销 (Ctrl+Z)',
-              ),
-              IconButton(
-                icon: const Icon(Icons.redo),
-                onPressed: (_canRedo && !_isLoadingTagAreas) ? _redo : null,
-                tooltip: '重做 (Ctrl+Y)',
-              ),
-              IconButton(
-                icon: const Icon(Icons.delete_outline),
-                onPressed: (_canUndo && !_isLoadingTagAreas) ? _clear : null,
-                tooltip: '清除',
-              ),
-            ],
-          ),
-          body: Column(
-            children: [
-              if (!widget.isImpactAreaMode) _buildAreaMetaHeader(),
-              Expanded(
-                child: Focus(
-                  focusNode: _canvasFocusNode,
-                  autofocus: true,
-                  child: ClipRect(
-                    child: LayoutBuilder(builder: (context, constraints) {
-                      if (constraints.maxWidth <= 0 ||
-                          constraints.maxHeight <= 0) {
-                        _photoViewDetached = true;
-                        return const ColoredBox(color: Colors.black);
-                      }
-                      if (_photoViewDetached) {
-                        _photoViewDetached = false;
-                        // 重挂前复位控制器并同步 prevValue，避免 PhotoView 首帧沿用旧缩放
-                        _photoViewController.reset();
-                        _photoViewController.prevValue =
-                            _photoViewController.value;
-                      }
-                      final imageBounds = AreaDrawCodec.computeImageBounds(
-                        constraints.maxWidth,
-                        constraints.maxHeight,
-                      );
-                      final layerFallback = Container(
-                        width: constraints.maxWidth,
-                        height: constraints.maxHeight,
-                        color: Colors.black,
-                      );
-                      final layerProvider =
-                          imageProviderFromPath(_selectedLayer!.assetPath);
-                      final Widget layerBackground = layerProvider == null
-                          ? layerFallback
-                          : Image(
-                              image: layerProvider,
-                              width: constraints.maxWidth,
-                              height: constraints.maxHeight,
-                              fit: BoxFit.contain,
-                              errorBuilder: (_, __, ___) => layerFallback,
-                            );
-                      return Listener(
-                        onPointerDown: (_) {
-                          if (!_isLoadingTagAreas &&
-                              !_canvasFocusNode.hasFocus) {
-                            _canvasFocusNode.requestFocus();
-                          }
-                        },
-                        onPointerSignal: (event) {
-                          if (event is PointerScrollEvent) {
-                            _handleMouseWheelZoom(event, constraints);
-                          }
-                        },
-                        child: Stack(
-                          children: [
-                            PhotoView.customChild(
-                              controller: _photoViewController,
-                              backgroundDecoration:
-                                  const BoxDecoration(color: Colors.black),
-                              minScale: PhotoViewComputedScale.contained *
-                                  _minZoomScale,
-                              maxScale: PhotoViewComputedScale.covered *
-                                  _maxZoomScale,
-                              initialScale: PhotoViewComputedScale.contained,
-                              child: StreamBuilder<PhotoViewControllerValue>(
-                                stream: _photoViewController.outputStateStream,
-                                initialData: _photoViewController.value,
-                                builder: (context, snapshot) {
-                                  final scale = snapshot.data?.scale ?? 1.0;
-                                  final markerScale = 1.0 / scale;
+                IconButton(
+                  icon: const Icon(Icons.redo),
+                  onPressed: (_canRedo && !isActionLocked) ? _redo : null,
+                  tooltip: '重做 (Ctrl+Y)',
+                ),
+                IconButton(
+                  icon: const Icon(Icons.delete_outline),
+                  onPressed: (_canUndo && !isActionLocked) ? _clear : null,
+                  tooltip: '清除',
+                ),
+              ],
+            ),
+            body: Column(
+              children: [
+                if (!widget.isImpactAreaMode) _buildAreaMetaHeader(),
+                Expanded(
+                  child: Focus(
+                    focusNode: _canvasFocusNode,
+                    autofocus: true,
+                    child: ClipRect(
+                      child: LayoutBuilder(builder: (context, constraints) {
+                        if (constraints.maxWidth <= 0 ||
+                            constraints.maxHeight <= 0) {
+                          _photoViewDetached = true;
+                          return const ColoredBox(color: Colors.black);
+                        }
+                        if (_photoViewDetached) {
+                          _photoViewDetached = false;
+                          // 重挂前复位控制器并同步 prevValue，避免 PhotoView 首帧沿用旧缩放
+                          _photoViewController.reset();
+                          _photoViewController.prevValue =
+                              _photoViewController.value;
+                        }
+                        final imageBounds = AreaDrawCodec.computeImageBounds(
+                          constraints.maxWidth,
+                          constraints.maxHeight,
+                        );
+                        final layerFallback = Container(
+                          width: constraints.maxWidth,
+                          height: constraints.maxHeight,
+                          color: Colors.black,
+                        );
+                        final layerProvider =
+                            imageProviderFromPath(_selectedLayer!.assetPath);
+                        final Widget layerBackground = layerProvider == null
+                            ? layerFallback
+                            : Image(
+                                image: layerProvider,
+                                width: constraints.maxWidth,
+                                height: constraints.maxHeight,
+                                fit: BoxFit.contain,
+                                errorBuilder: (_, __, ___) => layerFallback,
+                              );
+                        return Listener(
+                          onPointerDown: (_) {
+                            if (!isActionLocked && !_canvasFocusNode.hasFocus) {
+                              _canvasFocusNode.requestFocus();
+                            }
+                          },
+                          onPointerSignal: (event) {
+                            if (event is PointerScrollEvent) {
+                              _handleMouseWheelZoom(event, constraints);
+                            }
+                          },
+                          child: Stack(
+                            children: [
+                              PhotoView.customChild(
+                                controller: _photoViewController,
+                                backgroundDecoration:
+                                    const BoxDecoration(color: Colors.black),
+                                minScale: PhotoViewComputedScale.contained *
+                                    _minZoomScale,
+                                maxScale: PhotoViewComputedScale.covered *
+                                    _maxZoomScale,
+                                initialScale: PhotoViewComputedScale.contained,
+                                child: StreamBuilder<PhotoViewControllerValue>(
+                                  stream:
+                                      _photoViewController.outputStateStream,
+                                  initialData: _photoViewController.value,
+                                  builder: (context, snapshot) {
+                                    final scale = snapshot.data?.scale ?? 1.0;
+                                    final markerScale = 1.0 / scale;
 
-                                  return Stack(
-                                    key: _stackKey,
-                                    children: [
-                                      layerBackground,
-                                      if (widget.isImpactAreaMode &&
-                                          widget.impactX != null &&
-                                          widget.impactY != null)
-                                        ImpactReferenceMarker(
-                                          imageBounds: imageBounds,
-                                          markerScale: markerScale,
-                                          impactX: widget.impactX!,
-                                          impactY: widget.impactY!,
-                                        ),
-                                      Positioned.fill(
-                                        child: IgnorePointer(
-                                          ignoring: _isLoadingTagAreas ||
-                                              !_isDrawingActive,
-                                          child: GestureDetector(
-                                            behavior: HitTestBehavior.opaque,
-                                            onTapDown: (d) => _onCanvasTapDown(
-                                              d,
-                                              imageBounds,
-                                              scale,
-                                            ),
-                                            onTapUp: _onCanvasTapUp,
-                                            onTapCancel:
-                                                _cancelActiveDrawGesture,
-                                            onPanStart: (d) => _onPanStart(
-                                              d,
-                                              imageBounds,
-                                              scale,
-                                            ),
-                                            onPanUpdate: (d) =>
-                                                _onPanUpdate(d, imageBounds),
-                                            onPanEnd: _onPanEnd,
-                                            onPanCancel:
-                                                _cancelActiveDrawGesture,
-                                            child: CustomPaint(
-                                              size: constraints.biggest,
-                                              painter: AreaStrokePainter(
-                                                strokes: _strokes,
-                                                currentStroke: _currentStroke,
-                                                currentStrokeWidthRatio:
-                                                    _currentStrokeWidthRatio,
-                                                currentIsEraser: _isEraserMode,
-                                                currentIsSquare:
-                                                    _currentStrokeSquare,
-                                                penPoints: _penPoints,
-                                                color: drawColor,
-                                                opacity: overlayOpacity,
-                                                imageBounds: imageBounds,
-                                                markerScale: markerScale,
+                                    return Stack(
+                                      key: _stackKey,
+                                      children: [
+                                        layerBackground,
+                                        if (widget.isImpactAreaMode &&
+                                            widget.impactX != null &&
+                                            widget.impactY != null)
+                                          ImpactReferenceMarker(
+                                            imageBounds: imageBounds,
+                                            markerScale: markerScale,
+                                            impactX: widget.impactX!,
+                                            impactY: widget.impactY!,
+                                          ),
+                                        Positioned.fill(
+                                          child: IgnorePointer(
+                                            ignoring: isActionLocked ||
+                                                !_isDrawingActive,
+                                            child: GestureDetector(
+                                              behavior: HitTestBehavior.opaque,
+                                              onTapDown: (d) =>
+                                                  _onCanvasTapDown(
+                                                d,
+                                                imageBounds,
+                                                scale,
+                                              ),
+                                              onTapUp: _onCanvasTapUp,
+                                              onTapCancel:
+                                                  _cancelActiveDrawGesture,
+                                              onPanStart: (d) => _onPanStart(
+                                                d,
+                                                imageBounds,
+                                                scale,
+                                              ),
+                                              onPanUpdate: (d) =>
+                                                  _onPanUpdate(d, imageBounds),
+                                              onPanEnd: _onPanEnd,
+                                              onPanCancel:
+                                                  _cancelActiveDrawGesture,
+                                              child: CustomPaint(
+                                                size: constraints.biggest,
+                                                painter: AreaStrokePainter(
+                                                  strokes: _strokes,
+                                                  currentStroke: _currentStroke,
+                                                  currentStrokeWidthRatio:
+                                                      _currentStrokeWidthRatio,
+                                                  currentIsEraser:
+                                                      _isEraserMode,
+                                                  currentIsSquare:
+                                                      _currentStrokeSquare,
+                                                  penPoints: _penPoints,
+                                                  color: drawColor,
+                                                  opacity: overlayOpacity,
+                                                  imageBounds: imageBounds,
+                                                  markerScale: markerScale,
+                                                ),
                                               ),
                                             ),
                                           ),
                                         ),
-                                      ),
-                                    ],
-                                  );
-                                },
-                              ),
-                            ),
-                            if (_isLoadingTagAreas)
-                              const Positioned.fill(
-                                child: ColoredBox(
-                                  color: Colors.black45,
-                                  child: Center(
-                                      child: CircularProgressIndicator()),
+                                      ],
+                                    );
+                                  },
                                 ),
                               ),
-                          ],
-                        ),
-                      );
-                    }),
+                              if (_isLoadingTagAreas)
+                                const Positioned.fill(
+                                  child: ColoredBox(
+                                    color: Colors.black45,
+                                    child: Center(
+                                        child: CircularProgressIndicator()),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        );
+                      }),
+                    ),
                   ),
                 ),
-              ),
-              AreaDrawBottomToolbar(
-                compact: isCompactToolbar,
-                drawColor: drawColor,
-                isImpactAreaMode: widget.isImpactAreaMode,
-                activeTool: _activeTool,
-                brushRatio: _brushRatio,
-                squareBrush: _squareBrush,
-                penPointCount: _penPoints.length,
-                shapeSize: _shapeSize,
-                hasActiveShape: _activeShapeIndex != -1,
-                onSelectTool: _switchTool,
-                onSave: _save,
-                onSquareBrushChanged: (square) =>
-                    setState(() => _squareBrush = square),
-                onBrushRatioChanged: (val) => setState(() => _brushRatio = val),
-                onCommitPen: () => setState(() => _commitPenPolygon()),
-                onClearPen: () => setState(_discardIncompletePenPoints),
-                onShapeSizeChanged: (val) {
-                  setState(() => _shapeSize = val);
-                  _updateActivePresetShape();
-                },
-                onStartNewShape: _startNewShape,
-              ),
-            ],
+                IgnorePointer(
+                  ignoring: isActionLocked,
+                  child: Opacity(
+                    opacity: isActionLocked ? 0.55 : 1.0,
+                    child: AreaDrawBottomToolbar(
+                      compact: isCompactToolbar,
+                      drawColor: drawColor,
+                      isImpactAreaMode: widget.isImpactAreaMode,
+                      activeTool: _activeTool,
+                      brushRatio: _brushRatio,
+                      squareBrush: _squareBrush,
+                      penPointCount: _penPoints.length,
+                      shapeSize: _shapeSize,
+                      hasActiveShape: _activeShapeIndex != -1,
+                      onSelectTool: _switchTool,
+                      onSave: _save,
+                      onSquareBrushChanged: (square) =>
+                          setState(() => _squareBrush = square),
+                      onBrushRatioChanged: (val) =>
+                          setState(() => _brushRatio = val),
+                      onCommitPen: () => setState(() => _commitPenPolygon()),
+                      onClearPen: () => setState(_discardIncompletePenPoints),
+                      onShapeSizeChanged: (val) {
+                        setState(() => _shapeSize = val);
+                        _updateActivePresetShape();
+                      },
+                      onStartNewShape: _startNewShape,
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -1376,6 +1516,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
   }
 
   Widget _buildAreaMetaHeader() {
+    final isActionLocked = _isSaving || _isLoadingTagAreas;
     return Container(
       padding: const EdgeInsets.all(12),
       color: Theme.of(context).colorScheme.surfaceContainerHighest,
@@ -1386,6 +1527,7 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
               child: TextField(
                 controller: _nameController,
                 focusNode: _nameFocusNode,
+                enabled: !isActionLocked,
                 decoration: const InputDecoration(
                   labelText: '区域名称',
                   hintText: '如: A大, 中路...',
@@ -1416,29 +1558,32 @@ class _AreaDrawScreenState extends ConsumerState<AreaDrawScreen> {
             ),
           const SizedBox(width: 12),
           GestureDetector(
-            onTap: () async {
-              final color = await showTagColorPickerDialog(
-                context,
-                initialColor: _selectedColor,
-              );
-              if (color != null) {
-                setState(() {
-                  _hasPickedColor = true;
-                  _selectedColor = color;
-                  if (_isTagBoundMultiLayerMode) {
-                    for (final entry in _draftByLayerId.entries.toList()) {
-                      _draftByLayerId[entry.key] = LayerDraft(
-                        name: entry.value.name,
-                        colorValue: color,
-                        strokes: entry.value.strokes,
-                      );
+            onTap: isActionLocked
+                ? null
+                : () async {
+                    final color = await showTagColorPickerDialog(
+                      context,
+                      initialColor: _selectedColor,
+                    );
+                    if (color != null) {
+                      setState(() {
+                        _hasPickedColor = true;
+                        _selectedColor = color;
+                        if (_isTagBoundMultiLayerMode) {
+                          for (final entry
+                              in _draftByLayerId.entries.toList()) {
+                            _draftByLayerId[entry.key] = LayerDraft(
+                              name: entry.value.name,
+                              colorValue: color,
+                              strokes: entry.value.strokes,
+                            );
+                          }
+                        }
+                      });
+                      _cacheCurrentLayerDraft();
+                      _rememberLastUsedColor(color);
                     }
-                  }
-                });
-                _cacheCurrentLayerDraft();
-                _rememberLastUsedColor(color);
-              }
-            },
+                  },
             child: Container(
               width: 40,
               height: 40,

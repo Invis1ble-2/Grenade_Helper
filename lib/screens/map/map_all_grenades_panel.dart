@@ -189,242 +189,250 @@ class MapAllGrenadesPanel extends StatelessWidget {
               ),
             ],
           ),
-          child: Column(
-            children: [
-              GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onVerticalDragUpdate: (details) =>
-                    onResize(details.delta.dy, maxPanelHeight),
-                onVerticalDragEnd: (_) => onSnapHeight(maxPanelHeight),
-                child: Column(
-                  children: [
-                    SizedBox(height: showExpandedContent ? 6 : 4),
-                    Center(
-                      child: Container(
-                        width: 34,
-                        height: 4,
-                        decoration: BoxDecoration(
-                          color: Colors.grey.withValues(alpha: 0.45),
-                          borderRadius: BorderRadius.circular(999),
+          child: Material(
+            type: MaterialType.transparency,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(16)),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              children: [
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onVerticalDragUpdate: (details) =>
+                      onResize(details.delta.dy, maxPanelHeight),
+                  onVerticalDragEnd: (_) => onSnapHeight(maxPanelHeight),
+                  child: Column(
+                    children: [
+                      SizedBox(height: showExpandedContent ? 6 : 4),
+                      Center(
+                        child: Container(
+                          width: 34,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: Colors.grey.withValues(alpha: 0.45),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
                         ),
                       ),
-                    ),
-                    Padding(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: showExpandedContent ? 8 : 4,
-                      ),
-                      child: Row(
-                        children: [
-                          const Icon(Icons.list_alt,
-                              color: Colors.blueAccent, size: 18),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              showExpandedContent
-                                  ? '$listTitle（$shownCount/$totalCount）'
-                                  : '$listTitle（$totalCount）',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontWeight: FontWeight.bold,
-                                fontSize: 13,
-                              ),
-                            ),
-                          ),
-                          if (showExpandedContent)
-                            Padding(
-                              padding: const EdgeInsets.only(right: 4),
+                      Padding(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: showExpandedContent ? 8 : 4,
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.list_alt,
+                                color: Colors.blueAccent, size: 18),
+                            const SizedBox(width: 8),
+                            Expanded(
                               child: Text(
-                                isImpactMode
-                                    ? '点击定位爆点'
-                                    : (isEditMode ? '点击编辑，右侧可删' : '点击查看'),
-                                style: TextStyle(
-                                  color: Theme.of(context).hintColor,
-                                  fontSize: 11,
+                                showExpandedContent
+                                    ? '$listTitle（$shownCount/$totalCount）'
+                                    : '$listTitle（$totalCount）',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 13,
                                 ),
                               ),
                             ),
-                          IconButton(
-                            tooltip: showExpandedContent ? '折叠列表' : '展开列表',
-                            onPressed: onToggleCollapsed,
-                            visualDensity: VisualDensity.compact,
-                            padding: EdgeInsets.zero,
-                            constraints: const BoxConstraints(
-                              minWidth: 32,
-                              minHeight: 32,
-                            ),
-                            icon: Icon(
-                              showExpandedContent
-                                  ? Icons.expand_more
-                                  : Icons.expand_less,
-                              color: Colors.blueAccent,
-                              size: 20,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              if (showExpandedContent)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
-                  child: TextField(
-                    controller: searchController,
-                    onChanged: onSearchQueryChanged,
-                    style: const TextStyle(fontSize: 11),
-                    decoration: InputDecoration(
-                      isDense: true,
-                      hintText: isImpactMode ? '搜索分组或道具名称' : '搜索道具名称',
-                      prefixIcon: const Icon(Icons.search, size: 16),
-                      prefixIconConstraints: const BoxConstraints(
-                        minWidth: 30,
-                        minHeight: 30,
-                      ),
-                      suffixIconConstraints: const BoxConstraints(
-                        minWidth: 28,
-                        minHeight: 28,
-                      ),
-                      suffixIcon: searchQuery.isEmpty
-                          ? null
-                          : IconButton(
-                              tooltip: '清空搜索',
-                              icon: const Icon(Icons.close, size: 14),
+                            if (showExpandedContent)
+                              Padding(
+                                padding: const EdgeInsets.only(right: 4),
+                                child: Text(
+                                  isImpactMode
+                                      ? '点击定位爆点'
+                                      : (isEditMode ? '点击编辑，右侧可删' : '点击查看'),
+                                  style: TextStyle(
+                                    color: Theme.of(context).hintColor,
+                                    fontSize: 11,
+                                  ),
+                                ),
+                              ),
+                            IconButton(
+                              tooltip: showExpandedContent ? '折叠列表' : '展开列表',
+                              onPressed: onToggleCollapsed,
                               visualDensity: VisualDensity.compact,
                               padding: EdgeInsets.zero,
                               constraints: const BoxConstraints(
-                                minWidth: 28,
-                                minHeight: 28,
+                                minWidth: 32,
+                                minHeight: 32,
                               ),
-                              onPressed: () {
-                                searchController.clear();
-                                onSearchQueryChanged('');
-                              },
+                              icon: Icon(
+                                showExpandedContent
+                                    ? Icons.expand_more
+                                    : Icons.expand_less,
+                                color: Colors.blueAccent,
+                                size: 20,
+                              ),
                             ),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
+                          ],
+                        ),
                       ),
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 8,
+                    ],
+                  ),
+                ),
+                if (showExpandedContent)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+                    child: TextField(
+                      controller: searchController,
+                      onChanged: onSearchQueryChanged,
+                      style: const TextStyle(fontSize: 11),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        hintText: isImpactMode ? '搜索分组或道具名称' : '搜索道具名称',
+                        prefixIcon: const Icon(Icons.search, size: 16),
+                        prefixIconConstraints: const BoxConstraints(
+                          minWidth: 30,
+                          minHeight: 30,
+                        ),
+                        suffixIconConstraints: const BoxConstraints(
+                          minWidth: 28,
+                          minHeight: 28,
+                        ),
+                        suffixIcon: searchQuery.isEmpty
+                            ? null
+                            : IconButton(
+                                tooltip: '清空搜索',
+                                icon: const Icon(Icons.close, size: 14),
+                                visualDensity: VisualDensity.compact,
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints(
+                                  minWidth: 28,
+                                  minHeight: 28,
+                                ),
+                                onPressed: () {
+                                  searchController.clear();
+                                  onSearchQueryChanged('');
+                                },
+                              ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 8,
+                        ),
                       ),
                     ),
                   ),
-                ),
-              if (showExpandedContent)
-                Divider(
-                  height: 1,
-                  color: Theme.of(context).dividerColor.withValues(alpha: 0.2),
-                ),
-              if (showExpandedContent)
-                Expanded(
-                  child: isImpactMode
-                      ? _buildImpactEntryList(
-                          context, impactEntries, filteredImpactEntries)
-                      : sortedEntries.isEmpty
-                          ? const Center(
-                              child: Text(
-                                '当前地图暂无道具',
-                                style: TextStyle(color: Colors.grey),
-                              ),
-                            )
-                          : filteredEntries.isEmpty
-                              ? const Center(
-                                  child: Text(
-                                    '没有匹配的道具',
-                                    style: TextStyle(color: Colors.grey),
-                                  ),
-                                )
-                              : ListView.separated(
-                                  padding:
-                                      const EdgeInsets.symmetric(vertical: 4),
-                                  itemCount: filteredEntries.length,
-                                  separatorBuilder: (_, __) => Divider(
-                                    height: 1,
-                                    color: Theme.of(context)
-                                        .dividerColor
-                                        .withValues(alpha: 0.12),
-                                  ),
-                                  itemBuilder: (context, index) {
-                                    final entry = filteredEntries[index];
-                                    final g = entry.grenade;
-                                    final layer = entry.layer;
-                                    final isCurrentLayer =
-                                        layer.id == currentLayerId;
-                                    final typeColor = mapTypeColor(g.type);
-
-                                    return ListTile(
-                                      dense: true,
-                                      visualDensity: VisualDensity.compact,
-                                      tileColor: isCurrentLayer
-                                          ? Colors.blueAccent
-                                              .withValues(alpha: 0.08)
-                                          : null,
-                                      leading: Container(
-                                        width: 28,
-                                        height: 28,
-                                        alignment: Alignment.center,
-                                        decoration: BoxDecoration(
-                                          color: Colors.black54,
-                                          shape: BoxShape.circle,
-                                          border: Border.all(
-                                              color: typeColor, width: 1.8),
-                                        ),
-                                        child: GrenadeTypeIcon(
-                                          type: g.type,
-                                          size: useLegacyMarkers ? 14 : 18,
-                                          color: typeColor,
-                                        ),
-                                      ),
-                                      title: Text(
-                                        g.title,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(fontSize: 12),
-                                      ),
-                                      subtitle: Text(
-                                        '${layer.name} • ${mapTypeName(g.type)} • ${mapTeamName(g.team)}',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontSize: 10,
-                                          color: Theme.of(context).hintColor,
-                                        ),
-                                      ),
-                                      trailing: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          if (g.isFavorite)
-                                            const Icon(Icons.star,
-                                                color: Colors.amber, size: 14),
-                                          if (isEditMode)
-                                            IconButton(
-                                              onPressed: () =>
-                                                  onDeleteGrenade(g),
-                                              icon: const Icon(
-                                                  Icons.delete_outline),
-                                              color: Colors.redAccent,
-                                              tooltip: '删除道具',
-                                              iconSize: 18,
-                                              padding: EdgeInsets.zero,
-                                              constraints: const BoxConstraints(
-                                                minWidth: 32,
-                                                minHeight: 32,
-                                              ),
-                                            )
-                                          else
-                                            const Icon(Icons.chevron_right,
-                                                color: Colors.grey, size: 16),
-                                        ],
-                                      ),
-                                      onTap: () => onTapGrenade(g, layer),
-                                    );
-                                  },
+                if (showExpandedContent)
+                  Divider(
+                    height: 1,
+                    color:
+                        Theme.of(context).dividerColor.withValues(alpha: 0.2),
+                  ),
+                if (showExpandedContent)
+                  Expanded(
+                    child: isImpactMode
+                        ? _buildImpactEntryList(
+                            context, impactEntries, filteredImpactEntries)
+                        : sortedEntries.isEmpty
+                            ? const Center(
+                                child: Text(
+                                  '当前地图暂无道具',
+                                  style: TextStyle(color: Colors.grey),
                                 ),
-                ),
-            ],
+                              )
+                            : filteredEntries.isEmpty
+                                ? const Center(
+                                    child: Text(
+                                      '没有匹配的道具',
+                                      style: TextStyle(color: Colors.grey),
+                                    ),
+                                  )
+                                : ListView.separated(
+                                    padding:
+                                        const EdgeInsets.symmetric(vertical: 4),
+                                    itemCount: filteredEntries.length,
+                                    separatorBuilder: (_, __) => Divider(
+                                      height: 1,
+                                      color: Theme.of(context)
+                                          .dividerColor
+                                          .withValues(alpha: 0.12),
+                                    ),
+                                    itemBuilder: (context, index) {
+                                      final entry = filteredEntries[index];
+                                      final g = entry.grenade;
+                                      final layer = entry.layer;
+                                      final isCurrentLayer =
+                                          layer.id == currentLayerId;
+                                      final typeColor = mapTypeColor(g.type);
+
+                                      return ListTile(
+                                        dense: true,
+                                        visualDensity: VisualDensity.compact,
+                                        tileColor: isCurrentLayer
+                                            ? Colors.blueAccent
+                                                .withValues(alpha: 0.08)
+                                            : null,
+                                        leading: Container(
+                                          width: 28,
+                                          height: 28,
+                                          alignment: Alignment.center,
+                                          decoration: BoxDecoration(
+                                            color: Colors.black54,
+                                            shape: BoxShape.circle,
+                                            border: Border.all(
+                                                color: typeColor, width: 1.8),
+                                          ),
+                                          child: GrenadeTypeIcon(
+                                            type: g.type,
+                                            size: useLegacyMarkers ? 14 : 18,
+                                            color: typeColor,
+                                          ),
+                                        ),
+                                        title: Text(
+                                          g.title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontSize: 12),
+                                        ),
+                                        subtitle: Text(
+                                          '${layer.name} • ${mapTypeName(g.type)} • ${mapTeamName(g.team)}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 10,
+                                            color: Theme.of(context).hintColor,
+                                          ),
+                                        ),
+                                        trailing: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            if (g.isFavorite)
+                                              const Icon(Icons.star,
+                                                  color: Colors.amber,
+                                                  size: 14),
+                                            if (isEditMode)
+                                              IconButton(
+                                                onPressed: () =>
+                                                    onDeleteGrenade(g),
+                                                icon: const Icon(
+                                                    Icons.delete_outline),
+                                                color: Colors.redAccent,
+                                                tooltip: '删除道具',
+                                                iconSize: 18,
+                                                padding: EdgeInsets.zero,
+                                                constraints:
+                                                    const BoxConstraints(
+                                                  minWidth: 32,
+                                                  minHeight: 32,
+                                                ),
+                                              )
+                                            else
+                                              const Icon(Icons.chevron_right,
+                                                  color: Colors.grey, size: 16),
+                                          ],
+                                        ),
+                                        onTap: () => onTapGrenade(g, layer),
+                                      );
+                                    },
+                                  ),
+                  ),
+              ],
+            ),
           ),
         );
       },

@@ -25,6 +25,8 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
     with SingleTickerProviderStateMixin {
   bool _isDragging = false;
   bool _isUrlImporting = false;
+  bool _isOpeningPreview = false;
+  bool _isPickingFile = false;
   int _urlDownloadSeq = 0;
   String? _activeUrlDownloadKey;
   List<ImportHistory> _histories = [];
@@ -65,63 +67,94 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
     String filePath, {
     bool requireTrustedPackage = false,
   }) async {
-    if (!mounted) return false;
-    final importResult = await Navigator.push<String>(
-      context,
-      MaterialPageRoute(
-        builder: (_) => ImportPreviewScreen(
-          filePath: filePath,
-          requireTrustedPackage: requireTrustedPackage,
+    if (!mounted ||
+        _isOpeningPreview ||
+        !(ModalRoute.of(context)?.isCurrent ?? true)) {
+      return false;
+    }
+    setState(() {
+      _isOpeningPreview = true;
+      _isDragging = false;
+    });
+    try {
+      final importResult = await Navigator.push<String>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => ImportPreviewScreen(
+            filePath: filePath,
+            requireTrustedPackage: requireTrustedPackage,
+          ),
         ),
-      ),
-    );
-    if (importResult == null) return false;
-    await _loadHistories();
-    if (!mounted) return true;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(importResult),
-        backgroundColor:
-            importResult.contains('成功') ? Colors.green : Colors.orange,
-      ),
-    );
-    return true;
+      );
+      if (importResult == null) return false;
+      await _loadHistories();
+      if (!mounted) return true;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(importResult),
+          backgroundColor:
+              importResult.contains('成功') ? Colors.green : Colors.orange,
+        ),
+      );
+      return true;
+    } finally {
+      if (mounted) {
+        setState(() => _isOpeningPreview = false);
+      } else {
+        _isOpeningPreview = false;
+      }
+    }
   }
 
   Future<void> _handleImport() async {
-    final result = await FilePicker.platform.pickFiles(
-      dialogTitle: '选择要导入的 .cs2pkg 文件',
-    );
-    if (result == null || result.files.isEmpty) return;
-
-    final filePath = result.files.first.path?.trim();
-    if (filePath == null || filePath.isEmpty) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('无法获取所选文件路径'),
-          backgroundColor: Colors.orange,
-        ),
+    if (_isUrlImporting || _isOpeningPreview || _isPickingFile) return;
+    setState(() {
+      _isPickingFile = true;
+      _isDragging = false;
+    });
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        dialogTitle: '选择要导入的 .cs2pkg 文件',
       );
-      return;
-    }
-    if (!filePath.toLowerCase().endsWith('.cs2pkg')) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('请选择 .cs2pkg 格式的文件'),
-          backgroundColor: Colors.orange,
-        ),
-      );
-      return;
-    }
+      if (result == null || result.files.isEmpty) return;
 
-    await _openPreviewAndHandleResult(filePath);
+      final filePath = result.files.first.path?.trim();
+      if (filePath == null || filePath.isEmpty) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('无法获取所选文件路径'),
+            backgroundColor: Colors.orange,
+          ),
+        );
+        return;
+      }
+      if (!filePath.toLowerCase().endsWith('.cs2pkg')) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('请选择 .cs2pkg 格式的文件'),
+            backgroundColor: Colors.orange,
+          ),
+        );
+        return;
+      }
+
+      await _openPreviewAndHandleResult(filePath);
+    } finally {
+      if (mounted) {
+        setState(() => _isPickingFile = false);
+      } else {
+        _isPickingFile = false;
+      }
+    }
   }
 
   Future<void> _handleFileDrop(List<String> filePaths) async {
     for (final filePath in filePaths) {
-      if (!mounted) return;
+      if (!mounted || _isUrlImporting || _isOpeningPreview || _isPickingFile) {
+        return;
+      }
       if (filePath.toLowerCase().endsWith('.cs2pkg')) {
         await _openPreviewAndHandleResult(filePath);
       }
@@ -129,7 +162,7 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
   }
 
   Future<void> _handleUrlImport() async {
-    if (_isUrlImporting) return;
+    if (_isUrlImporting || _isOpeningPreview || _isPickingFile) return;
     final url = _urlController.text.trim();
     if (url.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -152,7 +185,10 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
 
     final downloadKey = 'import_url_${++_urlDownloadSeq}';
     _activeUrlDownloadKey = downloadKey;
-    setState(() => _isUrlImporting = true);
+    setState(() {
+      _isUrlImporting = true;
+      _isDragging = false;
+    });
     String? downloadedFilePath;
 
     try {
@@ -177,6 +213,9 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
         return;
       }
       downloadedFilePath = filePath;
+      if (_isOpeningPreview || !(ModalRoute.of(context)?.isCurrent ?? true)) {
+        return;
+      }
 
       final imported = await _openPreviewAndHandleResult(
         filePath,
@@ -260,7 +299,10 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
             ),
             const SizedBox(height: 40),
             ElevatedButton.icon(
-              onPressed: _handleImport,
+              onPressed:
+                  (_isUrlImporting || _isOpeningPreview || _isPickingFile)
+                      ? null
+                      : _handleImport,
               icon: const Icon(Icons.folder_open),
               label: const Text('选择文件', style: TextStyle(fontSize: 16)),
               style: ElevatedButton.styleFrom(
@@ -349,6 +391,10 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
             const SizedBox(height: 24),
             OutlinedButton.icon(
               onPressed: () async {
+                if (_isOpeningPreview) return;
+                if (_isDragging) {
+                  setState(() => _isDragging = false);
+                }
                 await Navigator.push(
                   context,
                   MaterialPageRoute(
@@ -374,9 +420,22 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
 
     if (!_isDesktop) return content;
 
+    final canAcceptDrop = !_isUrlImporting &&
+        !_isOpeningPreview &&
+        !_isPickingFile &&
+        (ModalRoute.of(context)?.isCurrent ?? true);
+    if (!canAcceptDrop && _isDragging) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _isDragging) {
+          setState(() => _isDragging = false);
+        }
+      });
+    }
+
     return DropTarget(
+      enable: canAcceptDrop,
       onDragEntered: (_) {
-        if (!mounted) return;
+        if (!mounted || !canAcceptDrop) return;
         setState(() => _isDragging = true);
       },
       onDragExited: (_) {
@@ -386,12 +445,13 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
       onDragDone: (details) async {
         if (!mounted) return;
         setState(() => _isDragging = false);
+        if (!canAcceptDrop) return;
         await _handleFileDrop(details.files.map((f) => f.path).toList());
       },
       child: Stack(
         children: [
           content,
-          if (_isDragging)
+          if (_isDragging && canAcceptDrop)
             Container(
               color: Colors.black.withValues(alpha: 0.7),
               child: Center(

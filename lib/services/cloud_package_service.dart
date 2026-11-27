@@ -150,6 +150,10 @@ class CloudPackageService {
       await sink.flush();
       await sink.close();
       sink = null;
+      if (contentLength > 0 && received < contentLength) {
+        debugPrint('下载失败，文件大小不完整: $received / $contentLength');
+        return null;
+      }
 
       final targetFile = File(p.join(workDir.path, fileName));
       if (await targetFile.exists()) {
@@ -186,6 +190,8 @@ class CloudPackageService {
       if (client != null) {
         if (identical(_activeClients[activeKey], client)) {
           _activeClients.remove(activeKey);
+        }
+        if (activeKey != url) {
           final urlKeys = _taskKeysByUrl[url];
           if (urlKeys != null) {
             urlKeys.remove(activeKey);

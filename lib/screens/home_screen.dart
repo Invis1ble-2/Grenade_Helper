@@ -9,12 +9,14 @@ import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
+import '../bootstrap/app_globals.dart';
 import '../data/builtin_maps.dart';
 import '../models.dart';
 import '../providers.dart';
 import '../services/data_service.dart';
 import '../services/map_management_service.dart';
 import '../services/tag_service.dart';
+import '../services/window_service.dart';
 import '../theme/app_design_system.dart';
 import 'home/global_search_delegate.dart';
 import 'home/home_map_cards.dart';
@@ -48,18 +50,31 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   bool _inReservePool = false;
   bool _isSubmittingCustomMap = false;
   late final Isar _isar = ref.read(isarProvider);
+  WindowService? _boundWindowService;
   StreamSubscription<void>? _mapsWatchSub;
   StreamSubscription<void>? _grenadesWatchSub;
 
   @override
   void initState() {
     super.initState();
+    _boundWindowService = globalWindowService;
+    _boundWindowService?.addBeforeCloseDatabaseHook(_onBeforeCloseDatabase);
     _mapsWatchSub = _isar.gameMaps.watchLazy().listen((_) {
       if (mounted) setState(() {});
     });
     _grenadesWatchSub = _isar.grenades.watchLazy().listen((_) {
       if (mounted) setState(() {});
     });
+  }
+
+  Future<void> _onBeforeCloseDatabase() async {
+    _activeUndoTimer?.cancel();
+    _activeUndoTimer = null;
+    _undoGeneration++;
+    _closeActiveUndoSnackBar();
+    if (!_isar.isOpen) return;
+    await _flushPendingDeletes(_isar);
+    await _deleteFlushQueue;
   }
 
   @override
@@ -80,6 +95,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   @override
   void dispose() {
+    _boundWindowService?.removeBeforeCloseDatabaseHook(_onBeforeCloseDatabase);
+    _boundWindowService = null;
     _activeUndoTimer?.cancel();
     _activeUndoTimer = null;
     _undoGeneration++;
@@ -594,6 +611,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       isCustomMap: isCustomMap,
       onTap: () {
         if (_pendingDeleteMapIds.contains(map.id)) return;
+        if (_pendingDeleteMapIds.isNotEmpty) {
+          _activeUndoTimer?.cancel();
+          _activeUndoTimer = null;
+          _undoGeneration++;
+          unawaited(_flushPendingDeletes(isar));
+        }
         Navigator.push(
           context,
           MaterialPageRoute(builder: (_) => MapScreen(gameMap: map)),

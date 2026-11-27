@@ -1,9 +1,11 @@
+import 'package:flutter/services.dart' show MissingPluginException;
 import 'package:isar_community/isar.dart';
 
 import '../../models.dart';
 import '../../models/grenade_tag.dart';
 import '../../models/map_area.dart';
 import '../../models/tag.dart';
+import '../lan_sync/lan_sync_local_store.dart';
 import '../tag/system_tag_ensurer.dart';
 import '../tag_uuid_service.dart';
 import 'data_package_models.dart';
@@ -721,6 +723,79 @@ class PackageImportEntityUpserter {
     final mergedFromIds = <int>{};
     final tagMerges = <({Tag fromTag, Tag toTag})>[];
     final mergedTargetByMapAndOldUuid = <String, Tag>{};
+    final mergedTargetByTagId = <int, Tag>{};
+
+    Tag resolveFinalTagTarget(Tag tag) {
+      var current = tag;
+      final visited = <int>{};
+      while (current.id != Isar.autoIncrement && visited.add(current.id)) {
+        final next = mergedTargetByTagId[current.id];
+        if (next == null || next.id == current.id) break;
+        current = next;
+      }
+      return current;
+    }
+
+    void redirectMergedTagReferences({
+      required Tag fromTag,
+      required Tag toTag,
+      required String semanticKey,
+    }) {
+      mergedTargetByTagId[fromTag.id] = toTag;
+      for (final idKey in mergedTargetByTagId.keys.toList(growable: false)) {
+        if (mergedTargetByTagId[idKey]?.id == fromTag.id) {
+          mergedTargetByTagId[idKey] = toTag;
+        }
+      }
+      toPut.removeWhere((t) => t.id == fromTag.id);
+      demotedAreaTags.removeWhere((e) => e.tag.id == fromTag.id);
+      final fromHadAreaSync =
+          tagsNeedingAreaSync.any((t) => t.id == fromTag.id);
+      tagsNeedingAreaSync.removeWhere((t) => t.id == fromTag.id);
+      if ((fromHadAreaSync || fromTag.dimension == TagDimension.area) &&
+          toTag.dimension == TagDimension.area &&
+          !tagsNeedingAreaSync.any((t) => t.id == toTag.id)) {
+        tagsNeedingAreaSync.add(toTag);
+      }
+      context.localBySemantic[semanticKey] = toTag;
+      for (final mapKey in tagIdByUuid.keys.toList(growable: false)) {
+        if (tagIdByUuid[mapKey] == fromTag.id) {
+          tagIdByUuid[mapKey] = toTag.id;
+        }
+      }
+      for (final mapKey
+          in mergedTargetByMapAndOldUuid.keys.toList(growable: false)) {
+        if (mergedTargetByMapAndOldUuid[mapKey]?.id == fromTag.id) {
+          mergedTargetByMapAndOldUuid[mapKey] = toTag;
+        }
+      }
+      final fromUuid = fromTag.tagUuid.trim();
+      if (fromUuid.isNotEmpty) {
+        mergedTargetByMapAndOldUuid['${fromTag.mapId}|$fromUuid'] = toTag;
+        if (fromTag.isSystem) {
+          demotedSystemTags.add((mapId: fromTag.mapId, oldUuid: fromUuid));
+        }
+        final mapUuidKey = '${fromTag.mapId}|$fromUuid';
+        if (isSameTagInstance(tagsByMapAndUuid[mapUuidKey], fromTag)) {
+          tagsByMapAndUuid.remove(mapUuidKey);
+        }
+        if (isSameTagInstance(context.localByMapAndUuid[mapUuidKey], fromTag)) {
+          try {
+            context.localByMapAndUuid.remove(mapUuidKey);
+          } on UnsupportedError {
+            // 忽略不可变映射场景
+          }
+        }
+        if (isSameTagInstance(context.localByUuid[fromUuid], fromTag)) {
+          try {
+            context.localByUuid.remove(fromUuid);
+          } on UnsupportedError {
+            // 忽略不可变映射场景
+          }
+        }
+      }
+    }
+
     if (firstPassUpdatedTags.isNotEmpty) {
       final orderedWinners = List<Tag>.from(firstPassUpdatedTags)
         ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
@@ -741,54 +816,37 @@ class PackageImportEntityUpserter {
           );
           if (occKey != key) continue;
 
+          if (occupant.updatedAt.isAfter(winner.updatedAt)) {
+            mergedFromIds.add(winner.id);
+            tagMerges.add((fromTag: winner, toTag: occupant));
+            redirectMergedTagReferences(
+              fromTag: winner,
+              toTag: occupant,
+              semanticKey: key,
+            );
+            break;
+          }
+
           mergedFromIds.add(occupant.id);
           tagMerges.add((fromTag: occupant, toTag: winner));
-          toPut.removeWhere((t) => t.id == occupant.id);
-          demotedAreaTags.removeWhere((e) => e.tag.id == occupant.id);
-          final occHadAreaSync =
-              tagsNeedingAreaSync.any((t) => t.id == occupant.id);
-          tagsNeedingAreaSync.removeWhere((t) => t.id == occupant.id);
-          if ((occHadAreaSync || occupant.dimension == TagDimension.area) &&
-              winner.dimension == TagDimension.area &&
-              !tagsNeedingAreaSync.any((t) => t.id == winner.id)) {
-            tagsNeedingAreaSync.add(winner);
-          }
-          context.localBySemantic[key] = winner;
-          for (final mapKey in tagIdByUuid.keys.toList(growable: false)) {
-            if (tagIdByUuid[mapKey] == occupant.id) {
-              tagIdByUuid[mapKey] = winner.id;
-            }
-          }
-          final occUuid = occupant.tagUuid.trim();
-          if (occUuid.isNotEmpty) {
-            mergedTargetByMapAndOldUuid['${occupant.mapId}|$occUuid'] = winner;
-            if (occupant.isSystem) {
-              demotedSystemTags.add((mapId: occupant.mapId, oldUuid: occUuid));
-            }
-            final mapUuidKey = '${occupant.mapId}|$occUuid';
-            if (isSameTagInstance(tagsByMapAndUuid[mapUuidKey], occupant)) {
-              tagsByMapAndUuid.remove(mapUuidKey);
-            }
-            if (isSameTagInstance(
-                context.localByMapAndUuid[mapUuidKey], occupant)) {
-              try {
-                context.localByMapAndUuid.remove(mapUuidKey);
-              } on UnsupportedError {
-                // 忽略不可变映射场景
-              }
-            }
-            if (isSameTagInstance(context.localByUuid[occUuid], occupant)) {
-              try {
-                context.localByUuid.remove(occUuid);
-              } on UnsupportedError {
-                // 忽略不可变映射场景
-              }
-            }
-          }
+          redirectMergedTagReferences(
+            fromTag: occupant,
+            toTag: winner,
+            semanticKey: key,
+          );
         }
       }
     }
 
+    final adoptedUuidReplacements = <({
+      Tag target,
+      int mapId,
+      String oldUuid,
+      String oldName,
+      int oldDimension,
+      int oldColorValue,
+      bool wasArea,
+    })>[];
     for (final shared in unmatchedTags) {
       final tagUuid = shared.tagUuid.trim();
       final mapName = shared.mapName.trim();
@@ -821,6 +879,10 @@ class PackageImportEntityUpserter {
               contentDifferent: contentDifferent,
             )) {
           final oldTagUuid = semanticTag.tagUuid.trim();
+          final oldName = semanticTag.name;
+          final oldDimension = semanticTag.dimension;
+          final oldColorValue = semanticTag.colorValue;
+          final wasArea = semanticTag.dimension == TagDimension.area;
           var uuidChanged = false;
           if (canAdoptSharedUuid) {
             uuidChanged = oldTagUuid != tagUuid;
@@ -830,6 +892,17 @@ class PackageImportEntityUpserter {
             syncMapAndUuidCache(map.id, tagUuid, semanticTag,
                 oldUuid: oldTagUuid);
             if (uuidChanged && oldTagUuid.isNotEmpty) {
+              if (!isPendingCreate) {
+                adoptedUuidReplacements.add((
+                  target: semanticTag,
+                  mapId: map.id,
+                  oldUuid: oldTagUuid,
+                  oldName: oldName,
+                  oldDimension: oldDimension,
+                  oldColorValue: oldColorValue,
+                  wasArea: wasArea,
+                ));
+              }
               if (!tagsByMapAndUuid.containsKey('${map.id}|$oldTagUuid')) {
                 final oldOwners = tagMapIdsByUuid[oldTagUuid];
                 if (oldOwners != null) {
@@ -899,38 +972,54 @@ class PackageImportEntityUpserter {
         m.fromTag.isSystem &&
         m.fromTag.dimension == TagDimension.area &&
         m.fromTag.tagUuid.trim().isNotEmpty);
+    final layerNameById = <int, String>{};
+    final mapByIdCache = <int, GameMap?>{};
+    Future<String> resolveLayerName(int mapId, int? layerId) async {
+      if (layerId == null) return 'Default';
+      var cached = layerNameById[layerId];
+      if (cached == null) {
+        final areaMap = mapByIdCache[mapId] ??= await isar.gameMaps.get(mapId);
+        if (areaMap != null) {
+          await areaMap.layers.load();
+          for (final layer in areaMap.layers) {
+            layerNameById[layer.id] = layer.name;
+          }
+        }
+        cached = layerNameById[layerId];
+        if (cached == null) {
+          final layer = await isar.mapLayers.get(layerId);
+          if (layer != null) {
+            cached = layer.name;
+            layerNameById[layer.id] = cached;
+          }
+        }
+      }
+      if (cached != null && cached.trim().isNotEmpty) {
+        return cached.trim();
+      }
+      return 'Default';
+    }
+
+    Future<List<({int? layerId, String layerName})>> loadPreMergeAreaLayers(
+      int tagId,
+    ) async {
+      if (tagId == Isar.autoIncrement) return const [];
+      final linkedAreas =
+          await isar.mapAreas.filter().tagIdEqualTo(tagId).findAll();
+      final result = <({int? layerId, String layerName})>[];
+      for (final area in linkedAreas) {
+        final layerName = await resolveLayerName(area.mapId, area.layerId);
+        result.add((layerId: area.layerId, layerName: layerName));
+      }
+      return result;
+    }
+
     if (demotedAreaTags.isNotEmpty || hasMergedSystemAreaDrops) {
-      final layerNameById = <int, String>{};
-      final mapByIdCache = <int, GameMap?>{};
       Future<void> collectBuiltinAreaKeys(int tagId, String prevUuid) async {
         final linkedAreas =
             await isar.mapAreas.filter().tagIdEqualTo(tagId).findAll();
         for (final area in linkedAreas) {
-          var layerName = 'Default';
-          if (area.layerId != null) {
-            var cached = layerNameById[area.layerId!];
-            if (cached == null) {
-              final areaMap = mapByIdCache[area.mapId] ??=
-                  await isar.gameMaps.get(area.mapId);
-              if (areaMap != null) {
-                await areaMap.layers.load();
-                for (final layer in areaMap.layers) {
-                  layerNameById[layer.id] = layer.name;
-                }
-              }
-              cached = layerNameById[area.layerId!];
-              if (cached == null) {
-                final layer = await isar.mapLayers.get(area.layerId!);
-                if (layer != null) {
-                  cached = layer.name;
-                  layerNameById[layer.id] = cached;
-                }
-              }
-            }
-            if (cached != null && cached.trim().isNotEmpty) {
-              layerName = cached.trim();
-            }
-          }
+          final layerName = await resolveLayerName(area.mapId, area.layerId);
           builtinAreaKeysToMark.add((
             mapId: area.mapId,
             uuid: prevUuid,
@@ -958,6 +1047,56 @@ class PackageImportEntityUpserter {
         if (prevUuid.isEmpty) continue;
         await collectBuiltinAreaKeys(fromTag.id, prevUuid);
       }
+    }
+
+    final preMergeObsoleteRecords = <({
+      Tag survivor,
+      int mapId,
+      String oldUuid,
+      String oldName,
+      int oldDimension,
+      int oldColorValue,
+      bool wasArea,
+      List<({int? layerId, String layerName})> areas,
+    })>[];
+    for (final merge in tagMerges) {
+      final fromTag = merge.fromTag;
+      final oldUuid = fromTag.tagUuid.trim();
+      final finalSurvivor = resolveFinalTagTarget(merge.toTag);
+      if (oldUuid.isEmpty || oldUuid == finalSurvivor.tagUuid.trim()) continue;
+      final preAreas = fromTag.dimension == TagDimension.area
+          ? await loadPreMergeAreaLayers(fromTag.id)
+          : const <({int? layerId, String layerName})>[];
+      preMergeObsoleteRecords.add((
+        survivor: finalSurvivor,
+        mapId: fromTag.mapId,
+        oldUuid: oldUuid,
+        oldName: fromTag.name,
+        oldDimension: fromTag.dimension,
+        oldColorValue: fromTag.colorValue,
+        wasArea: fromTag.dimension == TagDimension.area,
+        areas: preAreas,
+      ));
+    }
+    for (final adopted in adoptedUuidReplacements) {
+      final finalSurvivor = resolveFinalTagTarget(adopted.target);
+      if (adopted.oldUuid.isEmpty ||
+          adopted.oldUuid == finalSurvivor.tagUuid.trim()) {
+        continue;
+      }
+      final preAreas = adopted.wasArea
+          ? await loadPreMergeAreaLayers(adopted.target.id)
+          : const <({int? layerId, String layerName})>[];
+      preMergeObsoleteRecords.add((
+        survivor: finalSurvivor,
+        mapId: adopted.mapId,
+        oldUuid: adopted.oldUuid,
+        oldName: adopted.oldName,
+        oldDimension: adopted.oldDimension,
+        oldColorValue: adopted.oldColorValue,
+        wasArea: adopted.wasArea,
+        areas: preAreas,
+      ));
     }
 
     if (toPut.isNotEmpty || toCreate.isNotEmpty || tagMerges.isNotEmpty) {
@@ -1117,6 +1256,101 @@ class PackageImportEntityUpserter {
       }
     }
 
+    if (preMergeObsoleteRecords.isNotEmpty) {
+      final mapNameById = <int, String>{
+        for (final map in context.mapByName.values) map.id: map.name.trim(),
+      };
+      final survivingLayerIdsByTagId = <int, Set<int?>>{};
+      final tombstonesByKey = <String, LanSyncEntityTombstoneEntry>{};
+
+      void putObsoleteTombstone(LanSyncEntityTombstoneEntry entry) {
+        final dedupeKey =
+            '${entry.entityType}|${normalizeMapNameKey(entry.mapName)}|${entry.entityKey}';
+        final existing = tombstonesByKey[dedupeKey];
+        if (existing == null || entry.deletedAt > existing.deletedAt) {
+          tombstonesByKey[dedupeKey] = entry;
+        }
+      }
+
+      for (final record in preMergeObsoleteRecords) {
+        final finalSurvivor = resolveFinalTagTarget(record.survivor);
+        if (record.oldUuid == finalSurvivor.tagUuid.trim()) continue;
+        var mapName = mapNameById[record.mapId] ?? '';
+        if (mapName.isEmpty) {
+          final map = mapByIdCache[record.mapId] ??=
+              await isar.gameMaps.get(record.mapId);
+          mapName = map?.name.trim() ?? '';
+          if (mapName.isNotEmpty) {
+            mapNameById[record.mapId] = mapName;
+          }
+        }
+        if (mapName.isEmpty) continue;
+
+        final survivingLayerIds = survivingLayerIdsByTagId[finalSurvivor.id] ??
+            await () async {
+              if (finalSurvivor.dimension != TagDimension.area ||
+                  demotedAreaTagIds.contains(finalSurvivor.id) ||
+                  finalSurvivor.id == Isar.autoIncrement) {
+                return const <int?>{};
+              }
+              final areas = await isar.mapAreas
+                  .filter()
+                  .tagIdEqualTo(finalSurvivor.id)
+                  .findAll();
+              return areas.map((a) => a.layerId).toSet();
+            }();
+        survivingLayerIdsByTagId[finalSurvivor.id] = survivingLayerIds;
+
+        final deletedAreas = record.areas
+            .where((a) => !survivingLayerIds.contains(a.layerId))
+            .toList(growable: false);
+        final deletedAtMs = finalSurvivor.updatedAt.millisecondsSinceEpoch;
+        putObsoleteTombstone(
+          LanSyncEntityTombstoneEntry(
+            entityType: LanSyncEntityTombstoneType.tag,
+            entityKey: record.oldUuid,
+            mapName: mapName,
+            deletedAt: deletedAtMs,
+            payload: {
+              'tagUuid': record.oldUuid,
+              'tagName': record.oldName,
+              'dimension': record.oldDimension,
+              'colorValue': record.oldColorValue,
+              'deleteRelatedAreas': deletedAreas.isNotEmpty ||
+                  (record.wasArea && survivingLayerIds.isEmpty),
+            },
+          ),
+        );
+        for (final area in deletedAreas) {
+          putObsoleteTombstone(
+            LanSyncEntityTombstoneEntry(
+              entityType: LanSyncEntityTombstoneType.area,
+              entityKey: buildAreaTombstoneKey(
+                tagUuid: record.oldUuid,
+                layerName: area.layerName,
+              ),
+              mapName: mapName,
+              deletedAt: deletedAtMs,
+              payload: {
+                'tagUuid': record.oldUuid,
+                'tagName': record.oldName,
+                'layerName': area.layerName,
+              },
+            ),
+          );
+        }
+      }
+
+      if (tombstonesByKey.isNotEmpty) {
+        try {
+          await LanSyncLocalStore()
+              .upsertEntityTombstones(tombstonesByKey.values);
+        } on MissingPluginException {
+          // 忽略未挂载存储插件的纯本地测试环境
+        }
+      }
+    }
+
     for (final entry in createdMappings) {
       recordTagIdMapping(entry.mapName, entry.sharedUuid, entry.tag.id);
     }
@@ -1185,7 +1419,8 @@ class PackageImportEntityUpserter {
         final mapByNormName =
             await buildGameMapByNormalizedName(isar, mapNames);
         final putAreas = <MapArea>[];
-        final phase1Entries = <({MapArea area, bool isNew})>[];
+        final phase1Entries =
+            <({MapArea area, bool isNew, bool countAsChange})>[];
         final restoredBuiltinAreasByMapId =
             <int, List<({String tagUuid, String layerName})>>{};
         final tagById = <int, Tag>{};
@@ -1297,7 +1532,8 @@ class PackageImportEntityUpserter {
               updated: DateTime.fromMillisecondsSinceEpoch(shared.updatedAt),
             );
             putAreas.add(created);
-            phase1Entries.add((area: created, isNew: true));
+            phase1Entries
+                .add((area: created, isNew: true, countAsChange: true));
             recordRestoredBuiltinArea(map.id, finalTag, layer);
             continue;
           }
@@ -1317,7 +1553,11 @@ class PackageImportEntityUpserter {
               target.updatedAt =
                   DateTime.fromMillisecondsSinceEpoch(shared.updatedAt);
               putAreas.add(target);
-              phase1Entries.add((area: target, isNew: false));
+              phase1Entries.add((
+                area: target,
+                isNew: false,
+                countAsChange: sameLayer.length > 1,
+              ));
               recordRestoredBuiltinArea(map.id, finalTag, layer);
               for (final duplicate in sameLayer.skip(1)) {
                 deleteAreaIds.add(duplicate.id);
@@ -1346,7 +1586,7 @@ class PackageImportEntityUpserter {
           target.updatedAt =
               DateTime.fromMillisecondsSinceEpoch(shared.updatedAt);
           putAreas.add(target);
-          phase1Entries.add((area: target, isNew: false));
+          phase1Entries.add((area: target, isNew: false, countAsChange: true));
           recordRestoredBuiltinArea(map.id, finalTag, layer);
           for (final duplicate in sameLayer.skip(1)) {
             deleteAreaIds.add(duplicate.id);
@@ -1366,7 +1606,9 @@ class PackageImportEntityUpserter {
             final id = entry.area.id;
             if (id != Isar.autoIncrement) {
               phase1WrittenAreaIds.add(id);
-              changedAreaIds.add(id);
+              if (entry.countAsChange) {
+                changedAreaIds.add(id);
+              }
             } else if (entry.isNew) {
               extraNewCount++;
             }

@@ -88,6 +88,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   GrenadeCluster? _draggingImpactCluster;
   Offset? _impactDragOffset;
   Offset? _impactDragAnchorOffset;
+  bool _isMovingImpactCluster = false;
   bool _isBatchedClusterLongPressDragActive = false;
   Grenade? _movingSingleImpactGrenade;
   int? _selectedImpactTypeFilter;
@@ -129,9 +130,14 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       (!_isImpactMode && _movingSingleImpactGrenade != null);
   bool get _isInteractiveMoveOrPickActive =>
       _isMovingCluster ||
+      _isMovingImpactCluster ||
       _movingSingleGrenade != null ||
       _movingSingleImpactGrenade != null ||
-      _draggingImpactCluster != null;
+      _draggingCluster != null ||
+      _draggingImpactCluster != null ||
+      _isBatchedClusterLongPressDragActive ||
+      _joystickCluster != null ||
+      _joystickImpactCluster != null;
 
   bool get _supportsOverlayWindow =>
       Platform.isWindows || Platform.isLinux || Platform.isMacOS;
@@ -367,6 +373,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     _clusterSelectionEpoch++;
     _joystickSessionToken++;
     _isMovingCluster = false;
+    _isMovingImpactCluster = false;
     _draggingCluster = null;
     _dragOffset = null;
     _dragAnchorOffset = null;
@@ -1398,7 +1405,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         return;
       }
 
-      if (_draggingImpactCluster != null) {
+      if (_isMovingImpactCluster && _draggingImpactCluster != null) {
         await _persistGrenadesCoordsAsync(
           _draggingImpactCluster!.grenades,
           targetX,
@@ -1411,6 +1418,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         if (!mounted) return;
         _showStatusSnackBar("✓ 爆点已移动", Colors.purpleAccent);
         setState(() {
+          _isMovingImpactCluster = false;
           _draggingImpactCluster = null;
           _impactDragOffset = null;
           _impactDragAnchorOffset = null;
@@ -1639,7 +1647,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       return;
     }
 
-    if (_draggingImpactCluster != null) {
+    if (_isMovingImpactCluster && _draggingImpactCluster != null) {
       final draggingIds =
           _draggingImpactCluster!.grenades.map((g) => g.id).toSet();
       final targetIds = cluster.grenades.map((g) => g.id).toSet();
@@ -1664,6 +1672,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       if (!mounted) return;
       _showStatusSnackBar("✓ 爆点已合并", Colors.purpleAccent);
       setState(() {
+        _isMovingImpactCluster = false;
         _draggingImpactCluster = null;
         _impactDragOffset = null;
         _impactDragAnchorOffset = null;
@@ -1919,8 +1928,12 @@ class _MapScreenState extends ConsumerState<MapScreen> {
           }
           if (_selectedImpactGroupId != null) {
             if (_selectedImpactGroupId == -1) {
-              final groups =
-                  await loadImpactGroups(isar, updatedSelected, sampledLayerId);
+              final groups = await loadImpactGroups(
+                isar,
+                updatedSelected,
+                sampledLayerId,
+                threshold: _isImpactMode ? threshold : 0.02,
+              );
               if (!mounted) return;
               final validGroupIds = groups.map((g) => g.id).toSet();
               if (!nextGrenades
@@ -1992,6 +2005,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   void _startMoveImpactCluster(GrenadeCluster cluster) {
     setState(() {
       _clusterSelectionEpoch++;
+      _isMovingImpactCluster = true;
       _draggingImpactCluster = cluster;
       _impactDragOffset = Offset(cluster.xRatio, cluster.yRatio);
     });
@@ -2164,6 +2178,27 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       );
       return;
     }
+    final wasUnsetThrow = !isWallbang &&
+        grenade.impactXRatio != null &&
+        grenade.impactYRatio != null &&
+        isZeroLengthPointPair(
+          grenade.xRatio,
+          grenade.yRatio,
+          grenade.impactXRatio!,
+          grenade.impactYRatio!,
+        );
+    if (!isWallbang &&
+        !wasUnsetThrow &&
+        isZeroLengthPointPair(
+            grenade.xRatio, grenade.yRatio, targetX, targetY)) {
+      if (!mounted) return;
+      _showStatusSnackBar(
+        '爆点不能与投掷点重合，请选择其他位置',
+        Colors.orange,
+        duration: const Duration(seconds: 2),
+      );
+      return;
+    }
     await _updateGrenadeImpactPoint(
       grenade,
       x: targetX,
@@ -2251,11 +2286,20 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     int layerId,
     void Function(void Function())? setPanelState,
   ) async {
-    if (grenades.isEmpty) return;
+    final isar = _isar;
+    final dbGroupGrenades =
+        await isar.grenades.filter().impactGroupIdEqualTo(group.id).findAll();
+    if (!mounted) return;
+    final allGroupGrenades =
+        dbGroupGrenades.isNotEmpty ? dbGroupGrenades : grenades;
+    if (allGroupGrenades.isEmpty) return;
 
-    final referenceGrenade = grenades.first;
+    final referenceGrenade = allGroupGrenades.firstWhere(
+      hasValidImpactPoint,
+      orElse: () => allGroupGrenades.first,
+    );
     String? existingStrokes;
-    for (final g in grenades) {
+    for (final g in allGroupGrenades) {
       if (g.impactAreaStrokes != null && g.impactAreaStrokes!.isNotEmpty) {
         existingStrokes = g.impactAreaStrokes;
         break;
@@ -2289,24 +2333,41 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     if (!mounted) return;
 
     if (result != null && result.containsKey('strokes')) {
-      final isar = _isar;
       final newStrokes = result['strokes'] as String?;
       final now = DateTime.now();
+      final updatedIds = <int>{};
 
       await isar.writeTxn(() async {
-        for (final g in grenades) {
+        final latestMembers = await isar.grenades
+            .filter()
+            .impactGroupIdEqualTo(group.id)
+            .findAll();
+        final targets =
+            latestMembers.isNotEmpty ? latestMembers : allGroupGrenades;
+        for (final g in targets) {
           final freshGrenade = await isar.grenades.get(g.id);
           if (freshGrenade != null) {
             freshGrenade.impactAreaStrokes = newStrokes;
             freshGrenade.hasLocalEdits = true;
             freshGrenade.updatedAt = now;
             await isar.grenades.put(freshGrenade);
-            g.impactAreaStrokes = newStrokes;
-            g.hasLocalEdits = true;
-            g.updatedAt = now;
+            updatedIds.add(freshGrenade.id);
           }
         }
       });
+
+      for (final g in allGroupGrenades) {
+        if (!updatedIds.contains(g.id)) continue;
+        g.impactAreaStrokes = newStrokes;
+        g.hasLocalEdits = true;
+        g.updatedAt = now;
+      }
+      for (final g in grenades) {
+        if (!updatedIds.contains(g.id)) continue;
+        g.impactAreaStrokes = newStrokes;
+        g.hasLocalEdits = true;
+        g.updatedAt = now;
+      }
 
       sendOverlayCommand('reload_data');
       if (!mounted) return;
@@ -2314,7 +2375,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       setPanelState?.call(() {});
 
       _showStatusSnackBar(
-        '✓ 已同步更新分组内 ${grenades.length} 个道具的爆点区域',
+        '✓ 已同步更新分组内 ${updatedIds.length} 个道具的爆点区域',
         Colors.green,
         hideCurrent: false,
       );
@@ -2325,24 +2386,49 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     setState(() => _cancelInteractiveMoveOrPick());
   }
 
-  void _refreshSelectedClusterIfMoved(GrenadeCluster movedCluster) {
-    if (_selectedClusterForImpact != null &&
-        isSameCluster(_selectedClusterForImpact, movedCluster) &&
-        movedCluster.grenades.isNotEmpty) {
-      final layerId = _resolveCurrentLayerId();
-      if (layerId != null) {
-        _reselectClusterAfterMove(
-          movedCluster.grenades.first.id,
-          layerId,
-          requireStillSelected: true,
-        );
-      }
+  void _refreshSelectedClusterIfMoved(
+    GrenadeCluster movedCluster, {
+    double? targetX,
+    double? targetY,
+    bool? isImpact,
+  }) {
+    final selected = _selectedClusterForImpact;
+    if (selected == null || selected.grenades.isEmpty) return;
+    final layerId = _resolveCurrentLayerId();
+    if (layerId == null) return;
+    final isSameMoved = isSameCluster(selected, movedCluster) &&
+        movedCluster.grenades.isNotEmpty;
+    var mergedIntoSelected = false;
+    if (!isSameMoved &&
+        targetX != null &&
+        targetY != null &&
+        (isImpact == null || _isImpactMode == isImpact)) {
+      final grenades =
+          ref.read(mapFilteredGrenadesProvider(layerId)).asData?.value;
+      final threshold = _getAdaptiveClusterThreshold(
+        scale: _photoViewController.scale ?? 1.0,
+        grenadeCount: grenades?.length ?? selected.grenades.length,
+      );
+      final dx = targetX - selected.xRatio;
+      final dy = targetY - selected.yRatio;
+      mergedIntoSelected = dx * dx + dy * dy < threshold * threshold;
+    }
+    if (isSameMoved || mergedIntoSelected) {
+      final targetId = isSameMoved
+          ? movedCluster.grenades.first.id
+          : selected.grenades.first.id;
+      _reselectClusterAfterMove(
+        targetId,
+        layerId,
+        requireStillSelected: true,
+      );
     }
   }
 
   void _onClusterDragEnd() {
     if (_draggingCluster == null || _dragOffset == null) {
       setState(() {
+        _isMovingCluster = false;
         _draggingCluster = null;
         _dragOffset = null;
         _dragAnchorOffset = null;
@@ -2350,24 +2436,33 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       return;
     }
     final movedCluster = _draggingCluster!;
+    final targetX = _dragOffset!.dx.clamp(0.0, 1.0);
+    final targetY = _dragOffset!.dy.clamp(0.0, 1.0);
     _persistGrenadesCoordsSync(
       movedCluster.grenades,
-      _dragOffset!.dx.clamp(0.0, 1.0),
-      _dragOffset!.dy.clamp(0.0, 1.0),
+      targetX,
+      targetY,
       isImpact: false,
       reloadFromDb: true,
     );
     setState(() {
+      _isMovingCluster = false;
       _draggingCluster = null;
       _dragOffset = null;
       _dragAnchorOffset = null;
     });
-    _refreshSelectedClusterIfMoved(movedCluster);
+    _refreshSelectedClusterIfMoved(
+      movedCluster,
+      targetX: targetX,
+      targetY: targetY,
+      isImpact: false,
+    );
   }
 
   void _onImpactClusterDragEnd() {
     if (_draggingImpactCluster == null || _impactDragOffset == null) {
       setState(() {
+        _isMovingImpactCluster = false;
         _draggingImpactCluster = null;
         _impactDragOffset = null;
         _impactDragAnchorOffset = null;
@@ -2375,21 +2470,29 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       return;
     }
     final movedCluster = _draggingImpactCluster!;
+    final targetX = _impactDragOffset!.dx.clamp(0.0, 1.0);
+    final targetY = _impactDragOffset!.dy.clamp(0.0, 1.0);
     _persistGrenadesCoordsSync(
       movedCluster.grenades,
-      _impactDragOffset!.dx.clamp(0.0, 1.0),
-      _impactDragOffset!.dy.clamp(0.0, 1.0),
+      targetX,
+      targetY,
       isImpact: true,
       layerId: _resolveCurrentLayerId(),
       oldX: movedCluster.xRatio,
       oldY: movedCluster.yRatio,
     );
     setState(() {
+      _isMovingImpactCluster = false;
       _draggingImpactCluster = null;
       _impactDragOffset = null;
       _impactDragAnchorOffset = null;
     });
-    _refreshSelectedClusterIfMoved(movedCluster);
+    _refreshSelectedClusterIfMoved(
+      movedCluster,
+      targetX: targetX,
+      targetY: targetY,
+      isImpact: true,
+    );
   }
 
   Future<void> _showJoystickSheet(GrenadeCluster cluster) async {
@@ -2506,10 +2609,12 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     }
 
     final movedCluster = _joystickCluster!;
+    final targetX = _joystickDragOffset!.dx;
+    final targetY = _joystickDragOffset!.dy;
     _persistGrenadesCoordsSync(
       movedCluster.grenades,
-      _joystickDragOffset!.dx,
-      _joystickDragOffset!.dy,
+      targetX,
+      targetY,
       isImpact: false,
       reloadFromDb: true,
     );
@@ -2519,7 +2624,12 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       _joystickOriginalOffset = null;
       _joystickDragOffset = null;
     });
-    _refreshSelectedClusterIfMoved(movedCluster);
+    _refreshSelectedClusterIfMoved(
+      movedCluster,
+      targetX: targetX,
+      targetY: targetY,
+      isImpact: false,
+    );
   }
 
   void _cancelJoystickMove() {
@@ -2630,10 +2740,12 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     }
 
     final movedCluster = _joystickImpactCluster!;
+    final targetX = _impactJoystickDragOffset!.dx.clamp(0.0, 1.0);
+    final targetY = _impactJoystickDragOffset!.dy.clamp(0.0, 1.0);
     _persistGrenadesCoordsSync(
       movedCluster.grenades,
-      _impactJoystickDragOffset!.dx.clamp(0.0, 1.0),
-      _impactJoystickDragOffset!.dy.clamp(0.0, 1.0),
+      targetX,
+      targetY,
       isImpact: true,
       layerId: sourceLayerId ?? _resolveCurrentLayerId(),
       oldX: movedCluster.xRatio,
@@ -2645,7 +2757,12 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       _joystickImpactOriginalOffset = null;
       _impactJoystickDragOffset = null;
     });
-    _refreshSelectedClusterIfMoved(movedCluster);
+    _refreshSelectedClusterIfMoved(
+      movedCluster,
+      targetX: targetX,
+      targetY: targetY,
+      isImpact: true,
+    );
   }
 
   void _cancelJoystickMoveForImpact() {
@@ -2809,10 +2926,6 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     ref.listen<bool>(isEditModeProvider, (prev, next) {
       if (!next &&
           (_isInteractiveMoveOrPickActive ||
-              _draggingCluster != null ||
-              _joystickCluster != null ||
-              _joystickImpactCluster != null ||
-              _isBatchedClusterLongPressDragActive ||
               _isOpeningJoystickSheet ||
               _dismissActiveJoystickSheet != null)) {
         setState(() => _cancelInteractiveMoveOrPick(hideSnackBar: false));
@@ -3563,6 +3676,12 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                         isEditMode: isEditMode,
                         isImpactMode: _isImpactMode,
                         useLegacyMarkers: _useLegacyMapMarkers,
+                        impactClusterThreshold: _isImpactMode
+                            ? _getAdaptiveClusterThreshold(
+                                scale: _photoViewController.scale ?? 1.0,
+                                grenadeCount: filteredGrenades.length,
+                              )
+                            : 0.02,
                         selectedImpactTypeFilter: activeImpactTypeFilter,
                         selectedImpactGroupId: activeImpactGroupId,
                         onClosePanel: _closeClusterPanel,
@@ -3633,9 +3752,21 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                             },
                             onDeleteGrenade: _deleteGrenadeFromMapList,
                             onTapImpactCluster: (cluster, layer) {
+                              final isSameLayer = currentLayer.id == layer.id;
                               _switchToLayerById(layer.id,
                                   layerName: layer.name);
                               _showClusterBottomSheet(cluster, layer.id);
+                              if (isSameLayer) {
+                                _centerMapOnPoint(
+                                    cluster.xRatio, cluster.yRatio);
+                              } else {
+                                WidgetsBinding.instance
+                                    .addPostFrameCallback((_) {
+                                  if (!mounted) return;
+                                  _centerMapOnPoint(
+                                      cluster.xRatio, cluster.yRatio);
+                                });
+                              }
                             },
                           ),
                         )

@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:isar_community/isar.dart';
 
 import '../models.dart';
@@ -405,7 +406,62 @@ class AreaService {
     if (demotion != null) {
       await _handleDemotedSystemTagIfNeeded(demotion!);
     }
+    await _clearRestoredAreaTombstonesAndBlacklist(
+      mapId: mapId,
+      tagId: area.tagId,
+      layerId: layerId,
+    );
     return area;
+  }
+
+  Future<void> _clearRestoredAreaTombstonesAndBlacklist({
+    required int mapId,
+    required int tagId,
+    required int? layerId,
+  }) async {
+    if (layerId == null) return;
+    final loaded = await Future.wait([
+      isar.tags.get(tagId),
+      isar.gameMaps.get(mapId),
+      isar.mapLayers.get(layerId),
+    ]);
+    final tag = loaded[0] as Tag?;
+    final map = loaded[1] as GameMap?;
+    final layer = loaded[2] as MapLayer?;
+    if (tag == null || map == null || layer == null) return;
+
+    final tagUuid = tag.tagUuid.trim();
+    if (tagUuid.isEmpty) return;
+
+    final mapName = map.name.trim();
+    final layerName = layer.name.trim();
+    if (mapName.isNotEmpty) {
+      final keys = <({String entityType, String entityKey, String mapName})>[
+        (
+          entityType: LanSyncEntityTombstoneType.tag,
+          entityKey: tagUuid,
+          mapName: mapName,
+        ),
+        if (layerName.isNotEmpty)
+          (
+            entityType: LanSyncEntityTombstoneType.area,
+            entityKey: '$tagUuid|${layerName.toLowerCase()}',
+            mapName: mapName,
+          ),
+      ];
+      try {
+        await LanSyncLocalStore().removeEntityTombstones(keys);
+      } on MissingPluginException catch (_) {}
+    }
+
+    if (tag.isSystem && layerName.isNotEmpty) {
+      try {
+        await SystemTagEnsurer(isar).clearDeletedBuiltinAreaKeys(
+          map.id,
+          [(tagUuid: tagUuid, layerName: layerName)],
+        );
+      } on MissingPluginException catch (_) {}
+    }
   }
 
   Future<void> _cleanupLeftLayerTagLinksInTxn({
@@ -634,6 +690,11 @@ class AreaService {
         }
       }
     }
+    await _clearRestoredAreaTombstonesAndBlacklist(
+      mapId: area.mapId,
+      tagId: area.tagId,
+      layerId: layerId,
+    );
   }
 
   bool isPointInArea(double x, double y, MapArea area) {
@@ -718,11 +779,6 @@ class AreaService {
     bool useImpactPoint = false,
   }) async {
     final rawAreas = await getAreas(mapId);
-    final allAreaTags = await isar.tags
-        .filter()
-        .mapIdEqualTo(mapId)
-        .dimensionEqualTo(TagDimension.area)
-        .findAll();
     final aliveTagIds = await _loadExistingTagIds(rawAreas.map((a) => a.tagId));
     final areas = rawAreas
         .where((area) => aliveTagIds.contains(area.tagId))
@@ -754,9 +810,7 @@ class AreaService {
         ? allGrenades.where(hasValidImpactPoint).length
         : allGrenades.length;
 
-    if ((areas.isEmpty && allAreaTags.isEmpty) ||
-        allGrenades.isEmpty ||
-        processedGrenades == 0) {
+    if (areas.isEmpty || allGrenades.isEmpty || processedGrenades == 0) {
       return AutoTagSummary(
         processedGrenades: processedGrenades,
         matchedGrenades: 0,
@@ -767,7 +821,7 @@ class AreaService {
     }
 
     final areaToGrenadeIds = <int, Set<int>>{
-      for (final tag in allAreaTags) tag.id: <int>{},
+      for (final area in areas) area.tagId: <int>{},
     };
     final evaluatedGrenadeIds = _filterByCoordinateMode(
       allGrenades,

@@ -21,6 +21,8 @@ import 'package:grenade_helper/screens/settings/settings_sections.dart';
 import 'package:grenade_helper/screens/settings_screen.dart';
 import 'package:grenade_helper/services/area/area_geometry.dart';
 import 'package:grenade_helper/services/area_service.dart';
+import 'package:grenade_helper/services/data/package_sync_helpers.dart'
+    show buildAreaTombstoneKey;
 import 'package:grenade_helper/services/default_area_export_service.dart';
 import 'package:grenade_helper/services/favorite_folder_service.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_local_store.dart';
@@ -2599,8 +2601,7 @@ void main() {
       );
     });
 
-    test(
-        'AreaService.autoTagAllGrenades 在全图无任何 MapArea 时仍清理残留 TagDimension.area 绑定',
+    test('AreaService.autoTagAllGrenades 保留无 MapArea 几何记录的区域标签手动绑定并同步有几何标签',
         () async {
       final dir = await Directory.systemTemp.createTemp('gh_auto_tag_nogeom_');
       final isar = await _openTestIsar(
@@ -2616,54 +2617,115 @@ void main() {
 
       final tOld = DateTime(2026, 11, 20, 9);
       late GameMap map;
-      late Tag staleAreaTag;
-      late Grenade g;
+      late MapLayer layer;
+      late Tag manualOnlyAreaTag;
+      late Tag geomAreaTag;
+      late Grenade gManualOnly;
+      late Grenade gGeomSync;
       await isar.writeTxn(() async {
         map = GameMap(name: 'Dust2', backgroundPath: '');
-        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
         await isar.gameMaps.put(map);
         await isar.mapLayers.put(layer);
         layer.map.value = map;
         await layer.map.save();
         map.layers.add(layer);
         await map.layers.save();
-        staleAreaTag = Tag(
-          tagUuid: 'stale-area-tag-uuid',
-          name: '无几何残留区',
+        manualOnlyAreaTag = Tag(
+          tagUuid: 'manual-only-area-tag-uuid',
+          name: '无几何手绑区',
           colorValue: 0xFF4CAF50,
           dimension: TagDimension.area,
           mapId: map.id,
           updated: tOld,
         );
-        await isar.tags.put(staleAreaTag);
-        g = Grenade(
-          title: '残留标道具',
+        geomAreaTag = Tag(
+          tagUuid: 'geom-area-tag-uuid',
+          name: '有几何自动区',
+          colorValue: 0xFF2196F3,
+          dimension: TagDimension.area,
+          mapId: map.id,
+          updated: tOld,
+        );
+        await isar.tags.putAll([manualOnlyAreaTag, geomAreaTag]);
+        gManualOnly = Grenade(
+          title: '仅手绑无几何道具',
           type: GrenadeType.smoke,
           team: TeamType.t,
-          xRatio: 0.3,
-          yRatio: 0.3,
+          xRatio: 0.8,
+          yRatio: 0.8,
           created: tOld,
           updated: tOld,
           hasLocalEdits: false,
         );
-        g.layer.value = layer;
-        await isar.grenades.put(g);
-        await g.layer.save();
-        layer.grenades.add(g);
-        await layer.grenades.save();
-        await isar.grenadeTags.put(
-          GrenadeTag(grenadeId: g.id, tagId: staleAreaTag.id),
+        gGeomSync = Grenade(
+          title: '有几何应自动补标道具',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          xRatio: 0.2,
+          yRatio: 0.2,
+          created: tOld,
+          updated: tOld,
+          hasLocalEdits: false,
         );
+        gManualOnly.layer.value = layer;
+        gGeomSync.layer.value = layer;
+        await isar.grenades.putAll([gManualOnly, gGeomSync]);
+        await gManualOnly.layer.save();
+        await gGeomSync.layer.save();
+        layer.grenades.addAll([gManualOnly, gGeomSync]);
+        await layer.grenades.save();
+        await isar.grenadeTags.putAll([
+          GrenadeTag(grenadeId: gManualOnly.id, tagId: manualOnlyAreaTag.id),
+          GrenadeTag(grenadeId: gManualOnly.id, tagId: geomAreaTag.id),
+        ]);
       });
 
+      // 先验证全图没有任何 MapArea 时，无几何区域标签手动绑定保留且不误标 hasLocalEdits
       await AreaService(isar).autoTagAllGrenades(map.id);
+      var manualLinks = await isar.grenadeTags
+          .filter()
+          .grenadeIdEqualTo(gManualOnly.id)
+          .findAll();
       expect(
-        await isar.grenadeTags.filter().grenadeIdEqualTo(g.id).findAll(),
-        isEmpty,
+        manualLinks.map((e) => e.tagId).toSet(),
+        equals({manualOnlyAreaTag.id, geomAreaTag.id}),
       );
-      final touchedG = await isar.grenades.get(g.id);
-      expect(touchedG!.hasLocalEdits, isTrue);
-      expect(touchedG.updatedAt.isAfter(tOld), isTrue);
+      var untouchedManual = await isar.grenades.get(gManualOnly.id);
+      expect(untouchedManual!.hasLocalEdits, isFalse);
+      expect(untouchedManual.updatedAt, tOld);
+
+      // 为 geomAreaTag 添加 MapArea 几何后，仅对有几何记录的标签做增删同步，仍保留无几何手绑标签
+      await isar.writeTxn(() async {
+        await isar.mapAreas.put(
+          MapArea(
+            name: '有几何自动区',
+            colorValue: 0xFF2196F3,
+            strokes:
+                '[{"isShape":true,"points":[{"x":0.1,"y":0.1},{"x":0.3,"y":0.1},{"x":0.3,"y":0.3},{"x":0.1,"y":0.3}]}]',
+            mapId: map.id,
+            layerId: layer.id,
+            tagId: geomAreaTag.id,
+            createdAt: tOld,
+            updated: tOld,
+          ),
+        );
+      });
+      await AreaService(isar).autoTagAllGrenades(map.id);
+      manualLinks = await isar.grenadeTags
+          .filter()
+          .grenadeIdEqualTo(gManualOnly.id)
+          .findAll();
+      expect(manualLinks.map((e) => e.tagId).toList(), [manualOnlyAreaTag.id]);
+      final geomLinks = await isar.grenadeTags
+          .filter()
+          .grenadeIdEqualTo(gGeomSync.id)
+          .findAll();
+      expect(geomLinks.map((e) => e.tagId).toList(), [geomAreaTag.id]);
+      final updatedManual = await isar.grenades.get(gManualOnly.id);
+      final updatedGeom = await isar.grenades.get(gGeomSync.id);
+      expect(updatedManual!.hasLocalEdits, isTrue);
+      expect(updatedGeom!.hasLocalEdits, isTrue);
     });
 
     test('TagService.deleteTag touch 关联道具，BuiltinAreaImporter 名称大小写去空格归一化匹配',
@@ -3249,6 +3311,262 @@ void main() {
           .exportCurrentMapDefaultAreaPresets(map: map, isar: isar);
       expect(mixedTemplate, contains("name: 'A1'"));
       expect(mixedTemplate, isNot(contains("name: '中路'")));
+    });
+  });
+
+  group('第十五轮设置并发 reload、待生效目录同步与内置区域颜色/系统 UUID 隔离回归', () {
+    test('SettingsService 非桌面端 reload 并发写版本保护，桌面端切换目录后写入同步落入待生效 settings.json',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({'overlay_nav_speed': 1});
+      final prevDesktopOverride = SettingsService.debugIsDesktopOverride;
+      addTearDown(() {
+        SettingsService.debugIsDesktopOverride = prevDesktopOverride;
+      });
+
+      // 1) 非桌面端 reload 期间若发生并发写推进 _writeVersion，reload 不得回滚新内存值或重复通知
+      SettingsService.debugIsDesktopOverride = false;
+      final mobileService = SettingsService();
+      await mobileService.init();
+      expect(mobileService.getOverlayNavSpeed(), 1);
+      var notifyCount = 0;
+      mobileService.addListener(() => notifyCount++);
+
+      final reloadFut = mobileService.reload();
+      final writeFut = mobileService.setOverlayNavSpeed(5);
+      await Future.wait([reloadFut, writeFut]);
+      expect(notifyCount, 1);
+
+      // 2) 桌面端切换数据目录后未重启期间写入设置，同步落入待生效目标目录 settings.json
+      SettingsService.debugIsDesktopOverride = true;
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_pending_settings_sync_');
+      final defaultDir = Directory(p.join(rootDir.path, 'default'))
+        ..createSync();
+      final pendingDir = Directory(p.join(rootDir.path, 'pending'))
+        ..createSync();
+      File(p.join(pendingDir.path, 'settings.json')).writeAsStringSync('{}');
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+              pathChannel, (call) async => defaultDir.path);
+      addTearDown(() async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      final desktopService = SettingsService();
+      await desktopService.init();
+      await desktopService.setCustomDataPath(pendingDir.path);
+      await desktopService.setOverlayNavSpeed(4);
+
+      final pendingSaved = await DesktopSettingsStorage.loadSettingsFile(
+        File(p.join(pendingDir.path, 'settings.json')),
+      );
+      expect(pendingSaved['overlay_nav_speed'], 4);
+    });
+
+    test(
+        'BuiltinAreaImporter(forceOverwrite: true) 对齐预设颜色不虚增计数并清墓碑，createArea/updateArea 清理对应墓碑与黑名单',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final dir =
+          await Directory.systemTemp.createTemp('gh_builtin_color_tomb_');
+      final isar = await _openTestIsar(
+        dir,
+        'builtin_color_tomb_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await dir.exists()) {
+          await dir.delete(recursive: true);
+        }
+      });
+
+      late GameMap mirage;
+      late MapLayer layer;
+      await isar.writeTxn(() async {
+        mirage = GameMap(
+          name: 'Mirage',
+          backgroundPath: 'assets/maps/mirage.png',
+          iconPath: 'assets/icons/mirage_icon.svg',
+        );
+        layer = MapLayer(
+          name: 'Default',
+          assetPath: 'assets/maps/mirage.png',
+          sortOrder: 0,
+        );
+        await isar.gameMaps.put(mirage);
+        await isar.mapLayers.put(layer);
+        layer.map.value = mirage;
+        await layer.map.save();
+        mirage.layers.add(layer);
+        await mirage.layers.save();
+      });
+
+      // 首次强制初始化内置区域，再以相同状态二次强制初始化，验证不虚增 updatedAreas
+      final importer = BuiltinAreaImporter(isar);
+      await importer.initializeForAllMaps(forceOverwrite: true);
+      final sampleArea =
+          (await isar.mapAreas.filter().mapIdEqualTo(mirage.id).findAll())
+              .first;
+      final sampleTag = (await isar.tags.get(sampleArea.tagId))!;
+      final tombstoneKey = buildAreaTombstoneKey(
+        tagUuid: sampleTag.tagUuid,
+        layerName: 'Default',
+      );
+      await LanSyncLocalStore().upsertEntityTombstones([
+        LanSyncEntityTombstoneEntry(
+          entityType: LanSyncEntityTombstoneType.tag,
+          entityKey: sampleTag.tagUuid,
+          mapName: 'Mirage',
+          deletedAt: 1700000000000,
+          payload: {'tagUuid': sampleTag.tagUuid},
+        ),
+        LanSyncEntityTombstoneEntry(
+          entityType: LanSyncEntityTombstoneType.area,
+          entityKey: tombstoneKey,
+          mapName: 'Mirage',
+          deletedAt: 1700000000000,
+          payload: {'tagUuid': sampleTag.tagUuid, 'layerName': 'Default'},
+        ),
+      ]);
+
+      final secondSummary =
+          await importer.initializeForAllMaps(forceOverwrite: true);
+      expect(secondSummary.updatedAreas, 0);
+      final remainingTombstones =
+          await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const {
+          LanSyncEntityTombstoneType.tag,
+          LanSyncEntityTombstoneType.area,
+        },
+      );
+      expect(
+        remainingTombstones.values.any((e) => e.entityKey == tombstoneKey),
+        isFalse,
+      );
+
+      // 删除某系统区后记录黑名单与墓碑，经 AreaService.createArea / updateArea 重建后应自动清理
+      final areaService = AreaService(isar);
+      await SystemTagEnsurer(isar)
+          .markDeletedBuiltinAreaKey(mirage.id, sampleTag.tagUuid, 'Default');
+      await LanSyncLocalStore().upsertEntityTombstones([
+        LanSyncEntityTombstoneEntry(
+          entityType: LanSyncEntityTombstoneType.area,
+          entityKey: tombstoneKey,
+          mapName: 'Mirage',
+          deletedAt: 1700000001000,
+          payload: {'tagUuid': sampleTag.tagUuid, 'layerName': 'Default'},
+        ),
+      ]);
+      await areaService.updateArea(
+        area: sampleArea,
+        name: sampleArea.name,
+        colorValue: sampleArea.colorValue,
+        strokes: sampleArea.strokes,
+        layerId: layer.id,
+      );
+      final clearedBlacklist =
+          await SystemTagEnsurer(isar).loadDeletedBuiltinAreaKeys(mirage.id);
+      expect(
+        clearedBlacklist,
+        isNot(contains(SystemTagEnsurer.buildDeletedBuiltinAreaKey(
+            sampleTag.tagUuid, 'Default'))),
+      );
+      final afterAreaTombs = await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const {LanSyncEntityTombstoneType.area},
+      );
+      expect(
+        afterAreaTombs.values.any((e) => e.entityKey == tombstoneKey),
+        isFalse,
+      );
+
+      await areaService.createArea(
+        name: sampleTag.name,
+        colorValue: sampleTag.colorValue,
+        strokes: sampleArea.strokes,
+        mapId: mirage.id,
+        layerId: layer.id,
+        existingTagId: sampleTag.id,
+      );
+      expect(
+        await SystemTagEnsurer(isar).loadDeletedBuiltinAreaKeys(mirage.id),
+        isNot(contains(SystemTagEnsurer.buildDeletedBuiltinAreaKey(
+            sampleTag.tagUuid, 'Default'))),
+      );
+    });
+
+    test('SystemTagEnsurer.ensureTagUuids 在两张共用同一内置图标地图间不误判冲突也不覆盖时间戳',
+        () async {
+      final dir =
+          await Directory.systemTemp.createTemp('gh_shared_icon_tag_uuid_');
+      final isar = await _openTestIsar(
+        dir,
+        'shared_icon_uuid_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await dir.exists()) {
+          await dir.delete(recursive: true);
+        }
+      });
+
+      final tOld = DateTime(2026, 11, 20, 12);
+      const sharedIcon = 'assets/icons/mirage_icon.svg';
+      final deterministicUuid = TagUuidService.buildSystemTagUuid(
+        mapName: '地图甲',
+        mapIconPath: sharedIcon,
+        dimension: TagDimension.role,
+        tagName: '进攻方(T)',
+      );
+
+      late Tag tagMap1;
+      late Tag tagMap2;
+      await isar.writeTxn(() async {
+        final map1 = GameMap(
+          name: '地图甲',
+          backgroundPath: '',
+          iconPath: sharedIcon,
+        );
+        final map2 = GameMap(
+          name: '地图乙',
+          backgroundPath: '',
+          iconPath: sharedIcon,
+        );
+        await isar.gameMaps.putAll([map1, map2]);
+        tagMap1 = Tag(
+          tagUuid: deterministicUuid,
+          name: '进攻方(T)',
+          colorValue: 0xFFFF9800,
+          dimension: TagDimension.role,
+          isSystem: true,
+          mapId: map1.id,
+          updated: tOld,
+        );
+        tagMap2 = Tag(
+          tagUuid: deterministicUuid,
+          name: '进攻方(T)',
+          colorValue: 0xFFFF9800,
+          dimension: TagDimension.role,
+          isSystem: true,
+          mapId: map2.id,
+          updated: tOld,
+        );
+        await isar.tags.putAll([tagMap1, tagMap2]);
+      });
+
+      final summary = await SystemTagEnsurer(isar).ensureTagUuids();
+      expect(summary.migratedCount, 0);
+      final reloaded1 = (await isar.tags.get(tagMap1.id))!;
+      final reloaded2 = (await isar.tags.get(tagMap2.id))!;
+      expect(reloaded1.tagUuid, deterministicUuid);
+      expect(reloaded2.tagUuid, deterministicUuid);
+      expect(reloaded1.updatedAt, tOld);
+      expect(reloaded2.updatedAt, tOld);
     });
   });
 

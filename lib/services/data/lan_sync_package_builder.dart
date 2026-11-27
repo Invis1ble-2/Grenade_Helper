@@ -791,6 +791,7 @@ class LanSyncPackageBuilder {
   Future<String> buildLocalGrenadeDigest(
     Grenade grenade, {
     bool includeLanSyncRefs = true,
+    bool ignoreFavoriteFields = false,
   }) async {
     final bundle = await buildLanSyncBundle([grenade]);
     if (bundle.grenades.isEmpty) return '';
@@ -800,6 +801,9 @@ class LanSyncPackageBuilder {
       normalized.remove('isFavorite');
       normalized.remove('favoriteFolderRef');
       normalized.remove('impactGroupRef');
+    } else if (ignoreFavoriteFields) {
+      normalized.remove('isFavorite');
+      normalized.remove('favoriteFolderRef');
     }
     await grenade.steps.load();
     final localSteps = grenade.steps.toList(growable: false)
@@ -842,8 +846,9 @@ class LanSyncPackageBuilder {
   Future<bool> shouldImportGrenadeOverLocal(
     Grenade local,
     Map<String, dynamic> shared,
-    Map<String, String> packageFileHashes,
-  ) async {
+    Map<String, String> packageFileHashes, {
+    ImportPackageMode mode = ImportPackageMode.normal,
+  }) async {
     final sharedUpdatedAtMs = (shared['updatedAt'] as num?)?.toInt() ?? 0;
     final localUpdatedAtMs = local.updatedAt.millisecondsSinceEpoch;
     if (sharedUpdatedAtMs > localUpdatedAtMs) return true;
@@ -851,11 +856,18 @@ class LanSyncPackageBuilder {
     final includeLanSyncRefs = shared.containsKey('isFavorite') ||
         shared.containsKey('favoriteFolderRef') ||
         shared.containsKey('impactGroupRef');
+    final ignoreFavoriteFields =
+        mode == ImportPackageMode.normal && shared['isFavorite'] != true;
     final localDigest = await buildLocalGrenadeDigest(
       local,
       includeLanSyncRefs: includeLanSyncRefs,
+      ignoreFavoriteFields: ignoreFavoriteFields,
     );
-    final sharedDigest = buildSharedGrenadeDigest(shared, packageFileHashes);
+    final sharedDigest = buildSharedGrenadeDigest(
+      shared,
+      packageFileHashes,
+      ignoreFavoriteFields: ignoreFavoriteFields,
+    );
     return localDigest != sharedDigest;
   }
 }

@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -11,6 +12,7 @@ import '../services/media_handle_service.dart';
 import '../services/settings_service.dart';
 import '../services/update_service.dart';
 import '../theme/app_design_system.dart';
+import '../widgets/grenade_type_icon.dart';
 import 'app_globals.dart';
 
 // 主窗口根组件
@@ -23,18 +25,21 @@ class MainApp extends ConsumerStatefulWidget {
 
 class _MainAppState extends ConsumerState<MainApp> {
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
+  SettingsService? _boundSettingsService;
 
   @override
   void initState() {
     super.initState();
+    _boundSettingsService = globalSettingsService;
+    _boundSettingsService?.addListener(_onGlobalSettingsChanged);
     _initDesktopServices();
-    // 延迟检查更新以确保 MaterialApp 已完成挂载
-    Future.delayed(const Duration(seconds: 1), () {
-      if (mounted) _checkForUpdates();
-    });
-    // 延迟2秒检查赞助提醒以避免与更新弹窗冲突
-    Future.delayed(const Duration(seconds: 2), () {
-      if (mounted) _checkDonationReminder();
+    // 延迟启动检查链以确保 MaterialApp 已完成挂载且更新与赞助弹窗串行不重叠
+    Future.delayed(const Duration(seconds: 1), () async {
+      if (!mounted) return;
+      final hasUpdate = await _checkForUpdates();
+      if (!hasUpdate && mounted) {
+        await _checkDonationReminder();
+      }
     });
     // 延后到首帧后读取全局设置以避开 build 生命周期修改 provider
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -44,13 +49,52 @@ class _MainAppState extends ConsumerState<MainApp> {
     });
   }
 
-  Future<void> _checkDonationReminder() async {
-    if (globalSettingsService == null) return;
+  void _onGlobalSettingsChanged() {
+    _syncGlobalVisualSettings();
+  }
 
-    final launchCount = await globalSettingsService!.incrementLaunchCount();
-    if (launchCount >= 10 && !globalSettingsService!.isDonationDialogShown()) {
-      await globalSettingsService!.setDonationDialogShown();
+  void _syncGlobalVisualSettings() {
+    final service = _boundSettingsService ?? globalSettingsService;
+    if (!mounted || service == null) return;
+    GrenadeTypeIcon.useLegacy = service.getMapMarkerUseEmoji();
+
+    void applyProviders() {
+      if (!mounted) return;
+      final nextTheme = service.getThemeMode();
+      if (ref.read(themeModeProvider) != nextTheme) {
+        ref.read(themeModeProvider.notifier).state = nextTheme;
+      }
+      final nextLineColor = service.getMapLineColor();
+      if (ref.read(mapLineColorProvider) != nextLineColor) {
+        ref.read(mapLineColorProvider.notifier).state = nextLineColor;
+      }
+      final nextLineOpacity = service.getMapLineOpacity();
+      if (ref.read(mapLineOpacityProvider) != nextLineOpacity) {
+        ref.read(mapLineOpacityProvider.notifier).state = nextLineOpacity;
+      }
+      final nextImpactOpacity = service.getImpactAreaOpacity();
+      if (ref.read(impactAreaOpacityProvider) != nextImpactOpacity) {
+        ref.read(impactAreaOpacityProvider.notifier).state = nextImpactOpacity;
+      }
+    }
+
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => applyProviders());
+    } else {
+      applyProviders();
+    }
+  }
+
+  Future<void> _checkDonationReminder() async {
+    final settings = _boundSettingsService ?? globalSettingsService;
+    if (settings == null) return;
+
+    final launchCount = await settings.incrementLaunchCount();
+    if (!mounted || _navigatorKey.currentContext == null) return;
+    if (launchCount >= 10 && !settings.isDonationDialogShown()) {
       _showDonationDialog();
+      await settings.setDonationDialogShown();
     }
   }
 
@@ -137,16 +181,7 @@ class _MainAppState extends ConsumerState<MainApp> {
   }
 
   Future<void> _loadGlobalSettings() async {
-    if (globalSettingsService != null) {
-      final savedTheme = globalSettingsService!.getThemeMode();
-      ref.read(themeModeProvider.notifier).state = savedTheme;
-      ref.read(mapLineColorProvider.notifier).state =
-          globalSettingsService!.getMapLineColor();
-      ref.read(mapLineOpacityProvider.notifier).state =
-          globalSettingsService!.getMapLineOpacity();
-      ref.read(impactAreaOpacityProvider.notifier).state =
-          globalSettingsService!.getImpactAreaOpacity();
-    }
+    _syncGlobalVisualSettings();
   }
 
   Future<void> _initDesktopServices() async {
@@ -156,6 +191,7 @@ class _MainAppState extends ConsumerState<MainApp> {
     globalWindowService?.onHideOverlay = _hideOverlay;
     globalWindowService?.onExitApp = _onExitApp;
     await globalWindowService?.init();
+    if (!mounted) return;
 
     globalHotkeyService?.registerHandler(
       HotkeyAction.toggleOverlay,
@@ -199,18 +235,22 @@ class _MainAppState extends ConsumerState<MainApp> {
 
   @override
   void dispose() {
+    _boundSettingsService?.removeListener(_onGlobalSettingsChanged);
+    _boundSettingsService = null;
     _hideOverlay();
     globalHotkeyService?.dispose();
     globalWindowService?.dispose();
     super.dispose();
   }
 
-  Future<void> _checkForUpdates() async {
+  Future<bool> _checkForUpdates() async {
     final updateService = UpdateService();
     final updateInfo = await updateService.checkForUpdate();
-    if (updateInfo != null && mounted) {
+    if (updateInfo != null && mounted && _navigatorKey.currentContext != null) {
       _showUpdateDialog(updateInfo, updateService.currentPlatform);
+      return true;
     }
+    return false;
   }
 
   void _showUpdateDialog(UpdateInfo updateInfo, String platform) {

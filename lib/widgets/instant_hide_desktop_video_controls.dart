@@ -607,6 +607,9 @@ class _InstantHideDesktopVideoControlsState
     setState(() {
       _latestValue = controller.value;
       _subtitlesPosition = controller.value.position;
+      if (stoppedPlaying) {
+        _setHideStuff(false);
+      }
       // 刚起播时立即隐藏，拖拽进度条恢复播放时保持显示并交由延时器隐藏
       if (startedPlaying) {
         if (_dragging || _suppressInstantHideOnResume) {

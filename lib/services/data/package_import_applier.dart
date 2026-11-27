@@ -239,6 +239,7 @@ class PackageImportApplier {
                 existing,
                 item,
                 preview.packageFileHashes,
+                mode: mode,
               )) {
                 await _updateExistingGrenade(
                   existing,

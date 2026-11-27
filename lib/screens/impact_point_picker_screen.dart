@@ -172,6 +172,19 @@ class _ImpactPointPickerScreenState
       );
       return;
     }
+    if (!_throwMode &&
+        !widget.wallbangLineMode &&
+        isZeroLengthPointPair(
+          widget.throwX,
+          widget.throwY,
+          localRatio.dx,
+          localRatio.dy,
+        )) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('爆点不能与投掷点重合，请选择其他位置')),
+      );
+      return;
+    }
 
     setState(() {
       _selectedX = localRatio.dx;

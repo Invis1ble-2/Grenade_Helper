@@ -60,11 +60,14 @@ class FavoriteFolderService {
     return isar.favoriteFolders.get(folderId);
   }
 
-  Future<FavoriteFolder> getOrCreateDefaultFolder(int mapId) async {
+  Future<FavoriteFolder> getOrCreateDefaultFolder(
+    int mapId, {
+    DateTime? timestamp,
+  }) async {
     final defaultKey = normalizeFolderName(defaultFolderName);
     final existing = await _findByNameKey(mapId, defaultKey);
     if (existing != null) return existing;
-    return createFolder(mapId, defaultFolderName);
+    return createFolder(mapId, defaultFolderName, timestamp: timestamp);
   }
 
   ({String displayName, String nameKey}) _validateFolderName(String rawName) {
@@ -89,13 +92,17 @@ class FavoriteFolderService {
     }
   }
 
-  Future<FavoriteFolder> createFolder(int mapId, String name) async {
+  Future<FavoriteFolder> createFolder(
+    int mapId,
+    String name, {
+    DateTime? timestamp,
+  }) async {
     final parsed = _validateFolderName(name);
     await _ensureUniqueNameKey(mapId, parsed.nameKey);
 
     final existing = await getFoldersByMap(mapId);
     final sortOrder = existing.isEmpty ? 0 : existing.last.sortOrder + 1;
-    final now = DateTime.now();
+    final now = timestamp ?? DateTime.now();
     final folder = FavoriteFolder(
       mapId: mapId,
       name: parsed.displayName,

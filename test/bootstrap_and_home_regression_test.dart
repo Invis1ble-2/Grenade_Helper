@@ -25,13 +25,16 @@ import 'package:grenade_helper/screens/home/global_search_delegate.dart'
     as home_search;
 import 'package:grenade_helper/screens/home/home_map_cards.dart';
 import 'package:grenade_helper/screens/home_screen.dart';
+import 'package:grenade_helper/screens/map_screen.dart';
 import 'package:grenade_helper/services/hotkey_service.dart';
 import 'package:grenade_helper/services/overlay_ipc_server.dart';
 import 'package:grenade_helper/services/overlay_state_service.dart';
 import 'package:grenade_helper/services/settings_service.dart';
 import 'package:grenade_helper/services/window_service.dart';
 import 'package:grenade_helper/theme/app_design_system.dart';
+import 'package:grenade_helper/widgets/grenade_type_icon.dart';
 import 'package:isar_community/isar.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -767,7 +770,7 @@ void main() {
 
         rebuildHome(() => isActiveTab = false);
         await tester.pump();
-        for (var i = 0; i < 60; i++) {
+        for (var i = 0; i < 200; i++) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 25)),
           );
@@ -787,7 +790,7 @@ void main() {
 
         await tester.tap(find.byIcon(Icons.search_rounded));
         await tester.pump();
-        for (var i = 0; i < 60; i++) {
+        for (var i = 0; i < 200; i++) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 25)),
           );
@@ -821,7 +824,7 @@ void main() {
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump();
-        for (var i = 0; i < 60; i++) {
+        for (var i = 0; i < 200; i++) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 25)),
           );
@@ -1178,11 +1181,387 @@ void main() {
       await windowService.showOverlay();
       expect(windowService.isOverlayVisible, isFalse);
 
-      // 推进时间排空 MainApp.initState 内部 1s/2s 延时回调再安全卸载
+      // 推进时间排空 MainApp.initState 内部 1s/2s 延时回调再安全卸载，并等待桌面配置 I/O 落盘结束避免跨用例占锁
       await tester.pump(const Duration(seconds: 3));
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
+      for (var i = 0; i < 12; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+      }
       expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('第十五轮 MainApp 监听串行弹窗与 WindowService/HomeScreen 关库防漏删回归', () {
+    testWidgets(
+        'MainApp 监听 globalSettingsService 同步视觉 Provider 与图标风格，更新弹窗与赞助提醒串行互斥',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({
+        'app_launch_count': 9,
+        'donation_dialog_shown': false,
+      });
+      PackageInfo.setMockInitialValues(
+        appName: 'GrenadeHelper',
+        packageName: 'com.example.grenade_helper',
+        version: '1.0.0',
+        buildNumber: '1',
+        buildSignature: '',
+      );
+      final prevDesktop = SettingsService.debugIsDesktopOverride;
+      SettingsService.debugIsDesktopOverride = false;
+      addTearDown(() => SettingsService.debugIsDesktopOverride = prevDesktop);
+      final prevLegacy = GrenadeTypeIcon.useLegacy;
+      addTearDown(() => GrenadeTypeIcon.useLegacy = prevLegacy);
+
+      late Directory tempDir;
+      late Isar isar;
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_main_sync_dlg_');
+        isar = await _openTestIsar(tempDir, 'main_sync_dlg');
+      });
+
+      const navChannel = MethodChannel('grenade_helper/windows_navigation');
+      const pkgChannel =
+          MethodChannel('dev.fluttercommunity.plus/package_info');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(navChannel, (call) async => null);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+              pkgChannel,
+              (call) async => {
+                    'appName': 'GrenadeHelper',
+                    'packageName': 'com.example.grenade_helper',
+                    'version': '1.0.0',
+                    'buildNumber': '1',
+                    'buildSignature': '',
+                  });
+
+      final settings = SettingsService();
+      await tester.runAsync(() => settings.init());
+      app_main.globalIsar = isar;
+      app_main.globalSettingsService = settings;
+
+      addTearDown(() async {
+        app_main.globalIsar = null;
+        app_main.globalSettingsService = null;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(navChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pkgChannel, null);
+        await tester.runAsync(() async {
+          if (isar.isOpen) {
+            await isar.writeTxn(() async {});
+            await isar.close(deleteFromDisk: true);
+          }
+          if (await tempDir.exists()) {
+            try {
+              await tempDir.delete(recursive: true);
+            } catch (_) {}
+          }
+        });
+      });
+
+      final prevHttpOverrides = HttpOverrides.current;
+      addTearDown(() => HttpOverrides.global = prevHttpOverrides);
+
+      final container = ProviderContainer(
+        overrides: [isarProvider.overrideWithValue(isar)],
+      );
+      addTearDown(container.dispose);
+
+      try {
+        // 1) 有新版本更新时，仅弹更新弹窗，赞助提醒延后不重叠弹出
+        HttpOverrides.global = _MockUpdateHttpOverrides(hasUpdate: true);
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const app_main.MainApp(),
+          ),
+        );
+        await tester.pump();
+        await settings.setThemeMode(1);
+        await settings.setMapLineColor(0xFF00BCD4);
+        await settings.setMapLineOpacity(0.35);
+        await settings.setImpactAreaOpacity(0.45);
+        await settings.setMapMarkerUseEmoji(true);
+        await tester.pump();
+        expect(container.read(themeModeProvider), 1);
+        expect(container.read(mapLineColorProvider), 0xFF00BCD4);
+        expect(container.read(mapLineOpacityProvider), closeTo(0.35, 1e-6));
+        expect(container.read(impactAreaOpacityProvider), closeTo(0.45, 1e-6));
+        expect(GrenadeTypeIcon.useLegacy, isTrue);
+
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pump();
+        expect(find.textContaining('发现新版本'), findsOneWidget);
+        expect(find.text('爱发电 · 支持作者'), findsNothing);
+        expect(settings.isDonationDialogShown(), isFalse);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 2));
+
+        // 2) 无新版本且启动次数达到阈值时，弹出赞助提醒并标记已展示
+        HttpOverrides.global = _MockUpdateHttpOverrides(hasUpdate: false);
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const app_main.MainApp(),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pump();
+        expect(find.text('爱发电 · 支持作者'), findsOneWidget);
+        expect(settings.isDonationDialogShown(), isTrue);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 2));
+      }
+    });
+
+    test(
+        'WindowService 关库前执行钩子、关窗异常复位 _exitFuture 允许重试且保持退出锁、代次早退注销热键与 dispose 守卫',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      final tmpDir = await Directory.systemTemp.createTemp('gh_win_exit_hook_');
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      const winChannel = MethodChannel('window_manager');
+      const trayChannel = MethodChannel('tray_manager');
+      var throwOnClose = true;
+      var windowCloseCalls = 0;
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(trayChannel, (call) async => true);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(winChannel, (call) async {
+        if (call.method == 'close') {
+          windowCloseCalls++;
+          if (throwOnClose) {
+            throwOnClose = false;
+            throw PlatformException(code: 'close_failed');
+          }
+        }
+        return true;
+      });
+
+      final settings = SettingsService();
+      await settings.init();
+      final hotkey = _CountingOverlayHotkeyService(settings);
+      await hotkey.init();
+      var overlayShownCalls = 0;
+      final windowService = WindowService(settings)
+        ..setHotkeyService(hotkey)
+        ..onShowOverlay = () {
+          overlayShownCalls++;
+        };
+      addTearDown(() async {
+        await windowService.dispose();
+        await hotkey.dispose();
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(winChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(trayChannel, null);
+        if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+      });
+
+      // 1) showOverlay 在 registerOverlayHotkeys 期间被 hideOverlay 抢占，代次早退时注销热键
+      final regGate = Completer<void>();
+      final regEntered = Completer<void>();
+      hotkey.registerGate = regGate;
+      hotkey.registerEntered = regEntered;
+      final showFut = windowService.showOverlay();
+      await regEntered.future;
+      final hideFut = windowService.hideOverlay();
+      regGate.complete();
+      await Future.wait([showFut, hideFut]);
+      expect(hotkey.unregisterCalls, greaterThanOrEqualTo(1));
+
+      // 2) forceExitApp 在 onCloseDatabase 前执行钩子；若关窗异常仅复位 _exitFuture 保留 _isExiting 拦截后续显屏且允许重试
+      final callOrder = <String>[];
+      windowService.addBeforeCloseDatabaseHook(() async {
+        callOrder.add('hook');
+      });
+      windowService.onCloseDatabase = () async {
+        callOrder.add('closeDb');
+      };
+      final shownBeforeExit = overlayShownCalls;
+      await windowService.forceExitApp();
+      expect(callOrder, ['hook', 'closeDb']);
+      expect(windowCloseCalls, 1);
+
+      await windowService.showOverlay();
+      expect(overlayShownCalls, shownBeforeExit);
+
+      await windowService.forceExitApp();
+      expect(windowCloseCalls, 2);
+
+      // 3) dispose 后注册钩子与 init 均被守卫忽略
+      await windowService.dispose();
+      var afterDisposeHookRan = false;
+      windowService.addBeforeCloseDatabaseHook(() async {
+        afterDisposeHookRan = true;
+      });
+      await windowService.init();
+      expect(afterDisposeHookRan, isFalse);
+    });
+
+    testWidgets('HomeScreen 撤销期内切入子地图前先冲刷待删队列且不跨页弹条，WindowService 关库钩子兜底删除',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      late Directory tempDir;
+      late Isar isar;
+      late GameMap mapDelA;
+      late GameMap mapDelB;
+      late GameMap mapKeep;
+
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_home_enter_flush_');
+        isar = await _openTestIsar(tempDir, 'home_enter_flush');
+        mapDelA = GameMap(name: 'SwipeDelMapA', backgroundPath: '');
+        mapDelB = GameMap(name: 'SwipeDelMapB', backgroundPath: '');
+        mapKeep = GameMap(name: 'KeepEnterMap', backgroundPath: '');
+        for (final m in [mapDelA, mapDelB, mapKeep]) {
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          isar.writeTxnSync(() {
+            isar.gameMaps.putSync(m);
+            isar.mapLayers.putSync(layer);
+            layer.map.value = m;
+            layer.map.saveSync();
+            m.layers.add(layer);
+            m.layers.saveSync();
+          });
+        }
+      });
+
+      final settings = SettingsService();
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      const winChannel = MethodChannel('window_manager');
+      const trayChannel = MethodChannel('tray_manager');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(winChannel, (call) async => true);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(trayChannel, (call) async => true);
+      final windowService = _NoOpInitWindowService(settings);
+      app_main.globalWindowService = windowService;
+
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      try {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.light(),
+              home: const HomeScreen(isActiveTab: true),
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 500));
+
+        // 1) 左滑删除 mapDelA 后在撤销期内直接点入 mapKeep，进入子地图前已先冲刷删库且不跨页残留弹条
+        await tester.drag(find.text('SwipeDelMapA'), const Offset(-500, 0));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text('已移除「SwipeDelMapA」'), findsOneWidget);
+        expect(isar.gameMaps.getSync(mapDelA.id), isNotNull);
+
+        await tester.tap(find.text('KeepEnterMap'));
+        await tester.pump();
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 25)));
+          await tester.pump(const Duration(milliseconds: 40));
+          if (find.byType(MapScreen).evaluate().isNotEmpty &&
+              isar.gameMaps.getSync(mapDelA.id) == null) {
+            break;
+          }
+        }
+        for (var i = 0; i < 6; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+        }
+        expect(find.byType(MapScreen), findsOneWidget);
+        expect(isar.gameMaps.getSync(mapDelA.id), isNull);
+        expect(find.text('已移除「SwipeDelMapA」'), findsNothing);
+
+        // 返回 HomeScreen 后左滑删除 mapDelB，在撤销期内直接触发 WindowService 关库前钩子冲刷删除
+        Navigator.of(tester.element(find.byType(MapScreen))).pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        for (var i = 0; i < 15; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+          if (find.text('SwipeDelMapB').evaluate().isNotEmpty) break;
+        }
+        await tester.drag(find.text('SwipeDelMapB'), const Offset(-500, 0));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(isar.gameMaps.getSync(mapDelB.id), isNotNull);
+
+        var dbClosedInExit = false;
+        var deletedBeforeCloseDb = false;
+        windowService.onCloseDatabase = () async {
+          // 关库前钩子必须已完成物理删库
+          deletedBeforeCloseDb = isar.gameMaps.getSync(mapDelB.id) == null;
+          dbClosedInExit = true;
+        };
+        final exitFut = windowService.forceExitApp();
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump();
+          if (dbClosedInExit) break;
+        }
+        await exitFut;
+        expect(deletedBeforeCloseDb, isTrue);
+        expect(dbClosedInExit, isTrue);
+        expect(isar.gameMaps.getSync(mapDelB.id), isNull);
+        expect(tester.takeException(), isNull);
+      } finally {
+        app_main.globalWindowService = null;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(winChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(trayChannel, null);
+        await tester.runAsync(() => isar.writeTxn(() async {}));
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 5));
+        for (var i = 0; i < 10; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump();
+        }
+        await tester.runAsync(() async {
+          await windowService.dispose();
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+          if (isar.isOpen) await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) {
+            try {
+              await tempDir.delete(recursive: true);
+            } catch (_) {}
+          }
+        });
+      }
     });
   });
 }
@@ -1258,4 +1637,183 @@ class _ThrowingOnceHotkeyService extends HotkeyService {
     }
     await super.registerOverlayHotkeys();
   }
+}
+
+class _CountingOverlayHotkeyService extends HotkeyService {
+  Completer<void>? registerGate;
+  Completer<void>? registerEntered;
+  int unregisterCalls = 0;
+
+  _CountingOverlayHotkeyService(super.settings);
+
+  @override
+  Future<void> init() async {}
+
+  @override
+  Future<void> registerOverlayHotkeys() async {
+    if (registerEntered != null && !registerEntered!.isCompleted) {
+      registerEntered!.complete();
+    }
+    if (registerGate != null) {
+      await registerGate!.future;
+    }
+  }
+
+  @override
+  Future<void> unregisterOverlayHotkeys() async {
+    unregisterCalls++;
+  }
+}
+
+class _MockUpdateHttpOverrides extends HttpOverrides {
+  final bool hasUpdate;
+
+  _MockUpdateHttpOverrides({required this.hasUpdate});
+
+  @override
+  HttpClient createHttpClient(SecurityContext? context) {
+    return _FakeUpdateHttpClient(hasUpdate: hasUpdate);
+  }
+}
+
+class _FakeUpdateHttpClient implements HttpClient {
+  final bool hasUpdate;
+
+  _FakeUpdateHttpClient({required this.hasUpdate});
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) async =>
+      _FakeUpdateHttpRequest(hasUpdate: hasUpdate, uri: url);
+
+  @override
+  Future<HttpClientRequest> openUrl(String method, Uri url) async =>
+      _FakeUpdateHttpRequest(hasUpdate: hasUpdate, uri: url);
+
+  @override
+  void close({bool force = false}) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeUpdateHttpRequest implements HttpClientRequest {
+  final bool hasUpdate;
+  @override
+  final Uri uri;
+  @override
+  final HttpHeaders headers = _FakeHttpHeaders();
+  @override
+  bool followRedirects = true;
+  @override
+  int maxRedirects = 5;
+  @override
+  int contentLength = -1;
+  @override
+  bool persistentConnection = true;
+
+  _FakeUpdateHttpRequest({required this.hasUpdate, required this.uri});
+
+  @override
+  void add(List<int> data) {}
+
+  @override
+  Future<dynamic> addStream(Stream<List<int>> stream) async {
+    await stream.drain<void>();
+  }
+
+  @override
+  Future<HttpClientResponse> get done async =>
+      _FakeUpdateHttpResponse(hasUpdate: hasUpdate);
+
+  @override
+  Future<HttpClientResponse> close() async =>
+      _FakeUpdateHttpResponse(hasUpdate: hasUpdate);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeUpdateHttpResponse extends Stream<List<int>>
+    implements HttpClientResponse {
+  final bool hasUpdate;
+
+  _FakeUpdateHttpResponse({required this.hasUpdate});
+
+  @override
+  int get statusCode => hasUpdate ? HttpStatus.ok : HttpStatus.notFound;
+
+  @override
+  HttpHeaders get headers => _FakeHttpHeaders();
+
+  @override
+  bool get isRedirect => false;
+
+  @override
+  bool get persistentConnection => false;
+
+  @override
+  String get reasonPhrase => hasUpdate ? 'OK' : 'Not Found';
+
+  @override
+  List<RedirectInfo> get redirects => const [];
+
+  @override
+  HttpClientResponseCompressionState get compressionState =>
+      HttpClientResponseCompressionState.notCompressed;
+
+  @override
+  int get contentLength => -1;
+
+  @override
+  StreamSubscription<List<int>> listen(
+    void Function(List<int> event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) {
+    final bytes = hasUpdate
+        ? utf8.encode(jsonEncode({
+            'versionCode': 999,
+            'versionName': '99.0.0',
+            'content': '第15轮测试更新',
+            'downloadUrl': 'https://example.com/app.zip',
+          }))
+        : const <int>[];
+    return Stream<List<int>>.fromIterable(
+      bytes.isEmpty ? const <List<int>>[] : <List<int>>[bytes],
+    ).listen(
+      onData,
+      onError: onError,
+      onDone: onDone,
+      cancelOnError: cancelOnError,
+    );
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeHttpHeaders implements HttpHeaders {
+  final Map<String, List<String>> _values = {};
+
+  @override
+  void add(String name, Object value, {bool preserveHeaderCase = false}) {
+    _values.putIfAbsent(name.toLowerCase(), () => []).add(value.toString());
+  }
+
+  @override
+  void set(String name, Object value, {bool preserveHeaderCase = false}) {
+    _values[name.toLowerCase()] = [value.toString()];
+  }
+
+  @override
+  void forEach(void Function(String name, List<String> values) action) {
+    _values.forEach(action);
+  }
+
+  @override
+  String? value(String name) => _values[name.toLowerCase()]?.firstOrNull;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

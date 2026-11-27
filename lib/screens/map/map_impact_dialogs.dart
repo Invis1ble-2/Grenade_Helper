@@ -155,20 +155,37 @@ Future<void> recordDeletedImpactGroupTombstone(
 bool isGrenadeUnassignedToGroup(Grenade g, Set<int> validGroupIds) =>
     g.impactGroupId == null || !validGroupIds.contains(g.impactGroupId);
 
-// 加载与当前爆点坐标匹配的自定义分组（阈值与聚合阈值一致为 0.02）
+// 优先保留当前簇成员绑定的同层分组，未被他簇占用的空分组按距离保留
 Future<List<ImpactGroup>> loadImpactGroups(
   Isar isar,
   GrenadeCluster? cluster,
-  int? layerId,
-) async {
+  int? layerId, {
+  double threshold = 0.02,
+}) async {
   if (cluster == null || layerId == null) return [];
   final allGroups =
       await isar.impactGroups.filter().layerIdEqualTo(layerId).findAll();
-  const threshold = 0.02;
+  if (allGroups.isEmpty) return [];
+  final clusterGrenadeIds = cluster.grenades.map((g) => g.id).toSet();
+  final referencedIds =
+      cluster.grenades.map((g) => g.impactGroupId).whereType<int>().toSet();
+  final layerGrenades =
+      await isar.grenades.filter().layer((q) => q.idEqualTo(layerId)).findAll();
+  final otherOccupiedGroupIds = <int>{};
+  for (final g in layerGrenades) {
+    if (clusterGrenadeIds.contains(g.id)) continue;
+    final groupId = g.impactGroupId;
+    if (groupId != null) {
+      otherOccupiedGroupIds.add(groupId);
+    }
+  }
+  final thresholdSq = threshold * threshold;
   return allGroups.where((g) {
+    if (referencedIds.contains(g.id)) return true;
+    if (otherOccupiedGroupIds.contains(g.id)) return false;
     final dx = (g.impactXRatio - cluster.xRatio).abs();
     final dy = (g.impactYRatio - cluster.yRatio).abs();
-    return (dx * dx + dy * dy) < threshold * threshold;
+    return (dx * dx + dy * dy) < thresholdSq;
   }).toList();
 }
 
@@ -178,6 +195,7 @@ class MapImpactTypeSelector extends ConsumerWidget {
   final int? layerId;
   final bool isEditMode;
   final bool useLegacyMarkers;
+  final List<ImpactGroup>? customGroups;
   final void Function(void Function())? setPanelState;
   final void Function(int? groupId, int? typeFilter) onSelectImpactFilter;
   final Future<void> Function(
@@ -194,6 +212,7 @@ class MapImpactTypeSelector extends ConsumerWidget {
     required this.layerId,
     required this.isEditMode,
     required this.useLegacyMarkers,
+    this.customGroups,
     required this.setPanelState,
     required this.onSelectImpactFilter,
     required this.onOpenGroupImpactAreaDrawing,
@@ -203,217 +222,223 @@ class MapImpactTypeSelector extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final isar = ref.read(isarProvider);
+    if (customGroups != null) {
+      return _buildContent(context, isar, customGroups!);
+    }
     return FutureBuilder<List<ImpactGroup>>(
       future: loadImpactGroups(isar, cluster, layerId),
-      builder: (context, snapshot) {
-        final customGroups = snapshot.data ?? [];
-        final validGroupIds = customGroups.map((g) => g.id).toSet();
-        final allGrenades = typeGroups.values.expand((e) => e).toList();
-        final unassignedGrenades = allGrenades
-            .where((g) => isGrenadeUnassignedToGroup(g, validGroupIds))
-            .toList();
+      builder: (context, snapshot) =>
+          _buildContent(context, isar, snapshot.data ?? []),
+    );
+  }
 
-        if (customGroups.isEmpty && unassignedGrenades.isEmpty) {
-          return Center(
-            child: Padding(
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.folder_open,
-                      size: 48,
-                      color: Colors.purpleAccent.withValues(alpha: 0.5)),
-                  const SizedBox(height: 12),
-                  Text("暂无分组和道具",
-                      style: TextStyle(
-                          color: Theme.of(context).textTheme.bodySmall?.color,
-                          fontSize: 14)),
-                  const SizedBox(height: 8),
-                  Text("点击右上角 + 按钮创建分组或添加道具",
-                      style: TextStyle(
-                          color: Theme.of(context)
-                              .textTheme
-                              .bodySmall
-                              ?.color
-                              ?.withValues(alpha: 0.6),
-                          fontSize: 12)),
-                ],
+  Widget _buildContent(
+    BuildContext context,
+    Isar isar,
+    List<ImpactGroup> resolvedGroups,
+  ) {
+    final validGroupIds = resolvedGroups.map((g) => g.id).toSet();
+    final allGrenades = typeGroups.values.expand((e) => e).toList();
+    final unassignedGrenades = allGrenades
+        .where((g) => isGrenadeUnassignedToGroup(g, validGroupIds))
+        .toList();
+
+    if (resolvedGroups.isEmpty && unassignedGrenades.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.folder_open,
+                  size: 48, color: Colors.purpleAccent.withValues(alpha: 0.5)),
+              const SizedBox(height: 12),
+              Text("暂无分组和道具",
+                  style: TextStyle(
+                      color: Theme.of(context).textTheme.bodySmall?.color,
+                      fontSize: 14)),
+              const SizedBox(height: 8),
+              Text("点击右上角 + 按钮创建分组或添加道具",
+                  style: TextStyle(
+                      color: Theme.of(context)
+                          .textTheme
+                          .bodySmall
+                          ?.color
+                          ?.withValues(alpha: 0.6),
+                      fontSize: 12)),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return ListView(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      children: [
+        if (unassignedGrenades.isNotEmpty || resolvedGroups.isEmpty)
+          ListTile(
+            leading: Container(
+              width: 40,
+              height: 40,
+              decoration: BoxDecoration(
+                color: Colors.grey.withValues(alpha: 0.2),
+                shape: BoxShape.circle,
+                border: Border.all(color: Colors.grey, width: 2),
+              ),
+              child: const Icon(Icons.inbox, size: 20, color: Colors.grey),
+            ),
+            title: const Text("未分类",
+                style: TextStyle(
+                    color: Colors.grey,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 14)),
+            subtitle: Text("${unassignedGrenades.length} 个投掷点",
+                style: TextStyle(
+                    color: Theme.of(context).textTheme.bodySmall?.color,
+                    fontSize: 12)),
+            trailing: Icon(Icons.chevron_right,
+                color: Colors.grey.withValues(alpha: 0.7)),
+            onTap: () {
+              onSelectImpactFilter(-1, null);
+              setPanelState?.call(() {});
+            },
+          ),
+        if (resolvedGroups.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: Row(
+              children: [
+                Container(
+                    width: 20,
+                    height: 1,
+                    color: Colors.purpleAccent.withValues(alpha: 0.5)),
+                const SizedBox(width: 8),
+                Text("自定义分组",
+                    style: TextStyle(
+                        color: Colors.purpleAccent.withValues(alpha: 0.8),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500)),
+                const SizedBox(width: 8),
+                Expanded(
+                    child: Container(
+                        height: 1,
+                        color: Colors.purpleAccent.withValues(alpha: 0.5))),
+              ],
+            ),
+          ),
+        ...resolvedGroups.map((group) {
+          final typeColor = mapGroupTypeColor(group.type);
+          final groupGrenades =
+              allGrenades.where((g) => g.impactGroupId == group.id).toList();
+
+          return ListTile(
+            leading: Container(
+              width: 40,
+              height: 40,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: Colors.purpleAccent.withValues(alpha: 0.2),
+                shape: BoxShape.circle,
+                border: Border.all(color: Colors.purpleAccent, width: 2),
+              ),
+              child: GrenadeTypeIcon(
+                type: group.type,
+                size: useLegacyMarkers ? 21 : 26,
+                color: typeColor,
               ),
             ),
+            title: Text(group.name,
+                style: const TextStyle(
+                    color: Colors.purpleAccent,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 14)),
+            subtitle: Text(
+                "${mapTypeName(group.type)} · ${groupGrenades.length} 个投掷点",
+                style: TextStyle(
+                    color: Theme.of(context).textTheme.bodySmall?.color,
+                    fontSize: 12)),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if ((group.type == GrenadeType.smoke ||
+                        group.type == GrenadeType.molotov) &&
+                    layerId != null &&
+                    isEditMode)
+                  IconButton(
+                    onPressed: () {
+                      if (groupGrenades.isEmpty) {
+                        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('该分组暂无道具，请先往分组分配道具后再绘制爆点区域'),
+                            backgroundColor: Colors.orange,
+                            behavior: SnackBarBehavior.floating,
+                            duration: Duration(seconds: 2),
+                          ),
+                        );
+                        return;
+                      }
+                      onOpenGroupImpactAreaDrawing(
+                        group,
+                        groupGrenades,
+                        setPanelState,
+                      );
+                    },
+                    icon: const Icon(Icons.brush),
+                    color: Colors.amber,
+                    iconSize: 18,
+                    padding: EdgeInsets.zero,
+                    constraints:
+                        const BoxConstraints(minWidth: 32, minHeight: 32),
+                    tooltip: "绘制分组爆点范围",
+                  ),
+                if (isEditMode)
+                  IconButton(
+                    onPressed: () => showAssignGrenadesToGroupDialog(
+                      context: context,
+                      isar: isar,
+                      group: group,
+                      allGrenades: allGrenades,
+                      useLegacyMarkers: useLegacyMarkers,
+                      setPanelState: setPanelState,
+                      onSaved: onParentRefresh,
+                    ),
+                    icon: const Icon(Icons.playlist_add),
+                    color: Colors.amber,
+                    iconSize: 18,
+                    padding: EdgeInsets.zero,
+                    constraints:
+                        const BoxConstraints(minWidth: 32, minHeight: 32),
+                    tooltip: "分类投掷点",
+                  ),
+                if (isEditMode)
+                  IconButton(
+                    onPressed: () => deleteImpactGroup(
+                      context: context,
+                      isar: isar,
+                      group: group,
+                      setPanelState: setPanelState,
+                      onDeleted: onParentRefresh,
+                    ),
+                    icon: const Icon(Icons.delete_outline),
+                    color: Colors.red.withValues(alpha: 0.7),
+                    iconSize: 18,
+                    padding: EdgeInsets.zero,
+                    constraints:
+                        const BoxConstraints(minWidth: 32, minHeight: 32),
+                    tooltip: "删除分组",
+                  ),
+                Icon(Icons.chevron_right,
+                    color: Colors.purpleAccent.withValues(alpha: 0.7)),
+              ],
+            ),
+            onTap: () {
+              onSelectImpactFilter(group.id, group.type);
+              setPanelState?.call(() {});
+            },
           );
-        }
-
-        return ListView(
-          padding: const EdgeInsets.symmetric(vertical: 8),
-          children: [
-            if (unassignedGrenades.isNotEmpty || customGroups.isEmpty)
-              ListTile(
-                leading: Container(
-                  width: 40,
-                  height: 40,
-                  decoration: BoxDecoration(
-                    color: Colors.grey.withValues(alpha: 0.2),
-                    shape: BoxShape.circle,
-                    border: Border.all(color: Colors.grey, width: 2),
-                  ),
-                  child: const Icon(Icons.inbox, size: 20, color: Colors.grey),
-                ),
-                title: const Text("未分类",
-                    style: TextStyle(
-                        color: Colors.grey,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 14)),
-                subtitle: Text("${unassignedGrenades.length} 个投掷点",
-                    style: TextStyle(
-                        color: Theme.of(context).textTheme.bodySmall?.color,
-                        fontSize: 12)),
-                trailing: Icon(Icons.chevron_right,
-                    color: Colors.grey.withValues(alpha: 0.7)),
-                onTap: () {
-                  onSelectImpactFilter(-1, null);
-                  setPanelState?.call(() {});
-                },
-              ),
-            if (customGroups.isNotEmpty)
-              Padding(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                child: Row(
-                  children: [
-                    Container(
-                        width: 20,
-                        height: 1,
-                        color: Colors.purpleAccent.withValues(alpha: 0.5)),
-                    const SizedBox(width: 8),
-                    Text("自定义分组",
-                        style: TextStyle(
-                            color: Colors.purpleAccent.withValues(alpha: 0.8),
-                            fontSize: 12,
-                            fontWeight: FontWeight.w500)),
-                    const SizedBox(width: 8),
-                    Expanded(
-                        child: Container(
-                            height: 1,
-                            color: Colors.purpleAccent.withValues(alpha: 0.5))),
-                  ],
-                ),
-              ),
-            ...customGroups.map((group) {
-              final typeColor = mapGroupTypeColor(group.type);
-              final groupGrenades = allGrenades
-                  .where((g) => g.impactGroupId == group.id)
-                  .toList();
-
-              return ListTile(
-                leading: Container(
-                  width: 40,
-                  height: 40,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: Colors.purpleAccent.withValues(alpha: 0.2),
-                    shape: BoxShape.circle,
-                    border: Border.all(color: Colors.purpleAccent, width: 2),
-                  ),
-                  child: GrenadeTypeIcon(
-                    type: group.type,
-                    size: useLegacyMarkers ? 21 : 26,
-                    color: typeColor,
-                  ),
-                ),
-                title: Text(group.name,
-                    style: const TextStyle(
-                        color: Colors.purpleAccent,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 14)),
-                subtitle: Text(
-                    "${mapTypeName(group.type)} · ${groupGrenades.length} 个投掷点",
-                    style: TextStyle(
-                        color: Theme.of(context).textTheme.bodySmall?.color,
-                        fontSize: 12)),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if ((group.type == GrenadeType.smoke ||
-                            group.type == GrenadeType.molotov) &&
-                        layerId != null &&
-                        isEditMode)
-                      IconButton(
-                        onPressed: () {
-                          if (groupGrenades.isEmpty) {
-                            ScaffoldMessenger.of(context).hideCurrentSnackBar();
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text('该分组暂无道具，请先往分组分配道具后再绘制爆点区域'),
-                                backgroundColor: Colors.orange,
-                                behavior: SnackBarBehavior.floating,
-                                duration: Duration(seconds: 2),
-                              ),
-                            );
-                            return;
-                          }
-                          onOpenGroupImpactAreaDrawing(
-                            group,
-                            groupGrenades,
-                            setPanelState,
-                          );
-                        },
-                        icon: const Icon(Icons.brush),
-                        color: Colors.amber,
-                        iconSize: 18,
-                        padding: EdgeInsets.zero,
-                        constraints:
-                            const BoxConstraints(minWidth: 32, minHeight: 32),
-                        tooltip: "绘制分组爆点范围",
-                      ),
-                    if (isEditMode)
-                      IconButton(
-                        onPressed: () => showAssignGrenadesToGroupDialog(
-                          context: context,
-                          isar: isar,
-                          group: group,
-                          allGrenades: allGrenades,
-                          useLegacyMarkers: useLegacyMarkers,
-                          setPanelState: setPanelState,
-                          onSaved: onParentRefresh,
-                        ),
-                        icon: const Icon(Icons.playlist_add),
-                        color: Colors.amber,
-                        iconSize: 18,
-                        padding: EdgeInsets.zero,
-                        constraints:
-                            const BoxConstraints(minWidth: 32, minHeight: 32),
-                        tooltip: "分类投掷点",
-                      ),
-                    if (isEditMode)
-                      IconButton(
-                        onPressed: () => deleteImpactGroup(
-                          context: context,
-                          isar: isar,
-                          group: group,
-                          setPanelState: setPanelState,
-                          onDeleted: onParentRefresh,
-                        ),
-                        icon: const Icon(Icons.delete_outline),
-                        color: Colors.red.withValues(alpha: 0.7),
-                        iconSize: 18,
-                        padding: EdgeInsets.zero,
-                        constraints:
-                            const BoxConstraints(minWidth: 32, minHeight: 32),
-                        tooltip: "删除分组",
-                      ),
-                    Icon(Icons.chevron_right,
-                        color: Colors.purpleAccent.withValues(alpha: 0.7)),
-                  ],
-                ),
-                onTap: () {
-                  onSelectImpactFilter(group.id, group.type);
-                  setPanelState?.call(() {});
-                },
-              );
-            }),
-          ],
-        );
-      },
+        }),
+      ],
     );
   }
 }

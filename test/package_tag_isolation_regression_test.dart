@@ -6000,6 +6000,482 @@ void main() {
       expect(secondPreview!.changedImpactGroupCount, 0);
     });
   });
+
+  group('第十五轮标签语义碰撞保留、墓碑补写与区域静默计数回归', () {
+    test('同语义标签碰撞保留 updatedAt 较新本地 occupant，预览/冲突与导入一致且写入淘汰旧 tagUuid 墓碑',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_tag_semantic_occ_');
+      final isar = await _openTestIsar(
+        tempDir,
+        'tag_sem_occ_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final t100 = DateTime(2026, 11, 27, 10, 0);
+      final t200 = DateTime(2026, 11, 27, 10, 10);
+      final t300 = DateTime(2026, 11, 27, 10, 20);
+      final (map, layer) = await _createMapWithDefaultLayer(isar, 'Mirage');
+
+      late Tag tagA;
+      late Tag occupant;
+      late Grenade gA;
+      late Grenade gOcc;
+      await isar.writeTxn(() async {
+        tagA = Tag(
+          tagUuid: 'uuid-old-a',
+          name: '旧名A',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.custom,
+          mapId: map.id,
+          updated: t100,
+        );
+        occupant = Tag(
+          tagUuid: 'uuid-new-occ',
+          name: '目标语义',
+          colorValue: 0xFF2196F3,
+          dimension: TagDimension.custom,
+          mapId: map.id,
+          updated: t300,
+        );
+        await isar.tags.putAll([tagA, occupant]);
+        gA = Grenade(
+          title: '标签A道具',
+          type: GrenadeType.smoke,
+          xRatio: 0.2,
+          yRatio: 0.2,
+          uniqueId: 'g-sem-a',
+          created: t100,
+          updated: t100,
+        )..layer.value = layer;
+        gOcc = Grenade(
+          title: '占用者道具',
+          type: GrenadeType.flash,
+          xRatio: 0.4,
+          yRatio: 0.4,
+          uniqueId: 'g-sem-occ',
+          created: t100,
+          updated: t100,
+        )..layer.value = layer;
+        await isar.grenades.putAll([gA, gOcc]);
+        await gA.layer.save();
+        await gOcc.layer.save();
+        await isar.grenadeTags.putAll([
+          GrenadeTag(grenadeId: gA.id, tagId: tagA.id),
+          GrenadeTag(grenadeId: gOcc.id, tagId: occupant.id),
+        ]);
+      });
+
+      final pkgPath = p.join(tempDir.path, 'tag_semantic_occ.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_sem_occ'),
+          zipPath: pkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            'tags': [
+              {
+                'tagUuid': 'uuid-old-a',
+                'mapName': 'Mirage',
+                'name': '目标语义',
+                'colorValue': 0xFFFF9800,
+                'dimension': TagDimension.custom,
+                'isSystem': false,
+                'sortOrder': 0,
+                'createdAt': t100.millisecondsSinceEpoch,
+                'updatedAt': t200.millisecondsSinceEpoch,
+              },
+            ],
+            'grenades': const [],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+
+      final dataService = DataService(isar);
+      final preview = await dataService.previewPackage(
+        pkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(preview, isNotNull);
+      final conflicts = await PackageConflictCollector(
+        isar,
+        LanSyncPackageBuilder(isar, PackageExportEngine(isar)),
+      ).collectTagConflicts(
+        preview!,
+        const {},
+      );
+      expect(conflicts.tagConflicts, isEmpty);
+
+      await dataService.importFromPreview(
+        preview,
+        const {},
+        mode: ImportPackageMode.lanSync,
+      );
+
+      // 保留 updatedAt 较新的 occupant，淘汰旧改名 tagA
+      expect(await isar.tags.get(tagA.id), isNull);
+      final kept = await isar.tags.get(occupant.id);
+      expect(kept, isNotNull);
+      expect(kept!.tagUuid, 'uuid-new-occ');
+      expect(kept.updatedAt, t300);
+
+      final linksA =
+          await isar.grenadeTags.filter().grenadeIdEqualTo(gA.id).findAll();
+      expect(linksA.map((e) => e.tagId).toList(), [occupant.id]);
+
+      final tombstones = await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const {LanSyncEntityTombstoneType.tag},
+      );
+      expect(
+        tombstones.values.any((t) => t.entityKey == 'uuid-old-a'),
+        isTrue,
+      );
+    });
+
+    test('语义收养替换旧 tagUuid 时写入淘汰 tag 墓碑并保留存活区域', () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_tag_adopt_tomb_');
+      final isar = await _openTestIsar(
+        tempDir,
+        'tag_adopt_tomb_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final t100 = DateTime(2026, 11, 27, 11, 0);
+      final t300 = DateTime(2026, 11, 27, 11, 20);
+      final (map, layer) = await _createMapWithDefaultLayer(isar, 'Mirage');
+
+      late Tag oldAreaTag;
+      await isar.writeTxn(() async {
+        oldAreaTag = Tag(
+          tagUuid: 'uuid-area-old',
+          name: 'A大old',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          mapId: map.id,
+          updated: t100,
+        );
+        await isar.tags.put(oldAreaTag);
+        await isar.mapAreas.put(
+          MapArea(
+            name: 'A大old',
+            colorValue: 0xFF4CAF50,
+            strokes:
+                '[{"isShape":true,"points":[{"x":0.1,"y":0.1},{"x":0.3,"y":0.1},{"x":0.3,"y":0.3}]}]',
+            mapId: map.id,
+            layerId: layer.id,
+            tagId: oldAreaTag.id,
+            createdAt: t100,
+            updated: t100,
+          ),
+        );
+      });
+
+      final pkgPath = p.join(tempDir.path, 'tag_adopt_tomb.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_adopt_tomb'),
+          zipPath: pkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            'tags': [
+              {
+                'tagUuid': 'uuid-area-adopted',
+                'mapName': 'Mirage',
+                'name': 'A大old',
+                'colorValue': 0xFF2196F3,
+                'dimension': TagDimension.area,
+                'isSystem': false,
+                'sortOrder': 0,
+                'createdAt': t100.millisecondsSinceEpoch,
+                'updatedAt': t300.millisecondsSinceEpoch,
+              },
+            ],
+            'grenades': const [],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+
+      final dataService = DataService(isar);
+      final preview = await dataService.previewPackage(
+        pkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      await dataService.importFromPreview(
+        preview!,
+        const {},
+        mode: ImportPackageMode.lanSync,
+      );
+
+      final adopted = await isar.tags.get(oldAreaTag.id);
+      expect(adopted, isNotNull);
+      expect(adopted!.tagUuid, 'uuid-area-adopted');
+      expect(
+        await isar.mapAreas.filter().tagIdEqualTo(oldAreaTag.id).findAll(),
+        hasLength(1),
+      );
+
+      final tombstones = await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const {
+          LanSyncEntityTombstoneType.tag,
+          LanSyncEntityTombstoneType.area,
+        },
+      );
+      final tagTomb = tombstones.values.where(
+        (t) =>
+            t.entityType == LanSyncEntityTombstoneType.tag &&
+            t.entityKey == 'uuid-area-old',
+      );
+      expect(tagTomb, hasLength(1));
+      expect(tagTomb.single.payload['deleteRelatedAreas'], isFalse);
+      // 原区域层仍在存活标签名下保留，不应误写该层 area 删除墓碑
+      expect(
+        tombstones.values.any(
+          (t) =>
+              t.entityType == LanSyncEntityTombstoneType.area &&
+              t.entityKey ==
+                  buildAreaTombstoneKey(
+                    tagUuid: 'uuid-area-old',
+                    layerName: 'Default',
+                  ),
+        ),
+        isFalse,
+      );
+    });
+
+    test('同内容较新时间戳区域静默推进 updatedAt 时预览与导入计数不虚增，仅清理重复区域时计数', () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_area_silent_count_');
+      final isar = await _openTestIsar(
+        tempDir,
+        'area_silent_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final t100 = DateTime(2026, 11, 27, 12, 0);
+      final t200 = DateTime(2026, 11, 27, 12, 10);
+      final (map, layer) = await _createMapWithDefaultLayer(isar, 'Mirage');
+      const strokesJson =
+          '[{"isShape":true,"points":[{"x":0.1,"y":0.1},{"x":0.3,"y":0.1},{"x":0.3,"y":0.3}]}]';
+
+      late Tag tagSingle;
+      late Tag tagDup;
+      late MapArea singleArea;
+      await isar.writeTxn(() async {
+        tagSingle = Tag(
+          tagUuid: 'area-single-uuid',
+          name: '单区',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          mapId: map.id,
+          updated: t100,
+        );
+        tagDup = Tag(
+          tagUuid: 'area-dup-uuid',
+          name: '重复区',
+          colorValue: 0xFF2196F3,
+          dimension: TagDimension.area,
+          mapId: map.id,
+          updated: t100,
+        );
+        await isar.tags.putAll([tagSingle, tagDup]);
+        singleArea = MapArea(
+          name: '单区',
+          colorValue: 0xFF4CAF50,
+          strokes: strokesJson,
+          mapId: map.id,
+          layerId: layer.id,
+          tagId: tagSingle.id,
+          createdAt: t100,
+          updated: t100,
+        );
+        await isar.mapAreas.putAll([
+          singleArea,
+          MapArea(
+            name: '重复区',
+            colorValue: 0xFF2196F3,
+            strokes: strokesJson,
+            mapId: map.id,
+            layerId: layer.id,
+            tagId: tagDup.id,
+            createdAt: t100,
+            updated: t100,
+          ),
+          MapArea(
+            name: '重复区',
+            colorValue: 0xFF2196F3,
+            strokes: strokesJson,
+            mapId: map.id,
+            layerId: layer.id,
+            tagId: tagDup.id,
+            createdAt: t100,
+            updated: t100,
+          ),
+        ]);
+      });
+
+      final singlePkgPath = p.join(tempDir.path, 'single_area_silent.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_single_area'),
+          zipPath: singlePkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            'tags': [
+              {
+                'tagUuid': 'area-single-uuid',
+                'mapName': 'Mirage',
+                'name': '单区',
+                'colorValue': 0xFF4CAF50,
+                'dimension': TagDimension.area,
+                'isSystem': false,
+                'sortOrder': 0,
+                'createdAt': t100.millisecondsSinceEpoch,
+                'updatedAt': t100.millisecondsSinceEpoch,
+              },
+            ],
+            'areas': [
+              {
+                'tagUuid': 'area-single-uuid',
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'name': '单区',
+                'colorValue': 0xFF4CAF50,
+                'strokes': strokesJson,
+                'createdAt': t100.millisecondsSinceEpoch,
+                'updatedAt': t200.millisecondsSinceEpoch,
+              },
+            ],
+            'grenades': [
+              {
+                'uniqueId': 'area-silent-anchor-g1',
+                'title': '静默区域锚点烟',
+                'type': GrenadeType.smoke,
+                'team': TeamType.t,
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'x': 0.5,
+                'y': 0.5,
+                'createdAt': t100.millisecondsSinceEpoch,
+                'updatedAt': t200.millisecondsSinceEpoch,
+                'steps': const [],
+              },
+            ],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+
+      final dataService = DataService(isar);
+      final singlePreview = await dataService.previewPackage(
+        singlePkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(singlePreview!.changedAreaCount, 0);
+      final singleResult = await dataService.importFromPreview(
+        singlePreview,
+        const {'area-silent-anchor-g1'},
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(singleResult, isNot(contains('区域')));
+      expect((await isar.mapAreas.get(singleArea.id))!.updatedAt, t200);
+
+      final dupPkgPath = p.join(tempDir.path, 'dup_area_cleanup.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_dup_area'),
+          zipPath: dupPkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            'tags': [
+              {
+                'tagUuid': 'area-dup-uuid',
+                'mapName': 'Mirage',
+                'name': '重复区',
+                'colorValue': 0xFF2196F3,
+                'dimension': TagDimension.area,
+                'isSystem': false,
+                'sortOrder': 1,
+                'createdAt': t100.millisecondsSinceEpoch,
+                'updatedAt': t100.millisecondsSinceEpoch,
+              },
+            ],
+            'areas': [
+              {
+                'tagUuid': 'area-dup-uuid',
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'name': '重复区',
+                'colorValue': 0xFF2196F3,
+                'strokes': strokesJson,
+                'createdAt': t100.millisecondsSinceEpoch,
+                'updatedAt': t200.millisecondsSinceEpoch,
+              },
+            ],
+            'grenades': [
+              {
+                'uniqueId': 'area-dup-anchor-g1',
+                'title': '重复区域锚点烟',
+                'type': GrenadeType.smoke,
+                'team': TeamType.t,
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'x': 0.6,
+                'y': 0.6,
+                'createdAt': t100.millisecondsSinceEpoch,
+                'updatedAt': t200.millisecondsSinceEpoch,
+                'steps': const [],
+              },
+            ],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+
+      final dupPreview = await dataService.previewPackage(
+        dupPkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      final dupResult = await dataService.importFromPreview(
+        dupPreview!,
+        const {'area-dup-anchor-g1'},
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(dupResult, contains('区域'));
+      final remainingDupAreas =
+          await isar.mapAreas.filter().tagIdEqualTo(tagDup.id).findAll();
+      expect(remainingDupAreas.length, 1);
+    });
+  });
 }
 
 class _PkgOverlaySpy extends OverlayIpcServer {

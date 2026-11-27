@@ -84,8 +84,7 @@ class ImpactPointSectionCard extends StatelessWidget {
         (isWallbang &&
             grenade.impactXRatio != null &&
             grenade.impactYRatio != null);
-    final canClear = (!throwMode || hasThrowPoint) &&
-        (hasTargetPoint || hasResidualImpactData);
+    final canClear = hasTargetPoint || hasResidualImpactData;
 
     return Container(
       margin: const EdgeInsets.only(bottom: 12),

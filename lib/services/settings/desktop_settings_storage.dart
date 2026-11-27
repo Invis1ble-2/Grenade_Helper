@@ -269,6 +269,19 @@ class DesktopSettingsStorage {
     Directory source,
     Directory destination, {
     Set<String> excludedRootEntries = const {},
+  }) =>
+      _copyDirectoryInternal(
+        source,
+        destination,
+        excludedRootEntries: excludedRootEntries,
+        isRoot: true,
+      );
+
+  static Future<void> _copyDirectoryInternal(
+    Directory source,
+    Directory destination, {
+    Set<String> excludedRootEntries = const {},
+    required bool isRoot,
   }) async {
     if (!destination.existsSync()) {
       await destination.create(recursive: true);
@@ -287,9 +300,17 @@ class DesktopSettingsStorage {
       }
       final targetPath = path.join(destination.absolute.path, baseName);
       if (entity is Directory) {
-        await copyDirectory(entity, Directory(targetPath));
+        await _copyDirectoryInternal(
+          entity,
+          Directory(targetPath),
+          isRoot: false,
+        );
       } else if (entity is File) {
-        await _copyFileSafely(entity, File(targetPath));
+        if (isRoot && lowerName == _settingsFileName) {
+          await _enqueueIo(() => _copyFileSafely(entity, File(targetPath)));
+        } else {
+          await _copyFileSafely(entity, File(targetPath));
+        }
       }
     }
   }

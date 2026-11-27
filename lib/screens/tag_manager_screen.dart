@@ -205,9 +205,30 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
         return;
       }
 
+      int? resolvedLayerId = sourceArea.layerId;
+      if (resolvedLayerId == null) {
+        final gameMap = await isar.gameMaps.get(widget.mapId);
+        if (gameMap == null) return;
+        await gameMap.layers.load();
+        if (!mounted) return;
+        final layers = gameMap.layers.toList()
+          ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+        if (layers.isEmpty) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('当前地图没有楼层，无法复用区域'),
+            backgroundColor: Colors.red,
+          ));
+          return;
+        }
+        final pickedLayer =
+            layers.length == 1 ? layers.first : await _selectLayer(layers);
+        if (pickedLayer == null || !mounted) return;
+        resolvedLayerId = pickedLayer.id;
+      }
+
       final sameLayerArea = await _findLatestAreaForTag(
         tag.id,
-        layerId: sourceArea.layerId,
+        layerId: resolvedLayerId,
         matchLayer: true,
       );
       final MapArea targetArea;
@@ -217,7 +238,7 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
           name: tag.name,
           colorValue: tag.colorValue,
           strokes: sourceArea.strokes,
-          layerId: sourceArea.layerId,
+          layerId: resolvedLayerId,
         );
         targetArea = sameLayerArea;
       } else {
@@ -226,7 +247,7 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
           colorValue: tag.colorValue,
           strokes: sourceArea.strokes,
           mapId: widget.mapId,
-          layerId: sourceArea.layerId,
+          layerId: resolvedLayerId,
           existingTagId: tag.id,
         );
       }

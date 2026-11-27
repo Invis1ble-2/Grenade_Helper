@@ -233,13 +233,13 @@ class OverlayIpcServer {
       }
 
       final socket = await WebSocketTransformer.upgrade(request);
-      if (_disposed) {
+      if (_disposed || token != _token) {
         await _closeWebSocketQuietly(socket);
         return;
       }
       final generation = ++_socketGeneration;
       await _closeSocketQuietly();
-      if (_disposed || generation != _socketGeneration) {
+      if (_disposed || generation != _socketGeneration || token != _token) {
         await _closeWebSocketQuietly(socket);
         return;
       }
@@ -320,6 +320,7 @@ class OverlayIpcServer {
         );
       }
       if (isCurrent && !_disposed) {
+        unawaited(_closeSocketQuietly());
         _cancelGrenadeWatcher();
         onOverlayHidden?.call();
       }
@@ -421,6 +422,7 @@ class OverlayIpcServer {
 
   void _handleSocketClosed(WebSocket closedSocket) {
     if (_socket != closedSocket) return;
+    final wasReady = _readyCompleter == null;
     _socket = null;
     _completePendingReleaseAcks();
     _cancelGrenadeWatcher();
@@ -430,6 +432,16 @@ class OverlayIpcServer {
       _readyCompleter!.completeError(StateError('Overlay socket closed'));
     }
     unawaited(_closeWebSocketQuietly(closedSocket));
+    if (!_disposed && wasReady) {
+      final proc = _process;
+      _process = null;
+      if (proc != null) {
+        try {
+          proc.kill();
+        } catch (_) {}
+      }
+      onOverlayHidden?.call();
+    }
   }
 
   void _rebindGrenadeWatcher() {

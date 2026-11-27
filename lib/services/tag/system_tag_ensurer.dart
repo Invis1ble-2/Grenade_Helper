@@ -463,15 +463,21 @@ class SystemTagEnsurer {
         return a.id.compareTo(b.id);
       });
 
-    final occupied = <String>{};
+    final occupiedByMap = <int, Set<String>>{};
     final toFix = <Tag>[];
     final details = <TagUuidMigrationDetail>[];
     for (final tag in ordered) {
+      final mapOccupied =
+          occupiedByMap.putIfAbsent(tag.mapId, () => <String>{});
       final current = tag.tagUuid.trim();
+      final normalizedCurrent = normalizeTagUuid(current);
       var candidate = current;
+      var normalizedCandidate = normalizedCurrent;
       String? reason;
 
-      if (tag.isSystem && (current.isEmpty || occupied.contains(current))) {
+      if (tag.isSystem &&
+          (normalizedCurrent.isEmpty ||
+              mapOccupied.contains(normalizedCurrent))) {
         final map = mapById[tag.mapId];
         if (map != null) {
           candidate = TagUuidService.buildSystemTagUuid(
@@ -480,19 +486,22 @@ class SystemTagEnsurer {
             dimension: tag.dimension,
             tagName: tag.name,
           );
-          reason = current.isEmpty ? '系统标签UUID为空' : '系统标签UUID冲突';
+          normalizedCandidate = normalizeTagUuid(candidate);
+          reason = normalizedCurrent.isEmpty ? '系统标签UUID为空' : '系统标签UUID冲突';
         }
       }
 
-      if (candidate.isEmpty || occupied.contains(candidate)) {
-        final previous = candidate;
+      if (normalizedCandidate.isEmpty ||
+          mapOccupied.contains(normalizedCandidate)) {
+        final previousEmpty = normalizedCandidate.isEmpty;
         do {
           candidate = TagUuidService.newRandomUuid();
-        } while (occupied.contains(candidate));
-        reason = previous.isEmpty ? 'UUID为空' : 'UUID冲突';
+          normalizedCandidate = normalizeTagUuid(candidate);
+        } while (mapOccupied.contains(normalizedCandidate));
+        reason = previousEmpty ? 'UUID为空' : 'UUID冲突';
       }
 
-      occupied.add(candidate);
+      mapOccupied.add(normalizedCandidate);
       if (candidate != current) {
         tag.tagUuid = candidate;
         tag.updatedAt = DateTime.now();

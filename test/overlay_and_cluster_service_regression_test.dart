@@ -1808,6 +1808,170 @@ void main() {
       );
     });
   });
+
+  group('第十五轮 OverlayIpcServer 断连清理/令牌轮换与 OverlayStateService 多层记忆/簇留存回归', () {
+    test(
+        'OverlayIpcServer wasReady 断连触发 onOverlayHidden，子进程早退同步清理 socket 并轮换 token',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      await _initIsarCoreForOverlayTest();
+      SharedPreferences.setMockInitialValues({});
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_ipc_token_rotate_');
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+      final isar = await Isar.open(
+        [
+          GameMapSchema,
+          MapLayerSchema,
+          GrenadeSchema,
+          GrenadeStepSchema,
+          StepMediaSchema,
+          ImportHistorySchema,
+          ImpactGroupSchema,
+          FavoriteFolderSchema,
+          TagSchema,
+          GrenadeTagSchema,
+          MapAreaSchema,
+        ],
+        directory: tempDir.path,
+        name: 'ipc_tok_rot_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      final settings = SettingsService();
+      await settings.init();
+      var hiddenCalls = 0;
+      final ipcServer = OverlayIpcServer(
+        isar: isar,
+        settingsService: settings,
+        onOverlayHidden: () => hiddenCalls++,
+      );
+      addTearDown(() async {
+        await ipcServer.dispose();
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        if (isar.isOpen) {
+          await isar.close(deleteFromDisk: true);
+        }
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final info = await ipcServer.startServerForTesting();
+      final ws = await WebSocket.connect(
+        'ws://127.0.0.1:${info.port}/?token=${info.token}',
+      );
+      for (var i = 0; i < 40 && !ipcServer.isConnected; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(ipcServer.isConnected, isTrue);
+
+      // wasReady 运行期断连后立即回滚状态并回调 onOverlayHidden
+      await ws.close();
+      for (var i = 0;
+          i < 40 && (ipcServer.isConnected || hiddenCalls == 0);
+          i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(ipcServer.isConnected, isFalse);
+      expect(hiddenCalls, 1);
+
+      // 握手超时后轮换 _token，旧 token 升级请求必须被拒绝
+      await expectLater(
+        ipcServer.ensureRunning(),
+        throwsA(anyOf(isA<TimeoutException>(), isA<StateError>())),
+      );
+      expect(ipcServer.isConnected, isFalse);
+      await expectLater(
+        WebSocket.connect('ws://127.0.0.1:${info.port}/?token=${info.token}'),
+        throwsA(isA<WebSocketException>()),
+      );
+    }, timeout: const Timeout(Duration(seconds: 30)));
+
+    test('OverlayStateService 按 (mapId, layerId) 独立记忆查看点位，同簇非锚点被移除后留在原簇剩余成员',
+        () {
+      final state = OverlayStateService();
+      addTearDown(state.dispose);
+
+      // 1) 同地图不同楼层独立记忆各自查看点位
+      final upperG1 = _makeGrenade(id: 1, x: 0.2, y: 0.2, title: '上层1');
+      final upperG2 = _makeGrenade(id: 2, x: 0.8, y: 0.8, title: '上层2');
+      final lowerG3 = _makeGrenade(id: 3, x: 0.3, y: 0.3, title: '下层3');
+      final lowerG4 = _makeGrenade(id: 4, x: 0.7, y: 0.7, title: '下层4');
+
+      state.setNavSpeedLevel(5);
+      state.applyMapSnapshot(
+        _makeSnapshot(mapId: 10, layerId: 101, grenades: [upperG1, upperG2]),
+      );
+      for (var i = 0; i < 80 && state.currentGrenade?.id != 2; i++) {
+        state.navigateDirection(NavigationDirection.right);
+        state.navigateDirection(NavigationDirection.down);
+      }
+      expect(state.currentGrenade?.id, 2);
+
+      state.applyMapSnapshot(
+        _makeSnapshot(mapId: 10, layerId: 102, grenades: [lowerG3, lowerG4]),
+      );
+      for (var i = 0; i < 80 && state.currentGrenade?.id != 4; i++) {
+        state.navigateDirection(NavigationDirection.right);
+        state.navigateDirection(NavigationDirection.down);
+      }
+      expect(state.currentGrenade?.id, 4);
+
+      // 切回上层恢复 upperG2，再切回下层恢复 lowerG4
+      state.applyMapSnapshot(
+        _makeSnapshot(mapId: 10, layerId: 101, grenades: [upperG1, upperG2]),
+      );
+      expect(state.currentGrenade?.id, 2);
+      state.applyMapSnapshot(
+        _makeSnapshot(mapId: 10, layerId: 102, grenades: [lowerG3, lowerG4]),
+      );
+      expect(state.currentGrenade?.id, 4);
+
+      // 2) 同簇非锚点成员被过滤移除时，准星留在原簇剩余成员而不跳回第 0 项
+      final otherClusterG = _makeGrenade(
+        id: 10,
+        x: 0.1,
+        y: 0.1,
+        type: GrenadeType.smoke,
+        title: '远处第0项',
+      );
+      final clusterSmoke = _makeGrenade(
+        id: 11,
+        x: 0.6,
+        y: 0.6,
+        type: GrenadeType.smoke,
+        title: '目标簇烟',
+      );
+      final clusterFlash = _makeGrenade(
+        id: 12,
+        x: 0.605,
+        y: 0.605,
+        type: GrenadeType.flash,
+        title: '目标簇闪',
+      );
+      state.applyMapSnapshot(
+        _makeSnapshot(
+          mapId: 20,
+          layerId: 201,
+          grenades: [otherClusterG, clusterSmoke, clusterFlash],
+        ),
+      );
+      for (var i = 0; i < 80 && state.currentGrenade?.id != 11; i++) {
+        state.navigateDirection(NavigationDirection.right);
+        state.navigateDirection(NavigationDirection.down);
+      }
+      expect(state.currentGrenade?.id, 11);
+      state.nextGrenade();
+      expect(state.currentGrenade?.id, 12);
+
+      // 过滤掉 flash 后，准星应留在同簇剩余成员 clusterSmoke(11) 而非跳回 otherClusterG(10)
+      state.toggleFilter(GrenadeType.flash);
+      expect(state.currentGrenade?.id, 11);
+      expect(state.isSnapped, isTrue);
+    });
+  });
 }
 
 class _FailingShowOverlayIpcServer extends OverlayIpcServer {
