@@ -10,9 +10,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grenade_helper/bootstrap/overlay_process_bootstrap.dart'
     show
+        DisplayMonitorInfo,
         OverlayVisibilityCoordinator,
         OverlayWindowApp,
         OverlayWindowAppState,
+        bindOverlayClientWhenMounted,
+        debugDisplayMonitorsOverride,
         handleOverlayCommandForTesting;
 import 'package:grenade_helper/models.dart';
 import 'package:grenade_helper/models/grenade_tag.dart';
@@ -27,9 +30,11 @@ import 'package:grenade_helper/screens/import_preview_screen.dart';
 import 'package:grenade_helper/screens/overlay/overlay_footer.dart';
 import 'package:grenade_helper/screens/overlay/overlay_hotkey_helper.dart';
 import 'package:grenade_helper/screens/overlay/overlay_media_preview.dart';
+import 'package:grenade_helper/screens/overlay/overlay_title_bar.dart';
 import 'package:grenade_helper/screens/overlay/overlay_window_shared.dart';
 import 'package:grenade_helper/screens/overlay_window.dart';
 import 'package:grenade_helper/services/data_service.dart';
+import 'package:grenade_helper/services/grenade_cluster_service.dart';
 import 'package:grenade_helper/services/media_handle_service.dart';
 import 'package:grenade_helper/services/overlay_ipc_client.dart';
 import 'package:grenade_helper/services/overlay_ipc_server.dart';
@@ -37,11 +42,17 @@ import 'package:grenade_helper/services/overlay_state_service.dart';
 import 'package:grenade_helper/services/settings_service.dart';
 import 'package:grenade_helper/services/window_service.dart';
 import 'package:grenade_helper/widgets/grenade_type_icon.dart';
+import 'package:grenade_helper/widgets/instant_hide_desktop_video_controls.dart';
+import 'package:grenade_helper/widgets/map_icon.dart';
 import 'package:grenade_helper/widgets/path_image_provider.dart';
+import 'package:grenade_helper/widgets/radar/radar_point_layer.dart';
+import 'package:grenade_helper/widgets/radar_mini_map.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tray_manager/tray_manager.dart' show MenuItem;
+// ignore: depend_on_referenced_packages
+import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
 Future<void> _initIsarCoreForWidgetTest() async {
   final libraries = <Abi, String>{};
@@ -3547,13 +3558,1947 @@ void main() {
       expect(find.textContaining('1/0'), findsNothing);
       expect(find.text('投掷点 1/1'), findsOneWidget);
     });
+
+    testWidgets(
+        'bindOverlayClientWhenMounted 等待首帧挂载就绪后再绑定指令并发送 ready，早期指令不丢失',
+        (tester) async {
+      tester.view.physicalSize = const Size(1200, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      SharedPreferences.setMockInitialValues({});
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      const winChannel = MethodChannel('window_manager');
+      final setFullScreenCalls = <bool>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(winChannel, (call) async {
+        final args = call.arguments as Map<dynamic, dynamic>?;
+        switch (call.method) {
+          case 'getBounds':
+            return {'x': 100.0, 'y': 100.0, 'width': 320.0, 'height': 480.0};
+          case 'isFullScreen':
+            return false;
+          case 'setFullScreen':
+            setFullScreenCalls.add(args?['isFullScreen'] == true);
+            return true;
+          case 'setBounds':
+          case 'setSize':
+            return true;
+          default:
+            return null;
+        }
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(winChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+      });
+
+      late Directory tmpDir;
+      late Isar isar;
+      late SettingsService settings;
+      late File imgFile;
+      await tester.runAsync(() async {
+        await _initIsarCoreForWidgetTest();
+        tmpDir = await Directory.systemTemp.createTemp('gh_ov_mount_race_');
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+        isar = await _openWidgetTestIsar(
+          tmpDir,
+          'ovl_mount_race_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        settings = SettingsService();
+        await settings.init();
+        imgFile = File(p.join(tmpDir.path, 'mount_race.png'))
+          ..writeAsBytesSync(const [1, 2, 3]);
+      });
+
+      final ipcServer = OverlayIpcServer(
+        isar: isar,
+        settingsService: settings,
+      );
+      final overlayAppKey = GlobalKey<OverlayWindowAppState>();
+      final overlayState = OverlayStateService();
+      final isVisibleNotifier = ValueNotifier<bool>(true);
+      final sentEvents = <Map<String, dynamic>>[];
+      late _RecordingOverlayIpcClient ipcClient;
+      var clientCreated = false;
+
+      overlayState.applyMapSnapshot(
+        OverlayMapSnapshot(
+          mapId: 1,
+          mapName: 'Mirage',
+          layerId: 10,
+          layerAssetPath: '',
+          grenades: [
+            OverlayGrenadeItem(
+              id: 1,
+              title: 'A1烟',
+              type: GrenadeType.smoke,
+              xRatio: 0.4,
+              yRatio: 0.4,
+              steps: [
+                OverlayStepItem(
+                  stepIndex: 0,
+                  title: '瞄点',
+                  description: '对准窗框',
+                  medias: [
+                    OverlayMediaItem(
+                      localPath: imgFile.path,
+                      type: MediaType.image,
+                      sortOrder: 0,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+
+      try {
+        await tester.runAsync(() async {
+          final info = await ipcServer.startServerForTesting();
+          ipcClient = _RecordingOverlayIpcClient(
+            sentEvents,
+            port: info.port,
+            token: info.token,
+          );
+          clientCreated = true;
+          await ipcClient.connectAndAwaitInit();
+        });
+
+        final handledCommands = <String>[];
+        final bindFuture = bindOverlayClientWhenMounted(
+          client: ipcClient,
+          overlayAppKey: overlayAppKey,
+          onCommand: (command, cmdArgs) async {
+            handledCommands.add(command);
+            await handleOverlayCommandForTesting(
+              command: command,
+              cmdArgs: cmdArgs,
+              client: ipcClient,
+              overlayState: overlayState,
+              overlayAppKey: overlayAppKey,
+              isOverlayVisibleNotifier: isVisibleNotifier,
+            );
+          },
+        );
+
+        final updatedHotkeys = _createTestHotkeys(
+          decreaseSpeedKey: LogicalKeyboardKey.f9,
+          increaseSpeedKey: LogicalKeyboardKey.f10,
+          fullscreenKey: LogicalKeyboardKey.f11,
+        );
+        final encodedHotkeys = {
+          for (final entry in updatedHotkeys.entries)
+            entry.key.name: entry.value.toJson(),
+        };
+
+        // 在首帧挂载前下发依赖组件树状态的指令，验证其入队等待而不被提前回放丢弃
+        await tester.runAsync(() async {
+          ipcServer.sendCommand('reload_hotkeys', {'hotkeys': encodedHotkeys});
+          ipcServer.sendCommand('scroll_down');
+          ipcServer.sendCommand('toggle_media_fullscreen_preview');
+          await Future<void>.delayed(const Duration(milliseconds: 60));
+        });
+
+        expect(overlayAppKey.currentState, isNull);
+        expect(ipcClient.onCommand, isNull);
+        expect(sentEvents.where((e) => e['event'] == 'ready'), isEmpty);
+        expect(handledCommands, isEmpty);
+        expect(overlayState.isFullscreenPreviewActive, isFalse);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OverlayWindowApp(
+              key: overlayAppKey,
+              initialHotkeys: _createTestHotkeys(),
+              overlayState: overlayState,
+              isVisibleListenable: isVisibleNotifier,
+              onClose: () async {},
+              onMinimize: () async {},
+            ),
+          ),
+        );
+        await tester.pump();
+        await bindFuture;
+        for (var i = 0; i < 20 && handledCommands.length < 3; i++) {
+          await tester.pump(const Duration(milliseconds: 10));
+        }
+        await tester.pump();
+
+        expect(overlayAppKey.currentState?.overlayWindowKey.currentState,
+            isNotNull);
+        expect(ipcClient.onCommand, isNotNull);
+        expect(
+          sentEvents.where((e) => e['event'] == 'ready').length,
+          1,
+        );
+        expect(
+          handledCommands,
+          equals([
+            'reload_hotkeys',
+            'scroll_down',
+            'toggle_media_fullscreen_preview',
+          ]),
+        );
+        expect(overlayState.isFullscreenPreviewActive, isTrue);
+        expect(setFullScreenCalls, equals([true]));
+
+        // 退出全屏后校验挂载前到达的 reload_hotkeys 已生效更新界面热键提示
+        await overlayAppKey.currentState!.overlayWindowKey.currentState!
+            .toggleMediaFullscreenPreview();
+        await tester.pump();
+        expect(find.text('速度:3/5 (F9/F10)'), findsOneWidget);
+        expect(find.textContaining('F11 全屏'), findsOneWidget);
+
+        // 首帧挂载前若已进入关闭态，则中止绑定并跳过发送 ready
+        final disposedEvents = <Map<String, dynamic>>[];
+        final disposedClient = _RecordingOverlayIpcClient(disposedEvents);
+        addTearDown(disposedClient.close);
+        final neverMountedKey = GlobalKey<OverlayWindowAppState>();
+        var closing = false;
+        final abortedBind = bindOverlayClientWhenMounted(
+          client: disposedClient,
+          overlayAppKey: neverMountedKey,
+          onCommand: (_, __) async {},
+          isDisposed: () => closing,
+        );
+        closing = true;
+        await tester.pump();
+        await abortedBind;
+        expect(disposedClient.onCommand, isNull);
+        expect(disposedEvents, isEmpty);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        await tester.runAsync(() async {
+          if (clientCreated) {
+            await ipcClient.close();
+          }
+          await ipcServer.dispose();
+          if (isar.isOpen) {
+            await isar.close(deleteFromDisk: true);
+          }
+          if (await tmpDir.exists()) {
+            await tmpDir.delete(recursive: true);
+          }
+        });
+        overlayState.dispose();
+        isVisibleNotifier.dispose();
+      }
+    });
+
+    testWidgets(
+        'framesEnabled 为 false 隐藏态下 bindOverlayClientWhenMounted 仍完成挂载并发送 ready',
+        (tester) async {
+      tester.view.physicalSize = const Size(1200, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final overlayAppKey = GlobalKey<OverlayWindowAppState>();
+      final overlayState = OverlayStateService();
+      final isVisibleNotifier = ValueNotifier<bool>(true);
+      final showAppNotifier = ValueNotifier<bool>(false);
+      final sentEvents = <Map<String, dynamic>>[];
+      final ipcClient = _RecordingOverlayIpcClient(sentEvents);
+      addTearDown(() async {
+        await ipcClient.close();
+        overlayState.dispose();
+        isVisibleNotifier.dispose();
+        showAppNotifier.dispose();
+      });
+
+      overlayState.applyMapSnapshot(
+        const OverlayMapSnapshot(
+          mapId: 1,
+          mapName: 'Mirage',
+          layerId: 10,
+          layerAssetPath: '',
+          grenades: [
+            OverlayGrenadeItem(
+              id: 1,
+              title: 'A1烟',
+              type: GrenadeType.smoke,
+              xRatio: 0.4,
+              yRatio: 0.4,
+              steps: [
+                OverlayStepItem(
+                  stepIndex: 0,
+                  title: '瞄点',
+                  description: '对准窗框',
+                  medias: [],
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ValueListenableBuilder<bool>(
+            valueListenable: showAppNotifier,
+            builder: (context, showApp, _) {
+              if (!showApp) {
+                return const SizedBox.shrink();
+              }
+              return OverlayWindowApp(
+                key: overlayAppKey,
+                initialHotkeys: _createTestHotkeys(),
+                overlayState: overlayState,
+                isVisibleListenable: isVisibleNotifier,
+                onClose: () async {},
+                onMinimize: () async {},
+              );
+            },
+          ),
+        ),
+      );
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      addTearDown(() {
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      });
+      expect(tester.binding.framesEnabled, isFalse);
+
+      var bindCompleted = false;
+      final bindFuture = bindOverlayClientWhenMounted(
+        client: ipcClient,
+        overlayAppKey: overlayAppKey,
+        onCommand: (_, __) async {},
+      ).then((_) {
+        bindCompleted = true;
+      });
+
+      // 隐藏态触发重建时需不依赖 scheduleFrame() 即可完成首帧挂载绑定
+      showAppNotifier.value = true;
+      for (var i = 0; i < 10 && !bindCompleted; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      await bindFuture;
+
+      expect(bindCompleted, isTrue);
+      expect(overlayAppKey.currentState?.overlayWindowKey.currentState,
+          isNotNull);
+      expect(ipcClient.onCommand, isNotNull);
+      expect(sentEvents.where((e) => e['event'] == 'ready').length, 1);
+
+      final updatedHotkeys = _createTestHotkeys(
+        decreaseSpeedKey: LogicalKeyboardKey.f7,
+        increaseSpeedKey: LogicalKeyboardKey.f8,
+        fullscreenKey: LogicalKeyboardKey.f12,
+      );
+      overlayAppKey.currentState!.applyHotkeys(updatedHotkeys);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      expect(tester.binding.framesEnabled, isTrue);
+      await tester.pump();
+      expect(find.text('速度:3/5 (F7/F8)'), findsOneWidget);
+      expect(find.textContaining('F12 全屏'), findsOneWidget);
+      isVisibleNotifier.value = false;
+      await tester.pump();
+      isVisibleNotifier.value = true;
+      await tester.pump();
+      expect(find.text('速度:3/5 (F7/F8)'), findsOneWidget);
+      expect(find.textContaining('F12 全屏'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    });
   });
+
+  group('R5-UI 500px 窄悬浮窗文本防溢出回归测试', () {
+    testWidgets('R5-UI-03 OverlayTitleBar 在 500px 窄窗下长地图名与长热键单行截断不溢出',
+        (tester) async {
+      const longMapName = '这是一个非常非常长的地图名称用于测试窄悬浮窗截断';
+      const longGrenadeTitle = '这是一颗超级超级长的投掷物标题用于在窄窗中验证弹性截断';
+      final longHotkeys = _createTestHotkeys()
+        ..[HotkeyAction.decreaseNavSpeed] = HotkeyConfig(
+          key: LogicalKeyboardKey.numpadSubtract,
+          modifiers: {
+            LogicalKeyboardKey.control,
+            LogicalKeyboardKey.alt,
+            LogicalKeyboardKey.shift,
+            LogicalKeyboardKey.meta,
+          },
+        )
+        ..[HotkeyAction.increaseNavSpeed] = HotkeyConfig(
+          key: LogicalKeyboardKey.numpadAdd,
+          modifiers: {
+            LogicalKeyboardKey.control,
+            LogicalKeyboardKey.alt,
+            LogicalKeyboardKey.shift,
+            LogicalKeyboardKey.meta,
+          },
+        );
+      final decreaseLabel =
+          overlayHotkeyLabel(longHotkeys, HotkeyAction.decreaseNavSpeed);
+      final increaseLabel =
+          overlayHotkeyLabel(longHotkeys, HotkeyAction.increaseNavSpeed);
+      final expectedSpeedText = '速度:3/5 ($decreaseLabel/$increaseLabel)';
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(
+                width: 496,
+                child: OverlayTitleBar(
+                  mapName: longMapName,
+                  grenadeTitle: longGrenadeTitle,
+                  navSpeedLevel: 3,
+                  activeFilters: const {GrenadeType.smoke},
+                  hotkeys: longHotkeys,
+                  onStartDrag: () {},
+                  onClose: () {},
+                  onToggleFilter: (_) {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(tester.takeException(), isNull);
+      final mapFinder = find.text(longMapName);
+      final titleFinder = find.text(longGrenadeTitle);
+      final speedFinder = find.text(expectedSpeedText);
+      expect(mapFinder, findsOneWidget);
+      expect(titleFinder, findsOneWidget);
+      expect(speedFinder, findsOneWidget);
+
+      final mapText = tester.widget<Text>(mapFinder);
+      final titleText = tester.widget<Text>(titleFinder);
+      final speedText = tester.widget<Text>(speedFinder);
+      expect(mapText.maxLines, 1);
+      expect(mapText.overflow, TextOverflow.ellipsis);
+      expect(titleText.maxLines, 1);
+      expect(titleText.overflow, TextOverflow.ellipsis);
+      expect(speedText.maxLines, 1);
+      expect(speedText.overflow, TextOverflow.ellipsis);
+      expect(tester.getRect(find.byType(OverlayTitleBar)).right <= 496.0, isTrue);
+
+      // 常规短地图名与常规热键在 500px 宽度下应完整显示而不被截断
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(
+                width: 500,
+                child: OverlayTitleBar(
+                  mapName: 'Mirage',
+                  grenadeTitle: 'A1烟',
+                  navSpeedLevel: 3,
+                  activeFilters: const {GrenadeType.smoke},
+                  hotkeys: _createTestHotkeys(),
+                  onStartDrag: () {},
+                  onClose: () {},
+                  onToggleFilter: (_) {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('Mirage'), findsOneWidget);
+      expect(find.text('速度:3/5 (-/=)'), findsOneWidget);
+    });
+
+    testWidgets('R5-UI-02 OverlayFooter 在 500px 窄窗下长步骤名截断不溢出',
+        (tester) async {
+      const longStepTitle =
+          '这是一个非常非常非常长的投掷步骤名称用于在500像素窄悬浮窗中验证截断不溢出';
+      const longStepGrenade = OverlayGrenadeItem(
+        id: 10,
+        title: '长步骤测试道具',
+        type: GrenadeType.smoke,
+        xRatio: 0.5,
+        yRatio: 0.5,
+        steps: [
+          OverlayStepItem(
+            stepIndex: 0,
+            title: longStepTitle,
+            description: '站位描述',
+            medias: [],
+          ),
+        ],
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(
+                width: 500,
+                child: OverlayFooter(
+                  hasMap: true,
+                  currentGrenade: longStepGrenade,
+                  clusterIndex: 0,
+                  clusterTotal: 12,
+                  currentStepIndex: 0,
+                  hotkeys: _createTestHotkeys(),
+                  onPrevGrenade: () {},
+                  onNextGrenade: () {},
+                  onPrevStep: () {},
+                  onNextStep: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(tester.takeException(), isNull);
+      final grenadeFinder = find.text('道具 1/12');
+      final stepFinder = find.text('$longStepTitle 1/1');
+      expect(grenadeFinder, findsOneWidget);
+      expect(stepFinder, findsOneWidget);
+
+      final stepText = tester.widget<Text>(stepFinder);
+      expect(stepText.maxLines, 1);
+      expect(stepText.overflow, TextOverflow.ellipsis);
+      expect(
+        tester.getTopRight(grenadeFinder).dx <=
+            tester.getTopLeft(stepFinder).dx,
+        isTrue,
+      );
+      expect(tester.getRect(find.byType(OverlayFooter)).right <= 500.0, isTrue);
+    });
+  });
+
+  group('第八轮 OVL-01 start_navigation IPC isRepeat 透传回归', () {
+    testWidgets(
+        'handleOverlayCommandForTesting 将 start_navigation 的 isRepeat 透传并拦截已被反向键取消的连发心跳',
+        (tester) async {
+      final state = OverlayStateService();
+      addTearDown(state.dispose);
+      state.applyMapSnapshot(
+        const OverlayMapSnapshot(
+          mapId: 1,
+          mapName: 'Mirage',
+          layerId: 10,
+          layerAssetPath: '',
+          grenades: [],
+        ),
+      );
+
+      final isVisibleNotifier = ValueNotifier<bool>(true);
+      addTearDown(isVisibleNotifier.dispose);
+      final overlayAppKey = GlobalKey<OverlayWindowAppState>();
+      final ipcClient = OverlayIpcClient(port: 0, token: 'test');
+
+      Future<void> dispatch(String cmd, [Map<String, dynamic>? args]) {
+        return handleOverlayCommandForTesting(
+          command: cmd,
+          cmdArgs: args,
+          client: ipcClient,
+          overlayState: state,
+          overlayAppKey: overlayAppKey,
+          showOverlay: () async {},
+          hideOverlay: ({bool notifyMain = false}) async {},
+          closeOverlayProcess: () async {},
+          enqueueVisibilityOp: (task) => task(),
+          blocksDirectionalNavigation: () => false,
+          isClosing: () => false,
+          isDesiredVisible: () => true,
+          isOverlayVisibleNotifier: isVisibleNotifier,
+        );
+      }
+
+      await dispatch('start_navigation', {'direction': 'left', 'isRepeat': false});
+      expect(state.activeNavigationDirections, equals({NavigationDirection.left}));
+
+      await dispatch('start_navigation', {'direction': 'right', 'isRepeat': false});
+      expect(state.activeNavigationDirections, equals({NavigationDirection.right}));
+
+      await dispatch('start_navigation', {'direction': 'left', 'isRepeat': true});
+      expect(state.activeNavigationDirections, equals({NavigationDirection.right}));
+
+      await dispatch('stop_all_navigation');
+      expect(state.activeNavigationDirections, isEmpty);
+    });
+  });
+
+  group('R43 窄窗标题栏防溢出与透明度收敛回归测试', () {
+    testWidgets('OverlayTitleBar 在 300px 极限窄窗下长/短文本零溢出且过滤与关闭按钮可点击',
+        (tester) async {
+      const longMapName = '这是一个非常非常长的地图名称用于测试300像素极限窄窗截断';
+      const longGrenadeTitle = '这是一颗超级超级长的投掷物标题用于在300px极窄悬浮窗中验证截断';
+      final longHotkeys = _createTestHotkeys()
+        ..[HotkeyAction.decreaseNavSpeed] = HotkeyConfig(
+          key: LogicalKeyboardKey.numpadSubtract,
+          modifiers: {
+            LogicalKeyboardKey.control,
+            LogicalKeyboardKey.alt,
+            LogicalKeyboardKey.shift,
+            LogicalKeyboardKey.meta,
+          },
+        )
+        ..[HotkeyAction.increaseNavSpeed] = HotkeyConfig(
+          key: LogicalKeyboardKey.numpadAdd,
+          modifiers: {
+            LogicalKeyboardKey.control,
+            LogicalKeyboardKey.alt,
+            LogicalKeyboardKey.shift,
+            LogicalKeyboardKey.meta,
+          },
+        );
+      final decreaseLabel =
+          overlayHotkeyLabel(longHotkeys, HotkeyAction.decreaseNavSpeed);
+      final increaseLabel =
+          overlayHotkeyLabel(longHotkeys, HotkeyAction.increaseNavSpeed);
+      final expectedSpeedText = '速度:3/5 ($decreaseLabel/$increaseLabel)';
+
+      var closeCount = 0;
+      final toggledTypes = <int>[];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(
+                width: 300,
+                child: OverlayTitleBar(
+                  mapName: longMapName,
+                  grenadeTitle: longGrenadeTitle,
+                  navSpeedLevel: 3,
+                  activeFilters: const {GrenadeType.smoke},
+                  hotkeys: longHotkeys,
+                  onStartDrag: () {},
+                  onClose: () => closeCount++,
+                  onToggleFilter: toggledTypes.add,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(tester.takeException(), isNull);
+      expect(tester.getRect(find.byType(OverlayTitleBar)).right <= 300.0, isTrue);
+
+      final mapText = tester.widget<Text>(find.text(longMapName));
+      final titleText = tester.widget<Text>(find.text(longGrenadeTitle));
+      final speedText = tester.widget<Text>(find.text(expectedSpeedText));
+      expect(mapText.maxLines, 1);
+      expect(mapText.overflow, TextOverflow.ellipsis);
+      expect(titleText.maxLines, 1);
+      expect(titleText.overflow, TextOverflow.ellipsis);
+      expect(speedText.maxLines, 1);
+      expect(speedText.overflow, TextOverflow.ellipsis);
+
+      for (final type in const [
+        GrenadeType.smoke,
+        GrenadeType.flash,
+        GrenadeType.molotov,
+        GrenadeType.he,
+        GrenadeType.wallbang,
+      ]) {
+        final iconFinder = find.byWidgetPredicate(
+          (w) => w is GrenadeTypeIcon && w.type == type,
+        );
+        expect(iconFinder, findsOneWidget);
+        expect(tester.getRect(iconFinder).right <= 300.0, isTrue);
+        await tester.tap(iconFinder);
+      }
+      final closeBtnFinder = find.byType(OverlayWindowButton);
+      expect(closeBtnFinder, findsOneWidget);
+      expect(tester.getRect(closeBtnFinder).right <= 300.0, isTrue);
+      await tester.tap(closeBtnFinder);
+      await tester.pump();
+
+      expect(
+        toggledTypes,
+        equals([
+          GrenadeType.smoke,
+          GrenadeType.flash,
+          GrenadeType.molotov,
+          GrenadeType.he,
+          GrenadeType.wallbang,
+        ]),
+      );
+      expect(closeCount, 1);
+      expect(tester.takeException(), isNull);
+
+      // 300px 下短地图名与常规热键同样不溢出且按钮可点击
+      closeCount = 0;
+      toggledTypes.clear();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(
+                width: 300,
+                child: OverlayTitleBar(
+                  mapName: 'Mirage',
+                  grenadeTitle: 'A1烟',
+                  navSpeedLevel: 3,
+                  activeFilters: const {GrenadeType.smoke},
+                  hotkeys: _createTestHotkeys(),
+                  onStartDrag: () {},
+                  onClose: () => closeCount++,
+                  onToggleFilter: toggledTypes.add,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('Mirage'), findsOneWidget);
+      expect(find.text('速度:3/5 (-/=)'), findsOneWidget);
+      expect(tester.getRect(find.byType(OverlayTitleBar)).right <= 300.0, isTrue);
+      await tester.tap(
+        find.byWidgetPredicate(
+          (w) => w is GrenadeTypeIcon && w.type == GrenadeType.wallbang,
+        ),
+      );
+      await tester.tap(find.byType(OverlayWindowButton));
+      await tester.pump();
+      expect(toggledTypes, equals([GrenadeType.wallbang]));
+      expect(closeCount, 1);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'OverlayStateService、OverlayInitConfig、IPC 与 OverlayWindow 对异常透明度安全收敛',
+        (tester) async {
+      tester.view.physicalSize = const Size(1000, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final state = OverlayStateService();
+      addTearDown(state.dispose);
+      final isVisibleNotifier = ValueNotifier<bool>(true);
+      addTearDown(isVisibleNotifier.dispose);
+      final overlayAppKey = GlobalKey<OverlayWindowAppState>();
+      final ipcClient = OverlayIpcClient(port: 0, token: 'test');
+
+      await tester.pumpWidget(
+        _wrapOverlayApp(
+          overlayState: state,
+          hotkeys: _createTestHotkeys(),
+        ),
+      );
+      await tester.pump();
+
+      const cases = <(double input, double expected)>[
+        (double.nan, 0.9),
+        (double.infinity, 0.9),
+        (-0.5, 0.3),
+        (0.0, 0.3),
+        (1.8, 1.0),
+      ];
+
+      for (final (raw, expected) in cases) {
+        expect(OverlayStateService.normalizeOpacity(raw), expected);
+
+        final initConfig = OverlayInitConfig.fromJson({'opacity': raw});
+        expect(initConfig.opacity, expected);
+
+        state.setOpacity(raw);
+        expect(state.overlayOpacity, expected);
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+
+        final opacityWidget = tester.widget<Opacity>(
+          find.descendant(
+            of: find.byType(OverlayWindow),
+            matching: find.byType(Opacity),
+          ),
+        );
+        expect(opacityWidget.opacity, expected);
+
+        await handleOverlayCommandForTesting(
+          command: 'update_opacity',
+          cmdArgs: {'opacity': raw},
+          client: ipcClient,
+          overlayState: state,
+          overlayAppKey: overlayAppKey,
+          showOverlay: () async {},
+          hideOverlay: ({bool notifyMain = false}) async {},
+          closeOverlayProcess: () async {},
+          enqueueVisibilityOp: (task) => task(),
+          blocksDirectionalNavigation: () => false,
+          isClosing: () => false,
+          isDesiredVisible: () => true,
+          isOverlayVisibleNotifier: isVisibleNotifier,
+        );
+        expect(state.overlayOpacity, expected);
+      }
+    });
+  });
+
+  group('R50 Bug#1 悬浮窗本地按键拦截与禁用焦点抢占回归', () {
+    testWidgets(
+        'OverlayWindow interceptLocalKeysOverride=true 吞掉按键并返回 handled，false 时保留本地处理',
+        (tester) async {
+      tester.view.physicalSize = const Size(1000, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final state = OverlayStateService();
+      addTearDown(state.dispose);
+      state.applyMapSnapshot(
+        const OverlayMapSnapshot(
+          mapId: 1,
+          mapName: 'Mirage',
+          layerId: 10,
+          layerAssetPath: '',
+          grenades: [
+            OverlayGrenadeItem(
+              id: 1,
+              title: 'A1烟',
+              type: GrenadeType.smoke,
+              xRatio: 0.5,
+              yRatio: 0.5,
+              steps: [
+                OverlayStepItem(
+                  stepIndex: 0,
+                  title: '步骤1',
+                  description: '站位',
+                  medias: [],
+                ),
+                OverlayStepItem(
+                  stepIndex: 1,
+                  title: '步骤2',
+                  description: '瞄点',
+                  medias: [],
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+
+      final parentReceivedKeys = <LogicalKeyboardKey>[];
+      final parentFocusNode = FocusNode();
+      addTearDown(parentFocusNode.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Focus(
+            focusNode: parentFocusNode,
+            onKeyEvent: (node, event) {
+              parentReceivedKeys.add(event.logicalKey);
+              return KeyEventResult.ignored;
+            },
+            child: SizedBox(
+              width: 900,
+              height: 800,
+              child: OverlayWindow(
+                initialHotkeys: _createTestHotkeys(),
+                overlayState: state,
+                interceptLocalKeysOverride: true,
+                onClose: () async {},
+                onMinimize: () async {},
+                onStartDrag: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.sendKeyEvent(LogicalKeyboardKey.pageDown);
+      await tester.pump();
+
+      expect(parentReceivedKeys, isEmpty);
+      expect(state.activeNavigationDirections, isEmpty);
+      expect(state.currentStepIndex, 0);
+
+      // 关闭本地按键拦截时，非 Windows 逻辑应正常触发本地按键处理并向上透传 ignored
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Focus(
+            focusNode: parentFocusNode,
+            onKeyEvent: (node, event) {
+              parentReceivedKeys.add(event.logicalKey);
+              return KeyEventResult.ignored;
+            },
+            child: SizedBox(
+              width: 900,
+              height: 800,
+              child: OverlayWindow(
+                initialHotkeys: _createTestHotkeys(),
+                overlayState: state,
+                interceptLocalKeysOverride: false,
+                onClose: () async {},
+                onMinimize: () async {},
+                onStartDrag: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(
+        state.activeNavigationDirections,
+        contains(NavigationDirection.right),
+      );
+      expect(parentReceivedKeys, contains(LogicalKeyboardKey.arrowRight));
+
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(state.activeNavigationDirections, isEmpty);
+    });
+
+    testWidgets(
+        'VideoPlayerWidget(enableKeyboardShortcuts: false) 点击不抢焦点且不响应 Space/方向键',
+        (tester) async {
+      final prevDesktop = SettingsService.debugIsDesktopOverride;
+      SettingsService.debugIsDesktopOverride = true;
+      final prevPlatform = VideoPlayerPlatform.instance;
+      final fakePlatform = _OverlayFakeVideoPlayerPlatform();
+      VideoPlayerPlatform.instance = fakePlatform;
+      addTearDown(() async {
+        SettingsService.debugIsDesktopOverride = prevDesktop;
+        VideoPlayerPlatform.instance = prevPlatform;
+        await fakePlatform.closeAll();
+      });
+
+      late Directory tempDir;
+      late File videoFile;
+      await tester.runAsync(() async {
+        tempDir = await Directory.systemTemp.createTemp('gh_ov_vid_keys_');
+        videoFile = File(p.join(tempDir.path, 'overlay_clip.mp4'))
+          ..writeAsBytesSync(const [0, 0, 0, 24, 102, 116, 121, 112]);
+      });
+      addTearDown(() async {
+        await tester.runAsync(() async {
+          await MediaHandleService.releaseLocalPaths([videoFile.path]);
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+      });
+
+      final externalFocus = FocusNode();
+      addTearDown(externalFocus.dispose);
+
+      // 1) enableKeyboardShortcuts: false 时点击不抢焦点，且 Space/方向键均无效
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Column(
+              children: [
+                Focus(
+                  focusNode: externalFocus,
+                  autofocus: true,
+                  child: const SizedBox(width: 40, height: 20),
+                ),
+                SizedBox(
+                  width: 400,
+                  height: 300,
+                  child: VideoPlayerWidget(
+                    file: videoFile,
+                    allowFullScreen: false,
+                    enableKeyboardShortcuts: false,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 30; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+        if (find
+            .byType(InstantHideDesktopVideoControls)
+            .evaluate()
+            .isNotEmpty) {
+          break;
+        }
+      }
+
+      final disabledControls = tester.widget<InstantHideDesktopVideoControls>(
+        find.byType(InstantHideDesktopVideoControls),
+      );
+      expect(disabledControls.enableKeyboardShortcuts, isFalse);
+      expect(externalFocus.hasFocus, isTrue);
+
+      await tester.tap(find.byType(VideoPlayerWidget));
+      await tester.pump();
+      expect(externalFocus.hasFocus, isTrue);
+      final playCallsAfterTap = fakePlatform.playCalls;
+      final pauseCallsAfterTap = fakePlatform.pauseCalls;
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pump();
+
+      expect(fakePlatform.playCalls, playCallsAfterTap);
+      expect(fakePlatform.pauseCalls, pauseCallsAfterTap);
+      expect(fakePlatform.seekCalls, 0);
+
+      // 2) OverlaySingleMediaItem 在 Windows 下默认传入 enableKeyboardShortcuts: false
+      final overlayPlayerKey = GlobalKey<VideoPlayerWidgetState>();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: OverlaySingleMediaItem(
+              media: OverlayMediaItem(
+                localPath: videoFile.path,
+                type: MediaType.video,
+                sortOrder: 0,
+              ),
+              isFullscreenPreview: false,
+              videoPlayerKey: overlayPlayerKey,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      final overlayPlayer =
+          tester.widget<VideoPlayerWidget>(find.byType(VideoPlayerWidget));
+      expect(overlayPlayer.enableKeyboardShortcuts, !Platform.isWindows);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('OverlayFooter 与 OverlayWindowButton 点击不抢占焦点且 Space 不误触发',
+        (tester) async {
+      final externalFocus = FocusNode();
+      addTearDown(externalFocus.dispose);
+      var nextStepCount = 0;
+      var windowButtonTapCount = 0;
+
+      const grenade = OverlayGrenadeItem(
+        id: 1,
+        title: '测试道具',
+        type: GrenadeType.smoke,
+        xRatio: 0.5,
+        yRatio: 0.5,
+        steps: [
+          OverlayStepItem(
+            stepIndex: 0,
+            title: '步骤1',
+            description: '站位',
+            medias: [],
+          ),
+          OverlayStepItem(
+            stepIndex: 1,
+            title: '步骤2',
+            description: '瞄点',
+            medias: [],
+          ),
+        ],
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Column(
+              children: [
+                Focus(
+                  focusNode: externalFocus,
+                  autofocus: true,
+                  child: const SizedBox(width: 40, height: 20),
+                ),
+                OverlayWindowButton(
+                  icon: Icons.remove,
+                  onTap: () => windowButtonTapCount++,
+                  color: Colors.grey,
+                ),
+                OverlayFooter(
+                  hasMap: true,
+                  currentGrenade: grenade,
+                  clusterIndex: 0,
+                  clusterTotal: 1,
+                  currentStepIndex: 0,
+                  hotkeys: _createTestHotkeys(),
+                  onPrevGrenade: () {},
+                  onNextGrenade: () {},
+                  onPrevStep: () {},
+                  onNextStep: () => nextStepCount++,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(externalFocus.hasFocus, isTrue);
+
+      await tester.tap(find.byType(OverlayWindowButton));
+      await tester.pump();
+      expect(windowButtonTapCount, 1);
+      if (Platform.isWindows) {
+        expect(externalFocus.hasFocus, isTrue);
+      }
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await tester.pump();
+      expect(windowButtonTapCount, 1);
+
+      await tester.tap(find.byIcon(Icons.chevron_right).last);
+      await tester.pump();
+      expect(nextStepCount, 1);
+      if (Platform.isWindows) {
+        expect(externalFocus.hasFocus, isTrue);
+      }
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await tester.pump();
+      expect(nextStepCount, 1);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('R53 雷达非有限坐标防护与 MapIcon 资源降级回归', () {
+    testWidgets(
+      'R53-B1: RadarMiniMap 与 buildRadarPointWidgets 拦截 NaN/Infinity 防崩与停表复位',
+      (tester) async {
+        const validGrenade = OverlayGrenadeItem(
+          id: 1,
+          title: '正常烟',
+          type: GrenadeType.smoke,
+          xRatio: 0.5,
+          yRatio: 0.5,
+          steps: [],
+        );
+        const nanGrenade = OverlayGrenadeItem(
+          id: 2,
+          title: 'NaN点位',
+          type: GrenadeType.flash,
+          xRatio: double.nan,
+          yRatio: double.infinity,
+          steps: [],
+        );
+
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: RadarMiniMap(
+                  mapAssetPath: '',
+                  currentGrenade: null,
+                  allGrenades: [validGrenade, nanGrenade],
+                  crosshairX: double.nan,
+                  crosshairY: double.infinity,
+                  isSnapped: true,
+                  width: double.infinity,
+                  height: double.nan,
+                  zoomLevel: double.negativeInfinity,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+
+        final radarFinder = find.byType(RadarMiniMap);
+        expect(radarFinder, findsOneWidget);
+        expect(tester.getSize(radarFinder), const Size(400, 150));
+        expect(tester.takeException(), isNull);
+
+        // 切至有效目标后再切回非有限目标，校验 Ticker 收敛停表且无溢出异常
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: RadarMiniMap(
+                  mapAssetPath: '',
+                  currentGrenade: null,
+                  allGrenades: [validGrenade, nanGrenade],
+                  crosshairX: 0.25,
+                  crosshairY: 0.75,
+                  isSnapped: false,
+                  width: 240,
+                  height: 120,
+                  zoomLevel: 1.5,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(tester.takeException(), isNull);
+
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: RadarMiniMap(
+                  mapAssetPath: '',
+                  currentGrenade: null,
+                  allGrenades: [validGrenade, nanGrenade],
+                  crosshairX: double.nan,
+                  crosshairY: double.nan,
+                  isSnapped: false,
+                  width: 240,
+                  height: 120,
+                  zoomLevel: 0,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        // 直接调用 buildRadarPointWidgets 校验脏锚点与非有限入参过滤
+        final widgetsWithDirtyAnchor = buildRadarPointWidgets(
+          clusters: const [
+            GrenadeCluster([nanGrenade]),
+            GrenadeCluster([validGrenade]),
+          ],
+          currentGrenade: null,
+          isSnapped: false,
+          centerX: 0.5,
+          centerY: 0.5,
+          width: 200,
+          height: 200,
+          zoomLevel: 1.0,
+        );
+        expect(widgetsWithDirtyAnchor.whereType<Positioned>().length, 1);
+
+        final widgetsWithNanCenter = buildRadarPointWidgets(
+          clusters: const [GrenadeCluster([validGrenade])],
+          currentGrenade: null,
+          isSnapped: false,
+          centerX: double.nan,
+          centerY: 0.5,
+          width: 200,
+          height: 200,
+          zoomLevel: 1.0,
+        );
+        expect(widgetsWithNanCenter, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'R53-B3: resolveNormalizedAssetPath 拦截空资源前缀且 MapIcon SVG 缺失时安全回退',
+      (tester) async {
+        expect(resolveNormalizedAssetPath('assets/'), isNull);
+        expect(resolveNormalizedAssetPath(r'ASSETS\'), isNull);
+        expect(resolveNormalizedAssetPath('  assets/  '), isNull);
+        expect(
+          resolveNormalizedAssetPath(r'  ASSETS\icons\mirage_icon.svg  '),
+          'assets/icons/mirage_icon.svg',
+        );
+
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: Scaffold(
+              body: Row(
+                children: [
+                  MapIcon(path: 'assets/'),
+                  MapIcon(path: 'assets/icons/r53_non_existent_icon.svg'),
+                ],
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byIcon(Icons.map_outlined), findsNWidgets(2));
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
+
+  group('R54 全屏异常回退与状态切换回归', () {
+    testWidgets(
+      'R54-C1: 全屏进屏途中不可见或卸载时等待回退全屏并恢复原窗口 bounds',
+      (tester) async {
+        tester.view.physicalSize = const Size(1200, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        debugDisplayMonitorsOverride = () => const <DisplayMonitorInfo>[];
+        addTearDown(() => debugDisplayMonitorsOverride = null);
+
+        const winChannel = MethodChannel('window_manager');
+        final events = <String>[];
+        var currentBounds = const Rect.fromLTWH(240, 160, 320, 480);
+        Completer<void>? enterFullscreenGate;
+        Completer<void>? enterFullscreenEntered;
+
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(winChannel, (call) async {
+          final args = call.arguments as Map<dynamic, dynamic>?;
+          switch (call.method) {
+            case 'getBounds':
+              return {
+                'x': currentBounds.left,
+                'y': currentBounds.top,
+                'width': currentBounds.width,
+                'height': currentBounds.height,
+              };
+            case 'isFullScreen':
+              return false;
+            case 'setFullScreen':
+              final full = args?['isFullScreen'] == true;
+              events.add('setFullScreen:$full');
+              if (full) {
+                currentBounds = const Rect.fromLTWH(0, 0, 1920, 1080);
+                if (enterFullscreenGate != null) {
+                  final gate = enterFullscreenGate!;
+                  enterFullscreenGate = null;
+                  final entered = enterFullscreenEntered;
+                  if (entered != null && !entered.isCompleted) {
+                    entered.complete();
+                  }
+                  await gate.future;
+                }
+              }
+              return true;
+            case 'setBounds':
+              final x = (args?['x'] as num).toDouble();
+              final y = (args?['y'] as num).toDouble();
+              final w = (args?['width'] as num).toDouble();
+              final h = (args?['height'] as num).toDouble();
+              currentBounds = Rect.fromLTWH(x, y, w, h);
+              events.add('setBounds:$x,$y,$w,$h');
+              return true;
+            case 'setSize':
+              return true;
+            default:
+              return null;
+          }
+        });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(winChannel, null);
+        });
+
+        final state = OverlayStateService();
+        addTearDown(state.dispose);
+        state.applyMapSnapshot(
+          const OverlayMapSnapshot(
+            mapId: 1,
+            mapName: 'Mirage',
+            layerId: 10,
+            layerAssetPath: '',
+            grenades: [
+              OverlayGrenadeItem(
+                id: 1,
+                title: 'A1烟',
+                type: GrenadeType.smoke,
+                xRatio: 0.5,
+                yRatio: 0.5,
+                steps: [
+                  OverlayStepItem(
+                    stepIndex: 0,
+                    title: 'Step0',
+                    description: 'Desc0',
+                    medias: [
+                      OverlayMediaItem(
+                        localPath: 'missing_r54.png',
+                        type: MediaType.image,
+                        sortOrder: 0,
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+
+        var visible = true;
+        var mountedHost = true;
+        final overlayKey = GlobalKey<OverlayWindowState>();
+        late StateSetter rebuildHost;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: StatefulBuilder(
+                builder: (_, setState) {
+                  rebuildHost = setState;
+                  if (!mountedHost) {
+                    return const SizedBox.shrink();
+                  }
+                  return OverlayWindow(
+                    key: overlayKey,
+                    initialHotkeys: _createTestHotkeys(),
+                    overlayState: state,
+                    isVisible: visible,
+                    onClose: () async {},
+                    onMinimize: () async {},
+                    onStartDrag: () async {},
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // 1) 异步进屏途中不可见时先退出全屏再恢复原 bounds，再清空全屏备份状态
+        final gateA = Completer<void>();
+        final enteredA = Completer<void>();
+        enterFullscreenGate = gateA;
+        enterFullscreenEntered = enteredA;
+        var enterDoneA = false;
+        unawaited(
+          overlayKey.currentState!
+              .toggleMediaFullscreenPreview()
+              .whenComplete(() => enterDoneA = true),
+        );
+        for (var i = 0; i < 40 && !enteredA.isCompleted; i++) {
+          await tester.pump(const Duration(milliseconds: 10));
+        }
+        expect(enteredA.isCompleted, isTrue);
+
+        rebuildHost(() => visible = false);
+        await tester.pump();
+        gateA.complete();
+        for (var i = 0; i < 40 && !enterDoneA; i++) {
+          await tester.pump(const Duration(milliseconds: 10));
+        }
+        expect(enterDoneA, isTrue);
+        expect(
+          events,
+          [
+            'setFullScreen:true',
+            'setFullScreen:false',
+            'setBounds:240.0,160.0,320.0,480.0',
+          ],
+        );
+        expect(currentBounds, const Rect.fromLTWH(240, 160, 320, 480));
+        expect(state.isFullscreenPreviewActive, isFalse);
+        expect(state.navigationLocked, isFalse);
+        expect(overlayKey.currentState!.persistedWindowPosition, isNull);
+
+        // 2) 重新显示后可基于已恢复的正常 bounds 再次进入并退出全屏
+        events.clear();
+        rebuildHost(() => visible = true);
+        await tester.pump();
+        await overlayKey.currentState!.toggleMediaFullscreenPreview();
+        await tester.pump();
+        expect(state.isFullscreenPreviewActive, isTrue);
+        await overlayKey.currentState!.toggleMediaFullscreenPreview();
+        await tester.pump();
+        expect(currentBounds, const Rect.fromLTWH(240, 160, 320, 480));
+
+        // 3) 异步进屏途中组件直接卸载时同样等待回退全屏并恢复原窗口 bounds
+        events.clear();
+        final gateB = Completer<void>();
+        final enteredB = Completer<void>();
+        enterFullscreenGate = gateB;
+        enterFullscreenEntered = enteredB;
+        var enterDoneB = false;
+        unawaited(
+          overlayKey.currentState!
+              .toggleMediaFullscreenPreview()
+              .whenComplete(() => enterDoneB = true),
+        );
+        for (var i = 0; i < 40 && !enteredB.isCompleted; i++) {
+          await tester.pump(const Duration(milliseconds: 10));
+        }
+        expect(enteredB.isCompleted, isTrue);
+
+        rebuildHost(() => mountedHost = false);
+        await tester.pump();
+        gateB.complete();
+        for (var i = 0; i < 40 && !enterDoneB; i++) {
+          await tester.pump(const Duration(milliseconds: 10));
+        }
+        expect(enterDoneB, isTrue);
+        expect(
+          events,
+          [
+            'setFullScreen:true',
+            'setFullScreen:false',
+            'setBounds:240.0,160.0,320.0,480.0',
+          ],
+        );
+        expect(state.isFullscreenPreviewActive, isFalse);
+        expect(state.navigationLocked, isFalse);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'R54-C2: didUpdateWidget 切换 overlayState 迁移全屏锁并停旧导航，隐藏时立即停导航',
+      (tester) async {
+        tester.view.physicalSize = const Size(1200, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        debugDisplayMonitorsOverride = () => const <DisplayMonitorInfo>[];
+        addTearDown(() => debugDisplayMonitorsOverride = null);
+
+        const winChannel = MethodChannel('window_manager');
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(winChannel, (call) async {
+          switch (call.method) {
+            case 'getBounds':
+              return {'x': 120.0, 'y': 140.0, 'width': 320.0, 'height': 480.0};
+            case 'isFullScreen':
+              return false;
+            case 'setFullScreen':
+            case 'setBounds':
+            case 'setSize':
+              return true;
+            default:
+              return null;
+          }
+        });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(winChannel, null);
+        });
+
+        OverlayMapSnapshot makeSnap(String title) => OverlayMapSnapshot(
+              mapId: 1,
+              mapName: 'Mirage',
+              layerId: 10,
+              layerAssetPath: '',
+              grenades: [
+                OverlayGrenadeItem(
+                  id: 1,
+                  title: title,
+                  type: GrenadeType.smoke,
+                  xRatio: 0.5,
+                  yRatio: 0.5,
+                  steps: const [
+                    OverlayStepItem(
+                      stepIndex: 0,
+                      title: 'Step0',
+                      description: 'Desc0',
+                      medias: [
+                        OverlayMediaItem(
+                          localPath: 'missing_r54_c2.png',
+                          type: MediaType.image,
+                          sortOrder: 0,
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ],
+            );
+
+        final stateA = OverlayStateService()
+          ..applyMapSnapshot(makeSnap('道具A'));
+        final stateB = OverlayStateService()
+          ..applyMapSnapshot(makeSnap('道具B'));
+        addTearDown(() {
+          stateA.dispose();
+          stateB.dispose();
+        });
+
+        var currentState = stateA;
+        var visible = true;
+        final overlayKey = GlobalKey<OverlayWindowState>();
+        late StateSetter rebuildHost;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: StatefulBuilder(
+                builder: (_, setState) {
+                  rebuildHost = setState;
+                  return OverlayWindow(
+                    key: overlayKey,
+                    initialHotkeys: _createTestHotkeys(),
+                    overlayState: currentState,
+                    isVisible: visible,
+                    onClose: () async {},
+                    onMinimize: () async {},
+                    onStartDrag: () async {},
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // 1) stateA 导航中切换到 stateB 时，旧状态应立即停止导航
+        stateA.startNavigation(NavigationDirection.right, useHeartbeat: false);
+        expect(stateA.activeNavigationDirections, {NavigationDirection.right});
+        rebuildHost(() => currentState = stateB);
+        await tester.pump();
+        expect(stateA.activeNavigationDirections, isEmpty);
+
+        // 2) stateB 全屏预览态切换回 stateA 时，全屏与导航锁同步迁移到新状态并解锁旧状态
+        await overlayKey.currentState!.toggleMediaFullscreenPreview();
+        await tester.pump();
+        expect(stateB.isFullscreenPreviewActive, isTrue);
+        expect(stateB.navigationLocked, isTrue);
+
+        rebuildHost(() => currentState = stateA);
+        await tester.pump();
+        expect(stateB.isFullscreenPreviewActive, isFalse);
+        expect(stateB.navigationLocked, isFalse);
+        expect(stateA.isFullscreenPreviewActive, isTrue);
+        expect(stateA.navigationLocked, isTrue);
+
+        // 退出全屏后新状态应正常解锁
+        await overlayKey.currentState!.toggleMediaFullscreenPreview();
+        await tester.pump();
+        expect(stateA.isFullscreenPreviewActive, isFalse);
+        expect(stateA.navigationLocked, isFalse);
+
+        // 3) isVisible 由 true 切为 false 时立即停止当前状态的方向导航
+        stateA.startNavigation(NavigationDirection.up, useHeartbeat: false);
+        expect(stateA.activeNavigationDirections, {NavigationDirection.up});
+        rebuildHost(() => visible = false);
+        await tester.pump();
+        expect(stateA.activeNavigationDirections, isEmpty);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
+
+  group('R58 OverlayWindow 退场 dispose 与隐藏态尺寸补偿竞态回归', () {
+    testWidgets('R58-3 OverlayWindow 退出全屏期间卸载并 dispose 状态后不触发尺寸补偿', (tester) async {
+      tester.view.physicalSize = const Size(1200, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      const channel = MethodChannel('window_manager');
+      final restoreBoundsStarted = Completer<void>();
+      final restoreBoundsGate = Completer<void>();
+      var compensateSetSizeCalls = 0;
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'getBounds') {
+          return {'x': 120.0, 'y': 80.0, 'width': 550.0, 'height': 900.0};
+        }
+        if (call.method == 'setFullScreen') {
+          return true;
+        }
+        if (call.method == 'setBounds') {
+          final args = Map<dynamic, dynamic>.from(call.arguments as Map);
+          if (args.containsKey('x')) {
+            if (!restoreBoundsStarted.isCompleted) {
+              restoreBoundsStarted.complete();
+            }
+            await restoreBoundsGate.future;
+          } else {
+            compensateSetSizeCalls++;
+          }
+          return true;
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null);
+      });
+
+      final state = OverlayStateService();
+      var stateDisposed = false;
+      addTearDown(() {
+        if (!stateDisposed) state.dispose();
+      });
+
+      state.applyMapSnapshot(
+        const OverlayMapSnapshot(
+          mapId: 1,
+          mapName: 'Mirage',
+          layerId: 10,
+          layerAssetPath: 'assets/maps/mirage.png',
+          grenades: [
+            OverlayGrenadeItem(
+              id: 1,
+              title: 'A 烟',
+              type: GrenadeType.smoke,
+              xRatio: 0.5,
+              yRatio: 0.5,
+              steps: [
+                OverlayStepItem(
+                  stepIndex: 0,
+                  title: '步骤',
+                  description: '说明',
+                  medias: [
+                    OverlayMediaItem(
+                      localPath: 'missing_r58_dispose.png',
+                      type: MediaType.image,
+                      sortOrder: 0,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+
+      final overlayKey = GlobalKey<OverlayWindowState>();
+      await tester.pumpWidget(
+        _wrapOverlayApp(
+          overlayKey: overlayKey,
+          overlayState: state,
+          hotkeys: _createTestHotkeys(),
+        ),
+      );
+      await tester.pump();
+
+      await overlayKey.currentState!.toggleMediaFullscreenPreview();
+      await tester.pump();
+      expect(state.isFullscreenPreviewActive, isTrue);
+
+      final exitFuture = overlayKey.currentState!.toggleMediaFullscreenPreview();
+      await restoreBoundsStarted.future.timeout(const Duration(seconds: 2));
+
+      // 恢复窗口 bounds 期间修改尺寸并卸载组件、销毁 OverlayStateService
+      await state.setOverlaySize(2);
+      await tester.pumpWidget(const SizedBox.shrink());
+      stateDisposed = true;
+      state.dispose();
+
+      restoreBoundsGate.complete();
+      await exitFuture;
+      await tester.pump();
+
+      expect(compensateSetSizeCalls, 0);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('R58-3 OverlayWindow 仅隐藏（mounted && !isVisible）时仍保留尺寸补偿契约',
+        (tester) async {
+      tester.view.physicalSize = const Size(1200, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      const channel = MethodChannel('window_manager');
+      final enterFullscreenStarted = Completer<void>();
+      final enterFullscreenGate = Completer<void>();
+      final recordedSetSizes = <Map<dynamic, dynamic>>[];
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'getBounds') {
+          return {'x': 120.0, 'y': 80.0, 'width': 550.0, 'height': 900.0};
+        }
+        if (call.method == 'setFullScreen') {
+          final args = call.arguments;
+          final isFull = args is Map ? args['isFullScreen'] == true : args == true;
+          if (isFull) {
+            if (!enterFullscreenStarted.isCompleted) {
+              enterFullscreenStarted.complete();
+            }
+            await enterFullscreenGate.future;
+          }
+          return true;
+        }
+        if (call.method == 'setBounds') {
+          final args = Map<dynamic, dynamic>.from(call.arguments as Map);
+          if (!args.containsKey('x')) {
+            recordedSetSizes.add(args);
+          }
+          return true;
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null);
+      });
+
+      final state = OverlayStateService();
+      addTearDown(state.dispose);
+      state.applyMapSnapshot(
+        const OverlayMapSnapshot(
+          mapId: 1,
+          mapName: 'Mirage',
+          layerId: 10,
+          layerAssetPath: 'assets/maps/mirage.png',
+          grenades: [
+            OverlayGrenadeItem(
+              id: 1,
+              title: 'A 烟',
+              type: GrenadeType.smoke,
+              xRatio: 0.5,
+              yRatio: 0.5,
+              steps: [
+                OverlayStepItem(
+                  stepIndex: 0,
+                  title: '步骤',
+                  description: '说明',
+                  medias: [
+                    OverlayMediaItem(
+                      localPath: 'missing_r58_hidden.png',
+                      type: MediaType.image,
+                      sortOrder: 0,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+
+      var isVisible = true;
+      final overlayKey = GlobalKey<OverlayWindowState>();
+      late StateSetter rebuildHost;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SizedBox(
+            width: 900,
+            height: 800,
+            child: StatefulBuilder(
+              builder: (_, setState) {
+                rebuildHost = setState;
+                return OverlayWindow(
+                  key: overlayKey,
+                  initialHotkeys: _createTestHotkeys(),
+                  overlayState: state,
+                  isVisible: isVisible,
+                  onClose: () async {},
+                  onMinimize: () async {},
+                  onStartDrag: () {},
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final enterFuture = overlayKey.currentState!.toggleMediaFullscreenPreview();
+      await enterFullscreenStarted.future.timeout(const Duration(seconds: 2));
+
+      // 保持 mounted 仅将浮窗切为不可见，同时在全屏期间更新尺寸索引
+      rebuildHost(() => isVisible = false);
+      await tester.pump();
+      await state.setOverlaySize(2);
+
+      enterFullscreenGate.complete();
+      await enterFuture;
+      await tester.pump();
+
+      expect(state.isFullscreenPreviewActive, isFalse);
+      expect(recordedSetSizes, hasLength(1));
+      expect(recordedSetSizes.single['width'], 600.0);
+      expect(recordedSetSizes.single['height'], 950.0);
+      expect(tester.takeException(), isNull);
+    });
+  });
+}
+
+class _OverlayFakeVideoPlayerPlatform extends VideoPlayerPlatform {
+  int _nextId = 1;
+  final Map<int, StreamController<VideoEvent>> _streams = {};
+  int playCalls = 0;
+  int pauseCalls = 0;
+  int seekCalls = 0;
+
+  Future<void> closeAll() async {
+    for (final ctrl in _streams.values) {
+      if (!ctrl.isClosed) {
+        await ctrl.close();
+      }
+    }
+    _streams.clear();
+  }
+
+  @override
+  Future<void> init() async {}
+
+  @override
+  Future<void> dispose(int playerId) async {
+    final ctrl = _streams.remove(playerId);
+    if (ctrl != null && !ctrl.isClosed) {
+      await ctrl.close();
+    }
+  }
+
+  @override
+  Future<int?> create(DataSource dataSource) async {
+    final id = _nextId++;
+    final ctrl = StreamController<VideoEvent>();
+    _streams[id] = ctrl;
+    ctrl.add(
+      VideoEvent(
+        eventType: VideoEventType.initialized,
+        duration: const Duration(seconds: 30),
+        size: const Size(640, 360),
+      ),
+    );
+    return id;
+  }
+
+  @override
+  Future<int?> createWithOptions(VideoCreationOptions options) =>
+      create(options.dataSource);
+
+  @override
+  Stream<VideoEvent> videoEventsFor(int playerId) =>
+      _streams[playerId]?.stream ?? const Stream<VideoEvent>.empty();
+
+  @override
+  Future<void> setLooping(int playerId, bool looping) async {}
+
+  @override
+  Future<void> play(int playerId) async {
+    playCalls++;
+  }
+
+  @override
+  Future<void> pause(int playerId) async {
+    pauseCalls++;
+  }
+
+  @override
+  Future<void> setVolume(int playerId, double volume) async {}
+
+  @override
+  Future<void> seekTo(int playerId, Duration position) async {
+    seekCalls++;
+  }
+
+  @override
+  Future<void> setPlaybackSpeed(int playerId, double speed) async {}
+
+  @override
+  Future<Duration> getPosition(int playerId) async => Duration.zero;
+
+  @override
+  Widget buildView(int playerId) => const SizedBox.shrink();
+
+  @override
+  Widget buildViewWithOptions(VideoViewOptions options) =>
+      const SizedBox.shrink();
 }
 
 class _RecordingOverlayIpcClient extends OverlayIpcClient {
   final List<Map<String, dynamic>> sentEvents;
 
-  _RecordingOverlayIpcClient(this.sentEvents) : super(port: 0, token: 'test');
+  _RecordingOverlayIpcClient(
+    this.sentEvents, {
+    super.port = 0,
+    super.token = 'test',
+  });
 
   @override
   void sendEvent(String event, [Map<String, dynamic>? args]) {
@@ -3561,5 +5506,6 @@ class _RecordingOverlayIpcClient extends OverlayIpcClient {
       'event': event,
       if (args != null) 'args': args,
     });
+    Zone.root.run(() => super.sendEvent(event, args));
   }
 }

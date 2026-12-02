@@ -34,6 +34,7 @@ class AreaPreviewHeader extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
       color: Theme.of(context).colorScheme.surfaceContainerHighest,
       child: Column(
+        mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
@@ -89,19 +90,31 @@ class AreaPreviewHeader extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 8),
-          Row(
-            children: [
-              FilterChip(
-                label: const Text('仅显示命中'),
-                selected: showOnlyMatched,
-                onSelected: onShowOnlyMatchedChanged,
-                showCheckmark: false,
-              ),
-              const Spacer(),
-              const _LegendDot(label: '命中', color: Colors.greenAccent),
-              const SizedBox(width: 10),
-              const _LegendDot(label: '未命中', color: Colors.white54),
-            ],
+          SizedBox(
+            width: double.infinity,
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 12,
+              runSpacing: 8,
+              children: [
+                FilterChip(
+                  label: const Text('仅显示命中'),
+                  selected: showOnlyMatched,
+                  onSelected: onShowOnlyMatchedChanged,
+                  showCheckmark: false,
+                ),
+                const Wrap(
+                  spacing: 10,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    _LegendDot(label: '命中', color: Colors.greenAccent),
+                    _LegendDot(label: '未命中', color: Colors.white54),
+                  ],
+                ),
+              ],
+            ),
           ),
         ],
       ),
@@ -160,7 +173,10 @@ class AreaPreviewBottomBar extends StatelessWidget {
               child: OutlinedButton.icon(
                 onPressed: (isLoading || isSyncing) ? null : onRefresh,
                 icon: const Icon(Icons.refresh),
-                label: const Text('重新计算'),
+                label: const FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text('重新计算', maxLines: 1),
+                ),
               ),
             ),
             const SizedBox(width: 10),
@@ -174,7 +190,10 @@ class AreaPreviewBottomBar extends StatelessWidget {
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
                     : const Icon(Icons.auto_awesome),
-                label: const Text('同步该区域标签'),
+                label: const FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text('同步该区域标签', maxLines: 1),
+                ),
               ),
             ),
           ],
@@ -191,6 +210,7 @@ Future<void> showAreaMatchedGrenadesSheet(
 ) {
   return showModalBottomSheet<void>(
     context: context,
+    isScrollControlled: true,
     backgroundColor: Theme.of(context).colorScheme.surface,
     shape: const RoundedRectangleBorder(
       borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
@@ -198,7 +218,7 @@ Future<void> showAreaMatchedGrenadesSheet(
     builder: (ctx) {
       return SafeArea(
         top: false,
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(12, 12, 12, 16),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -214,6 +234,7 @@ Future<void> showAreaMatchedGrenadesSheet(
                   maxHeight: MediaQuery.of(ctx).size.height * 0.45,
                 ),
                 child: ListView.separated(
+                  primary: false,
                   shrinkWrap: true,
                   itemCount: items.length,
                   separatorBuilder: (_, __) => const Divider(height: 1),

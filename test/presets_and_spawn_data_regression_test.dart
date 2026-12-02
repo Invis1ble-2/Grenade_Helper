@@ -1,4 +1,6 @@
 import 'dart:convert';
+import 'dart:ffi' show Abi;
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -6,9 +8,60 @@ import 'package:grenade_helper/data/builtin_area_region_presets.dart';
 import 'package:grenade_helper/data/builtin_maps.dart';
 import 'package:grenade_helper/data/map_area_presets.dart';
 import 'package:grenade_helper/models.dart';
+import 'package:grenade_helper/models/grenade_tag.dart';
+import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/tag.dart';
+import 'package:grenade_helper/services/default_area_export_service.dart';
 import 'package:grenade_helper/spawn_point_data.dart';
 import 'package:grenade_helper/theme/app_design_system.dart';
+import 'package:isar_community/isar.dart';
+import 'package:path/path.dart' as p;
+
+Future<void> _initIsarCoreForPresetsTest() async {
+  final libraries = <Abi, String>{};
+  final packageConfigFile = File(
+    p.join(Directory.current.path, '.dart_tool', 'package_config.json'),
+  );
+  if (await packageConfigFile.exists()) {
+    final decoded = jsonDecode(await packageConfigFile.readAsString());
+    if (decoded is Map && decoded['packages'] is List) {
+      for (final pkg in decoded['packages'] as List) {
+        if (pkg is Map && pkg['name'] == 'isar_community_flutter_libs') {
+          final rootUri = pkg['rootUri'] as String?;
+          if (rootUri != null && rootUri.isNotEmpty) {
+            final rootPath = Uri.parse(rootUri).toFilePath();
+            final winDll = File(p.join(rootPath, 'windows', 'libisar.dll'));
+            if (await winDll.exists()) {
+              libraries[Abi.windowsX64] = winDll.path;
+            }
+          }
+          break;
+        }
+      }
+    }
+  }
+  await Isar.initializeIsarCore(libraries: libraries);
+}
+
+Future<Isar> _openPresetsTestIsar(Directory dir, String name) {
+  return Isar.open(
+    [
+      GameMapSchema,
+      MapLayerSchema,
+      GrenadeSchema,
+      GrenadeStepSchema,
+      StepMediaSchema,
+      ImportHistorySchema,
+      ImpactGroupSchema,
+      FavoriteFolderSchema,
+      TagSchema,
+      GrenadeTagSchema,
+      MapAreaSchema,
+    ],
+    directory: dir.path,
+    name: name,
+  );
+}
 
 void main() {
   group('builtinMapsConfig 与地图匹配回归校验', () {
@@ -340,5 +393,102 @@ void main() {
       expect(AppMotion.content, const Duration(milliseconds: 220));
       expect(AppMotion.panel, const Duration(milliseconds: 300));
     });
+  });
+
+  group('R53 导出服务脏坐标隔离、空白楼层/mapKey转义与内置图路径修剪回归', () {
+    test('R53-B3: findBuiltinMapConfig 正确修剪带前后空白的资源路径', () {
+      final paddedIconMap = GameMap(
+        name: 'Mirage Padded',
+        iconPath: r'  ASSETS\icons\mirage_icon.svg  ',
+      );
+      final paddedLegacyBgMap = GameMap(
+        name: 'Nuke Padded',
+        backgroundPath: '  assets/backgrounds/nuke_bg.png  ',
+      );
+
+      expect(findBuiltinMapConfig(paddedIconMap)?.key, 'mirage');
+      expect(findBuiltinMapConfig(paddedLegacyBgMap)?.key, 'nuke');
+    });
+
+    test(
+      'R53-B2: DefaultAreaExportService 过滤非有限点位、跳过空白楼层并转义 mapKey',
+      () async {
+        await _initIsarCoreForPresetsTest();
+        final tempDir = await Directory.systemTemp.createTemp('gh_r53_b2_');
+        final isar = await _openPresetsTestIsar(
+          tempDir,
+          'r53_b2_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        addTearDown(() async {
+          if (isar.isOpen) await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) await tempDir.delete(recursive: true);
+        });
+
+        final map = GameMap(
+          name: 'Custom Quoted',
+          backgroundPath: '',
+          iconPath: r"  assets/icons/de'dust\2_icon.svg  ",
+        );
+        final invalidLayer = MapLayer(
+          name: 'Invalid Dir',
+          assetPath: '  assets/maps/  ',
+          sortOrder: 0,
+        );
+        final validLayer = MapLayer(
+          name: 'Upper',
+          assetPath: '  assets/maps/nuke_upper.png  ',
+          sortOrder: 1,
+        );
+        late Tag sysTag;
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.putAll([invalidLayer, validLayer]);
+          map.layers.addAll([invalidLayer, validLayer]);
+          await map.layers.save();
+          sysTag = Tag(
+            tagUuid: 'sys-r53-b2-a',
+            name: 'A包点',
+            colorValue: 0xFF4CAF50,
+            dimension: TagDimension.area,
+            isSystem: true,
+            mapId: map.id,
+          );
+          await isar.tags.put(sysTag);
+
+          // 同区域含 1 条极大溢出脏笔画与 1 条合法笔画，校验脏笔画不吞掉合法笔画
+          final mixedStrokes =
+              '[{"isShape":true,"points":[1e309,0.5,0.2,1e309,0.4,0.4]},'
+              '{"q":[1e309,100,200,200]},'
+              '{"isShape":true,"points":[{"x":0.2,"y":0.2},{"x":0.4,"y":0.2},{"x":0.3,"y":0.4}]}]';
+          await isar.mapAreas.putAll([
+            MapArea(
+              name: 'A包点',
+              colorValue: 0xFF4CAF50,
+              strokes: mixedStrokes,
+              mapId: map.id,
+              layerId: invalidLayer.id,
+              tagId: sysTag.id,
+              createdAt: DateTime.utc(2026, 1, 1),
+            ),
+            MapArea(
+              name: 'A包点',
+              colorValue: 0xFF4CAF50,
+              strokes: mixedStrokes,
+              mapId: map.id,
+              layerId: validLayer.id,
+              tagId: sysTag.id,
+              createdAt: DateTime.utc(2026, 1, 1),
+            ),
+          ]);
+        });
+
+        final exported = await const DefaultAreaExportService()
+            .exportCurrentMapDefaultAreaPresets(map: map, isar: isar);
+        expect(exported, contains(r"  'de\'dust\\2': {"));
+        expect(exported, contains("name: 'A包点'"));
+        expect(exported, contains('"nuke_upper.png"'));
+        expect(exported, isNot(contains('"":')));
+      },
+    );
   });
 }

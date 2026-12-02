@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../../models.dart';
@@ -34,56 +36,101 @@ class OverlayTitleBar extends StatelessWidget {
   Widget build(BuildContext context) {
     return GestureDetector(
       onPanStart: (_) => onStartDrag(),
-      child: Container(
-        height: 44,
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        decoration: BoxDecoration(
-          color: Colors.black.withValues(alpha: 0.4),
-          borderRadius: const BorderRadius.vertical(top: Radius.circular(14)),
-        ),
-        child: Row(
-          children: [
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(
-                color: Colors.orange.withValues(alpha: 0.2),
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: Text(
-                mapName,
-                style: const TextStyle(
-                  color: Colors.orange,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 13,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final isCompact = constraints.maxWidth < 460;
+          final horizontalPadding = isCompact ? 8.0 : 16.0;
+          final mapToTitleGap = isCompact ? 4.0 : 12.0;
+          final titleToSpeedGap = isCompact ? 4.0 : 0.0;
+          final speedToFilterGap = isCompact ? 4.0 : 8.0;
+          final filterToCloseGap = isCompact ? 6.0 : 12.0;
+          final filterIconSize = isCompact ? 15.0 : 18.0;
+          final filterItemPadding = isCompact ? 2.0 : 3.0;
+          final double mapMaxWidth;
+          final double speedMaxWidth;
+          if (isCompact) {
+            final available = constraints.maxWidth - (16 + 18 + 95 + 28);
+            if (available >= 76) {
+              mapMaxWidth = (available * 0.42).clamp(32.0, 110.0);
+              speedMaxWidth = (available * 0.48).clamp(36.0, 120.0);
+            } else {
+              final fallbackMaxWidth = math.max(0.0, available * 0.45);
+              mapMaxWidth = fallbackMaxWidth;
+              speedMaxWidth = fallbackMaxWidth;
+            }
+          } else {
+            mapMaxWidth = 110.0;
+            speedMaxWidth = 120.0;
+          }
+
+          return Container(
+            height: 44,
+            padding: EdgeInsets.symmetric(horizontal: horizontalPadding),
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: 0.4),
+              borderRadius:
+                  const BorderRadius.vertical(top: Radius.circular(14)),
+            ),
+            child: Row(
+              children: [
+                // 限制非弹性标签最大宽度，避免窄窗挤压崩溃
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: mapMaxWidth),
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: Colors.orange.withValues(alpha: 0.2),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      mapName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.orange,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 13,
+                      ),
+                    ),
+                  ),
                 ),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Text(
-                grenadeTitle,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w500,
-                  fontSize: 14,
+                SizedBox(width: mapToTitleGap),
+                Expanded(
+                  child: Text(
+                    grenadeTitle,
+                    maxLines: 1,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w500,
+                      fontSize: 14,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
-                overflow: TextOverflow.ellipsis,
-              ),
+                if (titleToSpeedGap > 0) SizedBox(width: titleToSpeedGap),
+                _SpeedIndicator(
+                  navSpeedLevel: navSpeedLevel,
+                  hotkeys: hotkeys,
+                  maxWidth: speedMaxWidth,
+                ),
+                SizedBox(width: speedToFilterGap),
+                _FilterButtons(
+                  activeFilters: activeFilters,
+                  onToggleFilter: onToggleFilter,
+                  iconSize: filterIconSize,
+                  itemHorizontalPadding: filterItemPadding,
+                ),
+                SizedBox(width: filterToCloseGap),
+                OverlayWindowButton(
+                  icon: Icons.remove,
+                  onTap: onClose,
+                  color: Colors.grey,
+                ),
+              ],
             ),
-            _SpeedIndicator(navSpeedLevel: navSpeedLevel, hotkeys: hotkeys),
-            const SizedBox(width: 8),
-            _FilterButtons(
-              activeFilters: activeFilters,
-              onToggleFilter: onToggleFilter,
-            ),
-            const SizedBox(width: 12),
-            OverlayWindowButton(
-              icon: Icons.remove,
-              onTap: onClose,
-              color: Colors.grey,
-            ),
-          ],
-        ),
+          );
+        },
       ),
     );
   }
@@ -92,10 +139,12 @@ class OverlayTitleBar extends StatelessWidget {
 class _SpeedIndicator extends StatelessWidget {
   final int navSpeedLevel;
   final Map<HotkeyAction, HotkeyConfig> hotkeys;
+  final double maxWidth;
 
   const _SpeedIndicator({
     required this.navSpeedLevel,
     required this.hotkeys,
+    required this.maxWidth,
   });
 
   @override
@@ -105,22 +154,27 @@ class _SpeedIndicator extends StatelessWidget {
     final decreaseSpeedKey =
         overlayHotkeyLabel(hotkeys, HotkeyAction.decreaseNavSpeed);
 
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-      decoration: BoxDecoration(
-        color: Colors.orange.withValues(alpha: 0.2),
-        borderRadius: BorderRadius.circular(4),
-        border: Border.all(
-          color: Colors.orange.withValues(alpha: 0.5),
-          width: 1,
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxWidth: maxWidth),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        decoration: BoxDecoration(
+          color: Colors.orange.withValues(alpha: 0.2),
+          borderRadius: BorderRadius.circular(4),
+          border: Border.all(
+            color: Colors.orange.withValues(alpha: 0.5),
+            width: 1,
+          ),
         ),
-      ),
-      child: Text(
-        '速度:$navSpeedLevel/5 ($decreaseSpeedKey/$increaseSpeedKey)',
-        style: const TextStyle(
-          color: Colors.orange,
-          fontSize: 10,
-          fontWeight: FontWeight.w500,
+        child: Text(
+          '速度:$navSpeedLevel/5 ($decreaseSpeedKey/$increaseSpeedKey)',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(
+            color: Colors.orange,
+            fontSize: 10,
+            fontWeight: FontWeight.w500,
+          ),
         ),
       ),
     );
@@ -130,10 +184,14 @@ class _SpeedIndicator extends StatelessWidget {
 class _FilterButtons extends StatelessWidget {
   final Set<int> activeFilters;
   final ValueChanged<int> onToggleFilter;
+  final double iconSize;
+  final double itemHorizontalPadding;
 
   const _FilterButtons({
     required this.activeFilters,
     required this.onToggleFilter,
+    required this.iconSize,
+    required this.itemHorizontalPadding,
   });
 
   static const AppThemeExtension _palette = AppThemeExtension.dark;
@@ -156,10 +214,10 @@ class _FilterButtons extends StatelessWidget {
         return GestureDetector(
           onTap: () => onToggleFilter(type),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 3),
+            padding: EdgeInsets.symmetric(horizontal: itemHorizontalPadding),
             child: GrenadeTypeIcon(
               type: type,
-              size: 18,
+              size: iconSize,
               color: isActive ? color : Colors.grey.withValues(alpha: 0.3),
             ),
           ),

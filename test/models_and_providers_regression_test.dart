@@ -14,6 +14,7 @@ import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/overlay_snapshot.dart';
 import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/providers.dart';
+import 'package:grenade_helper/screens/map/map_providers.dart';
 import 'package:grenade_helper/services/settings_service.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
@@ -395,6 +396,157 @@ void main() {
         throwsUnsupportedError,
       );
     });
+
+    test('R53-A1 OverlayMapSnapshot.fromIsar 跳过非有限坐标脏道具且可安全 jsonEncode',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_r53_overlay_isar_');
+      final isar = await _openTestIsar(tempDir, 'r53_overlay_snapshot_test');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(name: 'Mirage');
+      final layer = MapLayer(
+        name: 'Default',
+        assetPath: 'assets/maps/mirage.svg',
+        sortOrder: 0,
+      );
+      final validGrenade = Grenade(
+        title: '合法烟',
+        type: GrenadeType.smoke,
+        xRatio: 0.4,
+        yRatio: 0.6,
+      );
+      final nanX = Grenade(
+        title: 'NaN X',
+        type: GrenadeType.smoke,
+        xRatio: double.nan,
+        yRatio: 0.5,
+      );
+      final infY = Grenade(
+        title: 'Inf Y',
+        type: GrenadeType.flash,
+        xRatio: 0.5,
+        yRatio: double.infinity,
+      );
+      final negInfX = Grenade(
+        title: 'NegInf X',
+        type: GrenadeType.he,
+        xRatio: double.negativeInfinity,
+        yRatio: 0.2,
+      );
+
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+        await isar.grenades.putAll([validGrenade, nanX, infY, negInfX]);
+        for (final g in [validGrenade, nanX, infY, negInfX]) {
+          g.layer.value = layer;
+          await g.layer.save();
+        }
+      });
+
+      final snapshot = OverlayMapSnapshot.fromIsar(map, layer);
+      expect(snapshot.grenades, hasLength(1));
+      expect(snapshot.grenades.single.title, '合法烟');
+      expect(() => jsonEncode(snapshot.toJson()), returnsNormally);
+    });
+
+    test('R53-A2 OverlaySnapshot 各模型 fromJson 容忍脏类型、数字字符串、非有限数并钳位/过滤', () {
+      expect(OverlayInitConfig.decodeHotkeys(null), isEmpty);
+
+      final config = OverlayInitConfig.fromJson({
+        'x': '240.5',
+        'y': double.nan,
+        'sizeIndex': '99',
+        'opacity': double.infinity,
+        'navSpeedLevel': '-3',
+        'useLegacyIcons': 'not-bool',
+        'hotkeys': 'not-a-map',
+        'mapSnapshot': {
+          'mapId': '7',
+          'mapName': 123,
+          'layerId': double.nan,
+          'layerAssetPath': null,
+          'grenades': [
+            null,
+            'bad-item',
+            42,
+            {
+              'id': '101',
+              'title': '合法与超界钳位',
+              'type': '2',
+              'xRatio': '1.5',
+              'yRatio': -0.25,
+              'steps': [
+                'bad-step',
+                {
+                  'stepIndex': '1',
+                  'title': 999,
+                  'description': '站位',
+                  'medias': [
+                    null,
+                    {'localPath': 'a.png', 'type': '1', 'sortOrder': '2'},
+                  ],
+                },
+              ],
+            },
+            {
+              'id': 102,
+              'xRatio': double.nan,
+              'yRatio': 0.5,
+            },
+            {
+              'id': 103,
+              'xRatio': 0.5,
+              'yRatio': 'not-a-number',
+            },
+          ],
+        },
+      });
+
+      expect(config.x, 240.5);
+      expect(config.y, 100.0);
+      expect(config.sizeIndex, 2);
+      expect(config.opacity, 0.9);
+      expect(config.navSpeedLevel, 1);
+      expect(config.useLegacyIcons, isFalse);
+      expect(config.hotkeys, isEmpty);
+
+      final snap = config.mapSnapshot!;
+      expect(snap.mapId, 7);
+      expect(snap.mapName, '');
+      expect(snap.layerId, 0);
+      expect(snap.layerAssetPath, '');
+      expect(snap.grenades, hasLength(1));
+      expect(snap.grenades.single.id, 101);
+      expect(snap.grenades.single.type, 2);
+      expect(snap.grenades.single.xRatio, 1.0);
+      expect(snap.grenades.single.yRatio, 0.0);
+      expect(snap.grenades.single.steps, hasLength(1));
+      expect(snap.grenades.single.steps.single.stepIndex, 1);
+      expect(snap.grenades.single.steps.single.title, '');
+      expect(snap.grenades.single.steps.single.medias, hasLength(1));
+      expect(snap.grenades.single.steps.single.medias.single.type, 1);
+      expect(snap.grenades.single.steps.single.medias.single.sortOrder, 2);
+
+      final fallbackGrenade = OverlayGrenadeItem.fromJson({
+        'id': double.infinity,
+        'xRatio': double.nan,
+        'yRatio': 'bad',
+        'steps': 'not-a-list',
+      });
+      expect(fallbackGrenade.id, 0);
+      expect(fallbackGrenade.xRatio, 0.0);
+      expect(fallbackGrenade.yRatio, 0.0);
+      expect(fallbackGrenade.steps, isEmpty);
+    });
   });
 
   group('CloudPackage & CloudPackageIndex', () {
@@ -485,6 +637,118 @@ void main() {
       expect(index.packages, hasLength(1));
       expect(index.packages.first.map, 'ancient');
       expect(() => (index.packages as List).clear(), throwsUnsupportedError);
+    });
+
+    test(
+        'CloudPackage.tryFromJson 与 getDownloadUrl 校验 http/https URL、CDN 回退及 map 空白归一化',
+        () {
+      expect(
+        CloudPackage.tryFromJson({
+          'id': 'bad-empty-url',
+          'name': 'Bad',
+          'url': '   ',
+        }),
+        isNull,
+      );
+      expect(
+        CloudPackage.tryFromJson({
+          'id': 'bad-scheme',
+          'name': 'Bad',
+          'url': 'javascript:alert(1)',
+        }),
+        isNull,
+      );
+      expect(
+        CloudPackage.tryFromJson({
+          'id': 'bad-file',
+          'name': 'Bad',
+          'url': 'file:///C:/pkg.cs2pkg',
+        }),
+        isNull,
+      );
+      expect(
+        CloudPackage.tryFromJson({
+          'id': 'bad-host',
+          'name': 'Bad',
+          'url': 'https:///pkg.cs2pkg',
+        }),
+        isNull,
+      );
+
+      final parsed = CloudPackage.tryFromJson({
+        'id': 'trimmed-pkg',
+        'name': 'Trimmed Pkg',
+        'map': '   ',
+        'url': '  https://main.example.com/pkg.cs2pkg  ',
+        'cdnUrl': '  ftp://cdn.example.com/pkg.cs2pkg  ',
+      });
+      expect(parsed, isNotNull);
+      expect(parsed!.map, isNull);
+      expect(parsed.url, 'https://main.example.com/pkg.cs2pkg');
+      expect(parsed.cdnUrl, isNull);
+      expect(
+        parsed.getDownloadUrl(true),
+        'https://main.example.com/pkg.cs2pkg',
+      );
+
+      final parsedWithValidCdn = CloudPackage.tryFromJson({
+        'id': 'valid-cdn-pkg',
+        'name': 'Valid CDN Pkg',
+        'map': '  mirage  ',
+        'url': 'http://main.example.com/pkg.cs2pkg',
+        'cdnUrl': '  https://cdn.example.com/pkg.cs2pkg  ',
+      });
+      expect(parsedWithValidCdn, isNotNull);
+      expect(parsedWithValidCdn!.map, 'mirage');
+      expect(
+        parsedWithValidCdn.cdnUrl,
+        'https://cdn.example.com/pkg.cs2pkg',
+      );
+      expect(
+        parsedWithValidCdn.getDownloadUrl(true),
+        'https://cdn.example.com/pkg.cs2pkg',
+      );
+      expect(
+        parsedWithValidCdn.getDownloadUrl(false),
+        'http://main.example.com/pkg.cs2pkg',
+      );
+
+      const constructedInvalidCdn = CloudPackage(
+        id: 'ctor-invalid-cdn',
+        name: 'Ctor',
+        description: '',
+        author: 'A',
+        version: '1.0.0',
+        updated: '',
+        url: '  https://main.example.com/ctor.cs2pkg  ',
+        cdnUrl: '  javascript:void(0)  ',
+      );
+      expect(
+        constructedInvalidCdn.getDownloadUrl(true),
+        'https://main.example.com/ctor.cs2pkg',
+      );
+
+      final filteredIndex = CloudPackageIndex.fromJson({
+        'version': 1,
+        'packages': [
+          {
+            'id': 'bad',
+            'name': 'Bad',
+            'url': 'ftp://bad.example.com/a.cs2pkg',
+          },
+          {
+            'id': 'ok',
+            'name': 'Ok',
+            'url': 'http://ok.example.com/a.cs2pkg',
+            'cdnUrl': '   ',
+            'map': '',
+          },
+        ],
+      });
+      expect(filteredIndex.packages, hasLength(1));
+      expect(filteredIndex.packages.single.id, 'ok');
+      expect(filteredIndex.packages.single.map, isNull);
+      expect(filteredIndex.packages.single.cdnUrl, isNull);
     });
   });
 
@@ -657,4 +921,442 @@ void main() {
       );
     });
   });
+
+  group('R58 map_providers 关库并发查询与 Watch 流异常防护', () {
+    test('R58-2 loadBoundTagIdsOnMap、loadValidTagIds 与 tagMatchedGrenadeIdsProvider 关库降级与开库抛错',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_r58_map_query_');
+      final realIsar = await _openTestIsar(tempDir, 'r58_map_query_test');
+      addTearDown(() async {
+        if (realIsar.isOpen) {
+          await realIsar.close(deleteFromDisk: true);
+        }
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final gameMap = GameMap(name: 'Mirage', iconPath: '', backgroundPath: '');
+      final layer = MapLayer(name: 'L1', assetPath: '', sortOrder: 0);
+      final grenade = Grenade(
+        title: 'A Smoke',
+        type: GrenadeType.smoke,
+        team: TeamType.all,
+        xRatio: 0.2,
+        yRatio: 0.2,
+      );
+      final areaTag = Tag(
+        name: 'A区',
+        colorValue: 0xFFFF0000,
+        dimension: TagDimension.area,
+        mapId: 1,
+      );
+      await realIsar.writeTxn(() async {
+        await realIsar.gameMaps.put(gameMap);
+        await realIsar.mapLayers.put(layer);
+        await realIsar.grenades.put(grenade);
+        layer.map.value = gameMap;
+        await layer.map.save();
+        grenade.layer.value = layer;
+        await grenade.layer.save();
+        areaTag.mapId = gameMap.id;
+        await realIsar.tags.put(areaTag);
+        await realIsar.grenadeTags.put(
+          GrenadeTag(grenadeId: grenade.id, tagId: areaTag.id),
+        );
+      });
+
+      // 1) 正常开库时应完整返回绑定标签与匹配道具
+      final openBound = await loadBoundTagIdsOnMap(realIsar, gameMap.id);
+      expect(openBound, equals({areaTag.id}));
+      final openValid = await loadValidTagIds(realIsar, [areaTag.id]);
+      expect(openValid, equals({areaTag.id}));
+
+      // 2) 通过故障注入代理验证 IsarError 在开库时正常抛出、关库时安全降级
+      final proxyIsar = _FaultInjectingIsar(realIsar);
+      proxyIsar.throwOnQuery = () {
+        if (proxyIsar.closeOnNextQuery) {
+          proxyIsar.isOpenOverride = false;
+        }
+        throw IsarError('simulated query error');
+      };
+
+      // 开库态 IsarError 必须原样 rethrow
+      proxyIsar.isOpenOverride = true;
+      proxyIsar.closeOnNextQuery = false;
+      await expectLater(
+        loadBoundTagIdsOnMap(proxyIsar, gameMap.id),
+        throwsA(isA<IsarError>()),
+      );
+      await expectLater(
+        loadValidTagIds(proxyIsar, [areaTag.id]),
+        throwsA(isA<IsarError>()),
+      );
+
+      final openContainer = ProviderContainer(
+        overrides: [isarProvider.overrideWithValue(proxyIsar)],
+      );
+      addTearDown(openContainer.dispose);
+      openContainer.read(selectedTagIdsProvider.notifier).state = {areaTag.id};
+      await expectLater(
+        openContainer.read(tagMatchedGrenadeIdsProvider.future),
+        throwsA(isA<IsarError>()),
+      );
+
+      // 关库竞态下 IsarError 应安全降级为空集合或 null
+      proxyIsar.isOpenOverride = true;
+      proxyIsar.closeOnNextQuery = true;
+      expect(await loadBoundTagIdsOnMap(proxyIsar, gameMap.id), isEmpty);
+
+      proxyIsar.isOpenOverride = true;
+      proxyIsar.closeOnNextQuery = true;
+      expect(await loadValidTagIds(proxyIsar, [areaTag.id]), isEmpty);
+
+      proxyIsar.isOpenOverride = true;
+      proxyIsar.closeOnNextQuery = true;
+      final closedContainer = ProviderContainer(
+        overrides: [isarProvider.overrideWithValue(proxyIsar)],
+      );
+      addTearDown(closedContainer.dispose);
+      closedContainer.read(selectedTagIdsProvider.notifier).state = {areaTag.id};
+      expect(
+        await closedContainer.read(tagMatchedGrenadeIdsProvider.future),
+        isNull,
+      );
+    });
+
+    test('R58-2 grenadeTagRevisionProvider 与 mapFilteredGrenadesProvider Watch 异常与 asyncMap 防护',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_r58_map_watch_');
+      final realIsar = await _openTestIsar(tempDir, 'r58_map_watch_test');
+      addTearDown(() async {
+        if (realIsar.isOpen) {
+          await realIsar.close(deleteFromDisk: true);
+        }
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final layer = MapLayer(name: 'L1', assetPath: '', sortOrder: 0);
+      final grenade = Grenade(
+        title: 'Watch Smoke',
+        type: GrenadeType.smoke,
+        team: TeamType.all,
+        xRatio: 0.3,
+        yRatio: 0.3,
+      );
+      await realIsar.writeTxn(() async {
+        await realIsar.mapLayers.put(layer);
+        await realIsar.grenades.put(grenade);
+        grenade.layer.value = layer;
+        await grenade.layer.save();
+      });
+
+      // 1) grenadeTagRevisionProvider watchLazy onError: 关库静默、开库报错
+      final proxyForClosed = _FaultInjectingIsar(realIsar);
+      final closedRevContainer = ProviderContainer(
+        overrides: [isarProvider.overrideWithValue(proxyForClosed)],
+      );
+      addTearDown(closedRevContainer.dispose);
+      final revStatesClosed = <AsyncValue<int>>[];
+      final revSubClosed = closedRevContainer.listen<AsyncValue<int>>(
+        grenadeTagRevisionProvider,
+        (_, next) => revStatesClosed.add(next),
+        fireImmediately: true,
+      );
+      addTearDown(revSubClosed.close);
+      await Future<void>.delayed(Duration.zero);
+
+      proxyForClosed.isOpenOverride = false;
+      proxyForClosed.emitWatchLazyError(IsarError('closed lazy error'));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(revStatesClosed.any((s) => s.hasError), isFalse);
+
+      final proxyForOpen = _FaultInjectingIsar(realIsar);
+      final openRevContainer = ProviderContainer(
+        overrides: [isarProvider.overrideWithValue(proxyForOpen)],
+      );
+      addTearDown(openRevContainer.dispose);
+      final revErrorCompleter = Completer<Object>();
+      final revSubOpen = openRevContainer.listen<AsyncValue<int>>(
+        grenadeTagRevisionProvider,
+        (_, next) {
+          if (next.hasError && !revErrorCompleter.isCompleted) {
+            revErrorCompleter.complete(next.error!);
+          }
+        },
+        fireImmediately: true,
+      );
+      addTearDown(revSubOpen.close);
+      await Future<void>.delayed(Duration.zero);
+
+      proxyForOpen.emitWatchLazyError(IsarError('open lazy error'));
+      expect(
+        await revErrorCompleter.future.timeout(const Duration(seconds: 2)),
+        isA<IsarError>(),
+      );
+
+      // 2) mapFilteredGrenadesProvider watch onError: 关库静默、开库报错
+      final proxyWatchClosed = _FaultInjectingIsar(realIsar);
+      final mapWatchClosedContainer = ProviderContainer(
+        overrides: [isarProvider.overrideWithValue(proxyWatchClosed)],
+      );
+      addTearDown(mapWatchClosedContainer.dispose);
+      final mapStatesClosed = <AsyncValue<List<Grenade>>>[];
+      final mapSubClosed = mapWatchClosedContainer.listen<AsyncValue<List<Grenade>>>(
+        mapFilteredGrenadesProvider(layer.id),
+        (_, next) => mapStatesClosed.add(next),
+        fireImmediately: true,
+      );
+      addTearDown(mapSubClosed.close);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      proxyWatchClosed.isOpenOverride = false;
+      proxyWatchClosed.emitWatchQueryError(IsarError('closed watch error'));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(mapStatesClosed.any((s) => s.hasError), isFalse);
+
+      final proxyWatchOpen = _FaultInjectingIsar(realIsar);
+      final mapWatchOpenContainer = ProviderContainer(
+        overrides: [isarProvider.overrideWithValue(proxyWatchOpen)],
+      );
+      addTearDown(mapWatchOpenContainer.dispose);
+      final mapErrorCompleter = Completer<Object>();
+      final mapSubOpen = mapWatchOpenContainer.listen<AsyncValue<List<Grenade>>>(
+        mapFilteredGrenadesProvider(layer.id),
+        (_, next) {
+          if (next.hasError && !mapErrorCompleter.isCompleted) {
+            mapErrorCompleter.complete(next.error!);
+          }
+        },
+        fireImmediately: true,
+      );
+      addTearDown(mapSubOpen.close);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      proxyWatchOpen.emitWatchQueryError(IsarError('open watch error'));
+      expect(
+        await mapErrorCompleter.future.timeout(const Duration(seconds: 2)),
+        isA<IsarError>(),
+      );
+
+      // 3) mapFilteredGrenadesProvider asyncMap: tagMatchedGrenadeIdsProvider 抛 IsarError 时开库报错、关库降级 []
+      final openTagCompleter = Completer<Set<int>?>();
+      final openAsyncContainer = ProviderContainer(
+        overrides: [
+          isarProvider.overrideWithValue(realIsar),
+          tagMatchedGrenadeIdsProvider
+              .overrideWith((ref) => openTagCompleter.future),
+        ],
+      );
+      addTearDown(openAsyncContainer.dispose);
+      final asyncMapErrorCompleter = Completer<Object>();
+      final openAsyncSub = openAsyncContainer.listen<AsyncValue<List<Grenade>>>(
+        mapFilteredGrenadesProvider(layer.id),
+        (_, next) {
+          if (next.hasError && !asyncMapErrorCompleter.isCompleted) {
+            asyncMapErrorCompleter.complete(next.error!);
+          }
+        },
+        fireImmediately: true,
+      );
+      addTearDown(openAsyncSub.close);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      openTagCompleter.completeError(IsarError('open asyncMap error'));
+      expect(
+        await asyncMapErrorCompleter.future.timeout(const Duration(seconds: 2)),
+        isA<IsarError>(),
+      );
+
+      final closedTagCompleter = Completer<Set<int>?>();
+      final closedAsyncContainer = ProviderContainer(
+        overrides: [
+          isarProvider.overrideWithValue(realIsar),
+          tagMatchedGrenadeIdsProvider
+              .overrideWith((ref) => closedTagCompleter.future),
+        ],
+      );
+      addTearDown(closedAsyncContainer.dispose);
+      final closedDataCompleter = Completer<List<Grenade>>();
+      final closedStates = <AsyncValue<List<Grenade>>>[];
+      final closedAsyncSub =
+          closedAsyncContainer.listen<AsyncValue<List<Grenade>>>(
+        mapFilteredGrenadesProvider(layer.id),
+        (_, next) {
+          closedStates.add(next);
+          next.whenData((list) {
+            if (!closedDataCompleter.isCompleted) {
+              closedDataCompleter.complete(list);
+            }
+          });
+        },
+        fireImmediately: true,
+      );
+      addTearDown(closedAsyncSub.close);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      await realIsar.close(deleteFromDisk: true);
+      closedTagCompleter.completeError(IsarError('closed asyncMap error'));
+      final degraded =
+          await closedDataCompleter.future.timeout(const Duration(seconds: 2));
+      expect(degraded, isEmpty);
+      expect(closedStates.any((s) => s.hasError), isFalse);
+    });
+  });
+}
+
+class _FaultInjectingIsar extends Fake implements Isar {
+  final Isar inner;
+  bool isOpenOverride = true;
+  bool closeOnNextQuery = false;
+  void Function()? throwOnQuery;
+  final List<void Function(Object)> _lazyErrorEmitters = [];
+  final List<void Function(Object)> _queryErrorEmitters = [];
+
+  _FaultInjectingIsar(this.inner);
+
+  @override
+  bool get isOpen => isOpenOverride;
+
+  @override
+  IsarCollection<T> collection<T>() =>
+      _FaultInjectingCollection<T>(this, inner.collection<T>());
+
+  void emitWatchLazyError(Object error) {
+    for (final emit in _lazyErrorEmitters) {
+      emit(error);
+    }
+  }
+
+  void emitWatchQueryError(Object error) {
+    for (final emit in _queryErrorEmitters) {
+      emit(error);
+    }
+  }
+}
+
+class _FaultInjectingCollection<OBJ> extends Fake
+    implements IsarCollection<OBJ> {
+  final _FaultInjectingIsar proxyIsar;
+  final IsarCollection<OBJ> inner;
+
+  _FaultInjectingCollection(this.proxyIsar, this.inner);
+
+  @override
+  Isar get isar => proxyIsar;
+
+  @override
+  CollectionSchema<OBJ> get schema => inner.schema;
+
+  @override
+  Future<List<OBJ?>> getAll(List<Id> ids) {
+    proxyIsar.throwOnQuery?.call();
+    return inner.getAll(ids);
+  }
+
+  @override
+  Stream<void> watchLazy({bool fireImmediately = false}) {
+    final ctrl = StreamController<void>();
+    proxyIsar._lazyErrorEmitters.add((error) {
+      if (!ctrl.isClosed) {
+        ctrl.addError(error);
+      }
+    });
+    final sub = inner.watchLazy(fireImmediately: fireImmediately).listen(
+          ctrl.add,
+          onError: ctrl.addError,
+        );
+    ctrl.onCancel = () async {
+      await sub.cancel();
+      await ctrl.close();
+    };
+    return ctrl.stream;
+  }
+
+  @override
+  QueryBuilder<OBJ, OBJ, QWhere> where({
+    bool distinct = false,
+    Sort sort = Sort.asc,
+  }) {
+    final qb = QueryBuilderInternal(
+      collection: this,
+      whereDistinct: distinct,
+      whereSort: sort,
+    );
+    return QueryBuilder(qb);
+  }
+
+  @override
+  QueryBuilder<OBJ, OBJ, QFilterCondition> filter() => where().filter();
+
+  @override
+  Query<R> buildQuery<R>({
+    List<WhereClause> whereClauses = const [],
+    bool whereDistinct = false,
+    Sort whereSort = Sort.asc,
+    FilterOperation? filter,
+    List<SortProperty> sortBy = const [],
+    List<DistinctProperty> distinctBy = const [],
+    int? offset,
+    int? limit,
+    String? property,
+  }) {
+    // ignore: experimental_member_use
+    final innerQuery = inner.buildQuery<R>(
+      whereClauses: whereClauses,
+      whereDistinct: whereDistinct,
+      whereSort: whereSort,
+      filter: filter,
+      sortBy: sortBy,
+      distinctBy: distinctBy,
+      offset: offset,
+      limit: limit,
+      property: property,
+    );
+    return _FaultInjectingQuery<R>(proxyIsar, innerQuery);
+  }
+}
+
+class _FaultInjectingQuery<T> extends Fake implements Query<T> {
+  final _FaultInjectingIsar proxyIsar;
+  final Query<T> inner;
+
+  _FaultInjectingQuery(this.proxyIsar, this.inner);
+
+  @override
+  Isar get isar => proxyIsar;
+
+  @override
+  Future<List<T>> findAll() {
+    proxyIsar.throwOnQuery?.call();
+    return inner.findAll();
+  }
+
+  @override
+  Future<T?> findFirst() {
+    proxyIsar.throwOnQuery?.call();
+    return inner.findFirst();
+  }
+
+  @override
+  Stream<List<T>> watch({bool fireImmediately = false}) {
+    final ctrl = StreamController<List<T>>();
+    proxyIsar._queryErrorEmitters.add((error) {
+      if (!ctrl.isClosed) {
+        ctrl.addError(error);
+      }
+    });
+    final sub = inner.watch(fireImmediately: fireImmediately).listen(
+          ctrl.add,
+          onError: ctrl.addError,
+        );
+    ctrl.onCancel = () async {
+      await sub.cancel();
+      await ctrl.close();
+    };
+    return ctrl.stream;
+  }
 }

@@ -29,6 +29,8 @@ class _ImportHistoryDetailScreenState
   List<Grenade> _grenades = [];
   List<GrenadePreviewItem> _fallbackGrenades = [];
   bool _isLoading = true;
+  bool _isNavigatingDetail = false;
+  int _loadGen = 0;
 
   @override
   void initState() {
@@ -36,27 +38,64 @@ class _ImportHistoryDetailScreenState
     _loadData();
   }
 
-  Future<void> _loadData() async {
-    final isar = ref.read(isarProvider);
-    final history = await isar.importHistorys.get(widget.historyId);
-
-    if (history != null) {
-      await history.grenades.load();
-      final linkedGrenades = history.grenades.toList()
-        ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-      final fallbackGrenades = linkedGrenades.isEmpty
-          ? await _loadGrenadesFromOriginalPackage(history.fileName)
-          : const <GrenadePreviewItem>[];
-      if (!mounted) return;
-      setState(() {
-        _history = history;
-        _grenades = linkedGrenades;
-        _fallbackGrenades = fallbackGrenades;
-        _isLoading = false;
-      });
-    } else {
-      if (!mounted) return;
+  void _stopLoading(int gen) {
+    if (mounted && gen == _loadGen && _isLoading) {
       setState(() => _isLoading = false);
+    }
+  }
+
+  Future<void> _loadData() async {
+    final gen = ++_loadGen;
+    final isar = ref.read(isarProvider);
+    if (!isar.isOpen) {
+      _stopLoading(gen);
+      return;
+    }
+    try {
+      final history = await isar.importHistorys.get(widget.historyId);
+      if (!mounted || gen != _loadGen || !isar.isOpen) {
+        _stopLoading(gen);
+        return;
+      }
+
+      if (history != null) {
+        await history.grenades.load();
+        if (!mounted || gen != _loadGen || !isar.isOpen) {
+          _stopLoading(gen);
+          return;
+        }
+        final linkedGrenades = history.grenades.toList()
+          ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+        // 预加载关联道具的楼层与地图链接，避免 build 期访问未加载链接
+        for (final grenade in linkedGrenades) {
+          if (!isar.isOpen) {
+            _stopLoading(gen);
+            return;
+          }
+          if (!grenade.layer.isLoaded) await grenade.layer.load();
+          final layer = grenade.layer.isLoaded ? grenade.layer.value : null;
+          if (layer != null && !layer.map.isLoaded) await layer.map.load();
+          if (!mounted || gen != _loadGen || !isar.isOpen) {
+            _stopLoading(gen);
+            return;
+          }
+        }
+        final fallbackGrenades = linkedGrenades.isEmpty
+            ? await _loadGrenadesFromOriginalPackage(history.fileName)
+            : const <GrenadePreviewItem>[];
+        if (!mounted || gen != _loadGen) return;
+        setState(() {
+          _history = history;
+          _grenades = linkedGrenades;
+          _fallbackGrenades = fallbackGrenades;
+          _isLoading = false;
+        });
+      } else {
+        setState(() => _isLoading = false);
+      }
+    } on IsarError {
+      if (isar.isOpen) rethrow;
+      _stopLoading(gen);
     }
   }
 
@@ -68,6 +107,7 @@ class _ImportHistoryDetailScreenState
 
     try {
       final isar = ref.read(isarProvider);
+      if (!isar.isOpen) return const [];
       final dataService = DataService(isar);
       final preview = await dataService.previewPackage(packageFile.path);
       if (preview == null) return const [];
@@ -139,19 +179,41 @@ class _ImportHistoryDetailScreenState
                   children: [
                     const Icon(Icons.access_time, size: 16, color: Colors.grey),
                     const SizedBox(width: 4),
-                    Text(
-                      _formatDate(_history!.importedAt),
-                      style: const TextStyle(color: Colors.grey),
+                    Flexible(
+                      child: Text(
+                        _formatDate(_history!.importedAt),
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: Colors.grey),
+                      ),
                     ),
                   ],
                 ),
                 const SizedBox(height: 12),
                 Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                   children: [
-                    _buildStatChip('新增', _history!.newCount, Colors.green),
-                    _buildStatChip('更新', _history!.updatedCount, Colors.orange),
-                    _buildStatChip('跳过', _history!.skippedCount, Colors.grey),
+                    Expanded(
+                      child: _buildStatChip(
+                        '新增',
+                        _history!.newCount,
+                        Colors.green,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: _buildStatChip(
+                        '更新',
+                        _history!.updatedCount,
+                        Colors.orange,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: _buildStatChip(
+                        '跳过',
+                        _history!.skippedCount,
+                        Colors.grey,
+                      ),
+                    ),
                   ],
                 ),
               ],
@@ -187,10 +249,7 @@ class _ImportHistoryDetailScreenState
                     itemBuilder: (context, index) {
                       if (hasLinked) {
                         final grenade = _grenades[index];
-                        grenade.layer.loadSync();
-                        grenade.layer.value?.map.loadSync();
-                        final mapName =
-                            grenade.layer.value?.map.value?.name ?? '未知地图';
+                        final mapName = _resolveLinkedGrenadeMapName(grenade);
                         return _buildGrenadeCard(
                           type: grenade.type,
                           title: grenade.title,
@@ -213,6 +272,28 @@ class _ImportHistoryDetailScreenState
     );
   }
 
+  String _resolveLinkedGrenadeMapName(Grenade grenade) {
+    final isar = ref.read(isarProvider);
+    if (!grenade.layer.isLoaded && isar.isOpen) {
+      try {
+        grenade.layer.loadSync();
+      } on IsarError {
+        if (isar.isOpen) rethrow;
+      }
+    }
+    final layer = grenade.layer.isLoaded ? grenade.layer.value : null;
+    if (layer != null && !layer.map.isLoaded && isar.isOpen) {
+      try {
+        layer.map.loadSync();
+      } on IsarError {
+        if (isar.isOpen) rethrow;
+      }
+    }
+    final mapName =
+        (layer != null && layer.map.isLoaded) ? layer.map.value?.name : null;
+    return mapName ?? '未知地图';
+  }
+
   Widget _buildGrenadeCard({
     required int type,
     required String title,
@@ -231,7 +312,9 @@ class _ImportHistoryDetailScreenState
     );
   }
 
-  Future<void> _openGrenadeDetail(int grenadeId) async {
+  bool get _isCurrentRoute => ModalRoute.of(context)?.isCurrent ?? true;
+
+  Future<void> _pushGrenadeDetail(int grenadeId) async {
     await Navigator.push<void>(
       context,
       MaterialPageRoute(
@@ -245,40 +328,67 @@ class _ImportHistoryDetailScreenState
     await _loadData();
   }
 
+  Future<void> _openGrenadeDetail(int grenadeId) async {
+    if (_isNavigatingDetail || !_isCurrentRoute) return;
+    _isNavigatingDetail = true;
+    try {
+      await _pushGrenadeDetail(grenadeId);
+    } finally {
+      _isNavigatingDetail = false;
+    }
+  }
+
   Future<void> _openFallbackGrenadeDetail(
     GrenadePreviewItem previewItem,
   ) async {
+    if (_isNavigatingDetail || !_isCurrentRoute) return;
+    _isNavigatingDetail = true;
     final isar = ref.read(isarProvider);
-    final uniqueId = previewItem.uniqueId.trim();
-    Grenade? grenade;
-    if (uniqueId.isNotEmpty) {
-      final allGrenades = await isar.grenades.where().findAll();
-      grenade = allGrenades
-          .where((item) => (item.uniqueId ?? '').trim() == uniqueId)
-          .firstOrNull;
+    try {
+      if (!isar.isOpen) return;
+      final uniqueId = previewItem.uniqueId.trim();
+      Grenade? grenade;
+      if (uniqueId.isNotEmpty) {
+        final allGrenades = await isar.grenades.where().findAll();
+        if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
+        grenade = allGrenades
+            .where((item) => (item.uniqueId ?? '').trim() == uniqueId)
+            .firstOrNull;
+      }
+      if (!mounted || !_isCurrentRoute) return;
+      if (grenade == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('本地未找到该道具，可能已被删除')),
+        );
+        return;
+      }
+      await _pushGrenadeDetail(grenade.id);
+    } on IsarError {
+      if (isar.isOpen) rethrow;
+    } finally {
+      _isNavigatingDetail = false;
     }
-    if (!mounted) return;
-    if (grenade == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('本地未找到该道具，可能已被删除')),
-      );
-      return;
-    }
-    await _openGrenadeDetail(grenade.id);
   }
 
   Widget _buildStatChip(String label, int count, Color color) {
     return Column(
+      mainAxisSize: MainAxisSize.min,
       children: [
-        Text(
-          count.toString(),
-          style: TextStyle(
-            fontSize: 24,
-            fontWeight: FontWeight.bold,
-            color: color,
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            count.toString(),
+            style: TextStyle(
+              fontSize: 24,
+              fontWeight: FontWeight.bold,
+              color: color,
+            ),
           ),
         ),
-        Text(label, style: const TextStyle(color: Colors.grey)),
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(label, style: const TextStyle(color: Colors.grey)),
+        ),
       ],
     );
   }

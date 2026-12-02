@@ -18,7 +18,10 @@ PickerImageBounds computePickerImageBounds(
   double containerWidth,
   double containerHeight,
 ) {
-  if (containerWidth <= 0 || containerHeight <= 0) {
+  if (!containerWidth.isFinite ||
+      !containerHeight.isFinite ||
+      containerWidth <= 0 ||
+      containerHeight <= 0) {
     return (width: 0.0, height: 0.0, offsetX: 0.0, offsetY: 0.0);
   }
   const imageAspectRatio = 1.0;
@@ -43,6 +46,37 @@ PickerImageBounds computePickerImageBounds(
   );
 }
 
+// 校验拾取器图像布局边界是否有效且有限
+bool isValidPickerImageBounds(PickerImageBounds bounds) {
+  return bounds.width.isFinite &&
+      bounds.height.isFinite &&
+      bounds.offsetX.isFinite &&
+      bounds.offsetY.isFinite &&
+      bounds.width > 0 &&
+      bounds.height > 0;
+}
+
+// 将拾取器比值坐标安全钳制并转换为有限画布坐标
+Offset? resolveFinitePickerCanvasPoint(
+  double xRatio,
+  double yRatio,
+  PickerImageBounds imageBounds, {
+  double minRatio = -1.0,
+  double maxRatio = 2.0,
+}) {
+  if (!xRatio.isFinite ||
+      !yRatio.isFinite ||
+      !isValidPickerImageBounds(imageBounds)) {
+    return null;
+  }
+  final safeX = xRatio.clamp(minRatio, maxRatio);
+  final safeY = yRatio.clamp(minRatio, maxRatio);
+  final cx = imageBounds.offsetX + safeX * imageBounds.width;
+  final cy = imageBounds.offsetY + safeY * imageBounds.height;
+  if (!cx.isFinite || !cy.isFinite) return null;
+  return Offset(cx, cy);
+}
+
 /// 爆点只读范围覆盖绘制器。
 class ImpactAreaPainter extends CustomPainter {
   final List<DrawStroke> strokes;
@@ -59,12 +93,30 @@ class ImpactAreaPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    if (!size.width.isFinite ||
+        !size.height.isFinite ||
+        size.width <= 0 ||
+        size.height <= 0 ||
+        !opacity.isFinite ||
+        !isValidPickerImageBounds(imageBounds)) {
+      return;
+    }
     canvas.saveLayer(
       Rect.fromLTWH(0, 0, size.width, size.height),
-      Paint()..color = Colors.white.withValues(alpha: opacity),
+      Paint()..color = Colors.white.withValues(alpha: opacity.clamp(0.0, 1.0)),
     );
     for (final stroke in strokes) {
-      if (stroke.points.isEmpty) continue;
+      if (stroke.points.isEmpty ||
+          !stroke.widthRatio.isFinite ||
+          stroke.widthRatio <= 0) {
+        continue;
+      }
+      final canvasPoints = <Offset>[];
+      for (final pt in stroke.points) {
+        final mapped = _toCanvasPoint(pt);
+        if (mapped != null) canvasPoints.add(mapped);
+      }
+      if (canvasPoints.isEmpty) continue;
       final width = (stroke.widthRatio * imageBounds.width).clamp(3.0, 120.0);
       if (!stroke.isShape && stroke.isSquare) {
         final paint = Paint()
@@ -72,17 +124,12 @@ class ImpactAreaPainter extends CustomPainter {
               ? Colors.transparent
               : color.withValues(alpha: 1.0)
           ..blendMode = stroke.isEraser ? BlendMode.clear : BlendMode.srcOver;
-        paintSquareBrush(
-          canvas,
-          stroke.points.map(_toCanvasPoint).toList(growable: false),
-          width,
-          paint,
-        );
+        paintSquareBrush(canvas, canvasPoints, width, paint);
         continue;
       }
       _drawStroke(
         canvas,
-        stroke.points,
+        canvasPoints,
         width,
         stroke.isEraser,
         stroke.isShape,
@@ -93,13 +140,13 @@ class ImpactAreaPainter extends CustomPainter {
 
   void _drawStroke(
     Canvas canvas,
-    List<Offset> points,
+    List<Offset> canvasPoints,
     double width,
     bool isEraser,
     bool isShape,
   ) {
-    if (points.isEmpty) return;
-    if (isShape && points.length < 3) return;
+    if (canvasPoints.isEmpty) return;
+    if (isShape && canvasPoints.length < 3) return;
     final paint = Paint()
       ..color = isEraser ? Colors.transparent : color.withValues(alpha: 1.0)
       ..strokeWidth = width
@@ -111,13 +158,13 @@ class ImpactAreaPainter extends CustomPainter {
     }
 
     final path = Path();
-    final start = _toCanvasPoint(points[0]);
+    final start = canvasPoints[0];
     path.moveTo(start.dx, start.dy);
-    if (points.length == 1) {
+    if (canvasPoints.length == 1) {
       path.lineTo(start.dx, start.dy);
     }
-    for (int i = 1; i < points.length; i++) {
-      final p = _toCanvasPoint(points[i]);
+    for (int i = 1; i < canvasPoints.length; i++) {
+      final p = canvasPoints[i];
       path.lineTo(p.dx, p.dy);
     }
     if (isShape) {
@@ -126,10 +173,13 @@ class ImpactAreaPainter extends CustomPainter {
     canvas.drawPath(path, paint);
   }
 
-  Offset _toCanvasPoint(Offset ratio) {
-    return Offset(
-      imageBounds.offsetX + ratio.dx * imageBounds.width,
-      imageBounds.offsetY + ratio.dy * imageBounds.height,
+  Offset? _toCanvasPoint(Offset ratio) {
+    return resolveFinitePickerCanvasPoint(
+      ratio.dx,
+      ratio.dy,
+      imageBounds,
+      minRatio: 0.0,
+      maxRatio: 1.0,
     );
   }
 

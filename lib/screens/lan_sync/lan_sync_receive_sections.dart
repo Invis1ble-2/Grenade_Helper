@@ -1,7 +1,67 @@
 import 'package:flutter/material.dart';
 
 import '../../services/lan_sync/lan_sync_receive_controller.dart';
+import 'lan_sync_conflict_dialogs.dart';
 import 'lan_sync_shared.dart';
+
+/// 构建传入传输请求的确认弹窗主体
+Widget buildLanIncomingTransferApprovalDialog(
+  BuildContext context,
+  LanIncomingTransferRequest req,
+) {
+  return _LanIncomingTransferApprovalDialog(req: req);
+}
+
+class _LanIncomingTransferApprovalDialog extends StatefulWidget {
+  final LanIncomingTransferRequest req;
+
+  const _LanIncomingTransferApprovalDialog({required this.req});
+
+  @override
+  State<_LanIncomingTransferApprovalDialog> createState() =>
+      _LanIncomingTransferApprovalDialogState();
+}
+
+class _LanIncomingTransferApprovalDialogState
+    extends State<_LanIncomingTransferApprovalDialog> {
+  final _closeGuard = LanDialogCloseGuard();
+
+  @override
+  Widget build(BuildContext context) {
+    final req = widget.req;
+    return AlertDialog(
+      title: const Text('收到传输请求'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('文件：${req.fileName}'),
+            Text('大小：${formatLanBytes(req.sizeBytes)}'),
+            if (req.senderName.isNotEmpty) Text('发送方：${req.senderName}'),
+            Text('模式：${req.syncMode == "delta" ? "增量" : "全量"}'),
+            if (req.scopeSummary.isNotEmpty) Text('范围：${req.scopeSummary}'),
+            if (req.scopeMapKeys.isNotEmpty)
+              Text('地图：${req.scopeMapKeys.join("、")}'),
+            if (req.remoteAddress != null) Text('来源IP：${req.remoteAddress}'),
+            const SizedBox(height: 8),
+            const Text('是否允许对方开始传输？'),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => _closeGuard.pop(context, false),
+          child: const Text('拒绝'),
+        ),
+        FilledButton(
+          onPressed: () => _closeGuard.pop(context, true),
+          child: const Text('同意'),
+        ),
+      ],
+    );
+  }
+}
 
 /// 展示收到传入传输请求的确认弹窗
 Future<bool?> showLanIncomingTransferApprovalDialog(
@@ -11,35 +71,7 @@ Future<bool?> showLanIncomingTransferApprovalDialog(
   return showDialog<bool>(
     context: context,
     barrierDismissible: false,
-    builder: (ctx) => AlertDialog(
-      title: const Text('收到传输请求'),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('文件：${req.fileName}'),
-          Text('大小：${formatLanBytes(req.sizeBytes)}'),
-          if (req.senderName.isNotEmpty) Text('发送方：${req.senderName}'),
-          Text('模式：${req.syncMode == "delta" ? "增量" : "全量"}'),
-          if (req.scopeSummary.isNotEmpty) Text('范围：${req.scopeSummary}'),
-          if (req.scopeMapKeys.isNotEmpty)
-            Text('地图：${req.scopeMapKeys.join("、")}'),
-          if (req.remoteAddress != null) Text('来源IP：${req.remoteAddress}'),
-          const SizedBox(height: 8),
-          const Text('是否允许对方开始传输？'),
-        ],
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(ctx, false),
-          child: const Text('拒绝'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.pop(ctx, true),
-          child: const Text('同意'),
-        ),
-      ],
-    ),
+    builder: (ctx) => buildLanIncomingTransferApprovalDialog(ctx, req),
   );
 }
 
@@ -70,9 +102,11 @@ class LanSyncReceiveSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final pendingIncomingRequests = receiveController.incomingRequests
-        .where((e) => e.status == LanIncomingTransferRequestStatus.pending)
-        .toList(growable: false);
+    final pendingIncomingRequests = receiveController.isRunning
+        ? receiveController.incomingRequests
+            .where((e) => e.status == LanIncomingTransferRequestStatus.pending)
+            .toList(growable: false)
+        : const <LanIncomingTransferRequest>[];
     final pendingTasks = receiveController.tasks
         .where((e) => e.status == LanReceiveTaskStatus.pending)
         .toList(growable: false);
@@ -262,15 +296,20 @@ class _PendingIncomingRequestCard extends StatelessWidget {
                   ?.copyWith(color: colorScheme.onSurfaceVariant),
             ),
             const SizedBox(height: 6),
-            Row(
-              children: [
-                TextButton(onPressed: onReject, child: const Text('拒绝')),
-                const SizedBox(width: 8),
-                FilledButton.tonal(
-                  onPressed: onApprove,
-                  child: const Text('同意'),
-                ),
-              ],
+            SizedBox(
+              width: double.infinity,
+              child: Wrap(
+                alignment: WrapAlignment.end,
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  TextButton(onPressed: onReject, child: const Text('拒绝')),
+                  FilledButton.tonal(
+                    onPressed: onApprove,
+                    child: const Text('同意'),
+                  ),
+                ],
+              ),
             ),
           ],
         ),
@@ -317,15 +356,20 @@ class _PendingReceivedTaskCard extends StatelessWidget {
                   ?.copyWith(color: colorScheme.onSurfaceVariant),
             ),
             const SizedBox(height: 6),
-            Row(
-              children: [
-                TextButton(onPressed: onRemove, child: const Text('移除')),
-                const SizedBox(width: 8),
-                FilledButton.tonal(
-                  onPressed: onImport,
-                  child: const Text('立即导入'),
-                ),
-              ],
+            SizedBox(
+              width: double.infinity,
+              child: Wrap(
+                alignment: WrapAlignment.end,
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  TextButton(onPressed: onRemove, child: const Text('移除')),
+                  FilledButton.tonal(
+                    onPressed: onImport,
+                    child: const Text('立即导入'),
+                  ),
+                ],
+              ),
             ),
           ],
         ),

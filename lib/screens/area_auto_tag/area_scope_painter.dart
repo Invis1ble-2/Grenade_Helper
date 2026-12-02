@@ -55,6 +55,14 @@ class AreaScopePainter extends CustomPainter {
     required this.imageBounds,
   });
 
+  bool get _hasFiniteBounds =>
+      imageBounds.width.isFinite &&
+      imageBounds.height.isFinite &&
+      imageBounds.offsetX.isFinite &&
+      imageBounds.offsetY.isFinite &&
+      imageBounds.width > 0 &&
+      imageBounds.height > 0;
+
   Offset _toScreen(Offset ratio) => Offset(
         imageBounds.offsetX + ratio.dx * imageBounds.width,
         imageBounds.offsetY + ratio.dy * imageBounds.height,
@@ -80,8 +88,18 @@ class AreaScopePainter extends CustomPainter {
   }
 
   void _drawStroke(Canvas canvas, AreaStrokeData stroke) {
-    if (stroke.points.isEmpty) return;
-    final screenPoints = stroke.points.map(_toScreen).toList(growable: false);
+    if (stroke.points.isEmpty ||
+        !_hasFiniteBounds ||
+        !stroke.widthRatio.isFinite ||
+        stroke.widthRatio <= 0) {
+      return;
+    }
+    final screenPoints = stroke.points
+        .where((p) => p.dx.isFinite && p.dy.isFinite)
+        .map(_toScreen)
+        .where((p) => p.dx.isFinite && p.dy.isFinite)
+        .toList(growable: false);
+    if (screenPoints.isEmpty) return;
 
     if (stroke.isShape) {
       if (screenPoints.length < 3) return;
@@ -89,12 +107,18 @@ class AreaScopePainter extends CustomPainter {
         isEraser: stroke.isEraser,
         style: PaintingStyle.fill,
       );
-      canvas.drawPath(Path()..addPolygon(screenPoints, true), polyPaint);
+      canvas.drawPath(
+        Path()
+          ..fillType = PathFillType.evenOdd
+          ..addPolygon(screenPoints, true),
+        polyPaint,
+      );
       return;
     }
 
     final diameterPx =
-        (stroke.widthRatio * imageBounds.width).clamp(3.0, 120.0);
+        stroke.widthRatio.clamp(0.004, 0.08) * imageBounds.width;
+    if (!diameterPx.isFinite || diameterPx <= 0) return;
     final fillPaint = _buildStrokePaint(
       isEraser: stroke.isEraser,
       style: PaintingStyle.fill,
@@ -123,6 +147,13 @@ class AreaScopePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    if (!size.width.isFinite ||
+        !size.height.isFinite ||
+        size.width <= 0 ||
+        size.height <= 0 ||
+        !_hasFiniteBounds) {
+      return;
+    }
     canvas.saveLayer(
       Rect.fromLTWH(0, 0, size.width, size.height),
       Paint()..color = Colors.white.withValues(alpha: _overlayOpacity),

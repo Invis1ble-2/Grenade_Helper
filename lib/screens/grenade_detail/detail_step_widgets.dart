@@ -94,137 +94,201 @@ class ImpactPointSectionCard extends StatelessWidget {
         borderRadius: BorderRadius.circular(8),
         border: Border.all(color: context.appTheme.subtleBorder),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+          final effectiveWidth =
+              constraints.maxWidth / textScale.clamp(1.0, 10.0);
+          final isCompactLayout = effectiveWidth < 240;
+          final iconContainer = Container(
+            width: 36,
+            height: 36,
+            decoration: BoxDecoration(
+              color: accentColor.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(7),
+            ),
+            child: Icon(cardIcon, size: 19, color: accentColor),
+          );
+          final titleColumn = Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Container(
-                width: 36,
-                height: 36,
-                decoration: BoxDecoration(
-                  color: accentColor.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(7),
-                ),
-                child: Icon(cardIcon, size: 19, color: accentColor),
+              Text(
+                sectionTitle,
+                style: const TextStyle(fontWeight: FontWeight.w700),
               ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+              const SizedBox(height: 2),
+              Text(
+                sectionSubtitle,
+                style: Theme.of(context)
+                    .textTheme
+                    .bodySmall
+                    ?.copyWith(color: context.appTheme.mutedText),
+              ),
+            ],
+          );
+          final statusBadge = Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            decoration: BoxDecoration(
+              color: Colors.green.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: const Text(
+              '已设置',
+              style: TextStyle(
+                color: Colors.green,
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          );
+          final viewButton = OutlinedButton.icon(
+            onPressed: onViewImpactPoint,
+            icon: const Icon(Icons.visibility_outlined, size: 17),
+            label: const FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text('查看'),
+            ),
+          );
+          final hasHeaderTrailing = pointSet || (!isEditing && hasTargetPoint);
+          final primaryActionButton = ElevatedButton.icon(
+            onPressed: throwMode ? onPickThrowPoint : onPickImpactPoint,
+            icon: Icon(
+              isWallbang
+                  ? Icons.north_east_rounded
+                  : (pointSet ? Icons.edit_location : Icons.add_location),
+              size: 18,
+            ),
+            label: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(editActionLabel),
+            ),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: editButtonColor,
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(8),
+              ),
+            ),
+          );
+          final clearButton = OutlinedButton.icon(
+            onPressed: onClearImpactPoint,
+            icon: const Icon(Icons.clear, size: 18),
+            label: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(throwMode ? '清除爆点' : '清除'),
+            ),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: Colors.red,
+              side: const BorderSide(color: Colors.red),
+              padding: const EdgeInsets.symmetric(
+                vertical: 10,
+                horizontal: 12,
+              ),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(8),
+              ),
+            ),
+          );
+
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (isCompactLayout && hasHeaderTrailing) ...[
+                Row(
                   children: [
-                    Text(
-                      sectionTitle,
-                      style: const TextStyle(fontWeight: FontWeight.w700),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      sectionSubtitle,
-                      style: Theme.of(context)
-                          .textTheme
-                          .bodySmall
-                          ?.copyWith(color: context.appTheme.mutedText),
-                    ),
+                    iconContainer,
+                    const SizedBox(width: 10),
+                    Expanded(child: titleColumn),
                   ],
                 ),
-              ),
-              if (pointSet)
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: Colors.green.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: const Text(
-                    '已设置',
-                    style: TextStyle(
-                      color: Colors.green,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-              if (!isEditing && hasTargetPoint) ...[
-                const SizedBox(width: 8),
-                OutlinedButton.icon(
-                  onPressed: onViewImpactPoint,
-                  icon: const Icon(Icons.visibility_outlined, size: 17),
-                  label: const Text('查看'),
-                ),
-              ],
-            ],
-          ),
-          if (isEditing) ...[
-            const SizedBox(height: 12),
-            Row(
-              children: [
-                Expanded(
-                  child: ElevatedButton.icon(
-                    onPressed: throwMode ? onPickThrowPoint : onPickImpactPoint,
-                    icon: Icon(
-                      isWallbang
-                          ? Icons.north_east_rounded
-                          : (pointSet
-                              ? Icons.edit_location
-                              : Icons.add_location),
-                      size: 18,
-                    ),
-                    label: Text(editActionLabel),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: editButtonColor,
-                      foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(vertical: 10),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (pointSet)
+                      ConstrainedBox(
+                        constraints:
+                            BoxConstraints(maxWidth: constraints.maxWidth),
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: statusBadge,
+                        ),
                       ),
-                    ),
-                  ),
-                ),
-                if (canClear) ...[
-                  const SizedBox(width: 8),
-                  OutlinedButton.icon(
-                    onPressed: onClearImpactPoint,
-                    icon: const Icon(Icons.clear, size: 18),
-                    label: Text(throwMode ? '清除爆点' : '清除'),
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: Colors.red,
-                      side: const BorderSide(color: Colors.red),
-                      padding: const EdgeInsets.symmetric(
-                        vertical: 10,
-                        horizontal: 12,
+                    if (!isEditing && hasTargetPoint)
+                      ConstrainedBox(
+                        constraints:
+                            BoxConstraints(maxWidth: constraints.maxWidth),
+                        child: viewButton,
                       ),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
+                  ],
+                ),
+              ] else
+                Row(
+                  children: [
+                    iconContainer,
+                    const SizedBox(width: 10),
+                    Expanded(child: titleColumn),
+                    if (pointSet) statusBadge,
+                    if (!isEditing && hasTargetPoint) ...[
+                      const SizedBox(width: 8),
+                      viewButton,
+                    ],
+                  ],
+                ),
+              if (isEditing) ...[
+                const SizedBox(height: 12),
+                if (isCompactLayout && canClear)
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      primaryActionButton,
+                      const SizedBox(height: 8),
+                      clearButton,
+                    ],
+                  )
+                else
+                  Row(
+                    children: [
+                      Expanded(child: primaryActionButton),
+                      if (canClear) ...[
+                        const SizedBox(width: 8),
+                        clearButton,
+                      ],
+                    ],
+                  ),
+                if (grenade.type == GrenadeType.smoke ||
+                    grenade.type == GrenadeType.molotov) ...[
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    width: double.infinity,
+                    child: ElevatedButton.icon(
+                      onPressed: hasImpactPoint ? onDrawImpactArea : null,
+                      icon: const Icon(Icons.brush, size: 18),
+                      label: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          hasImpactPoint ? '绘制爆点范围' : '请先设置爆点位置',
+                        ),
+                      ),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor:
+                            hasImpactPoint ? Colors.pinkAccent : Colors.grey,
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
                       ),
                     ),
                   ),
                 ],
               ],
-            ),
-            if (grenade.type == GrenadeType.smoke ||
-                grenade.type == GrenadeType.molotov) ...[
-              const SizedBox(height: 12),
-              SizedBox(
-                width: double.infinity,
-                child: ElevatedButton.icon(
-                  onPressed: hasImpactPoint ? onDrawImpactArea : null,
-                  icon: const Icon(Icons.brush, size: 18),
-                  label: Text(hasImpactPoint ? '绘制爆点范围' : '请先设置爆点位置'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor:
-                        hasImpactPoint ? Colors.pinkAccent : Colors.grey,
-                    foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(vertical: 10),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                  ),
-                ),
-              ),
             ],
-          ],
-        ],
+          );
+        },
       ),
     );
   }
@@ -496,6 +560,26 @@ class GrenadeStepCard extends StatelessWidget {
     required this.onDeleteMedia,
   });
 
+  Widget _buildHeaderActionButton({
+    required IconData icon,
+    required Color color,
+    required String tooltip,
+    required VoidCallback onPressed,
+  }) {
+    return IconButton(
+      icon: Icon(icon, size: 20, color: color),
+      padding: EdgeInsets.zero,
+      visualDensity: VisualDensity.compact,
+      constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+      style: IconButton.styleFrom(
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        minimumSize: const Size(32, 32),
+      ),
+      onPressed: onPressed,
+      tooltip: tooltip,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final sortedMedias = step.medias.toList()
@@ -510,9 +594,13 @@ class GrenadeStepCard extends StatelessWidget {
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-            child: Row(
-              children: [
-                Container(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+                final effectiveWidth =
+                    constraints.maxWidth / textScale.clamp(1.0, 10.0);
+                final useTwoLineHeader = effectiveWidth < 240;
+                final stepBadge = Container(
                   padding:
                       const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                   decoration: BoxDecoration(
@@ -527,59 +615,84 @@ class GrenadeStepCard extends StatelessWidget {
                       fontSize: 12,
                     ),
                   ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    step.title.isNotEmpty
-                        ? step.title
-                        : '步骤 ${step.stepIndex + 1}',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 16,
-                      color: Theme.of(context)
-                          .textTheme
-                          .bodyLarge
-                          ?.color
-                          ?.withValues(alpha: 0.7),
-                    ),
+                );
+                final titleText = Text(
+                  step.title.isNotEmpty
+                      ? step.title
+                      : '步骤 ${step.stepIndex + 1}',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 16,
+                    color: Theme.of(context)
+                        .textTheme
+                        .bodyLarge
+                        ?.color
+                        ?.withValues(alpha: 0.7),
                   ),
-                ),
-                if (isEditing) ...[
-                  IconButton(
-                    icon: const Icon(
-                      Icons.edit,
-                      size: 20,
+                );
+                final actionButtons = <Widget>[
+                  if (isEditing) ...[
+                    _buildHeaderActionButton(
+                      icon: Icons.edit,
                       color: Colors.orangeAccent,
+                      tooltip: '编辑步骤',
+                      onPressed: onEditStep,
                     ),
-                    onPressed: onEditStep,
-                    tooltip: '编辑步骤',
-                  ),
-                  IconButton(
-                    icon: const Icon(
-                      Icons.add_photo_alternate,
-                      size: 20,
+                    _buildHeaderActionButton(
+                      icon: Icons.add_photo_alternate,
                       color: Colors.blueAccent,
+                      tooltip: '追加图片',
+                      onPressed: onAddImage,
                     ),
-                    onPressed: onAddImage,
-                    tooltip: '追加图片',
-                  ),
-                  IconButton(
-                    icon: const Icon(
-                      Icons.video_call,
-                      size: 20,
+                    _buildHeaderActionButton(
+                      icon: Icons.video_call,
                       color: Colors.greenAccent,
+                      tooltip: '追加视频',
+                      onPressed: onAddVideo,
                     ),
-                    onPressed: onAddVideo,
-                    tooltip: '追加视频',
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.close, size: 20, color: Colors.red),
-                    onPressed: onDeleteStep,
-                    tooltip: '删除步骤',
-                  ),
-                ],
-              ],
+                    _buildHeaderActionButton(
+                      icon: Icons.close,
+                      color: Colors.red,
+                      tooltip: '删除步骤',
+                      onPressed: onDeleteStep,
+                    ),
+                  ],
+                ];
+                if (useTwoLineHeader) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Align(
+                              alignment: Alignment.centerLeft,
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                alignment: Alignment.centerLeft,
+                                child: stepBadge,
+                              ),
+                            ),
+                          ),
+                          ...actionButtons,
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      titleText,
+                    ],
+                  );
+                }
+                return Row(
+                  children: [
+                    stepBadge,
+                    const SizedBox(width: 8),
+                    Expanded(child: titleText),
+                    ...actionButtons,
+                  ],
+                );
+              },
             ),
           ),
           Divider(color: Theme.of(context).dividerColor),
@@ -588,6 +701,10 @@ class GrenadeStepCard extends StatelessWidget {
               children: [
                 for (int i = 0; i < sortedMedias.length; i++)
                   Padding(
+                    // 按媒体实体稳定标识键保活子组件，防止重排或删除前置媒体触发视频重载
+                    key: sortedMedias[i].id > 0
+                        ? ValueKey('step_media_${sortedMedias[i].id}')
+                        : ObjectKey(sortedMedias[i]),
                     padding: const EdgeInsets.only(bottom: 8),
                     child: StepMediaItemRow(
                       media: sortedMedias[i],
@@ -664,11 +781,15 @@ class _GrenadeResponsiveStepLayoutState
     return LayoutBuilder(
       builder: (context, constraints) {
         if (constraints.maxWidth < AppBreakpoints.mobile) {
+          final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+          final navBarHeight = textScale <= 1.0
+              ? 58.0
+              : 58.0 + (textScale - 1.0) * 28.0;
           return Column(
             children: [
               if (steps.isNotEmpty)
                 SizedBox(
-                  height: 58,
+                  height: navBarHeight,
                   child: ListView.separated(
                     padding:
                         const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
@@ -678,9 +799,12 @@ class _GrenadeResponsiveStepLayoutState
                     itemBuilder: (_, index) => ActionChip(
                       avatar: CircleAvatar(
                         radius: 11,
-                        child: Text(
-                          '${index + 1}',
-                          style: const TextStyle(fontSize: 11),
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text(
+                            '${index + 1}',
+                            style: const TextStyle(fontSize: 11),
+                          ),
                         ),
                       ),
                       label: Text(
@@ -792,12 +916,30 @@ class GrenadeDetailFooter extends StatelessWidget {
   }
 
   Future<void> _launchSourceUrl(BuildContext context) async {
-    final url = grenade.sourceUrl;
+    final url = grenade.sourceUrl?.trim();
     if (url == null || url.isEmpty) return;
     final uri = Uri.tryParse(url);
-    if (uri == null) return;
+    final scheme = uri?.scheme.toLowerCase();
+    if (uri == null ||
+        (scheme != 'http' && scheme != 'https') ||
+        uri.host.isEmpty) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('仅支持打开 http 或 https 网页链接')),
+        );
+      }
+      return;
+    }
     try {
-      await launchUrl(uri, mode: LaunchMode.externalApplication);
+      final launched = await launchUrl(
+        uri,
+        mode: LaunchMode.externalApplication,
+      );
+      if (!launched && context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('无法打开链接')),
+        );
+      }
     } catch (e) {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -843,9 +985,13 @@ class GrenadeDetailFooter extends StatelessWidget {
               mainAxisAlignment: MainAxisAlignment.center,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(
-                  '作者: $authorText',
-                  style: const TextStyle(color: Colors.grey, fontSize: 12),
+                Flexible(
+                  child: Text(
+                    '作者: $authorText',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.grey, fontSize: 12),
+                  ),
                 ),
                 if (isEditing) ...[
                   const SizedBox(width: 4),
@@ -905,8 +1051,9 @@ class GrenadeDetailFooter extends StatelessWidget {
             ),
           ],
           const SizedBox(height: 4),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
+          Wrap(
+            alignment: WrapAlignment.center,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               Text(
                 '创建: ${fmt.format(grenade.createdAt)}',

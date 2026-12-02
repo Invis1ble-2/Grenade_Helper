@@ -1,11 +1,72 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
+import 'package:isar_community/isar.dart';
 
 import '../../models.dart';
 import 'map_clustering.dart';
 import 'map_impact_dialogs.dart';
 import 'map_markers_and_lines.dart';
 import 'map_painters.dart';
+
+// 仅剥离正在移动的子簇成员，保留同簇静止成员并重算质心继续渲染
+List<GrenadeCluster> _excludeMovingMembers(
+  List<GrenadeCluster> clusters,
+  GrenadeCluster movingCluster, {
+  required bool useImpactCoords,
+}) {
+  final activeIds = <int>{
+    for (final g in movingCluster.grenades)
+      if (g.id != 0 && g.id != Isar.autoIncrement) g.id,
+  };
+  bool isMovingGrenade(Grenade g) {
+    if (g.id != 0 && g.id != Isar.autoIncrement) {
+      return activeIds.contains(g.id);
+    }
+    return movingCluster.grenades.any((a) => identical(a, g));
+  }
+
+  final result = <GrenadeCluster>[];
+  for (final c in clusters) {
+    final remaining =
+        c.grenades.where((g) => !isMovingGrenade(g)).toList(growable: false);
+    if (remaining.isEmpty) continue;
+    if (remaining.length == c.grenades.length) {
+      result.add(c);
+      continue;
+    }
+    var sumX = 0.0;
+    var sumY = 0.0;
+    for (final g in remaining) {
+      if (useImpactCoords) {
+        sumX += g.impactXRatio ?? c.xRatio;
+        sumY += g.impactYRatio ?? c.yRatio;
+      } else {
+        sumX += g.xRatio.isFinite ? g.xRatio : c.xRatio;
+        sumY += g.yRatio.isFinite ? g.yRatio : c.yRatio;
+      }
+    }
+    result.add(GrenadeCluster(
+      xRatio: sumX / remaining.length,
+      yRatio: sumY / remaining.length,
+      grenades: remaining,
+    ));
+  }
+  return result;
+}
+
+List<GrenadeCluster> _excludeMovingImpactMembers(
+  List<GrenadeCluster> clusters,
+  GrenadeCluster activeCluster,
+) {
+  return _excludeMovingMembers(clusters, activeCluster, useImpactCoords: true);
+}
+
+List<GrenadeCluster> _excludeMovingThrowMembers(
+  List<GrenadeCluster> clusters,
+  GrenadeCluster movingCluster,
+) {
+  return _excludeMovingMembers(clusters, movingCluster, useImpactCoords: false);
+}
 
 List<Widget> buildMapMarkerOverlayWidgets({
   required BuildContext context,
@@ -168,9 +229,10 @@ List<Widget> buildMapMarkerOverlayWidgets({
           ? frozenImpactBatchClusters
           : (activeImpactCluster == null
               ? visibleImpactClusters
-              : visibleImpactClusters
-                  .where((c) => !isSameCluster(c, activeImpactCluster))
-                  .toList(growable: false));
+              : _excludeMovingImpactMembers(
+                  visibleImpactClusters,
+                  activeImpactCluster,
+                ));
       setBatchState(
         tapClusters: impactClustersForBatch,
         paintClusters: const [],
@@ -244,12 +306,9 @@ List<Widget> buildMapMarkerOverlayWidgets({
               marginY: pointCullMarginY,
             ))
         .toList(growable: false);
-    final visibleSpawnClusters = spawnPartition.spawnEntries
+    final rawVisibleSpawnClusters = spawnPartition.spawnEntries
         .map((e) => e.cluster)
-        .where((c) =>
-            (activeThrowCluster == null ||
-                !isSameCluster(c, activeThrowCluster)) &&
-            isRatioPointVisible(
+        .where((c) => isRatioPointVisible(
               c.xRatio,
               c.yRatio,
               visibleRect: visibleRatioRect,
@@ -257,6 +316,12 @@ List<Widget> buildMapMarkerOverlayWidgets({
               marginY: pointCullMarginY,
             ))
         .toList(growable: false);
+    final visibleSpawnClusters = activeThrowCluster == null
+        ? rawVisibleSpawnClusters
+        : _excludeMovingThrowMembers(
+            rawVisibleSpawnClusters,
+            activeThrowCluster,
+          );
     final denseMarkerStyle = shouldUseDenseMarkerStyle(
       grenadeCount: list.length,
       clusterCount: cachedClusters.length,
@@ -271,9 +336,10 @@ List<Widget> buildMapMarkerOverlayWidgets({
           ? frozenThrowBatchClusters
           : (activeThrowCluster == null
               ? visibleClustersInViewport
-              : visibleClustersInViewport
-                  .where((c) => !isSameCluster(c, activeThrowCluster))
-                  .toList(growable: false));
+              : _excludeMovingThrowMembers(
+                  visibleClustersInViewport,
+                  activeThrowCluster,
+                ));
       final tapClusters = visibleSpawnClusters.isEmpty
           ? throwClustersForBatch
           : [...throwClustersForBatch, ...visibleSpawnClusters];

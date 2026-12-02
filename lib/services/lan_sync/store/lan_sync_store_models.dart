@@ -1,3 +1,5 @@
+import 'lan_sync_store_codec.dart';
+
 DateTime _parseStoredDate(Object? raw, {DateTime? fallback}) {
   if (raw is String) {
     final parsed = DateTime.tryParse(raw);
@@ -83,20 +85,21 @@ class LanSyncPeerEntry {
       };
 
   factory LanSyncPeerEntry.fromJson(Map<String, dynamic> json) {
-    final lastUsedRaw = json['lastUsedAt'] as String?;
+    final lastUsedRaw = LanSyncStoreCodec.readStringOrNull(json['lastUsedAt']);
     return LanSyncPeerEntry(
-      id: (json['id'] as String? ?? '').trim(),
-      name: (json['name'] as String? ?? '').trim(),
-      host: (json['host'] as String? ?? '').trim(),
-      port: json['port'] as int? ?? 39527,
-      peerId: (json['peerId'] as String? ?? '').trim(),
-      sharedSecret: (json['sharedSecret'] as String? ?? '').trim(),
-      isPaired: json['isPaired'] as bool? ?? false,
-      remoteDeviceName: (json['remoteDeviceName'] as String? ?? '').trim(),
+      id: LanSyncStoreCodec.readTrimmedString(json['id']),
+      name: LanSyncStoreCodec.readTrimmedString(json['name']),
+      host: LanSyncStoreCodec.readTrimmedString(json['host']),
+      port: LanSyncStoreCodec.readFiniteInt(json['port'], fallback: 39527),
+      peerId: LanSyncStoreCodec.readTrimmedString(json['peerId']),
+      sharedSecret: LanSyncStoreCodec.readTrimmedString(json['sharedSecret']),
+      isPaired: LanSyncStoreCodec.readBool(json['isPaired'], fallback: false),
+      remoteDeviceName:
+          LanSyncStoreCodec.readTrimmedString(json['remoteDeviceName']),
       createdAt: _parseStoredDate(json['createdAt']),
       updatedAt: _parseStoredDate(json['updatedAt']),
       lastUsedAt: lastUsedRaw != null ? DateTime.tryParse(lastUsedRaw) : null,
-      note: (json['note'] as String? ?? '').trim(),
+      note: LanSyncStoreCodec.readTrimmedString(json['note']),
     );
   }
 }
@@ -130,11 +133,14 @@ class LanSyncHistoryEntry {
 
   factory LanSyncHistoryEntry.fromJson(Map<String, dynamic> json) {
     return LanSyncHistoryEntry(
-      id: (json['id'] as String? ?? '').trim(),
-      category: (json['category'] as String? ?? 'system').trim(),
-      title: (json['title'] as String? ?? '').trim(),
-      detail: (json['detail'] as String? ?? '').trim(),
-      success: json['success'] as bool? ?? true,
+      id: LanSyncStoreCodec.readTrimmedString(json['id']),
+      category: LanSyncStoreCodec.readTrimmedString(
+        json['category'],
+        fallback: 'system',
+      ),
+      title: LanSyncStoreCodec.readTrimmedString(json['title']),
+      detail: LanSyncStoreCodec.readTrimmedString(json['detail']),
+      success: LanSyncStoreCodec.readBool(json['success'], fallback: true),
       createdAt: _parseStoredDate(json['createdAt']),
     );
   }
@@ -160,10 +166,12 @@ class LanSyncGrenadeTombstoneEntry {
 
   factory LanSyncGrenadeTombstoneEntry.fromJson(Map<String, dynamic> json) {
     return LanSyncGrenadeTombstoneEntry(
-      uniqueId: (json['uniqueId'] as String? ?? '').trim(),
-      mapName: (json['mapName'] as String? ?? '').trim(),
-      deletedAt:
-          json['deletedAt'] as int? ?? DateTime.now().millisecondsSinceEpoch,
+      uniqueId: LanSyncStoreCodec.readTrimmedString(json['uniqueId']),
+      mapName: LanSyncStoreCodec.readTrimmedString(json['mapName']),
+      deletedAt: LanSyncStoreCodec.readFiniteInt(
+        json['deletedAt'],
+        fallback: DateTime.now().millisecondsSinceEpoch,
+      ),
     );
   }
 }
@@ -208,16 +216,15 @@ class LanSyncEntityTombstoneEntry {
       };
 
   factory LanSyncEntityTombstoneEntry.fromJson(Map<String, dynamic> json) {
-    final rawPayload = json['payload'];
     return LanSyncEntityTombstoneEntry(
-      entityType: (json['entityType'] as String? ?? '').trim(),
-      entityKey: (json['entityKey'] as String? ?? '').trim(),
-      mapName: (json['mapName'] as String? ?? '').trim(),
-      deletedAt:
-          json['deletedAt'] as int? ?? DateTime.now().millisecondsSinceEpoch,
-      payload: rawPayload is Map
-          ? Map<String, dynamic>.from(rawPayload)
-          : const <String, dynamic>{},
+      entityType: LanSyncStoreCodec.readTrimmedString(json['entityType']),
+      entityKey: LanSyncStoreCodec.readTrimmedString(json['entityKey']),
+      mapName: LanSyncStoreCodec.readTrimmedString(json['mapName']),
+      deletedAt: LanSyncStoreCodec.readFiniteInt(
+        json['deletedAt'],
+        fallback: DateTime.now().millisecondsSinceEpoch,
+      ),
+      payload: LanSyncStoreCodec.toStringKeyMap(json['payload']),
     );
   }
 }

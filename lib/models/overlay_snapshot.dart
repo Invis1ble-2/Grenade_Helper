@@ -4,14 +4,76 @@ import '../models.dart';
 import '../services/settings/hotkey_models.dart' show defaultHotkeyBindings;
 import '../services/settings_service.dart';
 
+double _normalizeOverlayOpacity(double value) =>
+    value.isFinite ? value.clamp(0.3, 1.0) : 0.9;
+
+double? _tryReadFiniteDouble(Object? raw) {
+  if (raw is num) return raw.isFinite ? raw.toDouble() : null;
+  if (raw is String) {
+    final parsed = double.tryParse(raw.trim());
+    return (parsed != null && parsed.isFinite) ? parsed : null;
+  }
+  return null;
+}
+
+double _readFiniteDouble(Object? raw, double fallback) =>
+    _tryReadFiniteDouble(raw) ?? fallback;
+
+int? _tryReadInt(Object? raw) {
+  if (raw is int) return raw;
+  if (raw is num) return raw.isFinite ? raw.toInt() : null;
+  if (raw is String) {
+    final trimmed = raw.trim();
+    final parsedInt = int.tryParse(trimmed);
+    if (parsedInt != null) return parsedInt;
+    final parsedDouble = double.tryParse(trimmed);
+    if (parsedDouble != null && parsedDouble.isFinite) {
+      return parsedDouble.toInt();
+    }
+  }
+  return null;
+}
+
+int _readInt(Object? raw, int fallback) => _tryReadInt(raw) ?? fallback;
+
+String _readString(Object? raw, [String fallback = '']) =>
+    raw is String ? raw : fallback;
+
+bool _readBool(Object? raw, [bool fallback = false]) =>
+    raw is bool ? raw : fallback;
+
+Map<String, dynamic>? _asStringKeyMap(Object? raw) {
+  if (raw is! Map) return null;
+  if (raw is Map<String, dynamic>) return raw;
+  return <String, dynamic>{
+    for (final entry in raw.entries)
+      if (entry.key is String) entry.key as String: entry.value,
+  };
+}
+
+bool _isUnsetThrowPlaceholder(Grenade grenade) =>
+    grenade.type != GrenadeType.wallbang &&
+    hasValidImpactPoint(grenade) &&
+    isZeroLengthPointPair(
+      grenade.xRatio,
+      grenade.yRatio,
+      grenade.impactXRatio!,
+      grenade.impactYRatio!,
+    );
+
 List<T> _decodeJsonList<T>(
   Object? raw,
-  T Function(Map<String, dynamic> json) fromJson,
+  T? Function(Map<String, dynamic> json) fromJson,
 ) {
-  final items = raw as List<dynamic>? ?? const <dynamic>[];
-  return List<T>.unmodifiable(
-    items.map((e) => fromJson(Map<String, dynamic>.from(e as Map))),
-  );
+  if (raw is! List) return List<T>.unmodifiable(const []);
+  final result = <T>[];
+  for (final item in raw) {
+    final map = _asStringKeyMap(item);
+    if (map == null) continue;
+    final parsed = fromJson(map);
+    if (parsed != null) result.add(parsed);
+  }
+  return List<T>.unmodifiable(result);
 }
 
 @immutable
@@ -34,9 +96,9 @@ class OverlayMediaItem {
 
   factory OverlayMediaItem.fromJson(Map<String, dynamic> json) {
     return OverlayMediaItem(
-      localPath: json['localPath'] as String? ?? '',
-      type: (json['type'] as num?)?.toInt() ?? MediaType.image,
-      sortOrder: (json['sortOrder'] as num?)?.toInt() ?? 0,
+      localPath: _readString(json['localPath']),
+      type: _readInt(json['type'], MediaType.image),
+      sortOrder: _readInt(json['sortOrder'], 0),
     );
   }
 }
@@ -64,9 +126,9 @@ class OverlayStepItem {
 
   factory OverlayStepItem.fromJson(Map<String, dynamic> json) {
     return OverlayStepItem(
-      stepIndex: (json['stepIndex'] as num?)?.toInt() ?? 0,
-      title: json['title'] as String? ?? '',
-      description: json['description'] as String? ?? '',
+      stepIndex: _readInt(json['stepIndex'], 0),
+      title: _readString(json['title']),
+      description: _readString(json['description']),
       medias: _decodeJsonList(json['medias'], OverlayMediaItem.fromJson),
     );
   }
@@ -99,13 +161,28 @@ class OverlayGrenadeItem {
         'steps': steps.map((s) => s.toJson()).toList(),
       };
 
+  static OverlayGrenadeItem? _tryFromJson(Map<String, dynamic> json) {
+    final id = _tryReadInt(json['id']);
+    final rawX = _tryReadFiniteDouble(json['xRatio']);
+    final rawY = _tryReadFiniteDouble(json['yRatio']);
+    if (id == null || rawX == null || rawY == null) return null;
+    return OverlayGrenadeItem(
+      id: id,
+      title: _readString(json['title']),
+      type: _readInt(json['type'], GrenadeType.smoke),
+      xRatio: rawX.clamp(0.0, 1.0).toDouble(),
+      yRatio: rawY.clamp(0.0, 1.0).toDouble(),
+      steps: _decodeJsonList(json['steps'], OverlayStepItem.fromJson),
+    );
+  }
+
   factory OverlayGrenadeItem.fromJson(Map<String, dynamic> json) {
     return OverlayGrenadeItem(
-      id: (json['id'] as num).toInt(),
-      title: json['title'] as String? ?? '',
-      type: (json['type'] as num?)?.toInt() ?? GrenadeType.smoke,
-      xRatio: (json['xRatio'] as num).toDouble(),
-      yRatio: (json['yRatio'] as num).toDouble(),
+      id: _readInt(json['id'], 0),
+      title: _readString(json['title']),
+      type: _readInt(json['type'], GrenadeType.smoke),
+      xRatio: _readFiniteDouble(json['xRatio'], 0.0).clamp(0.0, 1.0).toDouble(),
+      yRatio: _readFiniteDouble(json['yRatio'], 0.0).clamp(0.0, 1.0).toDouble(),
       steps: _decodeJsonList(json['steps'], OverlayStepItem.fromJson),
     );
   }
@@ -132,7 +209,14 @@ class OverlayMapSnapshot {
   static OverlayMapSnapshot fromIsar(GameMap map, MapLayer layer) {
     layer.grenades.loadSync();
     final grenadeItems = List<OverlayGrenadeItem>.unmodifiable(
-      layer.grenades.map(_grenadeFromIsar),
+      layer.grenades
+          .where(
+            (g) =>
+                g.xRatio.isFinite &&
+                g.yRatio.isFinite &&
+                !_isUnsetThrowPlaceholder(g),
+          )
+          .map(_grenadeFromIsar),
     );
     return OverlayMapSnapshot(
       mapId: map.id,
@@ -187,11 +271,14 @@ class OverlayMapSnapshot {
 
   factory OverlayMapSnapshot.fromJson(Map<String, dynamic> json) {
     return OverlayMapSnapshot(
-      mapId: (json['mapId'] as num).toInt(),
-      mapName: json['mapName'] as String? ?? '',
-      layerId: (json['layerId'] as num).toInt(),
-      layerAssetPath: json['layerAssetPath'] as String? ?? '',
-      grenades: _decodeJsonList(json['grenades'], OverlayGrenadeItem.fromJson),
+      mapId: _readInt(json['mapId'], 0),
+      mapName: _readString(json['mapName']),
+      layerId: _readInt(json['layerId'], 0),
+      layerAssetPath: _readString(json['layerAssetPath']),
+      grenades: _decodeJsonList(
+        json['grenades'],
+        OverlayGrenadeItem._tryFromJson,
+      ),
     );
   }
 }
@@ -252,18 +339,18 @@ class OverlayInitConfig {
       };
 
   factory OverlayInitConfig.fromJson(Map<String, dynamic> json) {
-    final rawSnapshot = json['mapSnapshot'];
+    final rawSnapshot = _asStringKeyMap(json['mapSnapshot']);
+    final rawHotkeys = json['hotkeys'];
     return OverlayInitConfig(
-      x: (json['x'] as num?)?.toDouble() ?? 100.0,
-      y: (json['y'] as num?)?.toDouble() ?? 100.0,
-      sizeIndex: (json['sizeIndex'] as num?)?.toInt() ?? 1,
-      opacity: (json['opacity'] as num?)?.toDouble() ?? 0.9,
-      navSpeedLevel: (json['navSpeedLevel'] as num?)?.toInt() ?? 3,
-      useLegacyIcons: json['useLegacyIcons'] as bool? ?? false,
-      hotkeys: decodeHotkeys(json['hotkeys'] as Map?),
-      mapSnapshot: rawSnapshot is Map
-          ? OverlayMapSnapshot.fromJson(Map<String, dynamic>.from(rawSnapshot))
-          : null,
+      x: _readFiniteDouble(json['x'], 100.0),
+      y: _readFiniteDouble(json['y'], 100.0),
+      sizeIndex: _readInt(json['sizeIndex'], 1).clamp(0, 2),
+      opacity: _normalizeOverlayOpacity(_readFiniteDouble(json['opacity'], 0.9)),
+      navSpeedLevel: _readInt(json['navSpeedLevel'], 3).clamp(1, 5),
+      useLegacyIcons: _readBool(json['useLegacyIcons']),
+      hotkeys: decodeHotkeys(rawHotkeys is Map ? rawHotkeys : null),
+      mapSnapshot:
+          rawSnapshot != null ? OverlayMapSnapshot.fromJson(rawSnapshot) : null,
     );
   }
 }

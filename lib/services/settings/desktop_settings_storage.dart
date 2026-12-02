@@ -8,29 +8,43 @@ import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-// 基于当前 Zone 唤醒的异步互斥锁，避免跨测试用例 Zone 残留挂起
-class _AsyncSerialLock {
-  bool _busy = false;
-  final List<({Completer<void> completer, Zone zone})> _waiters = [];
+import '../map_management_service.dart';
 
-  Future<T> run<T>(Future<T> Function() action) async {
-    if (_busy) {
-      final waiter = (completer: Completer<void>(), zone: Zone.current);
-      _waiters.add(waiter);
-      await waiter.completer.future;
-    } else {
-      _busy = true;
-    }
-    try {
-      return await action();
-    } finally {
-      if (_waiters.isEmpty) {
-        _busy = false;
-      } else {
-        final next = _waiters.removeAt(0);
-        next.zone.run(next.completer.complete);
-      }
-    }
+// 在根 Zone 串行调度文件锁并回传结果到调用方 Zone，避免 FakeAsync 退出导致队列永久卡死
+class _AsyncSerialLock {
+  Future<void> _tail = Future<void>.value();
+
+  Future<T> run<T>(Future<T> Function() action) {
+    final callerZone = Zone.current;
+    final resultCompleter = Completer<T>();
+    Zone.root.run(() {
+      final prev = _tail;
+      final stepCompleter = Completer<void>();
+      _tail = stepCompleter.future;
+      prev.whenComplete(() {
+        Future<T>.sync(action).then(
+          (value) {
+            callerZone.run(() {
+              if (!resultCompleter.isCompleted) {
+                resultCompleter.complete(value);
+              }
+            });
+          },
+          onError: (Object error, StackTrace stackTrace) {
+            callerZone.run(() {
+              if (!resultCompleter.isCompleted) {
+                resultCompleter.completeError(error, stackTrace);
+              }
+            });
+          },
+        ).whenComplete(() {
+          if (!stepCompleter.isCompleted) {
+            stepCompleter.complete();
+          }
+        });
+      });
+    });
+    return resultCompleter.future;
   }
 }
 
@@ -48,6 +62,13 @@ class DesktopSettingsStorage {
   static const JsonEncoder _prettyJsonEncoder = JsonEncoder.withIndent('  ');
   static final _AsyncSerialLock _settingsIoLock = _AsyncSerialLock();
   static final _AsyncSerialLock _customDataPathIoLock = _AsyncSerialLock();
+
+  @visibleForTesting
+  static String? debugLegacyAppRootOverride;
+
+  @visibleForTesting
+  static Future<void> Function(String fromPath, String toPath)?
+      debugLegacyMoveDataOverride;
 
   static Future<T> _enqueueIo<T>(Future<T> Function() action) =>
       _settingsIoLock.run(action);
@@ -107,8 +128,7 @@ class DesktopSettingsStorage {
     });
   }
 
-  /// 读文件最新内容并合并写入，避免并发保存相互覆盖。
-  static Future<Map<String, dynamic>?> saveSettingsEntries(
+  static Future<Map<String, dynamic>> saveSettingsEntries(
     File file,
     Map<String, dynamic> updates,
   ) {
@@ -116,16 +136,29 @@ class DesktopSettingsStorage {
       try {
         Map<String, dynamic> fileData = {};
         if (await file.exists()) {
-          final content = await file.readAsString();
-          if (content.isNotEmpty) {
+          final bytes = await file.readAsBytes();
+          if (bytes.isNotEmpty) {
             try {
-              final decoded = jsonDecode(content);
-              if (decoded is Map<String, dynamic>) {
-                fileData = decoded;
-              } else if (decoded is Map) {
-                fileData = Map<String, dynamic>.from(decoded);
+              final content = utf8.decode(bytes);
+              if (content.trim().isNotEmpty) {
+                final decoded = jsonDecode(content);
+                if (decoded is Map<String, dynamic>) {
+                  fileData = decoded;
+                } else if (decoded is Map) {
+                  fileData = Map<String, dynamic>.from(decoded);
+                } else {
+                  throw const FormatException(
+                      'Settings root must be a JSON object');
+                }
               }
-            } catch (_) {}
+            } on FormatException catch (e) {
+              // 损坏配置先备份再覆写，避免历史配置与热键静默丢失
+              final backupPath =
+                  '${file.path}.corrupted.${DateTime.now().microsecondsSinceEpoch}';
+              await file.copy(backupPath);
+              debugPrint(
+                  '[Settings] Backed up corrupted settings.json to $backupPath: $e');
+            }
           }
         }
 
@@ -145,7 +178,7 @@ class DesktopSettingsStorage {
         return nextCache;
       } catch (e) {
         debugPrint('[Settings] Error saving values to file: $e');
-        return null;
+        rethrow;
       }
     });
   }
@@ -161,9 +194,16 @@ class DesktopSettingsStorage {
       final prefs = await SharedPreferences.getInstance();
       var migrated = false;
       for (final entry in readers.entries) {
-        if (prefs.containsKey(entry.key)) {
-          cache[entry.key] = entry.value(prefs);
-          migrated = true;
+        if (!prefs.containsKey(entry.key)) continue;
+        try {
+          final value = entry.value(prefs);
+          if (value != null) {
+            cache[entry.key] = value;
+            migrated = true;
+          }
+        } catch (e) {
+          debugPrint(
+              '[Settings] Skipping invalid migrated key ${entry.key}: $e');
         }
       }
 
@@ -214,6 +254,7 @@ class DesktopSettingsStorage {
         }
       } catch (e) {
         debugPrint('[Settings] Error updating legacy config file: $e');
+        rethrow;
       }
     });
   }
@@ -226,26 +267,101 @@ class DesktopSettingsStorage {
     }
 
     final targetDir = await getDefaultDataPath();
-    // 仅在新目录尚无数据时迁移旧版 exe 同级 data 目录。
+    final newDir = Directory(targetDir);
+    final newDirExists = await newDir.exists();
+    final hasLock =
+        newDirExists && await File(path.join(targetDir, 'lock')).exists();
+    final isNewDirEmpty = !newDirExists ||
+        (!hasLock && await newDir.list(followLinks: false).isEmpty);
+    if (!isNewDirEmpty) {
+      return targetDir;
+    }
+
+    final appRoot = debugLegacyAppRootOverride ??
+        Directory(Platform.resolvedExecutable).parent.path;
+    final oldPath = path.join(appRoot, 'data');
+    if (_normalizeComparePath(oldPath) == _normalizeComparePath(targetDir)) {
+      return targetDir;
+    }
+    final legacyDbFile = File(path.join(oldPath, 'default.isar'));
+    if (!await legacyDbFile.exists()) {
+      return targetDir;
+    }
+
+    debugPrint('[Settings] Detecting legacy data at: $oldPath, migrating...');
+    await _migrateLegacyDataAtomically(oldPath, targetDir);
+    debugPrint('[Settings] Legacy data migration completed.');
+    return targetDir;
+  }
+
+  static Future<void> _migrateLegacyDataAtomically(
+    String oldPath,
+    String targetDir,
+  ) async {
+    final targetDirectory = Directory(targetDir);
+    if (!await targetDirectory.parent.exists()) {
+      await targetDirectory.parent.create(recursive: true);
+    }
+    final stagingDir = Directory('$targetDir.legacy_migrating');
+    if (await stagingDir.exists()) {
+      await stagingDir.delete(recursive: true);
+    }
+
     try {
-      final newDir = Directory(targetDir);
-      if (!newDir.existsSync() ||
-          (newDir.listSync().isEmpty &&
-              !File(path.join(targetDir, 'lock')).existsSync())) {
-        final appRoot = Directory(Platform.resolvedExecutable).parent.path;
-        final oldPath = path.join(appRoot, 'data');
-        final legacyDbFile = File(path.join(oldPath, 'default.isar'));
-        if (legacyDbFile.existsSync()) {
-          debugPrint(
-              '[Settings] Detecting legacy data at: $oldPath, migrating...');
-          await moveData(oldPath, targetDir);
-          debugPrint('[Settings] Legacy data migration completed.');
+      final mover = debugLegacyMoveDataOverride ??
+          ((String from, String to) => moveData(from, to));
+      await mover(oldPath, stagingDir.path);
+      final migratedDb = File(path.join(stagingDir.path, 'default.isar'));
+      if (!await migratedDb.exists()) {
+        throw StateError('Legacy migration incomplete: missing default.isar');
+      }
+
+      if (await targetDirectory.exists()) {
+        try {
+          await targetDirectory.delete();
+        } catch (_) {
+          // 空目标目录被占坑无法删除时逐项移入并支持失败回滚
+          await _moveDirectoryContentsAtomically(stagingDir, targetDirectory);
+          return;
         }
       }
+      await stagingDir.rename(targetDir);
     } catch (e) {
-      debugPrint('[Settings] Error checking legacy migration: $e');
+      debugPrint('[Settings] Legacy data migration failed: $e');
+      if (await stagingDir.exists()) {
+        try {
+          await stagingDir.delete(recursive: true);
+        } catch (_) {}
+      }
+      rethrow;
     }
-    return targetDir;
+  }
+
+  static Future<void> _moveDirectoryContentsAtomically(
+    Directory stagingDir,
+    Directory targetDirectory,
+  ) async {
+    final movedEntities = <FileSystemEntity>[];
+    try {
+      await for (final entity in stagingDir.list(followLinks: false)) {
+        final targetPath =
+            path.join(targetDirectory.path, path.basename(entity.path));
+        final moved = await entity.rename(targetPath);
+        movedEntities.add(moved);
+      }
+      if (await stagingDir.exists()) {
+        await stagingDir.delete(recursive: true);
+      }
+    } catch (_) {
+      for (final moved in movedEntities) {
+        if (await moved.exists()) {
+          try {
+            await moved.delete(recursive: true);
+          } catch (_) {}
+        }
+      }
+      rethrow;
+    }
   }
 
   static Future<void> migrateLegacySettingsFileToDataDir(
@@ -400,6 +516,10 @@ class DesktopSettingsStorage {
 
     final sourceDir = Directory(fromPath);
     if (!sourceDir.existsSync()) return;
+
+    if (activeIsar != null && activeIsar.isOpen) {
+      await MapManagementService.flushRegisteredPendingDeletes(activeIsar);
+    }
 
     final targetDir = Directory(toPath);
     if (!targetDir.existsSync()) {

@@ -20,6 +20,23 @@ import 'package_sync_helpers.dart';
 
 enum _MobileExportAction { share, saveToFolder }
 
+// 弹窗同帧闭合防二次 pop 守卫
+class _DialogCloseGuard {
+  bool isClosing = false;
+
+  bool canClose(BuildContext dialogContext) =>
+      dialogContext.mounted &&
+      !isClosing &&
+      (ModalRoute.of(dialogContext)?.isCurrent ?? true);
+
+  bool pop(BuildContext dialogContext, [Object? result]) {
+    if (!canClose(dialogContext)) return false;
+    isClosing = true;
+    Navigator.pop(dialogContext, result);
+    return true;
+  }
+}
+
 class PackageExportEngine {
   static int _exportTempSeq = 0;
 
@@ -220,6 +237,19 @@ class PackageExportEngine {
     List<Grenade> grenades, {
     PackageArchiveNameAllocator? archiveNameAllocator,
   }) async {
+    final liveGrenades = <Grenade>[];
+    for (final raw in grenades) {
+      if (raw.id == Isar.autoIncrement) continue;
+      final fresh = isar.grenades.getSync(raw.id);
+      if (fresh == null) continue;
+      fresh.layer.loadSync();
+      final layer = fresh.layer.value;
+      if (layer == null) continue;
+      layer.map.loadSync();
+      if (layer.map.value == null) continue;
+      liveGrenades.add(fresh);
+    }
+
     final exportList = <Map<String, dynamic>>[];
     final filesToZip = <String>{};
     final allocator = archiveNameAllocator ?? PackageArchiveNameAllocator();
@@ -227,9 +257,7 @@ class PackageExportEngine {
     final usedFolderIds = <int>{};
     final usedImpactGroupIds = <int>{};
 
-    for (final g in grenades) {
-      g.layer.loadSync();
-      g.layer.value?.map.loadSync();
+    for (final g in liveGrenades) {
       g.steps.loadSync();
       final orderedSteps = g.steps.toList(growable: false)
         ..sort((a, b) {
@@ -248,19 +276,21 @@ class PackageExportEngine {
         final mediaData = <Map<String, dynamic>>[];
         for (final m in orderedMedias) {
           final localPath = m.localPath.trim();
-          final archivePath = localPath.isEmpty
-              ? ''
-              : (isAssetPath(localPath)
-                  ? localPath
-                  : allocator.allocate(localPath));
+          final extension = p.extension(localPath).toLowerCase();
+          if (localPath.isEmpty ||
+              !trackedMediaExtensions.contains(extension) ||
+              !File(localPath).existsSync()) {
+            continue;
+          }
+          final archivePath = isAssetPath(localPath)
+              ? localPath
+              : allocator.allocate(localPath);
           mediaData.add({
             'path': archivePath,
             'type': m.type,
             'sortOrder': m.sortOrder,
           });
-          if (localPath.isNotEmpty) {
-            filesToZip.add(localPath);
-          }
+          filesToZip.add(localPath);
         }
         stepsData.add({
           'title': s.title,
@@ -333,7 +363,7 @@ class PackageExportEngine {
     }
 
     final grenadeTagIdsByGrenadeId = <int, Set<int>>{};
-    for (final g in grenades) {
+    for (final g in liveGrenades) {
       final grenadeTags =
           await isar.grenadeTags.filter().grenadeIdEqualTo(g.id).findAll();
       grenadeTagIdsByGrenadeId[g.id] =
@@ -342,7 +372,7 @@ class PackageExportEngine {
 
     for (var i = 0; i < exportList.length; i++) {
       final item = exportList[i];
-      final grenade = grenades[i];
+      final grenade = liveGrenades[i];
       final tagIds = grenadeTagIdsByGrenadeId[grenade.id] ?? const <int>{};
       final uuids = <String>[];
       for (final tagId in tagIds) {
@@ -448,7 +478,7 @@ class PackageExportEngine {
     final groupBundle = await buildImpactGroupsAndRefs(neededImpactGroupIds);
 
     applyFolderAndGroupRefsToGrenades(
-      grenades,
+      liveGrenades,
       exportList,
       folderBundle.refById,
       groupBundle.refById,
@@ -482,7 +512,7 @@ class PackageExportEngine {
     final exportBundle = await buildExportBundle(grenades);
     return estimateExportPackageFromBundle(
       exportBundle,
-      grenadeCount: grenades.length,
+      grenadeCount: exportBundle.grenades.length,
       schemaVersion: exportSchemaVersion,
       packageType: packageTypeExport,
     );
@@ -664,47 +694,75 @@ class PackageExportEngine {
           }
         } catch (_) {}
       }
+      await cleanupPackageExportDir(exportDirPath);
     }
   }
+
+  @visibleForTesting
+  Future<void> showMobileExportSheetForTest(
+    BuildContext context,
+    String zipPath,
+  ) =>
+      _showMobileExportSheet(context, zipPath);
+
+  @visibleForTesting
+  Future<String?> showExportFileNameDialogForTest(
+    BuildContext context, {
+    String defaultFileName = 'test_pack',
+  }) =>
+      showDialog<String>(
+        context: context,
+        builder: (_) => _ExportFileNameDialog(
+          defaultFileName: defaultFileName,
+          sanitizeFileName: _sanitizeExportFileName,
+        ),
+      );
 
   Future<void> _showMobileExportSheet(
     BuildContext context,
     String zipPath,
   ) async {
     var delegatedCleanup = false;
+    final closeGuard = _DialogCloseGuard();
     try {
       final action = await showModalBottomSheet<_MobileExportAction>(
         context: context,
-        builder: (ctx) => Container(
-          padding: const EdgeInsets.all(20),
-          height: 200,
-          decoration: const BoxDecoration(
-            color: Color(0xFF2A2D33),
-            borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-          ),
-          child: Column(
-            children: [
-              const Text('选择导出方式',
-                  style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold)),
-              const SizedBox(height: 20),
-              ListTile(
-                leading: const Icon(Icons.share, color: Colors.blueAccent),
-                title: const Text('系统分享 (微信/QQ)',
-                    style: TextStyle(color: Colors.white)),
-                onTap: () => Navigator.pop(ctx, _MobileExportAction.share),
+        isScrollControlled: true,
+        builder: (ctx) => Material(
+          color: const Color(0xFF2A2D33),
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(ctx).height * 0.85,
+            ),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text('选择导出方式',
+                      style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 18,
+                          fontWeight: FontWeight.bold)),
+                  const SizedBox(height: 20),
+                  ListTile(
+                    leading: const Icon(Icons.share, color: Colors.blueAccent),
+                    title: const Text('系统分享 (微信/QQ)',
+                        style: TextStyle(color: Colors.white)),
+                    onTap: () => closeGuard.pop(ctx, _MobileExportAction.share),
+                  ),
+                  ListTile(
+                    leading:
+                        const Icon(Icons.folder_open, color: Colors.orangeAccent),
+                    title: const Text('保存到文件夹',
+                        style: TextStyle(color: Colors.white)),
+                    onTap: () =>
+                        closeGuard.pop(ctx, _MobileExportAction.saveToFolder),
+                  ),
+                ],
               ),
-              ListTile(
-                leading:
-                    const Icon(Icons.folder_open, color: Colors.orangeAccent),
-                title:
-                    const Text('保存到文件夹', style: TextStyle(color: Colors.white)),
-                onTap: () =>
-                    Navigator.pop(ctx, _MobileExportAction.saveToFolder),
-              ),
-            ],
+            ),
           ),
         ),
       );
@@ -811,6 +869,7 @@ class _ExportFileNameDialog extends StatefulWidget {
 
 class _ExportFileNameDialogState extends State<_ExportFileNameDialog> {
   late final TextEditingController _controller;
+  final _closeGuard = _DialogCloseGuard();
   String? _errorText;
 
   @override
@@ -826,17 +885,19 @@ class _ExportFileNameDialogState extends State<_ExportFileNameDialog> {
   }
 
   void _submit() {
+    if (!_closeGuard.canClose(context)) return;
     final sanitized = widget.sanitizeFileName(_controller.text);
     if (sanitized.isEmpty) {
       setState(() => _errorText = '请输入有效的文件名');
       return;
     }
-    Navigator.pop(context, sanitized);
+    _closeGuard.pop(context, sanitized);
   }
 
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
+      scrollable: true,
       title: const Text('导出文件'),
       content: Column(
         mainAxisSize: MainAxisSize.min,
@@ -862,7 +923,7 @@ class _ExportFileNameDialogState extends State<_ExportFileNameDialog> {
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(context),
+          onPressed: () => _closeGuard.pop(context),
           child: const Text('取消'),
         ),
         ElevatedButton(

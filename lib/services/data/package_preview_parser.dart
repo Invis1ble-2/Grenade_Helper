@@ -3,12 +3,14 @@ import 'dart:io';
 
 import 'package:archive/archive_io.dart';
 import 'package:isar_community/isar.dart';
-import 'package:path/path.dart' as p;
 
+import '../../data/builtin_maps.dart';
 import '../../models.dart';
 import '../../models/map_area.dart';
 import '../../models/tag.dart';
 import '../lan_sync/lan_sync_local_store.dart';
+import '../map_management_service.dart';
+import '../tag_uuid_service.dart';
 import 'data_package_models.dart';
 import 'lan_sync_package_builder.dart';
 import 'package_archive_codec.dart';
@@ -26,6 +28,7 @@ class PackagePreviewParser {
     bool requireTrustedPackage = false,
   }) async {
     try {
+      await MapManagementService.flushRegisteredPendingDeletes(isar);
       if (!filePath.toLowerCase().endsWith('.cs2pkg')) {
         return null;
       }
@@ -41,12 +44,15 @@ class PackagePreviewParser {
         final archiveFiles =
             archive.where((entry) => entry.isFile).toList(growable: false);
 
-        final archiveFilesByName = <String, ArchiveFile>{};
+        final archiveFilesByPath = <String, ArchiveFile>{};
+        final archiveFilesByLowerPath = <String, ArchiveFile>{};
         var expandedSize = 0;
         for (final archiveFile in archiveFiles) {
-          final fileName = p.basename(archiveFile.name).trim();
-          if (fileName.isEmpty) return null;
-          if (archiveFilesByName.containsKey(fileName)) {
+          final normalizedPath = normalizePackageArchivePath(archiveFile.name);
+          final fileName =
+              extractArchiveFileNameFromPackagePath(archiveFile.name);
+          if (normalizedPath.isEmpty || fileName.isEmpty) return null;
+          if (archiveFilesByPath.containsKey(normalizedPath)) {
             return null;
           }
           if (archiveFile.size < 0 ||
@@ -57,9 +63,13 @@ class PackagePreviewParser {
           if (expandedSize > maxImportPackageExpandedSizeBytes) {
             return null;
           }
-          archiveFilesByName[fileName] = archiveFile;
+          archiveFilesByPath[normalizedPath] = archiveFile;
+          archiveFilesByLowerPath.putIfAbsent(
+            normalizedPath.toLowerCase(),
+            () => archiveFile,
+          );
         }
-        final importableFileCount = archiveFilesByName.keys
+        final importableFileCount = archiveFilesByPath.keys
             .where((name) =>
                 name != packageDataFileName && name != packageManifestFileName)
             .length;
@@ -76,7 +86,9 @@ class PackagePreviewParser {
         final packageFileHashes = <String, String>{};
         final packageFileSizes = <String, int>{};
 
-        final manifestArchiveFile = archiveFilesByName[packageManifestFileName];
+        final manifestArchiveFile =
+            archiveFilesByPath[packageManifestFileName] ??
+                archiveFilesByLowerPath[packageManifestFileName.toLowerCase()];
         if (manifestArchiveFile != null) {
           final manifestDecoded =
               jsonDecode(utf8.decode(manifestArchiveFile.content));
@@ -88,14 +100,21 @@ class PackagePreviewParser {
           );
           if (!manifest.isValid) return null;
 
-          final manifestNames =
-              manifest.files.map((entry) => entry.path).toSet();
-          final actualNames = archiveFilesByName.keys
+          final manifestNames = <String>{};
+          for (final entry in manifest.files) {
+            final entryPath = normalizePackageArchivePath(entry.path);
+            final entryFileName =
+                extractArchiveFileNameFromPackagePath(entry.path);
+            if (entryPath.isEmpty || entryFileName.isEmpty) {
+              return null;
+            }
+            if (!manifestNames.add(entryPath)) {
+              return null;
+            }
+          }
+          final actualNames = archiveFilesByPath.keys
               .where((name) => name != packageManifestFileName)
               .toSet();
-          if (manifest.files.length != manifestNames.length) {
-            return null;
-          }
           if (actualNames.length != manifestNames.length ||
               !actualNames.containsAll(manifestNames) ||
               !manifestNames.containsAll(actualNames)) {
@@ -104,7 +123,8 @@ class PackagePreviewParser {
 
           final manifestFilesJson = <Map<String, dynamic>>[];
           for (final entry in manifest.files) {
-            final archiveFile = archiveFilesByName[entry.path];
+            final entryPath = normalizePackageArchivePath(entry.path);
+            final archiveFile = archiveFilesByPath[entryPath];
             if (archiveFile == null) return null;
             if (archiveFile.size != entry.sizeBytes) {
               return null;
@@ -115,12 +135,12 @@ class PackagePreviewParser {
               return null;
             }
             manifestFilesJson.add(entry.toJson());
-            if (entry.path == packageDataFileName) {
+            if (entryPath == packageDataFileName) {
               dataBytes = contentBytes;
             } else {
-              availablePackageFiles.add(entry.path);
-              packageFileHashes[entry.path] = digest;
-              packageFileSizes[entry.path] = entry.sizeBytes;
+              availablePackageFiles.add(entryPath);
+              packageFileHashes[entryPath] = digest;
+              packageFileSizes[entryPath] = entry.sizeBytes;
             }
             archiveFile.clear();
           }
@@ -147,14 +167,20 @@ class PackagePreviewParser {
           if (requireTrustedPackage) {
             return null;
           }
-          final dataArchiveFile = archiveFilesByName[packageDataFileName];
+          final dataArchiveFile = archiveFilesByPath[packageDataFileName] ??
+              archiveFilesByLowerPath[packageDataFileName.toLowerCase()];
           if (dataArchiveFile == null) {
             return null;
           }
           dataBytes = dataArchiveFile.content;
-          for (final entry in archiveFilesByName.entries) {
-            if (entry.key == packageDataFileName) continue;
-            if (entry.key == packageManifestFileName) continue;
+          for (final entry in archiveFilesByPath.entries) {
+            if (entry.key.toLowerCase() == packageDataFileName.toLowerCase()) {
+              continue;
+            }
+            if (entry.key.toLowerCase() ==
+                packageManifestFileName.toLowerCase()) {
+              continue;
+            }
             availablePackageFiles.add(entry.key);
             packageFileSizes[entry.key] = entry.value.size;
             final entryBytes = entry.value.content;
@@ -180,7 +206,7 @@ class PackagePreviewParser {
         if (decoded is Map) {
           final decodedMap = Map<String, dynamic>.from(decoded);
           schemaVersion =
-              (decodedMap['schemaVersion'] as num?)?.toInt() ?? schemaVersion;
+              readOptionalJsonInt(decodedMap['schemaVersion']) ?? schemaVersion;
           final grenadesRaw = decodedMap['grenades'];
           if (grenadesRaw is List) {
             grenadesData = grenadesRaw;
@@ -238,13 +264,37 @@ class PackagePreviewParser {
           }
           final mapsRaw = decodedMap['maps'];
           if (mapsRaw is List) {
+            String resolveMapAssetPath(String rawPath) {
+              final normalized = normalizeLegacyBuiltinAssetPath(rawPath);
+              if (normalized.isEmpty || isAssetPath(normalized)) {
+                return rawPath;
+              }
+              return resolvePackageArchiveFileKey(
+                    normalized,
+                    availablePackageFiles,
+                  ) ??
+                  rawPath;
+            }
+
             final byName = <String, PackageMapData>{};
             for (final raw in mapsRaw) {
               if (raw is! Map) continue;
-              final mapData = PackageMapData.fromJson(
+              final parsed = PackageMapData.fromJson(
                 Map<String, dynamic>.from(raw),
               );
-              if (mapData.mapName.isEmpty) continue;
+              if (parsed.mapName.isEmpty) continue;
+              final mapData = PackageMapData(
+                mapName: parsed.mapName,
+                backgroundPath: resolveMapAssetPath(parsed.backgroundPath),
+                iconPath: resolveMapAssetPath(parsed.iconPath),
+                layers: parsed.layers
+                    .map((layer) => PackageMapLayerData(
+                          name: layer.name,
+                          assetPath: resolveMapAssetPath(layer.assetPath),
+                          sortOrder: layer.sortOrder,
+                        ))
+                    .toList(growable: false),
+              );
               byName[normalizeMapNameKey(mapData.mapName)] = mapData;
             }
             maps.addAll(byName.values);
@@ -335,23 +385,19 @@ class PackagePreviewParser {
         for (final rawItem in grenadesData) {
           if (rawItem is! Map) continue;
           final item = Map<String, dynamic>.from(rawItem);
-          final rawMapName = (item['mapName'] as String? ?? '').trim();
+          final rawMapName = readTrimmedJsonString(item['mapName']);
           final requestedMapName = rawMapName.isEmpty ? 'Unknown' : rawMapName;
-          final rawLayerName = (item['layerName'] as String? ?? '').trim();
+          final rawLayerName = readTrimmedJsonString(item['layerName']);
           final layerName = rawLayerName.isEmpty ? 'Default' : rawLayerName;
-          final title = item['title'] as String? ?? '';
-          final type = (item['type'] as num?)?.toInt() ?? GrenadeType.smoke;
-          final author = item['author'] as String?;
-          final rawUniqueId = item['uniqueId'] is String
-              ? (item['uniqueId'] as String).trim()
-              : '';
+          final title = readJsonString(item['title']);
+          final type = readOptionalJsonInt(item['type']) ?? GrenadeType.smoke;
+          final author = readOptionalJsonString(item['author']);
+          final rawUniqueId = readTrimmedJsonString(item['uniqueId']);
           final importedUniqueId = rawUniqueId.isEmpty ? null : rawUniqueId;
-          final xRatio = (item['x'] as num?)?.toDouble() ?? 0.0;
-          final yRatio = (item['y'] as num?)?.toDouble() ?? 0.0;
-          final updatedAtMs = (item['updatedAt'] as num?)?.toInt();
-          final importedUpdatedAt = updatedAtMs != null
-              ? DateTime.fromMillisecondsSinceEpoch(updatedAtMs)
-              : DateTime.now();
+          final xRatio = readOptionalJsonDouble(item['x']) ?? 0.0;
+          final yRatio = readOptionalJsonDouble(item['y']) ?? 0.0;
+          final updatedAtMs = readOptionalJsonInt(item['updatedAt']);
+          final importedUpdatedAt = readSafeDateTimeFromMs(updatedAtMs);
 
           final map = await findGameMapByNameIgnoreCase(isar, requestedMapName);
           final normMapKey = normalizeMapNameKey(requestedMapName);
@@ -377,34 +423,57 @@ class PackagePreviewParser {
             uniqueId = candidateId;
           }
           var status = ImportStatus.skip;
-          final hasCreatableLayers =
-              creatableLayersByMap[normMapKey]?.isNotEmpty ?? false;
+          final creatableLayers = creatableLayersByMap[normMapKey];
+          final hasCreatableLayers = creatableLayers?.isNotEmpty ?? false;
 
           if (map == null) {
             if (creatableMapNames.contains(normMapKey) && hasCreatableLayers) {
               status = ImportStatus.newItem;
             }
           } else {
-            final layer = await resolveTargetLayerForImport(map, layerName);
-            if (layer == null) {
-              if (!isBuiltinAssetMap(map) && hasCreatableLayers) {
-                status = ImportStatus.newItem;
+            await map.layers.load();
+            final targetLayerLower = layerName.trim().toLowerCase();
+            final hasLocalMatchedLayer = map.layers.any(
+              (l) => l.name.trim().toLowerCase() == targetLayerLower,
+            );
+            final isPendingCreatableLayer = !isBuiltinAssetMap(map) &&
+                !hasLocalMatchedLayer &&
+                (creatableLayers?.contains(targetLayerLower) ?? false);
+            Grenade? existing;
+            var resolvedForCompare = false;
+            if (isPendingCreatableLayer) {
+              // 待建自定义楼层尚未入库，禁止回退首层以免跨层误匹配无 uniqueId 道具
+              if (importedUniqueId != null) {
+                existing =
+                    await findExistingGrenadeByUniqueId(isar, importedUniqueId);
               }
+              resolvedForCompare = true;
             } else {
-              final existing = await findExistingGrenadeForImport(
-                isar,
-                layer,
-                importedUniqueId: importedUniqueId,
-                title: title,
-                xRatio: xRatio,
-                yRatio: yRatio,
-              );
+              final layer = await resolveTargetLayerForImport(map, layerName);
+              if (layer == null) {
+                if (!isBuiltinAssetMap(map) && hasCreatableLayers) {
+                  status = ImportStatus.newItem;
+                }
+              } else {
+                existing = await findExistingGrenadeForImport(
+                  isar,
+                  layer,
+                  importedUniqueId: importedUniqueId,
+                  title: title,
+                  xRatio: xRatio,
+                  yRatio: yRatio,
+                );
+                resolvedForCompare = true;
+              }
+            }
+            if (resolvedForCompare) {
               if (existing == null) {
                 status = ImportStatus.newItem;
               } else if (await lanSyncBuilder.shouldImportGrenadeOverLocal(
                 existing,
                 item,
                 packageFileHashes,
+                availableArchiveFiles: availablePackageFiles,
                 mode: mode,
               )) {
                 status = ImportStatus.update;
@@ -471,6 +540,9 @@ class PackagePreviewParser {
               metadataPreviewCounts.metadataChangeCountByMap,
         );
       });
+    } on IsarError {
+      if (isar.isOpen) return null;
+      rethrow;
     } catch (_) {
       return null;
     }
@@ -495,6 +567,13 @@ class PackagePreviewParser {
         if (area.mapName.trim().isNotEmpty) area.mapName.trim(),
     };
     final previewTagContext = await buildLocalTagContext(isar, tagMapNames);
+    final allTags = await isar.tags.where().findAll();
+    final protectedRoleTagsByMapId = <int, List<Tag>>{};
+    for (final tag in allTags) {
+      if (isProtectedBuiltinRoleTag(tag)) {
+        protectedRoleTagsByMapId.putIfAbsent(tag.mapId, () => <Tag>[]).add(tag);
+      }
+    }
     final creatableTagsByScopedUuid = <String, PackageTagData>{};
     final creatableTagsByMapAndSemantic = <String, PackageTagData>{};
     final resolvedTagDimensionByScopedKey = <String, int>{};
@@ -520,9 +599,12 @@ class PackagePreviewParser {
       if (localByUuid.id != Isar.autoIncrement) {
         claimedLocalTagIds.add(localByUuid.id);
       }
+      final isTamperingProtectedRole =
+          isTamperingProtectedBuiltinRoleTag(localByUuid, tag);
       final rejectedByNewerLocal =
           tag.updatedAt < localByUuid.updatedAt.millisecondsSinceEpoch;
-      final willApplyShared = !rejectedByNewerLocal &&
+      final willApplyShared = !isTamperingProtectedRole &&
+          !rejectedByNewerLocal &&
           tag.updatedAt > localByUuid.updatedAt.millisecondsSinceEpoch &&
           isTagDifferent(localByUuid, tag);
       final finalDim = willApplyShared ? tag.dimension : localByUuid.dimension;
@@ -539,10 +621,10 @@ class PackagePreviewParser {
           localByUuid: localByUuid,
           shared: tag,
         ));
-        final lowerName = tag.name.trim().toLowerCase();
-        if (tag.dimension == TagDimension.area && lowerName.isNotEmpty) {
+        final normalizedName = TagUuidService.normalizeName(tag.name);
+        if (tag.dimension == TagDimension.area && normalizedName.isNotEmpty) {
           creatableTagsByMapAndSemantic[
-              '$normMap|${tag.dimension}|$lowerName'] = tag;
+              '$normMap|${tag.dimension}|$normalizedName'] = tag;
         }
       }
     }
@@ -558,15 +640,15 @@ class PackagePreviewParser {
       final normMap = normalizeMapNameKey(tag.mapName);
       final uuid = tag.tagUuid.trim();
       final scopedKey = scopedTagUuidKey(normMap, uuid);
-      final lowerName = tag.name.trim().toLowerCase();
+      final normalizedName = TagUuidService.normalizeName(tag.name);
       final map = previewTagContext.mapByName[tag.mapName.trim()];
       if (map == null) {
         if (!creatableMapNames.contains(normMap)) continue;
         resolvedTagDimensionByScopedKey[scopedKey] = tag.dimension;
         creatableTagsByScopedUuid[scopedKey] = tag;
-        if (lowerName.isNotEmpty) {
+        if (normalizedName.isNotEmpty) {
           creatableTagsByMapAndSemantic[
-              '$normMap|${tag.dimension}|$lowerName'] = tag;
+              '$normMap|${tag.dimension}|$normalizedName'] = tag;
         }
         continue;
       }
@@ -574,6 +656,11 @@ class PackagePreviewParser {
       final semanticTag = previewTagContext
           .localBySemantic[semanticTagKey(map.id, tag.dimension, tag.name)];
       if (semanticTag != null) {
+        if (isProtectedBuiltinRoleTag(semanticTag)) {
+          resolvedTagDimensionByScopedKey[scopedKey] =
+              finalDimensionByTagId[semanticTag.id] ?? semanticTag.dimension;
+          continue;
+        }
         if (claimedLocalTagIds.contains(semanticTag.id)) {
           resolvedTagDimensionByScopedKey[scopedKey] =
               finalDimensionByTagId[semanticTag.id] ?? semanticTag.dimension;
@@ -595,11 +682,22 @@ class PackagePreviewParser {
         continue;
       }
 
+      final builtinRoleTag = findProtectedBuiltinRoleTagForShared(
+        protectedRoleTagsByMapId[map.id] ?? const <Tag>[],
+        tag,
+      );
+      if (builtinRoleTag != null) {
+        resolvedTagDimensionByScopedKey[scopedKey] =
+            finalDimensionByTagId[builtinRoleTag.id] ??
+                builtinRoleTag.dimension;
+        continue;
+      }
+
       resolvedTagDimensionByScopedKey[scopedKey] = tag.dimension;
       creatableTagsByScopedUuid[scopedKey] = tag;
-      if (lowerName.isNotEmpty) {
-        creatableTagsByMapAndSemantic['$normMap|${tag.dimension}|$lowerName'] =
-            tag;
+      if (normalizedName.isNotEmpty) {
+        creatableTagsByMapAndSemantic[
+            '$normMap|${tag.dimension}|$normalizedName'] = tag;
       }
     }
 
@@ -608,6 +706,8 @@ class PackagePreviewParser {
       tags,
       byMap,
       creatableMapNames: creatableMapNames,
+      allTags: allTags,
+      protectedRoleTagsByMapId: protectedRoleTagsByMapId,
     );
     final changedAreas = await _countChangedPreviewAreas(
       areas,
@@ -661,12 +761,13 @@ class PackagePreviewParser {
     List<PackageTagData> tags,
     Map<String, int> byMap, {
     required Set<String> creatableMapNames,
+    required List<Tag> allTags,
+    required Map<int, List<Tag>> protectedRoleTagsByMapId,
   }) async {
     if (tags.isEmpty) return 0;
     final mapNames =
         tags.map((e) => e.mapName.trim()).where((e) => e.isNotEmpty).toSet();
     final context = await buildLocalTagContext(isar, mapNames);
-    final allTags = await isar.tags.where().findAll();
     final tagMapIdsByUuid = <String, Set<int>>{};
     for (final tag in allTags) {
       final uuid = tag.tagUuid.trim();
@@ -692,6 +793,9 @@ class PackagePreviewParser {
       }
       if (localByUuid.id != Isar.autoIncrement) {
         claimedLocalTagIds.add(localByUuid.id);
+      }
+      if (isTamperingProtectedBuiltinRoleTag(localByUuid, shared)) {
+        continue;
       }
       final contentDifferent = isTagDifferent(localByUuid, shared);
       final willUpdate =
@@ -730,6 +834,7 @@ class PackagePreviewParser {
       final semanticTag = context.localBySemantic[
           semanticTagKey(map.id, shared.dimension, shared.name)];
       if (semanticTag != null) {
+        if (isProtectedBuiltinRoleTag(semanticTag)) continue;
         if (claimedLocalTagIds.contains(semanticTag.id)) continue;
         final owners = tagMapIdsByUuid[sharedUuid];
         final canAdoptSharedUuid =
@@ -746,6 +851,13 @@ class PackagePreviewParser {
           count++;
           _recordMapMetadataChange(byMap, shared.mapName);
         }
+        continue;
+      }
+      if (findProtectedBuiltinRoleTagForShared(
+            protectedRoleTagsByMapId[map.id] ?? const <Tag>[],
+            shared,
+          ) !=
+          null) {
         continue;
       }
       count++;
@@ -793,7 +905,8 @@ class PackagePreviewParser {
       if (uuid.isEmpty || map == null) continue;
       final localByUuid = tagContext.findByMapAndUuid(map.id, uuid);
       if (localByUuid == null) continue;
-      if (shared.updatedAt > localByUuid.updatedAt.millisecondsSinceEpoch &&
+      if (!isTamperingProtectedBuiltinRoleTag(localByUuid, shared) &&
+          shared.updatedAt > localByUuid.updatedAt.millisecondsSinceEpoch &&
           isTagDifferent(localByUuid, shared)) {
         pendingSlotSyncs.add((
           mapId: map.id,
@@ -838,7 +951,7 @@ class PackagePreviewParser {
         if (sharedTag != null) {
           localTag = tagContext.localBySemantic[
               semanticTagKey(map.id, sharedTag.dimension, sharedTag.name)];
-        } else if (shared.name.trim().isNotEmpty) {
+        } else if (TagUuidService.normalizeName(shared.name).isNotEmpty) {
           localTag = tagContext.localBySemantic[
               semanticTagKey(map.id, TagDimension.area, shared.name)];
         }
@@ -853,11 +966,11 @@ class PackagePreviewParser {
         final layerAvailable = layerId != null ||
             (lowerLayer.isNotEmpty &&
                 (creatableLayersByMap[normMap]?.contains(lowerLayer) ?? false));
-        final lowerAreaName = shared.name.trim().toLowerCase();
+        final normalizedAreaName = TagUuidService.normalizeName(shared.name);
         final creatableTag = creatableTagsByScopedUuid[scopedKey] ??
-            (sharedTag == null && lowerAreaName.isNotEmpty
+            (sharedTag == null && normalizedAreaName.isNotEmpty
                 ? creatableTagsByMapAndSemantic[
-                    '$normMap|${TagDimension.area}|$lowerAreaName']
+                    '$normMap|${TagDimension.area}|$normalizedAreaName']
                 : null);
         final tagAvailable =
             localTag != null || (mapAvailable && creatableTag != null);
@@ -927,7 +1040,7 @@ class PackagePreviewParser {
         return b.id.compareTo(a.id);
       });
       final target = sameLayer.first;
-      if (isSharedAreaEquivalent(target, shared)) {
+      if (isSharedAreaGeometryEquivalent(target, shared)) {
         continue;
       }
       if (requiresManualConflictResolution(

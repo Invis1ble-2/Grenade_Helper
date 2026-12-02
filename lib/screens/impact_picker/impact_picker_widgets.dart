@@ -68,11 +68,18 @@ class ImpactPointMarker extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (!markerScale.isFinite || markerScale <= 0) {
+      return const SizedBox.shrink();
+    }
     const double baseHalfSize = 10.0;
-    final left =
-        imageBounds.offsetX + point.dx * imageBounds.width - baseHalfSize;
-    final top =
-        imageBounds.offsetY + point.dy * imageBounds.height - baseHalfSize;
+    final center = resolveFinitePickerCanvasPoint(
+      point.dx,
+      point.dy,
+      imageBounds,
+    );
+    if (center == null) return const SizedBox.shrink();
+    final left = center.dx - baseHalfSize;
+    final top = center.dy - baseHalfSize;
 
     return Positioned(
       left: left,

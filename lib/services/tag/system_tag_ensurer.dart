@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:isar_community/isar.dart';
@@ -19,10 +20,128 @@ class SystemTagEnsurer {
       'tag_service.deleted_builtin_area_keys.v1';
   static const String _customDimensionNamesPrefsKey =
       'tag_service.custom_dimension_names.v1';
+  static final Map<String, Future<void>> _mapQueues = {};
+  static const Object _mapLockZoneKey = #systemTagMapLock;
+  static final Map<String, Future<void>> _prefsQueues = {};
+  static const Object _prefsLockZoneKey = #systemTagPrefsLock;
 
   final Isar isar;
 
   const SystemTagEnsurer(this.isar);
+
+  static String _buildIsarMapLockKey(Isar isar, int mapId) {
+    try {
+      return '${isar.name}::${isar.directory ?? ''}::$mapId';
+    } catch (_) {
+      return '${identityHashCode(isar)}::$mapId';
+    }
+  }
+
+  /// 在根 Zone 执行 Isar 异步操作并回传结果/异常到调用方 Zone，避免与 FakeAsync 死锁或跨错误域未捕获崩溃。
+  static Future<T> runIsarInRootZone<T>(Future<T> Function() action) {
+    final callerZone = Zone.current;
+    if (identical(callerZone, Zone.root)) {
+      return action();
+    }
+    final mapLockKey = callerZone[_mapLockZoneKey];
+    final prefsLockKeys = callerZone[_prefsLockZoneKey];
+    final completer = Completer<T>();
+    Zone.root.run(() {
+      Future<T> runAction() => Future<T>.sync(action);
+      final future = (mapLockKey != null || prefsLockKeys != null)
+          ? runZoned(
+              runAction,
+              zoneValues: {
+                if (mapLockKey != null) _mapLockZoneKey: mapLockKey,
+                if (prefsLockKeys != null) _prefsLockZoneKey: prefsLockKeys,
+              },
+            )
+          : runAction();
+      future.then(
+        (value) {
+          callerZone.run(() {
+            if (!completer.isCompleted) {
+              completer.complete(value);
+            }
+          });
+        },
+        onError: (Object error, StackTrace stackTrace) {
+          callerZone.run(() {
+            if (!completer.isCompleted) {
+              completer.completeError(error, stackTrace);
+            }
+          });
+        },
+      );
+    });
+    return completer.future;
+  }
+
+  // 按 SharedPreferences key 串行化读-改-写，支持同调用链 Zone 重入。
+  static Future<T> _runSerializedPrefs<T>(
+    String prefsKey,
+    Future<T> Function() action,
+  ) {
+    final heldKeys = Zone.current[_prefsLockZoneKey] as Set<String>?;
+    if (heldKeys != null && heldKeys.contains(prefsKey)) {
+      return action();
+    }
+    final previous = _prefsQueues[prefsKey] ?? Future<void>.value();
+    final completer = Completer<void>();
+    _prefsQueues[prefsKey] = completer.future;
+
+    return (() async {
+      try {
+        await previous;
+      } catch (_) {}
+      try {
+        return await runZoned(
+          action,
+          zoneValues: {
+            _prefsLockZoneKey: <String>{...?heldKeys, prefsKey},
+          },
+        );
+      } finally {
+        if (identical(_prefsQueues[prefsKey], completer.future)) {
+          _prefsQueues.remove(prefsKey);
+        }
+        if (!completer.isCompleted) {
+          completer.complete();
+        }
+      }
+    })();
+  }
+
+  /// 按 Isar 实例与地图 ID 串行排队执行异步操作，支持同调用链安全重入且异常不阻塞后续任务。
+  static Future<T> runSerializedForMap<T>(
+    Isar isar,
+    int mapId,
+    Future<T> Function() action,
+  ) {
+    final key = _buildIsarMapLockKey(isar, mapId);
+    if (Zone.current[_mapLockZoneKey] == key) {
+      return action();
+    }
+    final previous = _mapQueues[key] ?? Future<void>.value();
+    final completer = Completer<void>();
+    _mapQueues[key] = completer.future;
+
+    return (() async {
+      try {
+        await previous;
+      } catch (_) {}
+      try {
+        return await runZoned(action, zoneValues: {_mapLockZoneKey: key});
+      } finally {
+        if (identical(_mapQueues[key], completer.future)) {
+          _mapQueues.remove(key);
+        }
+        if (!completer.isCompleted) {
+          completer.complete();
+        }
+      }
+    })();
+  }
 
   String _deletedSystemTagPrefsKey(int mapId) =>
       '$_deletedSystemTagPrefsPrefix.$mapId';
@@ -46,84 +165,109 @@ class SystemTagEnsurer {
     );
   }
 
-  Future<Set<String>> loadDeletedBuiltinAreaKeys(int mapId) async {
-    final prefs = await SharedPreferences.getInstance();
-    final values = prefs.getStringList(_deletedBuiltinAreaPrefsKey(mapId)) ??
-        const <String>[];
-    return values
-        .map(_normalizeBuiltinAreaKeyEntry)
-        .where((e) => e.isNotEmpty)
-        .toSet();
+  static String? _readPrefsString(SharedPreferences prefs, String key) {
+    final raw = prefs.get(key);
+    return raw is String ? raw : null;
+  }
+
+  static List<String> _readPrefsStringList(
+    SharedPreferences prefs,
+    String key,
+  ) {
+    final raw = prefs.get(key);
+    if (raw is! List) return const <String>[];
+    return raw.whereType<String>().toList(growable: false);
+  }
+
+  Future<Set<String>> loadDeletedBuiltinAreaKeys(int mapId) {
+    final prefsKey = _deletedBuiltinAreaPrefsKey(mapId);
+    return _runSerializedPrefs(prefsKey, () async {
+      final prefs = await SharedPreferences.getInstance();
+      final values = _readPrefsStringList(prefs, prefsKey);
+      return values
+          .map(_normalizeBuiltinAreaKeyEntry)
+          .where((e) => e.isNotEmpty)
+          .toSet();
+    });
   }
 
   Future<void> markDeletedBuiltinAreaKey(
     int mapId,
     String tagUuid,
     String layerName,
-  ) async {
+  ) {
     final keyEntry = buildDeletedBuiltinAreaKey(tagUuid, layerName);
-    if (keyEntry.isEmpty) return;
+    if (keyEntry.isEmpty) return Future<void>.value();
 
-    final prefs = await SharedPreferences.getInstance();
     final prefsKey = _deletedBuiltinAreaPrefsKey(mapId);
-    final current = (prefs.getStringList(prefsKey) ?? const <String>[])
-        .map(_normalizeBuiltinAreaKeyEntry)
-        .where((e) => e.isNotEmpty)
-        .toSet();
-    if (!current.add(keyEntry)) return;
-    await prefs.setStringList(prefsKey, current.toList()..sort());
+    return _runSerializedPrefs(prefsKey, () async {
+      final prefs = await SharedPreferences.getInstance();
+      final current = _readPrefsStringList(prefs, prefsKey)
+          .map(_normalizeBuiltinAreaKeyEntry)
+          .where((e) => e.isNotEmpty)
+          .toSet();
+      if (!current.add(keyEntry)) return;
+      await prefs.setStringList(prefsKey, current.toList()..sort());
+    });
   }
 
   Future<void> clearDeletedBuiltinAreaKeys(
     int mapId,
     Iterable<({String tagUuid, String layerName})> entries,
-  ) async {
+  ) {
     final targets = entries
         .map((e) => buildDeletedBuiltinAreaKey(e.tagUuid, e.layerName))
         .where((e) => e.isNotEmpty)
         .toSet();
-    if (targets.isEmpty) return;
+    if (targets.isEmpty) return Future<void>.value();
 
-    final prefs = await SharedPreferences.getInstance();
     final key = _deletedBuiltinAreaPrefsKey(mapId);
-    final current = (prefs.getStringList(key) ?? const <String>[])
-        .map(_normalizeBuiltinAreaKeyEntry)
-        .where((e) => e.isNotEmpty)
-        .toSet();
-    final before = current.length;
-    current.removeAll(targets);
-    if (current.length == before) return;
-    if (current.isEmpty) {
-      await prefs.remove(key);
-      return;
-    }
-    await prefs.setStringList(key, current.toList()..sort());
-  }
-
-  Future<void> clearDeletedBuiltinAreaKeysForMap(int mapId) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_deletedBuiltinAreaPrefsKey(mapId));
-  }
-
-  Future<Map<int, String>> loadCustomDimensionNames() async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(_customDimensionNamesPrefsKey);
-    if (raw == null || raw.trim().isEmpty) return const <int, String>{};
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is! Map) return const <int, String>{};
-      final result = <int, String>{};
-      for (final entry in decoded.entries) {
-        final dim = int.tryParse(entry.key.toString());
-        final name = entry.value?.toString().trim() ?? '';
-        if (dim != null && name.isNotEmpty) {
-          result[dim] = name;
-        }
+    return _runSerializedPrefs(key, () async {
+      final prefs = await SharedPreferences.getInstance();
+      final current = _readPrefsStringList(prefs, key)
+          .map(_normalizeBuiltinAreaKeyEntry)
+          .where((e) => e.isNotEmpty)
+          .toSet();
+      final before = current.length;
+      current.removeAll(targets);
+      if (current.length == before) return;
+      if (current.isEmpty) {
+        await prefs.remove(key);
+        return;
       }
-      return result;
-    } catch (_) {
-      return const <int, String>{};
-    }
+      await prefs.setStringList(key, current.toList()..sort());
+    });
+  }
+
+  Future<void> clearDeletedBuiltinAreaKeysForMap(int mapId) {
+    final key = _deletedBuiltinAreaPrefsKey(mapId);
+    return _runSerializedPrefs(key, () async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(key);
+    });
+  }
+
+  Future<Map<int, String>> loadCustomDimensionNames() {
+    return _runSerializedPrefs(_customDimensionNamesPrefsKey, () async {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = _readPrefsString(prefs, _customDimensionNamesPrefsKey);
+      if (raw == null || raw.trim().isEmpty) return const <int, String>{};
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is! Map) return const <int, String>{};
+        final result = <int, String>{};
+        for (final entry in decoded.entries) {
+          final dim = int.tryParse(entry.key.toString());
+          final name = entry.value?.toString().trim() ?? '';
+          if (dim != null && name.isNotEmpty) {
+            result[dim] = name;
+          }
+        }
+        return result;
+      } catch (_) {
+        return const <int, String>{};
+      }
+    });
   }
 
   Future<void> applyPersistedCustomDimensionNames() async {
@@ -131,71 +275,82 @@ class SystemTagEnsurer {
     TagDimension.loadFromMap(names);
   }
 
-  Future<void> saveCustomDimensionName(int dimension, String name) async {
-    final current = Map<int, String>.from(await loadCustomDimensionNames());
-    final trimmed = name.trim();
-    if (trimmed.isEmpty) {
-      current.remove(dimension);
-    } else {
-      current[dimension] = trimmed;
-    }
-    TagDimension.setName(dimension, trimmed);
-    final prefs = await SharedPreferences.getInstance();
-    if (current.isEmpty) {
-      await prefs.remove(_customDimensionNamesPrefsKey);
-      return;
-    }
-    await prefs.setString(
-      _customDimensionNamesPrefsKey,
-      jsonEncode({
-        for (final entry in current.entries) entry.key.toString(): entry.value,
-      }),
-    );
+  Future<void> saveCustomDimensionName(int dimension, String name) {
+    return _runSerializedPrefs(_customDimensionNamesPrefsKey, () async {
+      final current = Map<int, String>.from(await loadCustomDimensionNames());
+      final trimmed = name.trim();
+      if (trimmed.isEmpty) {
+        current.remove(dimension);
+      } else {
+        current[dimension] = trimmed;
+      }
+      final prefs = await SharedPreferences.getInstance();
+      final saved = current.isEmpty
+          ? await prefs.remove(_customDimensionNamesPrefsKey)
+          : await prefs.setString(
+              _customDimensionNamesPrefsKey,
+              jsonEncode({
+                for (final entry in current.entries)
+                  entry.key.toString(): entry.value,
+              }),
+            );
+      if (!saved) {
+        throw StateError('保存自定义分组名称失败');
+      }
+      // 持久化确认成功后再更新全局内存映射，避免写入失败污染 UI。
+      TagDimension.setName(dimension, trimmed);
+    });
   }
 
-  Future<Set<String>> loadDeletedSystemTagUuids(int mapId) async {
-    final prefs = await SharedPreferences.getInstance();
-    final values = prefs.getStringList(_deletedSystemTagPrefsKey(mapId)) ??
-        const <String>[];
-    return values.map(normalizeTagUuid).where((e) => e.isNotEmpty).toSet();
-  }
-
-  Future<void> markDeletedSystemTagUuid(int mapId, String tagUuid) async {
-    final normalized = normalizeTagUuid(tagUuid);
-    if (normalized.isEmpty) return;
-
-    final prefs = await SharedPreferences.getInstance();
+  Future<Set<String>> loadDeletedSystemTagUuids(int mapId) {
     final key = _deletedSystemTagPrefsKey(mapId);
-    final current = (prefs.getStringList(key) ?? const <String>[])
-        .map(normalizeTagUuid)
-        .where((e) => e.isNotEmpty)
-        .toSet();
-    if (!current.add(normalized)) return;
-    await prefs.setStringList(key, current.toList()..sort());
+    return _runSerializedPrefs(key, () async {
+      final prefs = await SharedPreferences.getInstance();
+      final values = _readPrefsStringList(prefs, key);
+      return values.map(normalizeTagUuid).where((e) => e.isNotEmpty).toSet();
+    });
+  }
+
+  Future<void> markDeletedSystemTagUuid(int mapId, String tagUuid) {
+    final normalized = normalizeTagUuid(tagUuid);
+    if (normalized.isEmpty) return Future<void>.value();
+
+    final key = _deletedSystemTagPrefsKey(mapId);
+    return _runSerializedPrefs(key, () async {
+      final prefs = await SharedPreferences.getInstance();
+      final current = _readPrefsStringList(prefs, key)
+          .map(normalizeTagUuid)
+          .where((e) => e.isNotEmpty)
+          .toSet();
+      if (!current.add(normalized)) return;
+      await prefs.setStringList(key, current.toList()..sort());
+    });
   }
 
   Future<void> clearDeletedSystemTagUuids(
     int mapId,
     Iterable<String> tagUuids,
-  ) async {
+  ) {
     final targets =
         tagUuids.map(normalizeTagUuid).where((e) => e.isNotEmpty).toSet();
-    if (targets.isEmpty) return;
+    if (targets.isEmpty) return Future<void>.value();
 
-    final prefs = await SharedPreferences.getInstance();
     final key = _deletedSystemTagPrefsKey(mapId);
-    final current = (prefs.getStringList(key) ?? const <String>[])
-        .map(normalizeTagUuid)
-        .where((e) => e.isNotEmpty)
-        .toSet();
-    final before = current.length;
-    current.removeAll(targets);
-    if (current.length == before) return;
-    if (current.isEmpty) {
-      await prefs.remove(key);
-      return;
-    }
-    await prefs.setStringList(key, current.toList()..sort());
+    return _runSerializedPrefs(key, () async {
+      final prefs = await SharedPreferences.getInstance();
+      final current = _readPrefsStringList(prefs, key)
+          .map(normalizeTagUuid)
+          .where((e) => e.isNotEmpty)
+          .toSet();
+      final before = current.length;
+      current.removeAll(targets);
+      if (current.length == before) return;
+      if (current.isEmpty) {
+        await prefs.remove(key);
+        return;
+      }
+      await prefs.setStringList(key, current.toList()..sort());
+    });
   }
 
   Future<void> _clearDeletedSystemTagUuid(int mapId, String tagUuid) {
@@ -203,9 +358,16 @@ class SystemTagEnsurer {
   }
 
   Future<void> clearDeletedRecordsForMap(int mapId) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_deletedSystemTagPrefsKey(mapId));
-    await prefs.remove(_deletedBuiltinAreaPrefsKey(mapId));
+    final sysKey = _deletedSystemTagPrefsKey(mapId);
+    final areaKey = _deletedBuiltinAreaPrefsKey(mapId);
+    await _runSerializedPrefs(sysKey, () async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(sysKey);
+    });
+    await _runSerializedPrefs(areaKey, () async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(areaKey);
+    });
   }
 
   Future<EnsureSystemTagSummary> ensureForAllMaps({
@@ -230,9 +392,13 @@ class SystemTagEnsurer {
     int keptInUse = 0;
     final keptDetails = <ObsoleteSystemTagUsageInfo>[];
     for (final map in maps) {
-      final result = await _ensureForMap(
-        map,
-        cleanupObsoleteSystemTags: cleanupObsoleteSystemTags,
+      final result = await runSerializedForMap(
+        isar,
+        map.id,
+        () => _ensureForMap(
+          map,
+          cleanupObsoleteSystemTags: cleanupObsoleteSystemTags,
+        ),
       );
       added += result.addedTags;
       updated += result.updatedTags;
@@ -255,7 +421,11 @@ class SystemTagEnsurer {
     String? mapNameFallback,
   }) async {
     await applyPersistedCustomDimensionNames();
-    await _ensureForMap(map, mapNameFallback: mapNameFallback);
+    await runSerializedForMap(
+      isar,
+      map.id,
+      () => _ensureForMap(map, mapNameFallback: mapNameFallback),
+    );
   }
 
   Future<_EnsureSystemTagForMapResult> _ensureForMap(
@@ -278,18 +448,23 @@ class SystemTagEnsurer {
       );
     }
 
-    final existingTags =
-        await isar.tags.filter().mapIdEqualTo(map.id).findAll();
+    final existingTags = await runIsarInRootZone(
+      () => isar.tags.filter().mapIdEqualTo(map.id).findAll(),
+    );
     final byAnyKey = <String, Tag>{};
     final bySystemKey = <String, Tag>{};
     final bySystemUuid = <String, Tag>{};
+    final tagByNormalizedUuid = <String, Tag>{};
     int nextOrder = 0;
     for (final tag in existingTags) {
       final key = buildSystemTagKey(tag.dimension, tag.name);
       byAnyKey.putIfAbsent(key, () => tag);
+      final normalizedUuid = normalizeTagUuid(tag.tagUuid);
+      if (normalizedUuid.isNotEmpty) {
+        tagByNormalizedUuid.putIfAbsent(normalizedUuid, () => tag);
+      }
       if (tag.isSystem) {
         bySystemKey.putIfAbsent(key, () => tag);
-        final normalizedUuid = normalizeTagUuid(tag.tagUuid);
         if (normalizedUuid.isNotEmpty) {
           bySystemUuid.putIfAbsent(normalizedUuid, () => tag);
         }
@@ -328,6 +503,9 @@ class SystemTagEnsurer {
       }
 
       if (existing == null) {
+        if (tagByNormalizedUuid.containsKey(normalizedExpectedUuid)) {
+          continue;
+        }
         final created = Tag(
           tagUuid: expectedUuid,
           name: def.name,
@@ -340,11 +518,15 @@ class SystemTagEnsurer {
         toCreate.add(created);
         byAnyKey[key] = created;
         bySystemKey[key] = created;
+        bySystemUuid[normalizedExpectedUuid] = created;
+        tagByNormalizedUuid[normalizedExpectedUuid] = created;
         continue;
       }
 
-      // 保护同名用户自定义区域标签不被篡改为系统预设标签。
-      if (def.dimension == TagDimension.area && !existing.isSystem) {
+      // 保护区域及已有有效 UUID 的用户自定义标签不被系统化篡改。
+      if (!existing.isSystem &&
+          (def.dimension == TagDimension.area ||
+              existing.tagUuid.trim().isNotEmpty)) {
         continue;
       }
 
@@ -355,8 +537,23 @@ class SystemTagEnsurer {
       }
       final preserveUserOverrides = uuidMatched != null &&
           buildSystemTagKey(existing.dimension, existing.name) != key;
-      if (!preserveUserOverrides && existing.tagUuid.trim() != expectedUuid) {
+      final occupant = tagByNormalizedUuid[normalizedExpectedUuid];
+      final uuidOccupiedByOther = occupant != null &&
+          !identical(occupant, existing) &&
+          (occupant.id == Isar.autoIncrement ||
+              existing.id == Isar.autoIncrement ||
+              occupant.id != existing.id);
+      if (!preserveUserOverrides &&
+          !uuidOccupiedByOther &&
+          existing.tagUuid.trim() != expectedUuid) {
+        final oldNormalizedUuid = normalizeTagUuid(existing.tagUuid);
+        if (oldNormalizedUuid.isNotEmpty &&
+            identical(tagByNormalizedUuid[oldNormalizedUuid], existing)) {
+          tagByNormalizedUuid.remove(oldNormalizedUuid);
+        }
         existing.tagUuid = expectedUuid;
+        tagByNormalizedUuid[normalizedExpectedUuid] = existing;
+        bySystemUuid[normalizedExpectedUuid] = existing;
         changed = true;
       }
       if (changed) {
@@ -418,21 +615,33 @@ class SystemTagEnsurer {
       );
     }
 
-    await isar.writeTxn(() async {
-      if (toCreate.isNotEmpty) {
-        await isar.tags.putAll(toCreate);
-      }
-      if (toUpdate.isNotEmpty) {
-        await isar.tags.putAll(toUpdate);
-      }
-      for (final tagId in staleDeleteIds) {
-        await isar.tags.delete(tagId);
-      }
-    });
+    var actualUpdatedTags = 0;
+    await runIsarInRootZone(() => isar.writeTxn(() async {
+          if (toCreate.isNotEmpty) {
+            await isar.tags.putAll(toCreate);
+          }
+          if (toUpdate.isNotEmpty) {
+            // 复核待更新标签仍在库中，防止并发删除后复活。
+            final existing = await isar.tags.getAll(
+              toUpdate.map((t) => t.id).toList(growable: false),
+            );
+            final liveIds = existing.whereType<Tag>().map((t) => t.id).toSet();
+            final liveToUpdate = toUpdate
+                .where((t) => liveIds.contains(t.id))
+                .toList(growable: false);
+            if (liveToUpdate.isNotEmpty) {
+              await isar.tags.putAll(liveToUpdate);
+              actualUpdatedTags = liveToUpdate.length;
+            }
+          }
+          if (staleDeleteIds.isNotEmpty) {
+            await isar.tags.deleteAll(staleDeleteIds.toList(growable: false));
+          }
+        }));
 
     return _EnsureSystemTagForMapResult(
       addedTags: toCreate.length,
-      updatedTags: toUpdate.length,
+      updatedTags: actualUpdatedTags,
       removedObsoleteTags: staleDeleteIds.length,
       keptObsoleteTagsInUse: keptStaleInUse,
       keptObsoleteTagDetails: keptStaleDetails,

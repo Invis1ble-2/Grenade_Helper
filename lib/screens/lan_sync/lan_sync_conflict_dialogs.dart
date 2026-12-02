@@ -3,6 +3,23 @@ import 'package:flutter/material.dart';
 import '../../models/tag.dart';
 import '../../services/data_service.dart';
 
+// 弹窗同帧闭合防连点守卫
+class LanDialogCloseGuard {
+  bool isClosing = false;
+
+  bool canClose(BuildContext dialogContext) =>
+      dialogContext.mounted &&
+      !isClosing &&
+      (ModalRoute.of(dialogContext)?.isCurrent ?? true);
+
+  bool pop(BuildContext dialogContext, [Object? result]) {
+    if (!canClose(dialogContext)) return false;
+    isClosing = true;
+    Navigator.pop(dialogContext, result);
+    return true;
+  }
+}
+
 /// 局域网导入冲突弹窗决策结果
 class LanImportConflictDialogResult<T> {
   final T resolution;
@@ -37,35 +54,40 @@ Future<bool?> showLanImportConflictNoticeDialog(
     lines.add('还有 $hiddenCount 条冲突未展开');
   }
 
+  final closeGuard = LanDialogCloseGuard();
   return showDialog<bool>(
     context: context,
     barrierDismissible: false,
-    builder: (ctx) => AlertDialog(
-      title: const Text('发现同步冲突'),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text('以下内容会在导入时被保留为本地版本，不会被对端覆盖或删除：'),
-          const SizedBox(height: 8),
-          ...lines.map(
-            (line) => Padding(
-              padding: const EdgeInsets.only(bottom: 4),
-              child: Text(line),
-            ),
+    builder: (ctx) => StatefulBuilder(
+      builder: (dialogCtx, _) => AlertDialog(
+        title: const Text('发现同步冲突'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('以下内容会在导入时被保留为本地版本，不会被对端覆盖或删除：'),
+              const SizedBox(height: 8),
+              ...lines.map(
+                (line) => Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Text(line),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => closeGuard.pop(dialogCtx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => closeGuard.pop(dialogCtx, true),
+            child: const Text('继续导入'),
           ),
         ],
       ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(ctx, false),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.pop(ctx, true),
-          child: const Text('继续导入'),
-        ),
-      ],
     ),
   );
 }
@@ -146,39 +168,42 @@ Future<LanImportConflictDialogResult<T>?> _showLanResolutionConflictDialog<T>({
   required String useSharedLabel,
 }) {
   var applyToRemaining = false;
+  final closeGuard = LanDialogCloseGuard();
   return showDialog<LanImportConflictDialogResult<T>>(
     context: context,
     barrierDismissible: false,
     builder: (ctx) => StatefulBuilder(
       builder: (ctx, setDialogState) => AlertDialog(
         title: Text(title),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            ...detailChildren,
-            const SizedBox(height: 4),
-            CheckboxListTile(
-              contentPadding: EdgeInsets.zero,
-              dense: true,
-              controlAffinity: ListTileControlAffinity.leading,
-              value: applyToRemaining,
-              onChanged: (value) {
-                setDialogState(() {
-                  applyToRemaining = value ?? false;
-                });
-              },
-              title: const Text('接下来的冲突也一样操作'),
-            ),
-          ],
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              ...detailChildren,
+              const SizedBox(height: 4),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                controlAffinity: ListTileControlAffinity.leading,
+                value: applyToRemaining,
+                onChanged: (value) {
+                  setDialogState(() {
+                    applyToRemaining = value ?? false;
+                  });
+                },
+                title: const Text('接下来的冲突也一样操作'),
+              ),
+            ],
+          ),
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx),
+            onPressed: () => closeGuard.pop(ctx),
             child: const Text('取消导入'),
           ),
           OutlinedButton(
-            onPressed: () => Navigator.pop(
+            onPressed: () => closeGuard.pop(
               ctx,
               LanImportConflictDialogResult<T>(
                 resolution: keepLocalValue,
@@ -188,7 +213,7 @@ Future<LanImportConflictDialogResult<T>?> _showLanResolutionConflictDialog<T>({
             child: Text(keepLocalLabel),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(
+            onPressed: () => closeGuard.pop(
               ctx,
               LanImportConflictDialogResult<T>(
                 resolution: useSharedValue,

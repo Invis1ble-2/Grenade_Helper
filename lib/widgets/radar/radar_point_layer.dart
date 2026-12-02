@@ -15,6 +15,17 @@ List<Widget> buildRadarPointWidgets({
   required double height,
   required double zoomLevel,
 }) {
+  if (!centerX.isFinite ||
+      !centerY.isFinite ||
+      !width.isFinite ||
+      !height.isFinite ||
+      !zoomLevel.isFinite ||
+      width < 0 ||
+      height < 0 ||
+      zoomLevel <= 0) {
+    return const [];
+  }
+
   final mapSize = width > height ? width : height;
   final visibleClusters = isSnapped && currentGrenade != null
       ? clusters.where((c) => !c.containsGrenade(currentGrenade.id))
@@ -23,9 +34,15 @@ List<Widget> buildRadarPointWidgets({
   final widgets = <Widget>[];
   for (final cluster in visibleClusters) {
     final anchor = cluster.anchor;
+    if (!anchor.xRatio.isFinite || !anchor.yRatio.isFinite) {
+      continue;
+    }
     final screenX = width / 2 + (anchor.xRatio - centerX) * mapSize * zoomLevel;
     final screenY =
         height / 2 + (anchor.yRatio - centerY) * mapSize * zoomLevel;
+    if (!screenX.isFinite || !screenY.isFinite) {
+      continue;
+    }
 
     // 跳过视口外过远的点位，减少无效绘制。
     if (screenX < -10 ||

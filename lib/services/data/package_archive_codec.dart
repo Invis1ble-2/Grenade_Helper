@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:archive/archive_io.dart';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' as p;
 
 import 'data_package_models.dart';
@@ -57,6 +58,7 @@ const Set<String> alreadyCompressedArchiveExtensions = {
 const Set<String> trackedImageExtensions = {
   '.jpg',
   '.jpeg',
+  '.jfif',
   '.png',
   '.gif',
   '.webp',
@@ -180,25 +182,86 @@ Future<T> withOpenedCs2PackageArchive<T>(
   }
 }
 
+String normalizePackageArchivePath(String rawPath) {
+  final trimmed = rawPath.trim();
+  if (trimmed.isEmpty) return '';
+  final segments = trimmed
+      .replaceAll('\\', '/')
+      .split('/')
+      .where((segment) => segment.isNotEmpty && segment != '.')
+      .toList(growable: false);
+  return segments.join('/');
+}
+
 ArchiveFile? findArchiveFileByNameOrBasename(Archive archive, String fileName) {
-  final direct = archive.find(fileName);
-  if (direct != null) {
+  final trimmed = fileName.trim();
+  if (trimmed.isEmpty) return null;
+  final direct = archive.find(trimmed);
+  if (direct != null && direct.isFile) {
     return direct;
   }
+  final targetBase = extractArchiveFileNameFromPackagePath(trimmed);
+  if (targetBase.isEmpty) return null;
+  final trimmedNorm = normalizePackageArchivePath(trimmed);
+  final trimmedNormLower = trimmedNorm.toLowerCase();
+  final targetLower = targetBase.toLowerCase();
+
+  ArchiveFile? normalizedFullPathMatch;
+  ArchiveFile? exactFileNameMatch;
+  ArchiveFile? exactBasenameMatch;
+  ArchiveFile? caseInsensitiveMatch;
+  var caseInsensitiveCount = 0;
+
   for (final entry in archive) {
     if (!entry.isFile) continue;
-    if (p.basename(entry.name) == fileName) {
+    if (entry.name == trimmed) {
       return entry;
     }
+    final entryNorm = normalizePackageArchivePath(entry.name);
+    if (normalizedFullPathMatch == null &&
+        trimmedNorm.isNotEmpty &&
+        entryNorm == trimmedNorm) {
+      normalizedFullPathMatch = entry;
+    }
+    if (exactFileNameMatch == null &&
+        (entry.name == targetBase || entryNorm == targetBase)) {
+      exactFileNameMatch = entry;
+    }
+    final entryBase = extractArchiveFileNameFromPackagePath(entry.name);
+    if (exactBasenameMatch == null &&
+        (entryBase == trimmed ||
+            p.basename(entry.name) == trimmed ||
+            entryBase == targetBase)) {
+      exactBasenameMatch = entry;
+    }
+    final entryLower = entry.name.toLowerCase();
+    final entryNormLower = entryNorm.toLowerCase();
+    final entryBaseLower = entryBase.toLowerCase();
+    if ((trimmedNormLower.isNotEmpty && entryNormLower == trimmedNormLower) ||
+        entryLower == targetLower ||
+        entryBaseLower == targetLower) {
+      if (caseInsensitiveCount == 0) {
+        caseInsensitiveMatch = entry;
+      }
+      caseInsensitiveCount++;
+    }
   }
-  return null;
+
+  if (normalizedFullPathMatch != null) return normalizedFullPathMatch;
+  if (exactFileNameMatch != null) return exactFileNameMatch;
+  if (exactBasenameMatch != null) return exactBasenameMatch;
+  // 仅当大小写无关候选唯一时才回退，防止同包大小写并存时随机命中
+  return caseInsensitiveCount == 1 ? caseInsensitiveMatch : null;
 }
 
 String extractArchiveFileNameFromPackagePath(String rawPath) {
   final trimmed = rawPath.trim();
   if (trimmed.isEmpty) return '';
-  final normalized = trimmed.replaceAll('\\', '/');
-  return p.posix.basename(normalized).trim();
+  final lastSegment = trimmed.replaceAll('\\', '/').split('/').last.trim();
+  if (lastSegment.isEmpty || lastSegment == '.' || lastSegment == '..') {
+    return '';
+  }
+  return lastSegment;
 }
 
 String normalizePackageMediaCacheKey(String rawPath) {
@@ -222,7 +285,10 @@ Future<List<int>?> readPackageMediaBytesFromArchive({
 
   return withOpenedCs2PackageArchive(packageFilePath, (archive) async {
     if (archive == null) return null;
-    final archiveFile = findArchiveFileByNameOrBasename(archive, fileName);
+    final archiveFile = findArchiveFileByNameOrBasename(
+      archive,
+      packageMediaPath.trim(),
+    );
     if (archiveFile == null || !archiveFile.isFile) {
       return null;
     }
@@ -243,11 +309,70 @@ Future<List<int>?> readPackageMediaBytesFromArchive({
   });
 }
 
+Future<void> cleanupPackageExportDir(String exportDirPath) async {
+  final exportDir = Directory(exportDirPath);
+  try {
+    if (await exportDir.exists()) {
+      await exportDir.delete(recursive: true);
+    }
+  } catch (_) {}
+}
+
+void _addFileToZipEncoder(
+  ZipEncoder zipEncoder,
+  File file,
+  String archiveName,
+  int level, {
+  void Function(String archiveName)? onEntryStreamOpened,
+}) {
+  FileHandle? inputHandle;
+  InputFileStream? fileStream;
+  try {
+    inputHandle = FileHandle(file.path);
+    fileStream = InputFileStream.withFileHandle(inputHandle);
+    onEntryStreamOpened?.call(archiveName);
+    final normalizedName = p.posix.fromUri(p.toUri(archiveName));
+    final archiveFile = ArchiveFile.stream(normalizedName, fileStream);
+    archiveFile.lastModTime =
+        file.lastModifiedSync().millisecondsSinceEpoch ~/ 1000;
+    archiveFile.mode = file.statSync().mode;
+    zipEncoder.add(archiveFile, level: level);
+  } finally {
+    try {
+      fileStream?.closeSync();
+    } catch (_) {}
+    try {
+      inputHandle?.closeSync();
+    } catch (_) {}
+  }
+}
+
 // 在独立 isolate 中复制媒体、计算哈希签名并生成加密 .cs2pkg 归档
-Future<void> packageFilesInIsolate(PackageParams params) async {
+Future<void> packageFilesInIsolate(PackageParams params) =>
+    _packageFilesInternal(params);
+
+@visibleForTesting
+Future<void> packageFilesForTest(
+  PackageParams params, {
+  void Function(String archiveName)? onEntryStreamOpenedForTest,
+  void Function()? onBeforeEndEncodeForTest,
+}) =>
+    _packageFilesInternal(
+      params,
+      onEntryStreamOpenedForTest: onEntryStreamOpenedForTest,
+      onBeforeEndEncodeForTest: onBeforeEndEncodeForTest,
+    );
+
+Future<void> _packageFilesInternal(
+  PackageParams params, {
+  void Function(String archiveName)? onEntryStreamOpenedForTest,
+  void Function()? onBeforeEndEncodeForTest,
+}) async {
   final exportDir = Directory(params.exportDirPath);
   final createdAtMs = DateTime.now().millisecondsSinceEpoch;
-  ZipFileEncoder? encoder;
+  FileHandle? outputHandle;
+  OutputFileStream? outputStream;
+  var succeeded = false;
 
   try {
     if (exportDir.existsSync()) exportDir.deleteSync(recursive: true);
@@ -314,31 +439,53 @@ Future<void> packageFilesInIsolate(PackageParams params) async {
     final manifestJson =
         jsonEncode(canonicalizePackageJsonValue(manifest.toJson()));
 
-    // archive 4.x 默认使用 bestSpeed(1)，这里显式切到最高压缩并跳过已压缩媒体
-    encoder = ZipFileEncoder(password: _cs2PackagePassword);
-    encoder.create(params.zipPath, level: exportArchiveCompressionLevel);
-    await encoder.addFile(
+    // 显式管理底层流与句柄，避免 ZipFileEncoder 异常时吞错或漏关 RandomAccessFile
+    outputHandle = FileHandle(params.zipPath, mode: FileAccess.write);
+    outputStream = OutputFileStream.withFileHandle(outputHandle);
+    final zipEncoder = ZipEncoder(password: _cs2PackagePassword);
+    zipEncoder.startEncode(outputStream, level: exportArchiveCompressionLevel);
+    _addFileToZipEncoder(
+      zipEncoder,
       jsonFile,
       packageDataFileName,
       exportArchiveCompressionLevel,
+      onEntryStreamOpened: onEntryStreamOpenedForTest,
     );
-    encoder.addArchiveFile(
-        ArchiveFile.string(packageManifestFileName, manifestJson));
+    zipEncoder.add(ArchiveFile.string(packageManifestFileName, manifestJson));
     for (final entry in uniqueEntries) {
       final archivedFile = File(p.join(exportDir.path, entry.archiveName));
       if (!archivedFile.existsSync()) continue;
-      await encoder.addFile(
+      _addFileToZipEncoder(
+        zipEncoder,
         archivedFile,
         entry.archiveName,
         compressionLevelForArchiveEntry(entry.sourcePath),
+        onEntryStreamOpened: onEntryStreamOpenedForTest,
       );
     }
-    await encoder.close();
-    encoder = null;
+    onBeforeEndEncodeForTest?.call();
+    zipEncoder.endEncode();
+    outputStream.closeSync();
+    outputStream = null;
+    outputHandle = null;
+    succeeded = true;
   } finally {
-    if (encoder != null) {
+    if (outputStream != null) {
       try {
-        await encoder.close();
+        outputStream.closeSync();
+      } catch (_) {}
+    }
+    if (outputHandle != null) {
+      try {
+        outputHandle.closeSync();
+      } catch (_) {}
+    }
+    if (!succeeded) {
+      final zipFile = File(params.zipPath);
+      try {
+        if (zipFile.existsSync()) {
+          zipFile.deleteSync();
+        }
       } catch (_) {}
     }
     final normalizedExportDir = p.normalize(exportDir.path);

@@ -82,6 +82,7 @@ class _JoystickPadState extends State<JoystickPad> {
   }
 
   void _onPanUpdate(DragUpdateDetails details) {
+    if (!mounted) return;
     final newPosition = _knobPosition + details.delta;
     final distance = newPosition.distance;
 
@@ -94,6 +95,7 @@ class _JoystickPadState extends State<JoystickPad> {
 
   void _resetPan() {
     _stopTimer();
+    if (!mounted) return;
     setState(() => _knobPosition = Offset.zero);
   }
 

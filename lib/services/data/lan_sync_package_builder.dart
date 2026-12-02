@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:isar_community/isar.dart';
@@ -49,6 +50,14 @@ class LanSyncPackageBuilder {
     return grenades;
   }
 
+  bool _isTrackedExistingMediaPath(String rawPath) {
+    final path = rawPath.trim();
+    if (path.isEmpty) return false;
+    final extension = p.extension(path).toLowerCase();
+    return trackedMediaExtensions.contains(extension) &&
+        File(path).existsSync();
+  }
+
   Future<Set<String>> _collectGrenadeFilesToZip(Grenade grenade) async {
     await grenade.steps.load();
     final files = <String>{};
@@ -56,7 +65,7 @@ class LanSyncPackageBuilder {
       await step.medias.load();
       for (final media in step.medias) {
         final path = media.localPath.trim();
-        if (path.isNotEmpty) {
+        if (_isTrackedExistingMediaPath(path)) {
           files.add(path);
         }
       }
@@ -86,13 +95,19 @@ class LanSyncPackageBuilder {
       grenades,
       archiveNameAllocator: archiveNameAllocator,
     );
+    final grenadeByUid = <String, Grenade>{
+      for (final grenade in grenades)
+        if ((grenade.uniqueId ?? '').trim().isNotEmpty)
+          grenade.uniqueId!.trim(): grenade,
+    };
     final result = <String, LanSyncManifestItem>{};
-    for (var i = 0; i < grenades.length; i++) {
-      final grenade = grenades[i];
+    for (var i = 0; i < syncBundle.grenades.length; i++) {
       final rawData = Map<String, dynamic>.from(syncBundle.grenades[i]);
       final uniqueId = (rawData['uniqueId'] as String? ?? '').trim();
       final mapName = (rawData['mapName'] as String? ?? '').trim();
       if (uniqueId.isEmpty || mapName.isEmpty) continue;
+      final grenade = grenadeByUid[uniqueId];
+      if (grenade == null) continue;
       final filesToZip = await _collectGrenadeFilesToZip(grenade);
       final archiveNameBySourcePath = <String, String>{
         for (final filePath in filesToZip)
@@ -487,20 +502,54 @@ class LanSyncPackageBuilder {
     List<PackageGrenadeTombstoneData> grenadeTombstones = const [],
     List<PackageEntityTombstoneData> entityTombstones = const [],
     PackageArchiveNameAllocator? archiveNameAllocator,
+    bool restrictMetadataToGrenades = false,
   }) async {
+    final liveGrenades = <Grenade>[];
+    for (final raw in grenades) {
+      if (raw.id == Isar.autoIncrement) continue;
+      final fresh = await isar.grenades.get(raw.id);
+      if (fresh == null) continue;
+      await fresh.layer.load();
+      final layer = fresh.layer.value;
+      if (layer == null) continue;
+      await layer.map.load();
+      if (layer.map.value == null) continue;
+      liveGrenades.add(fresh);
+    }
     final base = await exportEngine.buildExportBundle(
-      grenades,
+      liveGrenades,
       archiveNameAllocator: archiveNameAllocator,
     );
     final grenadeItems = base.grenades
         .map((item) => Map<String, dynamic>.from(item))
-        .toList(growable: false);
+        .toList();
+    final alignedGrenades = <Grenade>[];
+    if (grenadeItems.length == liveGrenades.length) {
+      alignedGrenades.addAll(liveGrenades);
+    } else {
+      final liveByUid = <String, Grenade>{
+        for (final g in liveGrenades)
+          if ((g.uniqueId ?? '').trim().isNotEmpty) g.uniqueId!.trim(): g,
+      };
+      final keptItems = <Map<String, dynamic>>[];
+      for (final item in grenadeItems) {
+        final uid = (item['uniqueId'] as String? ?? '').trim();
+        final matched = uid.isEmpty ? null : liveByUid[uid];
+        if (matched != null) {
+          alignedGrenades.add(matched);
+          keptItems.add(item);
+        }
+      }
+      grenadeItems
+        ..clear()
+        ..addAll(keptItems);
+    }
 
     final usedFolderIds = <int>{};
     final usedImpactGroupIds = <int>{};
 
-    for (var i = 0; i < grenades.length; i++) {
-      final g = grenades[i];
+    for (var i = 0; i < alignedGrenades.length; i++) {
+      final g = alignedGrenades[i];
       final item = grenadeItems[i];
 
       item['isFavorite'] = g.isFavorite;
@@ -521,16 +570,43 @@ class LanSyncPackageBuilder {
         await exportEngine.buildImpactGroupsAndRefs(usedImpactGroupIds);
 
     exportEngine.applyFolderAndGroupRefsToGrenades(
-      grenades,
+      alignedGrenades,
       grenadeItems,
       folderBundle.refById,
       groupBundle.refById,
     );
 
+    var tags = base.tags;
+    var areas = base.areas;
+    if (restrictMetadataToGrenades) {
+      final referencedScopedTagKeys = <String>{};
+      for (final item in grenadeItems) {
+        final mapName = readJsonString(item['mapName']).trim();
+        if (mapName.isEmpty) continue;
+        for (final tagUuid in readTagUuids(item)) {
+          referencedScopedTagKeys.add(scopedTagUuidKey(mapName, tagUuid));
+        }
+      }
+      tags = base.tags.where((tag) {
+        final mapName = readJsonString(tag['mapName']).trim();
+        final tagUuid = readTrimmedJsonString(tag['tagUuid']);
+        if (mapName.isEmpty || tagUuid.isEmpty) return false;
+        return referencedScopedTagKeys
+            .contains(scopedTagUuidKey(mapName, tagUuid));
+      }).toList(growable: false);
+      areas = base.areas.where((area) {
+        final mapName = readJsonString(area['mapName']).trim();
+        final tagUuid = readTrimmedJsonString(area['tagUuid']);
+        if (mapName.isEmpty || tagUuid.isEmpty) return false;
+        return referencedScopedTagKeys
+            .contains(scopedTagUuidKey(mapName, tagUuid));
+      }).toList(growable: false);
+    }
+
     return LanSyncExportBundle(
       grenades: grenadeItems,
-      tags: base.tags,
-      areas: base.areas,
+      tags: tags,
+      areas: areas,
       maps: base.maps,
       favoriteFolders: folderBundle.payloads,
       impactGroups: groupBundle.payloads,
@@ -603,6 +679,8 @@ class LanSyncPackageBuilder {
             grenades,
             grenadeTombstones: grenadeTombstones,
             entityTombstones: entityTombstones,
+            restrictMetadataToGrenades:
+                scopeType == 0 || explicitGrenades != null,
           );
     if (syncBundle.grenades.isEmpty &&
         syncBundle.tags.isEmpty &&
@@ -621,20 +699,31 @@ class LanSyncPackageBuilder {
         p.join(tempDir.path, 'lan_sync_export_temp_$tempToken');
     final zipPath = p.join(tempDir.path, 'lan_sync_data_$tempToken.cs2pkg');
 
-    await compute(
-      packageFilesInIsolate,
-      PackageParams(
-        exportDirPath: exportDirPath,
-        zipPath: zipPath,
-        jsonData: jsonEncode(syncBundle.toJson()),
-        filesToCopy: syncBundle.filesToZip.toList(),
-        schemaVersion: lanSyncSchemaVersion,
-        packageType: packageTypeLanSync,
-        archiveNameBySourcePath: syncBundle.archiveNameBySourcePath,
-      ),
-    );
-
-    return zipPath;
+    try {
+      await compute(
+        packageFilesInIsolate,
+        PackageParams(
+          exportDirPath: exportDirPath,
+          zipPath: zipPath,
+          jsonData: jsonEncode(syncBundle.toJson()),
+          filesToCopy: syncBundle.filesToZip.toList(),
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+          archiveNameBySourcePath: syncBundle.archiveNameBySourcePath,
+        ),
+      );
+      return zipPath;
+    } catch (_) {
+      final zipFile = File(zipPath);
+      try {
+        if (await zipFile.exists()) {
+          await zipFile.delete();
+        }
+      } catch (_) {}
+      rethrow;
+    } finally {
+      await cleanupPackageExportDir(exportDirPath);
+    }
   }
 
   Future<List<Grenade>> loadGrenadesByUniqueIds(
@@ -791,19 +880,28 @@ class LanSyncPackageBuilder {
   Future<String> buildLocalGrenadeDigest(
     Grenade grenade, {
     bool includeLanSyncRefs = true,
+    bool? includeIsFavorite,
+    bool? includeFavoriteFolderRef,
+    bool? includeImpactGroupRef,
     bool ignoreFavoriteFields = false,
   }) async {
     final bundle = await buildLanSyncBundle([grenade]);
     if (bundle.grenades.isEmpty) return '';
     final raw = bundle.grenades.first;
     final normalized = normalizeGrenadePayloadForSync(raw);
-    if (!includeLanSyncRefs) {
+    final keepIsFavorite =
+        !ignoreFavoriteFields && (includeIsFavorite ?? includeLanSyncRefs);
+    final keepFavoriteFolderRef = !ignoreFavoriteFields &&
+        (includeFavoriteFolderRef ?? includeLanSyncRefs);
+    final keepImpactGroupRef = includeImpactGroupRef ?? includeLanSyncRefs;
+    if (!keepIsFavorite) {
       normalized.remove('isFavorite');
+    }
+    if (!keepFavoriteFolderRef) {
       normalized.remove('favoriteFolderRef');
+    }
+    if (!keepImpactGroupRef) {
       normalized.remove('impactGroupRef');
-    } else if (ignoreFavoriteFields) {
-      normalized.remove('isFavorite');
-      normalized.remove('favoriteFolderRef');
     }
     await grenade.steps.load();
     final localSteps = grenade.steps.toList(growable: false)
@@ -820,7 +918,9 @@ class LanSyncPackageBuilder {
       if (i >= localSteps.length) continue;
       final localStep = localSteps[i];
       await localStep.medias.load();
-      final localMedias = localStep.medias.toList(growable: false)
+      final localMedias = localStep.medias
+          .where((m) => _isTrackedExistingMediaPath(m.localPath))
+          .toList(growable: false)
         ..sort((a, b) {
           final orderCompare = a.sortOrder.compareTo(b.sortOrder);
           return orderCompare != 0 ? orderCompare : a.id.compareTo(b.id);
@@ -833,7 +933,7 @@ class LanSyncPackageBuilder {
             : '';
         normalizedMedias.add({
           'type': mediaMap['type'],
-          'sortOrder': (mediaMap['sortOrder'] as num?)?.toInt() ?? j,
+          'sortOrder': readJsonInt(mediaMap['sortOrder'], fallback: j),
           'contentHash': mediaHash,
         });
       }
@@ -847,25 +947,26 @@ class LanSyncPackageBuilder {
     Grenade local,
     Map<String, dynamic> shared,
     Map<String, String> packageFileHashes, {
+    Set<String>? availableArchiveFiles,
     ImportPackageMode mode = ImportPackageMode.normal,
   }) async {
-    final sharedUpdatedAtMs = (shared['updatedAt'] as num?)?.toInt() ?? 0;
+    final sharedUpdatedAtMs = readJsonInt(shared['updatedAt']);
     final localUpdatedAtMs = local.updatedAt.millisecondsSinceEpoch;
     if (sharedUpdatedAtMs > localUpdatedAtMs) return true;
     if (sharedUpdatedAtMs < localUpdatedAtMs) return false;
-    final includeLanSyncRefs = shared.containsKey('isFavorite') ||
-        shared.containsKey('favoriteFolderRef') ||
-        shared.containsKey('impactGroupRef');
     final ignoreFavoriteFields =
         mode == ImportPackageMode.normal && shared['isFavorite'] != true;
     final localDigest = await buildLocalGrenadeDigest(
       local,
-      includeLanSyncRefs: includeLanSyncRefs,
+      includeIsFavorite: shared.containsKey('isFavorite'),
+      includeFavoriteFolderRef: shared.containsKey('favoriteFolderRef'),
+      includeImpactGroupRef: shared.containsKey('impactGroupRef'),
       ignoreFavoriteFields: ignoreFavoriteFields,
     );
     final sharedDigest = buildSharedGrenadeDigest(
       shared,
       packageFileHashes,
+      availableArchiveFiles: availableArchiveFiles,
       ignoreFavoriteFields: ignoreFavoriteFields,
     );
     return localDigest != sharedDigest;

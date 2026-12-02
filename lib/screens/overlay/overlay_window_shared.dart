@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import '../../services/settings_service.dart';
@@ -20,6 +22,7 @@ class OverlayWindowButton extends StatelessWidget {
   Widget build(BuildContext context) {
     return InkWell(
       onTap: onTap,
+      canRequestFocus: !Platform.isWindows,
       borderRadius: BorderRadius.circular(6),
       child: Container(
         width: 28,

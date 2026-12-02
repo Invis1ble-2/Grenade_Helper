@@ -10,11 +10,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grenade_helper/data/builtin_area_region_presets.dart';
 import 'package:grenade_helper/data/map_area_presets.dart';
+import 'package:grenade_helper/main.dart' as app_main;
 import 'package:grenade_helper/models.dart';
 import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
+import 'package:grenade_helper/models/overlay_snapshot.dart';
 import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/providers.dart';
+import 'package:grenade_helper/screens/app_shell.dart';
 import 'package:grenade_helper/screens/settings/hotkey_editor_dialog.dart';
 import 'package:grenade_helper/screens/settings/settings_data_dialogs.dart';
 import 'package:grenade_helper/screens/settings/settings_sections.dart';
@@ -33,8 +36,10 @@ import 'package:grenade_helper/services/settings/hotkey_models.dart'
 import 'package:grenade_helper/services/settings_service.dart';
 import 'package:grenade_helper/services/tag/builtin_area_importer.dart';
 import 'package:grenade_helper/services/tag/system_tag_ensurer.dart';
+import 'package:grenade_helper/services/tag/tag_preset_resolver.dart';
 import 'package:grenade_helper/services/tag_service.dart';
 import 'package:grenade_helper/services/tag_uuid_service.dart';
+import 'package:grenade_helper/services/window_service.dart';
 import 'package:grenade_helper/theme/app_design_system.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
@@ -587,7 +592,7 @@ void main() {
           {'added_after': 'ok', 'concurrent_key_12': null},
         ),
       ]);
-      final latestCache = afterDelete.last!;
+      final latestCache = afterDelete.last;
       expect(latestCache.containsKey('concurrent_key_3'), isFalse);
       expect(latestCache.containsKey('concurrent_key_7'), isFalse);
       expect(latestCache.containsKey('concurrent_key_12'), isFalse);
@@ -3361,6 +3366,16 @@ void main() {
       final desktopService = SettingsService();
       await desktopService.init();
       await desktopService.setCustomDataPath(pendingDir.path);
+      await desktopService.setOverlayNavSpeed(3);
+      final skippedPendingSaved = await DesktopSettingsStorage.loadSettingsFile(
+        File(p.join(pendingDir.path, 'settings.json')),
+      );
+      expect(skippedPendingSaved['overlay_nav_speed'], isNull);
+
+      await desktopService.setCustomDataPath(
+        pendingDir.path,
+        syncPendingSettings: true,
+      );
       await desktopService.setOverlayNavSpeed(4);
 
       final pendingSaved = await DesktopSettingsStorage.loadSettingsFile(
@@ -3985,9 +4000,18 @@ void main() {
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
             .setMockMethodCallHandler(pathChannel, null);
         await tester.runAsync(() async {
-          await isar.close(deleteFromDisk: true);
-          if (await rootDir.exists()) {
-            await rootDir.delete(recursive: true);
+          if (isar.isOpen) {
+            await isar.close(deleteFromDisk: true);
+          }
+          for (var attempt = 0; attempt < 5; attempt++) {
+            if (!await rootDir.exists()) break;
+            try {
+              await rootDir.delete(recursive: true);
+              break;
+            } on FileSystemException {
+              if (attempt == 4) rethrow;
+              await Future<void>.delayed(const Duration(milliseconds: 40));
+            }
           }
         });
       });
@@ -4001,7 +4025,6 @@ void main() {
         await settings.init();
         await settings.setCustomDataPath(dirB.path);
       });
-      settings.gateEnabled = true;
 
       var showSettings = true;
       late StateSetter rebuildHost;
@@ -4027,6 +4050,13 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('数据管理'));
       await tester.pumpAndSettle();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pumpAndSettle();
+      settings.getEffectiveDataPathEntered = false;
+      settings.customPathClearedOrUpdated = false;
+      settings.gateEnabled = true;
       await tester.tap(find.text('更改目录'));
 
       for (var i = 0; i < 40 && !settings.getEffectiveDataPathEntered; i++) {
@@ -4050,6 +4080,10 @@ void main() {
         await tester.pump();
       }
       expect(settings.customPathClearedOrUpdated, isTrue);
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 30)),
+      );
+      await tester.pump();
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
       expect(tester.takeException(), isNull);
@@ -4216,6 +4250,4250 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+
+  group('UI-04 系统标签与内置区域并发初始化互斥回归', () {
+    test('并发调用 initializeSystemTags、ensureForMap 与 importMissingAreasForMap 不产生重复数据',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_ui04_concurrent_');
+      final isar = await _openTestIsar(tempDir, 'ui04_concurrent');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(
+        name: 'Mirage',
+        backgroundPath: 'assets/backgrounds/mirage.webp',
+        iconPath: 'assets/icons/mirage_icon.svg',
+      );
+      final layer = MapLayer(
+        name: 'Default',
+        assetPath: 'assets/maps/mirage.png',
+        sortOrder: 0,
+      );
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+      });
+
+      await Future.wait<void>([
+        TagService(isar).initializeSystemTags(map.id, map.name),
+        TagService(isar).initializeSystemTags(map.id, map.name),
+        SystemTagEnsurer(isar).ensureForMap(map, mapNameFallback: map.name),
+        SystemTagEnsurer(isar).ensureForAllMaps(),
+        BuiltinAreaImporter(isar).importMissingAreasForMap(map),
+        BuiltinAreaImporter(isar).initializeForAllMaps(),
+      ]);
+
+      final expectedAreaCount = mapAreaPresets['mirage']
+              ?.map((e) => e.trim().toLowerCase())
+              .toSet()
+              .length ??
+          0;
+      final expectedCommonCount = commonSystemTags.values.fold<int>(
+        0,
+        (sum, list) =>
+            sum + list.map((e) => e.trim().toLowerCase()).toSet().length,
+      );
+
+      final tags = await isar.tags.filter().mapIdEqualTo(map.id).findAll();
+      final tagKeys = tags
+          .map((t) => '${t.dimension}:${t.name.trim().toLowerCase()}')
+          .toSet();
+      final tagUuids = tags.map((t) => t.tagUuid.trim().toLowerCase()).toSet();
+      expect(tags, hasLength(expectedAreaCount + expectedCommonCount));
+      expect(tagKeys, hasLength(tags.length));
+      expect(tagUuids, hasLength(tags.length));
+
+      final areas = await isar.mapAreas.filter().mapIdEqualTo(map.id).findAll();
+      final areaKeys = areas.map((a) => '${a.tagId}:${a.layerId}').toSet();
+      expect(areas.length, greaterThan(0));
+      expect(areaKeys, hasLength(areas.length));
+    });
+
+    test('同一 mapId 前序初始化异常时串行队列不卡死，后续调用正常落库', () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_ui04_error_recover_');
+      final isar = await _openTestIsar(tempDir, 'ui04_error_recover');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(
+        name: 'Mirage',
+        backgroundPath: 'assets/backgrounds/mirage.webp',
+        iconPath: 'assets/icons/mirage_icon.svg',
+      );
+      final layer = MapLayer(
+        name: 'Default',
+        assetPath: 'assets/maps/mirage.png',
+        sortOrder: 0,
+      );
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+      });
+
+      var failFirstTxn = true;
+      final flakyIsar = _SettingsGateWriteTxnIsar(
+        isar,
+        onWriteTxn: () async {
+          if (failFirstTxn) {
+            failFirstTxn = false;
+            throw StateError('模拟首次事务失败');
+          }
+        },
+      );
+
+      final first = TagService(flakyIsar).initializeSystemTags(map.id, map.name);
+      final second =
+          TagService(flakyIsar).initializeSystemTags(map.id, map.name);
+
+      await expectLater(first, throwsA(isA<StateError>()));
+      await second;
+
+      final tags = await isar.tags.filter().mapIdEqualTo(map.id).findAll();
+      final areas = await isar.mapAreas.filter().mapIdEqualTo(map.id).findAll();
+      expect(tags, isNotEmpty);
+      expect(areas, isNotEmpty);
+      expect(areas.map((a) => '${a.tagId}:${a.layerId}').toSet(),
+          hasLength(areas.length));
+    });
+  });
+
+  group('第四轮 R4-CORE-03/07 回归', () {
+    testWidgets(
+      'R4-CORE-03: 扫描孤儿媒体与迁移数据目录前均先刷新已注册待删地图回调',
+      timeout: const Timeout(Duration(seconds: 20)),
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        late Directory rootDir;
+        late Directory dirA;
+        late Directory dirB;
+        late Isar isarA;
+        await tester.runAsync(() async {
+          rootDir = await Directory.systemTemp.createTemp('gh_r4_flush_');
+          dirA = Directory(p.join(rootDir.path, 'dirA'))..createSync();
+          dirB = Directory(p.join(rootDir.path, 'dirB'))..createSync();
+          isarA = await _openTestIsar(dirA, 'default');
+          await isarA.writeTxn(() async {
+            await isarA.gameMaps.put(
+              GameMap(name: 'PendingDeleteMap', backgroundPath: ''),
+            );
+          });
+        });
+
+        const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, (call) async => rootDir.path);
+        final picker = _FakeSettingsDirPicker();
+        FilePicker.platform = picker;
+
+        var flushCalls = 0;
+        Future<void> flusher() async {
+          flushCalls++;
+          await isarA.writeTxn(() async {
+            await isarA.gameMaps
+                .filter()
+                .nameEqualTo('PendingDeleteMap')
+                .deleteAll();
+          });
+        }
+
+        MapManagementService.registerPendingDeleteFlusher(isarA, flusher);
+
+        addTearDown(() async {
+          MapManagementService.unregisterPendingDeleteFlusher(isarA, flusher);
+          FilePicker.platform = FilePickerWindows();
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(pathChannel, null);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            if (isarA.isOpen) await isarA.close(deleteFromDisk: true);
+            if (await rootDir.exists()) {
+              try {
+                await rootDir.delete(recursive: true);
+              } catch (_) {}
+            }
+          });
+        });
+
+        final settings = SettingsService();
+        await tester.runAsync(() async {
+          await settings.init();
+          await settings.setCustomDataPath(dirA.path);
+        });
+
+        late BuildContext hostCtx;
+        late WidgetRef hostRef;
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isarA)],
+            child: MaterialApp(
+              home: Consumer(
+                builder: (ctx, ref, _) {
+                  hostCtx = ctx;
+                  hostRef = ref;
+                  return const Scaffold(body: SizedBox.shrink());
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // 1) scanAndCleanupOrphanMediaFiles 扫描前先刷新待删队列
+        unawaited(
+          SettingsDataActions.scanAndCleanupOrphanMediaFiles(
+            context: hostCtx,
+            ref: hostRef,
+          ),
+        );
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+          if (find.text('未发现可清理的孤儿媒体文件').evaluate().isNotEmpty) break;
+        }
+        expect(flushCalls, 1);
+        final mapsAfterScan =
+            await tester.runAsync(() => isarA.gameMaps.where().findAll());
+        expect(mapsAfterScan, isEmpty);
+
+        // 2) _switchDataDirectory (立即迁移) 及 DesktopSettingsStorage.moveData 先刷新待删队列
+        await tester.runAsync(() async {
+          await isarA.writeTxn(() async {
+            await isarA.gameMaps.put(
+              GameMap(name: 'PendingDeleteMap', backgroundPath: ''),
+            );
+          });
+        });
+        picker.nextDir = dirB.path;
+        unawaited(
+          SettingsDataActions.changeDataDirectory(
+            context: hostCtx,
+            settingsService: settings,
+            currentDataPath: dirA.path,
+            onPathUpdated: (_) {},
+            ref: hostRef,
+          ),
+        );
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+          if (find.text('立即迁移').evaluate().isNotEmpty) break;
+        }
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('立即迁移'));
+        for (var i = 0; i < 80; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+          if (find.text('需要重启').evaluate().isNotEmpty) break;
+        }
+        expect(find.text('需要重启'), findsOneWidget);
+        expect(flushCalls, greaterThanOrEqualTo(2));
+        await tester.tap(find.text('我知道了'));
+        await tester.pumpAndSettle();
+
+        await tester.runAsync(() async {
+          if (isarA.isOpen) await isarA.close();
+        });
+        final migratedDb = await tester.runAsync(
+          () => _openTestIsar(dirB, 'default'),
+        );
+        final migratedMaps =
+            await tester.runAsync(() => migratedDb!.gameMaps.where().findAll());
+        expect(migratedMaps, isEmpty);
+        await tester.runAsync(() => migratedDb!.close());
+      },
+    );
+
+    testWidgets(
+      'R4-CORE-07: 重导默认区域、清空地图道具与删除自定义地图均挂载且在 finally 卸载关库守卫',
+      timeout: const Timeout(Duration(seconds: 20)),
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        late Directory tempDir;
+        late Isar realIsar;
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_r4_hook_guard_');
+          realIsar = await _openTestIsar(tempDir, 'r4_hook_guard');
+          await realIsar.writeTxn(() async {
+            final builtinMap = GameMap(
+              name: 'Mirage',
+              backgroundPath: 'assets/maps/mirage.png',
+            );
+            final customMap = GameMap(
+              name: 'CustomArena',
+              backgroundPath: '',
+            );
+            final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+            await realIsar.gameMaps.putAll([builtinMap, customMap]);
+            await realIsar.mapLayers.put(layer);
+            builtinMap.layers.add(layer);
+            await builtinMap.layers.save();
+            final grenade = Grenade(
+              title: '测试烟',
+              type: GrenadeType.smoke,
+              team: TeamType.t,
+              xRatio: 0.2,
+              yRatio: 0.2,
+            );
+            await realIsar.grenades.put(grenade);
+            grenade.layer.value = layer;
+            await grenade.layer.save();
+          });
+        });
+
+        final settings = SettingsService();
+        final spyWindowService = _SpyWindowService(settings);
+        app_main.globalWindowService = spyWindowService;
+
+        var txnGate = Completer<void>();
+        var txnEntered = Completer<void>();
+        var throwOnTxn = false;
+        final proxyIsar = _SettingsGateWriteTxnIsar(
+          realIsar,
+          onWriteTxn: () async {
+            if (!txnEntered.isCompleted) txnEntered.complete();
+            await txnGate.future;
+            if (throwOnTxn) {
+              throw StateError('simulated hook txn error');
+            }
+          },
+        );
+
+        addTearDown(() async {
+          if (!txnGate.isCompleted) txnGate.complete();
+          app_main.globalWindowService = null;
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            await spyWindowService.dispose();
+            if (realIsar.isOpen) await realIsar.close(deleteFromDisk: true);
+            if (await tempDir.exists()) {
+              try {
+                await tempDir.delete(recursive: true);
+              } catch (_) {}
+            }
+          });
+        });
+
+        late BuildContext hostCtx;
+        late WidgetRef hostRef;
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(proxyIsar)],
+            child: MaterialApp(
+              home: Consumer(
+                builder: (ctx, ref, _) {
+                  hostCtx = ctx;
+                  hostRef = ref;
+                  return const Scaffold(body: SizedBox.shrink());
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // 1) initializeBuiltinAreaMetadataForAllMaps（含异常分支）挂钩并在 finally 移除
+        txnGate = Completer<void>();
+        txnEntered = Completer<void>();
+        throwOnTxn = true;
+        unawaited(
+          SettingsDataActions.initializeBuiltinAreaMetadataForAllMaps(
+            context: hostCtx,
+            ref: hostRef,
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('开始导入'));
+        await tester.pump();
+        for (var i = 0; i < 60 && !txnEntered.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+        expect(txnEntered.isCompleted, isTrue);
+        expect(spyWindowService.activeHookCount, 1);
+        txnGate.complete();
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 40));
+          if (find.textContaining('重导入失败').evaluate().isNotEmpty) break;
+        }
+        expect(spyWindowService.activeHookCount, 0);
+        expect(spyWindowService.addCount, 1);
+        expect(spyWindowService.removeCount, 1);
+
+        // 2) _performDeleteMapGrenades 挂钩并在 finally 移除
+        txnGate = Completer<void>();
+        txnEntered = Completer<void>();
+        throwOnTxn = false;
+        unawaited(
+          SettingsDataActions.showDeleteMapGrenadesDialog(
+            context: hostCtx,
+            ref: hostRef,
+          ),
+        );
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+          if (find.text('选择地图').evaluate().isNotEmpty) break;
+        }
+        await tester.pumpAndSettle();
+        await tester.tap(find.byType(DropdownButtonFormField<GameMap>));
+        await tester.pumpAndSettle();
+        await tester.tap(find.textContaining('Mirage').last);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('确认删除'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('确定删除'));
+        await tester.pump();
+        for (var i = 0; i < 60 && !txnEntered.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+        expect(txnEntered.isCompleted, isTrue);
+        expect(spyWindowService.activeHookCount, 1);
+        txnGate.complete();
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 40));
+          if (find.textContaining('已删除「Mirage」').evaluate().isNotEmpty) break;
+        }
+        expect(spyWindowService.activeHookCount, 0);
+        expect(spyWindowService.addCount, 2);
+        expect(spyWindowService.removeCount, 2);
+
+        // 3) _performDeleteCustomMaps 挂钩并在 finally 移除
+        txnGate = Completer<void>();
+        txnEntered = Completer<void>();
+        throwOnTxn = false;
+        unawaited(
+          SettingsDataActions.showDeleteCustomMapsDialog(
+            context: hostCtx,
+            ref: hostRef,
+          ),
+        );
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+          if (find.text('CustomArena').evaluate().isNotEmpty) break;
+        }
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('CustomArena'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('删除选中'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('确定删除'));
+        await tester.pump();
+        for (var i = 0; i < 60 && !txnEntered.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+        expect(txnEntered.isCompleted, isTrue);
+        expect(spyWindowService.activeHookCount, 1);
+        txnGate.complete();
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 40));
+          if (find.textContaining('已删除 1 张自定义地图').evaluate().isNotEmpty) break;
+        }
+        expect(spyWindowService.activeHookCount, 0);
+        expect(spyWindowService.addCount, 3);
+        expect(spyWindowService.removeCount, 3);
+      },
+    );
+
+    testWidgets(
+      '第八轮 OVL-01 & PAGE-02: 不迁移切目录不覆写待生效 settings.json；清理孤儿媒体挂钩关库守卫',
+      timeout: const Timeout(Duration(seconds: 30)),
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        SettingsService.debugIsDesktopOverride = true;
+        final prevPicker = FilePicker.platform;
+        final picker = _FakeSettingsDirPicker();
+        FilePicker.platform = picker;
+
+        late Directory rootDir;
+        late Directory defaultDir;
+        late Directory dirA;
+        late Directory dirB;
+        late Isar realIsar;
+        await tester.runAsync(() async {
+          rootDir = await Directory.systemTemp.createTemp('gh_r8_settings_');
+          defaultDir = Directory(p.join(rootDir.path, 'default'))..createSync();
+          dirA = Directory(p.join(rootDir.path, 'dirA'))..createSync();
+          dirB = Directory(p.join(rootDir.path, 'dirB'))..createSync();
+          File(p.join(dirB.path, 'settings.json'))
+              .writeAsStringSync('{"overlay_nav_speed":1}');
+          realIsar = await _openTestIsar(dirA, 'default');
+          await realIsar.writeTxn(() async {
+            await realIsar.grenadeSteps.put(
+              GrenadeStep(title: '孤儿步骤', description: '', stepIndex: 0),
+            );
+          });
+        });
+
+        const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(
+                pathChannel, (call) async => defaultDir.path);
+
+        final settings = SettingsService();
+        await tester.runAsync(() async {
+          await settings.init();
+          await settings.setCustomDataPath(dirA.path);
+        });
+
+        final spyWindowService = _SpyWindowService(settings);
+        app_main.globalWindowService = spyWindowService;
+        var txnGate = Completer<void>();
+        var txnEntered = Completer<void>();
+        final proxyIsar = _SettingsGateWriteTxnIsar(
+          realIsar,
+          onWriteTxn: () async {
+            if (!txnEntered.isCompleted) txnEntered.complete();
+            await txnGate.future;
+          },
+        );
+
+        addTearDown(() async {
+          if (!txnGate.isCompleted) txnGate.complete();
+          SettingsService.debugIsDesktopOverride = null;
+          FilePicker.platform = prevPicker;
+          app_main.globalWindowService = null;
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(pathChannel, null);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            await spyWindowService.dispose();
+            if (realIsar.isOpen) await realIsar.close(deleteFromDisk: true);
+            if (await rootDir.exists()) {
+              try {
+                await rootDir.delete(recursive: true);
+              } catch (_) {}
+            }
+          });
+        });
+
+        late BuildContext hostCtx;
+        late WidgetRef hostRef;
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(proxyIsar)],
+            child: MaterialApp(
+              home: Consumer(
+                builder: (ctx, ref, _) {
+                  hostCtx = ctx;
+                  hostRef = ref;
+                  return const Scaffold(body: SizedBox.shrink());
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // 1) 选择“不迁移直接切换”到 dirB，随后修改设置不得覆写 dirB 的 settings.json
+        picker.nextDir = dirB.path;
+        unawaited(
+          SettingsDataActions.changeDataDirectory(
+            context: hostCtx,
+            settingsService: settings,
+            currentDataPath: dirA.path,
+            onPathUpdated: (_) {},
+            ref: hostRef,
+          ),
+        );
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+          if (find.text('不迁移直接切换').evaluate().isNotEmpty) break;
+        }
+        await tester.tap(find.text('不迁移直接切换'));
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+          if (find.text('我知道了').evaluate().isNotEmpty) break;
+        }
+        await tester.tap(find.text('我知道了'));
+        await tester.pumpAndSettle();
+
+        await tester.runAsync(() => settings.setOverlayNavSpeed(5));
+        final dirBSettings = await tester.runAsync(
+          () => DesktopSettingsStorage.loadSettingsFile(
+            File(p.join(dirB.path, 'settings.json')),
+          ),
+        );
+        expect(dirBSettings?['overlay_nav_speed'], 1);
+
+        // 2) scanAndCleanupOrphanMediaFiles 清理阶段挂钩关库守卫并在 finally 移除
+        unawaited(
+          SettingsDataActions.scanAndCleanupOrphanMediaFiles(
+            context: hostCtx,
+            ref: hostRef,
+          ),
+        );
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+          if (find.text('立即清理').evaluate().isNotEmpty) break;
+        }
+        expect(find.text('立即清理'), findsOneWidget);
+        await tester.tap(find.text('立即清理'));
+        await tester.pump();
+        for (var i = 0; i < 60 && !txnEntered.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+        expect(txnEntered.isCompleted, isTrue);
+        expect(spyWindowService.activeHookCount, 1);
+        txnGate.complete();
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 40));
+          if (find.textContaining('清除 1 条残留记录').evaluate().isNotEmpty) break;
+        }
+        expect(spyWindowService.activeHookCount, 0);
+        expect(spyWindowService.addCount, 1);
+        expect(spyWindowService.removeCount, 1);
+      },
+    );
+
+    testWidgets(
+      '第十一轮 R11-S7-01: migrate 分支在 setCustomDataPath 完成后才解除关库守卫',
+      timeout: const Timeout(Duration(seconds: 30)),
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        SettingsService.debugIsDesktopOverride = true;
+        final prevPicker = FilePicker.platform;
+        final picker = _FakeSettingsDirPicker();
+        FilePicker.platform = picker;
+
+        late Directory rootDir;
+        late Directory defaultDir;
+        late Directory dirA;
+        late Directory dirB;
+        late Isar realIsar;
+        await tester.runAsync(() async {
+          rootDir = await Directory.systemTemp.createTemp('gh_r11_migrate_');
+          defaultDir = Directory(p.join(rootDir.path, 'default'))..createSync();
+          dirA = Directory(p.join(rootDir.path, 'dirA'))..createSync();
+          dirB = Directory(p.join(rootDir.path, 'dirB'))..createSync();
+          realIsar = await _openTestIsar(dirA, 'default');
+        });
+
+        const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(
+                pathChannel, (call) async => defaultDir.path);
+
+        final pathGate = Completer<void>();
+        final resetGate = Completer<void>();
+        final settings = _AsyncControlledSettingsService(
+          customDataPathGate: pathGate,
+          resetHotkeysGate: resetGate,
+        );
+        await tester.runAsync(() async {
+          await settings.init();
+          await settings.setCustomDataPath(dirA.path);
+        });
+
+        final spyWindowService = _SpyWindowService(settings);
+        app_main.globalWindowService = spyWindowService;
+
+        addTearDown(() async {
+          if (!pathGate.isCompleted) pathGate.complete();
+          if (!resetGate.isCompleted) resetGate.complete();
+          SettingsService.debugIsDesktopOverride = null;
+          FilePicker.platform = prevPicker;
+          app_main.globalWindowService = null;
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(pathChannel, null);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            await spyWindowService.dispose();
+            if (realIsar.isOpen) await realIsar.close(deleteFromDisk: true);
+            if (await rootDir.exists()) {
+              try {
+                await rootDir.delete(recursive: true);
+              } catch (_) {}
+            }
+          });
+        });
+
+        late BuildContext hostCtx;
+        late WidgetRef hostRef;
+        String? updatedPath;
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(realIsar)],
+            child: MaterialApp(
+              home: Consumer(
+                builder: (ctx, ref, _) {
+                  hostCtx = ctx;
+                  hostRef = ref;
+                  return const Scaffold(body: SizedBox.shrink());
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        settings.enableGates = true;
+        picker.nextDir = dirB.path;
+        unawaited(
+          SettingsDataActions.changeDataDirectory(
+            context: hostCtx,
+            settingsService: settings,
+            currentDataPath: dirA.path,
+            onPathUpdated: (path) => updatedPath = path,
+            ref: hostRef,
+          ),
+        );
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+          if (find.text('立即迁移').evaluate().isNotEmpty) break;
+        }
+        expect(find.text('立即迁移'), findsOneWidget);
+        await tester.tap(find.text('立即迁移'));
+        await tester.pump();
+
+        for (var i = 0; i < 80 && !settings.setCustomDataPathEntered; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+        }
+        expect(settings.setCustomDataPathEntered, isTrue);
+        expect(spyWindowService.activeHookCount, 1);
+        expect(spyWindowService.addCount, 1);
+        expect(spyWindowService.removeCount, 0);
+        expect(updatedPath, isNull);
+        expect(find.text('需要重启'), findsNothing);
+
+        pathGate.complete();
+        for (var i = 0; i < 80; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 40));
+          if (find.text('需要重启').evaluate().isNotEmpty) break;
+        }
+        expect(find.text('需要重启'), findsOneWidget);
+        expect(spyWindowService.activeHookCount, 0);
+        expect(spyWindowService.addCount, 1);
+        expect(spyWindowService.removeCount, 1);
+        expect(updatedPath, dirB.path);
+        expect(settings.getCustomDataPath(), dirB.path);
+
+        await tester.tap(find.text('我知道了'));
+        await tester.pumpAndSettle();
+      },
+    );
+  });
+
+  group('第十三轮 R13-S7-01 & R13-S7-02 弹窗窄屏与矮视口回归', () {
+    testWidgets(
+      'R13-S7-01: showDeleteMapGrenadesDialog 在 360px 窄屏与超长地图名下不溢出',
+      timeout: const Timeout(Duration(seconds: 30)),
+      (tester) async {
+        late Directory tempDir;
+        late Isar isar;
+        const longMapName =
+            'VeryLongMapName_R13_S7_01_0123456789_ABCDEFGHIJKLMN_OPQRSTUVWXYZ';
+        await tester.runAsync(() async {
+          tempDir =
+              await Directory.systemTemp.createTemp('gh_r13_del_grenades_');
+          isar = await _openTestIsar(tempDir, 'r13_del_grenades');
+          final map = GameMap(name: longMapName, backgroundPath: '');
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          final grenade = Grenade(
+            title: '长图名测试道具',
+            type: GrenadeType.smoke,
+            xRatio: 0.5,
+            yRatio: 0.5,
+          );
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            await isar.grenades.put(grenade);
+            layer.grenades.add(grenade);
+            await layer.grenades.save();
+            map.layers.add(layer);
+            await map.layers.save();
+          });
+        });
+
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            if (isar.isOpen) await isar.close(deleteFromDisk: true);
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+        });
+
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        late BuildContext hostCtx;
+        late WidgetRef hostRef;
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              home: Consumer(
+                builder: (ctx, ref, _) {
+                  hostCtx = ctx;
+                  hostRef = ref;
+                  return const Scaffold(body: SizedBox.shrink());
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        unawaited(
+          SettingsDataActions.showDeleteMapGrenadesDialog(
+            context: hostCtx,
+            ref: hostRef,
+          ),
+        );
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+          if (find.text('选择地图').evaluate().isNotEmpty) break;
+        }
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        final dropdown = tester.widget<DropdownButton<GameMap>>(
+          find.byType(DropdownButton<GameMap>),
+        );
+        expect(dropdown.isExpanded, isTrue);
+
+        await tester.tap(find.byType(DropdownButtonFormField<GameMap>));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        await tester.tap(find.textContaining('VeryLongMapName_R13_S7_01').last);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        await tester.tap(find.text('取消'));
+        await tester.pumpAndSettle();
+        expect(find.byType(AlertDialog), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'R13-S7-02: showDeleteCustomMapsDialog 在 360px 窄屏矮视口下可滚动不溢出且常规桌面高度保持 280',
+      timeout: const Timeout(Duration(seconds: 30)),
+      (tester) async {
+        late Directory tempDir;
+        late Isar isar;
+        await tester.runAsync(() async {
+          tempDir =
+              await Directory.systemTemp.createTemp('gh_r13_del_custom_');
+          isar = await _openTestIsar(tempDir, 'r13_del_custom');
+          await isar.writeTxn(() async {
+            for (var i = 0; i < 8; i++) {
+              final map = GameMap(
+                name: 'VeryLongCustomMapName_R13_S7_02_0123456789_$i',
+                backgroundPath: '',
+              );
+              await isar.gameMaps.put(map);
+            }
+          });
+        });
+
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            if (isar.isOpen) await isar.close(deleteFromDisk: true);
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+        });
+
+        tester.view.physicalSize = const Size(360, 320);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        late BuildContext hostCtx;
+        late WidgetRef hostRef;
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              home: Consumer(
+                builder: (ctx, ref, _) {
+                  hostCtx = ctx;
+                  hostRef = ref;
+                  return const Scaffold(body: SizedBox.shrink());
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        unawaited(
+          SettingsDataActions.showDeleteCustomMapsDialog(
+            context: hostCtx,
+            ref: hostRef,
+          ),
+        );
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+          if (find.text('勾选要删除的自定义地图：').evaluate().isNotEmpty) break;
+        }
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        final dialog = tester.widget<AlertDialog>(find.byType(AlertDialog));
+        expect(dialog.scrollable, isTrue);
+        expect(
+          tester.getSize(find.byType(ListView)).height,
+          closeTo(320.0 * 0.42, 0.01),
+        );
+
+        await tester.tap(find.textContaining('VeryLongCustomMapName_R13_S7_02_0123456789_0'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('已选择 1 张地图'), findsOneWidget);
+
+        await tester.ensureVisible(find.text('取消'));
+        await tester.tap(find.text('取消'));
+        await tester.pumpAndSettle();
+        expect(find.byType(AlertDialog), findsNothing);
+
+        // 验证常规桌面视口下列表高度仍保持 280.0
+        tester.view.physicalSize = const Size(1280, 800);
+        await tester.pump();
+        unawaited(
+          SettingsDataActions.showDeleteCustomMapsDialog(
+            context: hostCtx,
+            ref: hostRef,
+          ),
+        );
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+          if (find.text('勾选要删除的自定义地图：').evaluate().isNotEmpty) break;
+        }
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(
+          tester.getSize(find.byType(ListView)).height,
+          closeTo(280.0, 0.01),
+        );
+        await tester.tap(find.text('取消'));
+        await tester.pumpAndSettle();
+      },
+    );
+  });
+
+  group('第十四轮 R14-S7-01 清空地图道具弹窗矮视口滚动回归', () {
+    testWidgets(
+      'R14-S7-01: showDeleteMapGrenadesDialog 在 360x320 与 640x360 矮视口下可滚动不溢出',
+      timeout: const Timeout(Duration(seconds: 30)),
+      (tester) async {
+        late Directory tempDir;
+        late Isar isar;
+        await tester.runAsync(() async {
+          tempDir =
+              await Directory.systemTemp.createTemp('gh_r14_del_grenades_');
+          isar = await _openTestIsar(tempDir, 'r14_del_grenades');
+          final map = GameMap(name: 'Mirage', backgroundPath: '');
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          final grenade = Grenade(
+            title: '矮视口测试道具',
+            type: GrenadeType.smoke,
+            xRatio: 0.5,
+            yRatio: 0.5,
+          );
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            await isar.grenades.put(grenade);
+            layer.grenades.add(grenade);
+            await layer.grenades.save();
+            map.layers.add(layer);
+            await map.layers.save();
+          });
+        });
+
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            if (isar.isOpen) await isar.close(deleteFromDisk: true);
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+        });
+
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        late BuildContext hostCtx;
+        late WidgetRef hostRef;
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              home: Consumer(
+                builder: (ctx, ref, _) {
+                  hostCtx = ctx;
+                  hostRef = ref;
+                  return const Scaffold(body: SizedBox.shrink());
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        for (final size in const [Size(360, 320), Size(640, 360)]) {
+          tester.view.physicalSize = size;
+          await tester.pump();
+
+          unawaited(
+            SettingsDataActions.showDeleteMapGrenadesDialog(
+              context: hostCtx,
+              ref: hostRef,
+            ),
+          );
+          for (var i = 0; i < 40; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+            await tester.pump(const Duration(milliseconds: 30));
+            if (find.text('清空地图道具').evaluate().isNotEmpty) break;
+          }
+          await tester.pumpAndSettle();
+
+          expect(tester.takeException(), isNull);
+          final dialog = tester.widget<AlertDialog>(find.byType(AlertDialog));
+          expect(dialog.scrollable, isTrue);
+
+          await tester.ensureVisible(
+            find.text('此操作不可撤销！所有道具及其媒体文件将被永久删除。'),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+
+          await tester.ensureVisible(find.text('取消'));
+          await tester.tap(find.text('取消'));
+          await tester.pumpAndSettle();
+          expect(find.byType(AlertDialog), findsNothing);
+        }
+      },
+    );
+  });
+
+  group('第十八轮 R18-S7-01 设置与数据弹窗同帧防连点回归', () {
+    testWidgets(
+      'R18-S7-01: scanAndCleanupOrphanMediaFiles、showDeleteMapGrenadesDialog 与 showDeleteCustomMapsDialog 同帧连点不穿透 AppShell 或二次确认框',
+      timeout: const Timeout(Duration(seconds: 30)),
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        tester.view.physicalSize = const Size(1280, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        late Directory tempDir;
+        late Isar isar;
+        await tester.runAsync(() async {
+          tempDir =
+              await Directory.systemTemp.createTemp('gh_r18_settings_dlg_');
+          isar = await _openTestIsar(tempDir, 'r18_settings_dlg');
+          final mirage = GameMap(name: 'Mirage', backgroundPath: '');
+          final mirageLayer =
+              MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          final grenade = Grenade(
+            title: 'R18测试道具',
+            type: GrenadeType.smoke,
+            xRatio: 0.4,
+            yRatio: 0.4,
+          );
+          final customMap = GameMap(name: 'CustomCache', backgroundPath: '');
+          final customLayer =
+              MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(mirage);
+            await isar.mapLayers.put(mirageLayer);
+            await isar.grenades.put(grenade);
+            mirageLayer.grenades.add(grenade);
+            await mirageLayer.grenades.save();
+            mirage.layers.add(mirageLayer);
+            await mirage.layers.save();
+            await isar.gameMaps.put(customMap);
+            await isar.mapLayers.put(customLayer);
+            customMap.layers.add(customLayer);
+            await customMap.layers.save();
+            await isar.grenadeSteps.put(
+              GrenadeStep(title: '孤儿步骤', description: '', stepIndex: 0),
+            );
+          });
+        });
+
+        const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+        final settings = SettingsService();
+        await tester.runAsync(() => settings.init());
+        addTearDown(() async {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(pathChannel, null);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            if (isar.isOpen) await isar.close(deleteFromDisk: true);
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+        });
+
+        Future<void> pumpDialogTransition() async {
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 400));
+          await tester.pump();
+        }
+
+        Future<void> waitDialog(Finder finder) async {
+          for (var i = 0; i < 40; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+            await tester.pump(const Duration(milliseconds: 25));
+            if (finder.evaluate().isNotEmpty) break;
+          }
+          await pumpDialogTransition();
+        }
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: AppShell(settingsService: settings),
+            ),
+          ),
+        );
+        await pumpDialogTransition();
+
+        await tester.tap(find.text('设置'));
+        await pumpDialogTransition();
+        await tester.tap(find.text('数据管理'));
+        await pumpDialogTransition();
+
+        // 1) scanAndCleanupOrphanMediaFiles 同帧连点取消不弹出 AppShell
+        await tester.ensureVisible(find.text('清理孤儿媒体文件'));
+        await pumpDialogTransition();
+        await tester.tap(find.text('清理孤儿媒体文件'));
+        await waitDialog(find.text('发现孤儿媒体文件'));
+        expect(find.text('发现孤儿媒体文件'), findsOneWidget);
+
+        final orphanCancelBtn = tester.widget<TextButton>(
+          find.ancestor(
+            of: find.text('取消'),
+            matching: find.byType(TextButton),
+          ),
+        );
+        orphanCancelBtn.onPressed!();
+        orphanCancelBtn.onPressed!();
+        await pumpDialogTransition();
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(find.byType(AppShell), findsOneWidget);
+
+        // 2) showDeleteMapGrenadesDialog 同帧连点“确认删除”不关掉新弹出的“二次确认”框
+        await tester.ensureVisible(find.text('清空地图道具'));
+        await pumpDialogTransition();
+        await tester.tap(find.text('清空地图道具'));
+        await waitDialog(find.byType(AlertDialog));
+        await tester.tap(find.byType(DropdownButtonFormField<GameMap>));
+        await pumpDialogTransition();
+        await tester.tap(find.textContaining('Mirage').last);
+        await pumpDialogTransition();
+
+        final delGrenadesBtn = tester.widget<ElevatedButton>(
+          find.ancestor(
+            of: find.text('确认删除'),
+            matching: find.byType(ElevatedButton),
+          ),
+        );
+        delGrenadesBtn.onPressed!();
+        delGrenadesBtn.onPressed!();
+        await pumpDialogTransition();
+        expect(find.text('二次确认'), findsOneWidget);
+        expect(find.byType(AppShell), findsOneWidget);
+
+        final delGrenadesCancel2 = tester.widget<TextButton>(
+          find.ancestor(
+            of: find.text('取消'),
+            matching: find.byType(TextButton),
+          ),
+        );
+        delGrenadesCancel2.onPressed!();
+        delGrenadesCancel2.onPressed!();
+        await pumpDialogTransition();
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(find.byType(AppShell), findsOneWidget);
+
+        // 3) showDeleteCustomMapsDialog 同帧连点“删除选中”不关掉新弹出的“二次确认”框
+        await tester.ensureVisible(find.text('删除自定义地图'));
+        await pumpDialogTransition();
+        await tester.tap(find.text('删除自定义地图'));
+        await waitDialog(find.byType(AlertDialog));
+        await tester.tap(find.text('CustomCache'));
+        await pumpDialogTransition();
+
+        final delMapsBtn = tester.widget<ElevatedButton>(
+          find.ancestor(
+            of: find.text('删除选中'),
+            matching: find.byType(ElevatedButton),
+          ),
+        );
+        delMapsBtn.onPressed!();
+        delMapsBtn.onPressed!();
+        await pumpDialogTransition();
+        expect(find.text('二次确认'), findsOneWidget);
+        expect(find.byType(AppShell), findsOneWidget);
+
+        final delMapsCancel2 = tester.widget<TextButton>(
+          find.ancestor(
+            of: find.text('取消'),
+            matching: find.byType(TextButton),
+          ),
+        );
+        delMapsCancel2.onPressed!();
+        delMapsCancel2.onPressed!();
+        await pumpDialogTransition();
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(find.byType(AppShell), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'R18-S7-01: _resetHotkeysToDefault 与 HotkeyEditorDialog 同帧连点取消/保存不重入且不穿透 AppShell',
+      timeout: const Timeout(Duration(seconds: 30)),
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        final prevDesktop = SettingsService.debugIsDesktopOverride;
+        SettingsService.debugIsDesktopOverride = true;
+        addTearDown(() => SettingsService.debugIsDesktopOverride = prevDesktop);
+
+        tester.view.physicalSize = const Size(1280, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        late Directory tempDir;
+        late Isar isar;
+        await tester.runAsync(() async {
+          tempDir =
+              await Directory.systemTemp.createTemp('gh_r18_hotkey_dlg_');
+          isar = await _openTestIsar(tempDir, 'r18_hotkey_dlg');
+        });
+
+        const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+        final settings = SettingsService();
+        await tester.runAsync(() => settings.init());
+        addTearDown(() async {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(pathChannel, null);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            if (isar.isOpen) await isar.close(deleteFromDisk: true);
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+        });
+
+        Future<void> pumpDialogTransition() async {
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 400));
+          await tester.pump();
+        }
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: AppShell(settingsService: settings),
+            ),
+          ),
+        );
+        await pumpDialogTransition();
+
+        await tester.tap(find.text('设置'));
+        await pumpDialogTransition();
+        await tester.tap(find.text('快捷键与悬浮窗'));
+        await pumpDialogTransition();
+
+        // 1) _resetHotkeysToDefault 同帧连点取消不穿透 AppShell
+        await tester.ensureVisible(find.text('恢复默认快捷键'));
+        await pumpDialogTransition();
+        await tester.tap(find.text('恢复默认快捷键'));
+        await pumpDialogTransition();
+        expect(find.text('恢复默认快捷键？'), findsOneWidget);
+
+        final resetCancelBtn = tester.widget<TextButton>(
+          find.ancestor(
+            of: find.text('取消'),
+            matching: find.byType(TextButton),
+          ),
+        );
+        resetCancelBtn.onPressed!();
+        resetCancelBtn.onPressed!();
+        await pumpDialogTransition();
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(find.byType(AppShell), findsOneWidget);
+
+        // 2) HotkeyEditorDialog 同帧连点取消不穿透 AppShell
+        final hostContext = tester.element(find.byType(SettingsScreen));
+        unawaited(
+          showDialog<void>(
+            context: hostContext,
+            builder: (_) => HotkeyEditorDialog(
+              action: HotkeyAction.toggleOverlay,
+              label: '显示/隐藏悬浮窗',
+              currentConfig: const HotkeyConfig(key: LogicalKeyboardKey.keyG),
+              onSave: (_) async => null,
+            ),
+          ),
+        );
+        await pumpDialogTransition();
+        expect(find.byType(HotkeyEditorDialog), findsOneWidget);
+
+        final hotkeyCancelBtn = tester.widget<TextButton>(
+          find.ancestor(
+            of: find.text('取消'),
+            matching: find.byType(TextButton),
+          ),
+        );
+        hotkeyCancelBtn.onPressed!();
+        hotkeyCancelBtn.onPressed!();
+        await pumpDialogTransition();
+        expect(find.byType(HotkeyEditorDialog), findsNothing);
+        expect(find.byType(AppShell), findsOneWidget);
+
+        // 3) HotkeyEditorDialog 同帧连点保存仅触发单次 onSave 且闭合不穿透 AppShell
+        var saveCallCount = 0;
+        final saveCompleter = Completer<String?>();
+        unawaited(
+          showDialog<void>(
+            context: hostContext,
+            builder: (_) => HotkeyEditorDialog(
+              action: HotkeyAction.toggleOverlay,
+              label: '显示/隐藏悬浮窗',
+              currentConfig: const HotkeyConfig(key: LogicalKeyboardKey.keyG),
+              onSave: (_) {
+                saveCallCount++;
+                return saveCompleter.future;
+              },
+            ),
+          ),
+        );
+        await pumpDialogTransition();
+
+        final hotkeySaveBtn = tester.widget<ElevatedButton>(
+          find.ancestor(
+            of: find.text('保存'),
+            matching: find.byType(ElevatedButton),
+          ),
+        );
+        hotkeySaveBtn.onPressed!();
+        hotkeySaveBtn.onPressed!();
+        await tester.pump();
+        expect(saveCallCount, 1);
+
+        saveCompleter.complete(null);
+        await pumpDialogTransition();
+        expect(find.byType(HotkeyEditorDialog), findsNothing);
+        expect(find.byType(AppShell), findsOneWidget);
+
+        // 4) HotkeyEditorDialog 同帧先点取消再点保存不触发 onSave 且不穿透 AppShell
+        var cancelFirstSaveCalls = 0;
+        unawaited(
+          showDialog<void>(
+            context: hostContext,
+            builder: (_) => HotkeyEditorDialog(
+              action: HotkeyAction.toggleOverlay,
+              label: '显示/隐藏悬浮窗',
+              currentConfig: const HotkeyConfig(key: LogicalKeyboardKey.keyG),
+              onSave: (_) async {
+                cancelFirstSaveCalls++;
+                return null;
+              },
+            ),
+          ),
+        );
+        await pumpDialogTransition();
+
+        final hotkeyCancel2 = tester.widget<TextButton>(
+          find.ancestor(
+            of: find.text('取消'),
+            matching: find.byType(TextButton),
+          ),
+        );
+        final hotkeySave2 = tester.widget<ElevatedButton>(
+          find.ancestor(
+            of: find.text('保存'),
+            matching: find.byType(ElevatedButton),
+          ),
+        );
+        hotkeyCancel2.onPressed!();
+        hotkeySave2.onPressed!();
+        await pumpDialogTransition();
+        expect(cancelFirstSaveCalls, 0);
+        expect(find.byType(HotkeyEditorDialog), findsNothing);
+        expect(find.byType(AppShell), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
+
+  group('R24-S5 服务层关库安全守卫', () {
+    test('TagService 关库后调用公开读写方法安全返回零值且不抛 IsarError', () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_r24_s5_tag_closed_');
+      final isar = await _openTestIsar(
+        tempDir,
+        'r24_s5_tag_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        if (isar.isOpen) {
+          await isar.close(deleteFromDisk: true);
+        }
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(name: 'Mirage', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      final grenade = Grenade(
+        title: 'A1烟',
+        type: GrenadeType.smoke,
+        xRatio: 0.5,
+        yRatio: 0.5,
+      );
+      late Tag tag;
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        layer.map.value = map;
+        await layer.map.save();
+        map.layers.add(layer);
+        await map.layers.save();
+        grenade.layer.value = layer;
+        await isar.grenades.put(grenade);
+        await grenade.layer.save();
+        tag = Tag(
+          tagUuid: 'r24-s5-tag-1',
+          name: '中路',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.custom,
+          mapId: map.id,
+        );
+        await isar.tags.put(tag);
+      });
+
+      final tagService = TagService(isar);
+      await isar.close();
+
+      await tagService.initializeSystemTags(map.id, map.name);
+      final ensureSummary = await tagService.ensureSystemTagsForAllMaps();
+      expect(ensureSummary.processedMaps, 0);
+      final areaMetaSummary =
+          await tagService.initializeBuiltinAreaMetadataForAllMaps();
+      expect(areaMetaSummary.processedMaps, 0);
+      expect(await tagService.getAllTags(map.id), isEmpty);
+      expect(await tagService.getTagsByDimension(map.id), isEmpty);
+      final created = await tagService.createTag(map.id, '关库新标', 0xFF2196F3);
+      expect(created.id, Isar.autoIncrement);
+      await tagService.updateTag(tag);
+      final uuidSummary = await tagService.ensureTagUuids();
+      expect(uuidSummary.migratedCount, 0);
+      await tagService.deleteTag(tag.id);
+      await tagService.addTagToGrenade(grenade.id, tag.id);
+      await tagService.removeTagFromGrenade(grenade.id, tag.id);
+      expect(await tagService.getGrenadeTagIds(grenade.id), isEmpty);
+      expect(await tagService.getGrenadeTags(grenade.id), isEmpty);
+      expect(await tagService.filterByTags([grenade], {tag.id}), isEmpty);
+      expect(await tagService.getTacticalPackages([grenade]), isEmpty);
+      await tagService.setGrenadeTags(grenade.id, {tag.id});
+    });
+
+    test('FavoriteFolderService 关库后调用公开读写方法安全返回且不抛 IsarError', () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_r24_s5_fav_closed_');
+      final isar = await _openTestIsar(
+        tempDir,
+        'r24_s5_fav_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        if (isar.isOpen) {
+          await isar.close(deleteFromDisk: true);
+        }
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(name: 'Inferno', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      final grenade = Grenade(
+        title: '香蕉道火',
+        type: GrenadeType.molotov,
+        xRatio: 0.4,
+        yRatio: 0.4,
+      );
+      late FavoriteFolder folder;
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        layer.map.value = map;
+        await layer.map.save();
+        map.layers.add(layer);
+        await map.layers.save();
+        grenade.layer.value = layer;
+        await isar.grenades.put(grenade);
+        await grenade.layer.save();
+        folder = FavoriteFolder(
+          mapId: map.id,
+          name: '战术收藏',
+          nameKey: '战术收藏',
+        );
+        await isar.favoriteFolders.put(folder);
+      });
+
+      final favService = FavoriteFolderService(isar);
+      await isar.close();
+
+      expect(await favService.getFoldersByMap(map.id), isEmpty);
+      expect(await favService.getFolderById(folder.id), isNull);
+      final defFolder = await favService.getOrCreateDefaultFolder(map.id);
+      expect(defFolder.id, Isar.autoIncrement);
+      final createdFolder = await favService.createFolder(map.id, '新夹');
+      expect(createdFolder.id, Isar.autoIncrement);
+      await favService.renameFolder(folder.id, '改名夹');
+      expect(await favService.getMapFavoriteGrenades(map.id), isEmpty);
+      expect(await favService.loadMapFavorites(map.id), isEmpty);
+      await favService.setFavorite(
+        grenade.id,
+        favorite: true,
+        folderId: folder.id,
+      );
+      await favService.setFavorite(grenade.id, favorite: false);
+      await favService.moveFavorite(grenade.id, folder.id);
+      await favService.deleteFolder(
+        folder.id,
+        FavoriteFolderDeleteStrategy.unfavorite,
+      );
+    });
+
+    test('AreaService 关库态及 writeTxn 前竞态关库均安全返回且不抛 IsarError', () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_r24_s5_area_closed_');
+      final isar = await _openTestIsar(
+        tempDir,
+        'r24_s5_area_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        if (isar.isOpen) {
+          await isar.close(deleteFromDisk: true);
+        }
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(name: 'Dust2', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      final grenade = Grenade(
+        title: 'A大烟',
+        type: GrenadeType.smoke,
+        xRatio: 0.3,
+        yRatio: 0.3,
+      );
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        layer.map.value = map;
+        await layer.map.save();
+        map.layers.add(layer);
+        await map.layers.save();
+        grenade.layer.value = layer;
+        await isar.grenades.put(grenade);
+        await grenade.layer.save();
+      });
+
+      final areaService = AreaService(isar);
+      const strokes =
+          '[{"isShape":true,"points":[{"x":0.1,"y":0.1},{"x":0.5,"y":0.1},{"x":0.3,"y":0.5}]}]';
+      final area = await areaService.createArea(
+        name: 'A大区域',
+        colorValue: 0xFF4CAF50,
+        strokes: strokes,
+        mapId: map.id,
+        layerId: layer.id,
+      );
+
+      // 1) writeTxn 触发前异步关库竞态验证
+      final gatedIsar = _SettingsGateWriteTxnIsar(
+        isar,
+        onWriteTxn: () async {
+          if (isar.isOpen) {
+            await isar.close();
+          }
+        },
+      );
+      final syncSummary = await AreaService(gatedIsar).syncAreaTag(area);
+      expect(syncSummary.processedGrenades, 0);
+
+      // 2) 完全关库态直接调用全部公开方法
+      await areaService.ensureAreaTagNameUnique(mapId: map.id, name: '任意名');
+      expect(await areaService.getAreas(map.id), isEmpty);
+      expect(
+        await areaService.getAreasForPoint(map.id, 0.3, 0.3, layerId: layer.id),
+        isEmpty,
+      );
+      final unpersistedArea = await areaService.createArea(
+        name: '关库区域',
+        colorValue: 0xFF4CAF50,
+        strokes: strokes,
+        mapId: map.id,
+        layerId: layer.id,
+      );
+      expect(unpersistedArea.id, Isar.autoIncrement);
+      await areaService.updateArea(
+        area: area,
+        name: '改名区域',
+        colorValue: 0xFF4CAF50,
+        strokes: strokes,
+        layerId: layer.id,
+      );
+      await areaService.deleteArea(area);
+      await areaService.autoTagGrenade(grenade, map.id, layerId: layer.id);
+      final allSummary = await areaService.autoTagAllGrenades(map.id);
+      expect(allSummary.processedGrenades, 0);
+      final scopePreview = await areaService.evaluateAreaScope(area);
+      expect(scopePreview.liveArea, isNull);
+      expect(scopePreview.grenades, isEmpty);
+      final closedSync = await areaService.syncAreaTag(area);
+      expect(closedSync.processedGrenades, 0);
+    });
+  });
+
+  group('R33-C7 设置持久化异常处理与旧版迁移回滚回归', () {
+    test(
+        'C7-01: saveSettingsEntries 写盘失败显式抛错，损坏配置先备份 .corrupted.<ts> 再写入不静默毁损',
+        () async {
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_r33_c7_01_storage_');
+      addTearDown(() async {
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      // 1) 同名目录占坑触发写入失败，saveSettingsEntries 必须显式抛错而非返回 null
+      final blockedSettingsPath = p.join(rootDir.path, 'blocked_settings.json');
+      await Directory(blockedSettingsPath).create(recursive: true);
+      await expectLater(
+        () => DesktopSettingsStorage.saveSettingsEntries(
+          File(blockedSettingsPath),
+          {'overlay_opacity': 0.5},
+        ),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      // 2) 损坏的 settings.json 在增量写入前备份为 .corrupted.<ts>，保留原配置碎片
+      final corruptedDir = Directory(p.join(rootDir.path, 'corrupted_dir'));
+      await corruptedDir.create(recursive: true);
+      final settingsFile = File(p.join(corruptedDir.path, 'settings.json'));
+      const rawCorrupted = '{"desktop_hotkeys": "broken_value", "old": ';
+      await settingsFile.writeAsString(rawCorrupted, flush: true);
+
+      final saved = await DesktopSettingsStorage.saveSettingsEntries(
+        settingsFile,
+        {'overlay_opacity': 0.72},
+      );
+      expect(saved['overlay_opacity'], closeTo(0.72, 1e-9));
+
+      final entities = await corruptedDir.list().toList();
+      final backups = entities
+          .whereType<File>()
+          .where((f) => p.basename(f.path).startsWith('settings.json.corrupted.'))
+          .toList();
+      expect(backups, hasLength(1));
+      expect(await backups.single.readAsString(), rawCorrupted);
+
+      final updatedOnDisk =
+          jsonDecode(await settingsFile.readAsString()) as Map<String, dynamic>;
+      expect(updatedOnDisk['overlay_opacity'], closeTo(0.72, 1e-9));
+    });
+
+    testWidgets(
+        'C7-01: SettingsService 写入失败回滚缓存且不通知监听/不同步待生效目录，SettingsScreen 热键弹窗不假关闭',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final prevDesktopOverride = SettingsService.debugIsDesktopOverride;
+      SettingsService.debugIsDesktopOverride = true;
+
+      late Directory rootDir;
+      late Directory defaultDir;
+      late Directory pendingDir;
+      late Directory dbDir;
+      late Isar isar;
+      await tester.runAsync(() async {
+        rootDir = await Directory.systemTemp.createTemp('gh_r33_c7_01_svc_');
+        defaultDir = Directory(p.join(rootDir.path, 'default'));
+        pendingDir = Directory(p.join(rootDir.path, 'pending'));
+        dbDir = Directory(p.join(rootDir.path, 'db'));
+        await defaultDir.create(recursive: true);
+        await pendingDir.create(recursive: true);
+        await dbDir.create(recursive: true);
+        await File(p.join(pendingDir.path, 'settings.json'))
+            .writeAsString('{}', flush: true);
+        isar = await _openTestIsar(
+          dbDir,
+          'r33_c7_01_${DateTime.now().microsecondsSinceEpoch}',
+        );
+      });
+
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+              pathChannel, (call) async => defaultDir.path);
+      addTearDown(() async {
+        SettingsService.debugIsDesktopOverride = prevDesktopOverride;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        await tester.runAsync(() async {
+          if (isar.isOpen) await isar.close(deleteFromDisk: true);
+          if (await rootDir.exists()) {
+            await rootDir.delete(recursive: true);
+          }
+        });
+      });
+
+      final settings = SettingsService();
+      await tester.runAsync(() async {
+        await settings.init();
+        await settings.setOverlayOpacity(0.8);
+        await settings.setCustomDataPath(
+          pendingDir.path,
+          syncPendingSettings: true,
+        );
+      });
+
+      var listenerCount = 0;
+      settings.addListener(() => listenerCount++);
+
+      // 用同名目录占坑 settings.json 制造写盘失败
+      final activeSettingsFile =
+          File(p.join(defaultDir.path, 'data', 'settings.json'));
+      await tester.runAsync(() async {
+        await activeSettingsFile.delete();
+        await Directory(activeSettingsFile.path).create(recursive: true);
+      });
+
+      await tester.runAsync(() async {
+        await expectLater(
+          () => settings.setOverlayOpacity(0.35),
+          throwsA(isA<FileSystemException>()),
+        );
+      });
+      expect(settings.getOverlayOpacity(), closeTo(0.8, 1e-9));
+      expect(listenerCount, 0);
+
+      final pendingAfterFail = await tester.runAsync(
+        () => DesktopSettingsStorage.loadSettingsFile(
+          File(p.join(pendingDir.path, 'settings.json')),
+        ),
+      );
+      expect(pendingAfterFail?.containsKey('overlay_opacity'), isFalse);
+
+      // Widget 验证：SettingsScreen._showHotkeyEditor 感知保存失败并保持弹窗开启显示错误
+      var onHotkeyChangedCalled = false;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: SettingsScreen(
+              settingsService: settings,
+              isActiveTab: true,
+              onHotkeyChanged: (_, __) async {
+                onHotkeyChangedCalled = true;
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('快捷键与悬浮窗'));
+      await tester.pumpAndSettle();
+
+      final toggleTile = find.ancestor(
+        of: find.text('显示/隐藏悬浮窗'),
+        matching: find.byType(ListTile),
+      );
+      await tester.tap(
+        find.descendant(of: toggleTile, matching: find.byIcon(Icons.edit)),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(HotkeyEditorDialog), findsOneWidget);
+
+      await tester.tap(
+        find.descendant(
+          of: find.byType(HotkeyEditorDialog),
+          matching: find.text('Alt + G'),
+        ),
+      );
+      await tester.pump();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyK);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyK);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+
+      await tester.tap(find.text('保存'));
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+        if (find.text('保存失败，请重试').evaluate().isNotEmpty) break;
+      }
+
+      expect(find.byType(HotkeyEditorDialog), findsOneWidget);
+      expect(find.text('保存失败，请重试'), findsOneWidget);
+      expect(onHotkeyChangedCalled, isFalse);
+      expect(listenerCount, 0);
+      expect(
+        settings.getHotkeys()[HotkeyAction.toggleOverlay]?.toDisplayString(),
+        'Alt + G',
+      );
+
+      // 移除占坑目录后重试保存，可正常成功并关闭弹窗
+      await tester.runAsync(() async {
+        await Directory(activeSettingsFile.path).delete(recursive: true);
+      });
+      await tester.tap(find.text('保存'));
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+        if (find.byType(HotkeyEditorDialog).evaluate().isEmpty) break;
+      }
+      expect(find.byType(HotkeyEditorDialog), findsNothing);
+      expect(onHotkeyChangedCalled, isTrue);
+      expect(
+        settings.getHotkeys()[HotkeyAction.toggleOverlay]?.toDisplayString(),
+        'Ctrl + K',
+      );
+    });
+
+    testWidgets(
+        'C7-02: writeCustomDataPathToConfigFile 与 setCustomDataPath 失败不分裂状态，_switchDataDirectory 提示错误',
+        (tester) async {
+      final prevDesktopOverride = SettingsService.debugIsDesktopOverride;
+      SettingsService.debugIsDesktopOverride = true;
+      final picker = _FakeSettingsDirPicker();
+      FilePicker.platform = picker;
+
+      late Directory rootDir;
+      late Directory defaultDir;
+      late Directory dirA;
+      late Directory dirB;
+      late Isar isarA;
+      await tester.runAsync(() async {
+        rootDir = await Directory.systemTemp.createTemp('gh_r33_c7_02_');
+        defaultDir = Directory(p.join(rootDir.path, 'default'));
+        dirA = Directory(p.join(rootDir.path, 'dirA'));
+        dirB = Directory(p.join(rootDir.path, 'dirB'));
+        await defaultDir.create(recursive: true);
+        await dirA.create(recursive: true);
+        await dirB.create(recursive: true);
+        isarA = await _openTestIsar(dirA, 'default');
+      });
+
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+              pathChannel, (call) async => defaultDir.path);
+      addTearDown(() async {
+        SettingsService.debugIsDesktopOverride = prevDesktopOverride;
+        FilePicker.platform = FilePickerWindows();
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        await tester.runAsync(() async {
+          if (isarA.isOpen) await isarA.close(deleteFromDisk: true);
+          if (await rootDir.exists()) {
+            await rootDir.delete(recursive: true);
+          }
+        });
+      });
+
+      final settings = SettingsService();
+      await tester.runAsync(() async {
+        await settings.init();
+        await settings.setCustomDataPath(dirA.path);
+      });
+
+      var listenerCount = 0;
+      settings.addListener(() => listenerCount++);
+
+      // 用同名目录占坑 custom_data_path.txt，使写入与删除均抛出 FileSystemException
+      final configFile = File(p.join(defaultDir.path, 'custom_data_path.txt'));
+      await tester.runAsync(() async {
+        await configFile.delete();
+        await Directory(configFile.path).create(recursive: true);
+      });
+
+      await tester.runAsync(() async {
+        await expectLater(
+          () => DesktopSettingsStorage.writeCustomDataPathToConfigFile(
+            dirB.path,
+          ),
+          throwsA(isA<FileSystemException>()),
+        );
+        await expectLater(
+          () => settings.setCustomDataPath(
+            dirB.path,
+            syncPendingSettings: true,
+          ),
+          throwsA(isA<FileSystemException>()),
+        );
+      });
+      expect(settings.getCustomDataPath(), dirA.path);
+      expect(listenerCount, 0);
+
+      // 随后写普通设置不会误同步到失败目标 dirB
+      await tester.runAsync(() async {
+        await File(p.join(dirB.path, 'settings.json'))
+            .writeAsString('{}', flush: true);
+        await settings.setOverlayNavSpeed(5);
+      });
+      final dirBSettings = await tester.runAsync(
+        () => DesktopSettingsStorage.loadSettingsFile(
+          File(p.join(dirB.path, 'settings.json')),
+        ),
+      );
+      expect(dirBSettings?.containsKey('overlay_nav_speed'), isFalse);
+
+      // UI 目录切换（不迁移直接切换）捕获失败并提示错误，不更新路径也不弹重启框
+      late BuildContext hostCtx;
+      late WidgetRef hostRef;
+      var updatedPath = dirA.path;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isarA)],
+          child: MaterialApp(
+            home: Scaffold(
+              body: Consumer(
+                builder: (ctx, ref, _) {
+                  hostCtx = ctx;
+                  hostRef = ref;
+                  return const SizedBox.shrink();
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+
+      picker.nextDir = dirB.path;
+      var done = false;
+      unawaited(
+        SettingsDataActions.changeDataDirectory(
+          context: hostCtx,
+          settingsService: settings,
+          currentDataPath: updatedPath,
+          onPathUpdated: (val) => updatedPath = val,
+          ref: hostRef,
+        ).whenComplete(() => done = true),
+      );
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+        if (find.text('不迁移直接切换').evaluate().isNotEmpty) break;
+      }
+      await tester.tap(find.text('不迁移直接切换'));
+      for (var i = 0; i < 40 && !done; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      await tester.pump();
+
+      expect(done, isTrue);
+      expect(updatedPath, dirA.path);
+      expect(settings.getCustomDataPath(), dirA.path);
+      expect(find.text('需要重启'), findsNothing);
+      expect(find.textContaining('保存数据目录配置失败'), findsOneWidget);
+
+      // 恢复默认（删除 custom_data_path.txt）失败时同样中止并提示错误
+      await tester.runAsync(() async {
+        await Directory(configFile.path).delete(recursive: true);
+        await configFile.writeAsString(dirA.path, flush: true);
+      });
+      var lockedHandle =
+          await tester.runAsync(() => configFile.open(mode: FileMode.append));
+      addTearDown(() async {
+        final handle = lockedHandle;
+        lockedHandle = null;
+        if (handle != null) {
+          await tester.runAsync(() => handle.close());
+        }
+      });
+      final defaultDataPath =
+          await tester.runAsync(() => SettingsService.getDefaultDataPath());
+      var resetDone = false;
+      unawaited(
+        SettingsDataActions.resetToDefaultPath(
+          context: hostCtx,
+          settingsService: settings,
+          currentDataPath: updatedPath,
+          defaultDataPath: defaultDataPath!,
+          onPathUpdated: (val) => updatedPath = val,
+          ref: hostRef,
+        ).whenComplete(() => resetDone = true),
+      );
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+        if (find.text('不迁移直接切换').evaluate().isNotEmpty) break;
+      }
+      await tester.tap(find.text('不迁移直接切换'));
+      for (var i = 0; i < 40 && !resetDone; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      await tester.pump();
+      expect(resetDone, isTrue);
+      expect(updatedPath, dirA.path);
+      expect(settings.getCustomDataPath(), dirA.path);
+      expect(find.text('需要重启'), findsNothing);
+      final handleToClose = lockedHandle;
+      lockedHandle = null;
+      if (handleToClose != null) {
+        await tester.runAsync(() => handleToClose.close());
+      }
+    });
+
+    test('C7-03: getDataPathBeforeInit 旧版迁移中途失败时回滚不残留半迁移目录且后续可恢复',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_r33_c7_03_legacy_');
+      final appSupportDir = Directory(p.join(rootDir.path, 'app_support'));
+      final legacyRoot = Directory(p.join(rootDir.path, 'legacy_app'));
+      final legacyDataDir = Directory(p.join(legacyRoot.path, 'data'));
+      await appSupportDir.create(recursive: true);
+      await legacyDataDir.create(recursive: true);
+      await File(p.join(legacyDataDir.path, 'a_media.png'))
+          .writeAsBytes(const [10, 20, 30], flush: true);
+      await File(p.join(legacyDataDir.path, 'default.isar'))
+          .writeAsBytes(const [1, 2, 3, 4], flush: true);
+
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+              pathChannel, (call) async => appSupportDir.path);
+      DesktopSettingsStorage.debugLegacyAppRootOverride = legacyRoot.path;
+
+      addTearDown(() async {
+        DesktopSettingsStorage.debugLegacyAppRootOverride = null;
+        DesktopSettingsStorage.debugLegacyMoveDataOverride = null;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      // 1) 模拟迁移中途已拷入部分文件但未拷出 default.isar 时失败
+      DesktopSettingsStorage.debugLegacyMoveDataOverride = (from, to) async {
+        final dst = Directory(to);
+        await dst.create(recursive: true);
+        await File(p.join(to, 'a_media.png'))
+            .writeAsBytes(const [10, 20, 30], flush: true);
+        throw const FileSystemException('simulated mid-migration failure');
+      };
+
+      await expectLater(
+        () => DesktopSettingsStorage.getDataPathBeforeInit(),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      final targetDir = Directory(p.join(appSupportDir.path, 'data'));
+      final stagingDir =
+          Directory('${p.join(appSupportDir.path, 'data')}.legacy_migrating');
+      expect(await targetDir.exists(), isFalse);
+      expect(await stagingDir.exists(), isFalse);
+      expect(
+        await File(p.join(legacyDataDir.path, 'default.isar')).exists(),
+        isTrue,
+      );
+
+      // 2) 恢复正常后再次启动调用 getDataPathBeforeInit，可完整迁移所有旧版数据
+      DesktopSettingsStorage.debugLegacyMoveDataOverride = null;
+      final resolved = await DesktopSettingsStorage.getDataPathBeforeInit();
+      expect(resolved, targetDir.path);
+      expect(
+        await File(p.join(targetDir.path, 'default.isar')).readAsBytes(),
+        const [1, 2, 3, 4],
+      );
+      expect(
+        await File(p.join(targetDir.path, 'a_media.png')).readAsBytes(),
+        const [10, 20, 30],
+      );
+      expect(await stagingDir.exists(), isFalse);
+    });
+  });
+
+  group('R36-S7 设置类型安全读取与存储异常隔离回归', () {
+    test('R36-S7-01: SettingsService 读取损坏类型及非有限数值时安全回退默认值',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_r36_s7_01_types_');
+      final appSupportDir = Directory(p.join(rootDir.path, 'app_support'));
+      final dataDir = Directory(p.join(appSupportDir.path, 'data'));
+      await dataDir.create(recursive: true);
+
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+              pathChannel, (call) async => appSupportDir.path);
+      final prevDesktopOverride = SettingsService.debugIsDesktopOverride;
+      SettingsService.debugIsDesktopOverride = true;
+      SharedPreferences.setMockInitialValues({});
+
+      addTearDown(() async {
+        SettingsService.debugIsDesktopOverride = prevDesktopOverride;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      final settingsFile = File(p.join(dataDir.path, 'settings.json'));
+      await settingsFile.writeAsString(
+        jsonEncode({
+          'overlay_size': '2',
+          'theme_mode': true,
+          'overlay_nav_speed': 4.8,
+          'overlay_opacity': '0.5',
+          'joystick_opacity': 1,
+          'overlay_x': 'bad_x',
+          'overlay_y': [1, 2],
+          'close_to_tray': 'false',
+          'show_map_grenade_list': 1,
+          'desktop_hotkeys': 12345,
+        }),
+        flush: true,
+      );
+
+      final settings = SettingsService();
+      await settings.init();
+
+      expect(settings.getOverlaySize(), 1);
+      expect(settings.getThemeMode(), 2);
+      expect(settings.getOverlayNavSpeed(), 4);
+      expect(settings.getOverlayOpacity(), closeTo(0.9, 1e-9));
+      expect(settings.getJoystickOpacity(), closeTo(1.0, 1e-9));
+      expect(settings.getOverlayX(), isNull);
+      expect(settings.getOverlayY(), isNull);
+      expect(settings.getCloseToTray(), isTrue);
+      expect(settings.getShowMapGrenadeList(), isFalse);
+
+      final defaults = defaultHotkeyBindings();
+      final hotkeysFromInt = settings.getHotkeys();
+      expect(
+        hotkeysFromInt[HotkeyAction.toggleOverlay]?.key.keyId,
+        defaults[HotkeyAction.toggleOverlay]?.key.keyId,
+      );
+
+      // 空字符串和损坏 JSON 均安全回退默认热键
+      await settingsFile.writeAsString(
+        jsonEncode({'desktop_hotkeys': ''}),
+        flush: true,
+      );
+      await settings.reload();
+      expect(
+        settings.getHotkeys()[HotkeyAction.toggleOverlay]?.key.keyId,
+        defaults[HotkeyAction.toggleOverlay]?.key.keyId,
+      );
+
+      await settingsFile.writeAsString(
+        jsonEncode({'desktop_hotkeys': '{broken_json'}),
+        flush: true,
+      );
+      await settings.reload();
+      expect(
+        settings.getHotkeys()[HotkeyAction.toggleOverlay]?.key.keyId,
+        defaults[HotkeyAction.toggleOverlay]?.key.keyId,
+      );
+
+      // Map 形态的 desktop_hotkeys 也能安全解码而不抛 TypeError
+      final customHotkey = HotkeyConfig(
+        key: LogicalKeyboardKey.keyK,
+        modifiers: {LogicalKeyboardKey.controlLeft},
+      );
+      await settingsFile.writeAsString(
+        jsonEncode({
+          'desktop_hotkeys': {
+            HotkeyAction.toggleOverlay.name: customHotkey.toJson(),
+          },
+        }),
+        flush: true,
+      );
+      await settings.reload();
+      expect(
+        settings.getHotkeys()[HotkeyAction.toggleOverlay]?.key.keyId,
+        LogicalKeyboardKey.keyK.keyId,
+      );
+
+      // 非有限浮点值 NaN/Infinity 安全回退默认值与 null，不抛 UnsupportedError
+      final memSettings = SettingsService();
+      await memSettings.setOverlayOpacity(double.nan);
+      await memSettings.setOverlayPosition(
+        double.infinity,
+        double.negativeInfinity,
+      );
+      expect(memSettings.getOverlayOpacity(), closeTo(0.9, 1e-9));
+      expect(memSettings.getOverlayX(), isNull);
+      expect(memSettings.getOverlayY(), isNull);
+
+      // 通过共享首选项迁移路径将 NaN/Infinity 注入 _cache，验证 init 后读取安全回退
+      final nanDir = Directory(p.join(rootDir.path, 'nan_support'));
+      await nanDir.create(recursive: true);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => nanDir.path);
+      SharedPreferences.setMockInitialValues({
+        'overlay_opacity': double.nan,
+        'overlay_x': double.infinity,
+      });
+      final nanSettings = SettingsService();
+      await nanSettings.init();
+      expect(nanSettings.getOverlayOpacity(), closeTo(0.9, 1e-9));
+      expect(nanSettings.getOverlayX(), isNull);
+    });
+
+    test('R36-S7-02: saveSettingsEntries 遇非法 UTF-8 损坏文件先备份再恢复写入',
+        () async {
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_r36_s7_02_utf8_');
+      addTearDown(() async {
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      final settingsFile = File(p.join(rootDir.path, 'settings.json'));
+      const invalidUtf8 = [0xFF, 0xFE, 0x00, 0x80];
+      await settingsFile.writeAsBytes(invalidUtf8, flush: true);
+
+      final saved = await DesktopSettingsStorage.saveSettingsEntries(
+        settingsFile,
+        {'overlay_opacity': 0.68, 'theme_mode': 1},
+      );
+      expect(saved['overlay_opacity'], closeTo(0.68, 1e-9));
+      expect(saved['theme_mode'], 1);
+
+      final entities = await rootDir.list().toList();
+      final backups = entities
+          .whereType<File>()
+          .where((f) => p.basename(f.path).startsWith('settings.json.corrupted.'))
+          .toList();
+      expect(backups, hasLength(1));
+      expect(await backups.single.readAsBytes(), invalidUtf8);
+
+      final decodedOnDisk =
+          jsonDecode(await settingsFile.readAsString()) as Map<String, dynamic>;
+      expect(decodedOnDisk['overlay_opacity'], closeTo(0.68, 1e-9));
+      expect(decodedOnDisk['theme_mode'], 1);
+    });
+
+    test('R36-S7-02: migrateFromSharedPreferences 单键异常隔离并继续迁移其余合法键',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_r36_s7_02_migrate_');
+      addTearDown(() async {
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      SharedPreferences.setMockInitialValues({
+        'theme_mode': 1,
+        'overlay_opacity': 'not_a_double',
+        'overlay_size': 2,
+        'close_to_tray': 'not_a_bool',
+        'custom_throwing_key': 'trigger',
+        'overlay_nav_speed': 5,
+      });
+
+      final cache = <String, dynamic>{};
+      final settingsFile = File(p.join(rootDir.path, 'settings.json'));
+      await DesktopSettingsStorage.migrateFromSharedPreferences(
+        cache: cache,
+        settingsFile: settingsFile,
+        readers: {
+          'theme_mode': (prefs) => prefs.getInt('theme_mode'),
+          'overlay_opacity': (prefs) => prefs.getDouble('overlay_opacity'),
+          'overlay_size': (prefs) => prefs.getInt('overlay_size'),
+          'close_to_tray': (prefs) => prefs.getBool('close_to_tray'),
+          'custom_throwing_key': (_) => throw const FormatException('corrupt'),
+          'overlay_nav_speed': (prefs) => prefs.getInt('overlay_nav_speed'),
+        },
+      );
+
+      expect(cache['theme_mode'], 1);
+      expect(cache['overlay_size'], 2);
+      expect(cache['overlay_nav_speed'], 5);
+      expect(cache.containsKey('overlay_opacity'), isFalse);
+      expect(cache.containsKey('close_to_tray'), isFalse);
+      expect(cache.containsKey('custom_throwing_key'), isFalse);
+
+      expect(await settingsFile.exists(), isTrue);
+      final persisted =
+          jsonDecode(await settingsFile.readAsString()) as Map<String, dynamic>;
+      expect(persisted, {
+        'theme_mode': 1,
+        'overlay_size': 2,
+        'overlay_nav_speed': 5,
+      });
+    });
+  });
+
+  group('R37-C7 热键编辑、重置锁与设置数据弹窗激活校验回归', () {
+    testWidgets(
+      'R37-C7-01: HotkeyEditorDialog 保存期间顶层压入新弹窗时成功仅精准移除自身、失败复位忙锁可取消',
+      timeout: const Timeout(Duration(seconds: 30)),
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        late BuildContext hostContext;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.dark(),
+            home: Builder(
+              builder: (ctx) {
+                hostContext = ctx;
+                return const Scaffold(body: SizedBox.shrink());
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+
+        Future<void> pumpDialogTransition() async {
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 400));
+          await tester.pump();
+        }
+
+        // 1) onSave 挂起期间顶层弹出新弹窗，保存成功后仅精准移除 HotkeyEditorDialog 且保留顶层弹窗
+        final saveSuccessGate = Completer<String?>();
+        unawaited(
+          showDialog<void>(
+            context: hostContext,
+            builder: (_) => HotkeyEditorDialog(
+              action: HotkeyAction.toggleOverlay,
+              label: '显示/隐藏悬浮窗',
+              currentConfig: const HotkeyConfig(key: LogicalKeyboardKey.keyG),
+              onSave: (_) => saveSuccessGate.future,
+            ),
+          ),
+        );
+        await pumpDialogTransition();
+        expect(find.byType(HotkeyEditorDialog), findsOneWidget);
+
+        await tester.tap(find.text('保存'));
+        await tester.pump();
+
+        unawaited(
+          showDialog<void>(
+            context: hostContext,
+            builder: (ctx) => AlertDialog(
+              title: const Text('顶层更新弹窗'),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('关闭更新'),
+                ),
+              ],
+            ),
+          ),
+        );
+        await pumpDialogTransition();
+        expect(find.text('顶层更新弹窗'), findsOneWidget);
+
+        saveSuccessGate.complete(null);
+        await pumpDialogTransition();
+        expect(find.byType(HotkeyEditorDialog), findsNothing);
+        expect(find.text('顶层更新弹窗'), findsOneWidget);
+
+        await tester.tap(find.text('关闭更新'));
+        await pumpDialogTransition();
+        expect(find.byType(AlertDialog), findsNothing);
+
+        // 2) onSave 返回错误期间顶层弹出新弹窗，关闭顶层后底层仍可恢复编辑或取消不锁死
+        final saveErrorGate = Completer<String?>();
+        unawaited(
+          showDialog<void>(
+            context: hostContext,
+            builder: (_) => HotkeyEditorDialog(
+              action: HotkeyAction.toggleOverlay,
+              label: '显示/隐藏悬浮窗',
+              currentConfig: const HotkeyConfig(key: LogicalKeyboardKey.keyG),
+              onSave: (_) => saveErrorGate.future,
+            ),
+          ),
+        );
+        await pumpDialogTransition();
+
+        await tester.tap(find.text('保存'));
+        await tester.pump();
+
+        unawaited(
+          showDialog<void>(
+            context: hostContext,
+            builder: (ctx) => AlertDialog(
+              title: const Text('顶层赞助弹窗'),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('关闭赞助'),
+                ),
+              ],
+            ),
+          ),
+        );
+        await pumpDialogTransition();
+
+        saveErrorGate.complete('热键冲突');
+        await pumpDialogTransition();
+
+        expect(find.text('顶层赞助弹窗'), findsOneWidget);
+        await tester.tap(find.text('关闭赞助'));
+        await pumpDialogTransition();
+
+        expect(find.byType(HotkeyEditorDialog), findsOneWidget);
+        expect(find.text('热键冲突'), findsOneWidget);
+        await tester.tap(find.text('取消'));
+        await pumpDialogTransition();
+        expect(find.byType(HotkeyEditorDialog), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'R37-C7-03: SettingsScreen 热键编辑防叠加且 resetHotkeys 落盘期间禁止打开读取过期配置',
+      timeout: const Timeout(Duration(seconds: 30)),
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        final prevDesktop = SettingsService.debugIsDesktopOverride;
+        SettingsService.debugIsDesktopOverride = true;
+        addTearDown(() => SettingsService.debugIsDesktopOverride = prevDesktop);
+
+        tester.view.physicalSize = const Size(1280, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        late Directory tempDir;
+        late Isar isar;
+        await tester.runAsync(() async {
+          tempDir =
+              await Directory.systemTemp.createTemp('gh_r37_c7_03_set_');
+          isar = await _openTestIsar(tempDir, 'r37_c7_03_set');
+        });
+        const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+
+        final resetGate = Completer<void>();
+        final settings = _AsyncControlledSettingsService(
+          customDataPathGate: Completer<void>(),
+          resetHotkeysGate: resetGate,
+        );
+        await tester.runAsync(() async {
+          await settings.init();
+          await settings.saveHotkey(
+            HotkeyAction.toggleOverlay,
+            const HotkeyConfig(key: LogicalKeyboardKey.keyK),
+          );
+        });
+
+        addTearDown(() async {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(pathChannel, null);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            if (isar.isOpen) await isar.close(deleteFromDisk: true);
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+        });
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: SettingsScreen(settingsService: settings, isActiveTab: true),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('快捷键与悬浮窗'));
+        await tester.pumpAndSettle();
+
+        // 1) 同帧连点两行编辑按钮仅弹出 1 个 HotkeyEditorDialog
+        final editButtons = tester
+            .widgetList<IconButton>(
+              find.widgetWithIcon(IconButton, Icons.edit),
+            )
+            .toList(growable: false);
+        expect(editButtons.length, greaterThanOrEqualTo(2));
+        editButtons[0].onPressed!();
+        editButtons[1].onPressed!();
+        await tester.pumpAndSettle();
+        expect(find.byType(HotkeyEditorDialog), findsOneWidget);
+        expect(find.textContaining('显示/隐藏悬浮窗'), findsWidgets);
+
+        await tester.tap(find.text('取消'));
+        await tester.pumpAndSettle();
+        expect(find.byType(HotkeyEditorDialog), findsNothing);
+
+        // 2) resetHotkeys() 异步落盘期间互斥锁拦截打开热键编辑器，落盘完成后打开读取最新默认值
+        settings.enableGates = true;
+        await tester.ensureVisible(find.text('恢复默认快捷键'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('恢复默认快捷键'));
+        await tester.pumpAndSettle();
+        expect(find.text('恢复默认快捷键？'), findsOneWidget);
+
+        await tester.tap(find.text('确定'));
+        for (var i = 0; i < 40 && !settings.resetHotkeysEntered; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+        }
+        expect(settings.resetHotkeysEntered, isTrue);
+
+        final firstEditBtn = tester
+            .widgetList<IconButton>(
+              find.widgetWithIcon(IconButton, Icons.edit),
+            )
+            .first;
+        firstEditBtn.onPressed!();
+        await tester.pump();
+        expect(find.byType(HotkeyEditorDialog), findsNothing);
+
+        resetGate.complete();
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+          if (find.text('快捷键已恢复默认').evaluate().isNotEmpty) break;
+        }
+        await tester.pumpAndSettle();
+
+        final refreshedEditBtn = tester
+            .widgetList<IconButton>(
+              find.widgetWithIcon(IconButton, Icons.edit),
+            )
+            .first;
+        refreshedEditBtn.onPressed!();
+        await tester.pumpAndSettle();
+        expect(find.byType(HotkeyEditorDialog), findsOneWidget);
+        final defaultDisplay = defaultHotkeyBindings()[HotkeyAction.toggleOverlay]!
+            .toDisplayString();
+        expect(
+          find.descendant(
+            of: find.byType(HotkeyEditorDialog),
+            matching: find.text('当前: $defaultDisplay'),
+          ),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.text('取消'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'R37-C7-04: SettingsDataActions 查库或选目录期间切离 IndexedStack Tab 不越层弹框，切回及独立挂载正常',
+      timeout: const Timeout(Duration(seconds: 30)),
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        final prevDesktop = SettingsService.debugIsDesktopOverride;
+        SettingsService.debugIsDesktopOverride = true;
+        addTearDown(() => SettingsService.debugIsDesktopOverride = prevDesktop);
+
+        tester.view.physicalSize = const Size(1280, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        late Directory tempDir;
+        late Directory targetDir;
+        late Isar realIsar;
+        await tester.runAsync(() async {
+          tempDir =
+              await Directory.systemTemp.createTemp('gh_r37_c7_04_data_');
+          targetDir =
+              await Directory.systemTemp.createTemp('gh_r37_c7_04_target_');
+          realIsar = await _openTestIsar(tempDir, 'r37_c7_04_data');
+          final map = GameMap(name: 'Mirage', backgroundPath: '');
+          final custom = GameMap(name: 'CustomC704', backgroundPath: '');
+          await realIsar.writeTxn(() async {
+            await realIsar.gameMaps.put(map);
+            await realIsar.gameMaps.put(custom);
+          });
+        });
+
+        const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+        final picker = _DelayedDirPicker();
+        FilePicker.platform = picker;
+        final settings = SettingsService();
+        await tester.runAsync(() => settings.init());
+        addTearDown(() async {
+          FilePicker.platform = FilePickerWindows();
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(pathChannel, null);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            if (realIsar.isOpen) await realIsar.close(deleteFromDisk: true);
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+            if (await targetDir.exists()) {
+              await targetDir.delete(recursive: true);
+            }
+          });
+        });
+
+        Future<void> pumpShellTransition() async {
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 400));
+          await tester.pump();
+        }
+
+        // 1) 在 AppShell(IndexedStack) 中验证：选目录挂起期间切换 Tab，不越层在首页弹出迁移弹窗
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(realIsar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: AppShell(settingsService: settings),
+            ),
+          ),
+        );
+        await pumpShellTransition();
+        await tester.tap(find.text('设置'));
+        await pumpShellTransition();
+        await tester.tap(find.text('数据管理'));
+        await pumpShellTransition();
+
+        final dirGate = Completer<String?>();
+        picker.nextFuture = dirGate.future;
+        await tester.tap(find.text('更改目录'));
+        await tester.pump();
+        // 同帧再点清理或删除自定义地图均被互斥锁拦住
+        await tester.tap(find.text('删除自定义地图'));
+        await tester.pump();
+
+        // 切回首页 Tab，使 SettingsScreen 在 IndexedStack 内处于非激活态
+        await tester.tap(find.text('地图库'));
+        await pumpShellTransition();
+
+        dirGate.complete(targetDir.path);
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await pumpShellTransition();
+        expect(find.text('迁移现有数据？'), findsNothing);
+        expect(find.byType(AlertDialog), findsNothing);
+
+        // 切回设置 Tab 后，互斥锁已释放，可正常点击弹出迁移弹窗与删除自定义地图弹窗
+        await tester.tap(find.text('设置'));
+        await pumpShellTransition();
+        picker.nextFuture = Future<String?>.value(targetDir.path);
+        await tester.tap(find.text('更改目录'));
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+          if (find.text('迁移现有数据？').evaluate().isNotEmpty) break;
+        }
+        await pumpShellTransition();
+        expect(find.text('迁移现有数据？'), findsOneWidget);
+        await tester.tap(find.text('取消'));
+        await pumpShellTransition();
+
+        // 2) 非激活态直接调用 SettingsDataActions 且异步查库期间切为非 current，均不越层弹框
+        late BuildContext hostCtx;
+        late WidgetRef hostRef;
+        var activeTab = true;
+        late StateSetter setHostState;
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(realIsar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: StatefulBuilder(
+                builder: (_, setState) {
+                  setHostState = setState;
+                  return IndexedStack(
+                    index: activeTab ? 0 : 1,
+                    children: [
+                      Consumer(
+                        builder: (ctx, ref, _) {
+                          hostCtx = ctx;
+                          hostRef = ref;
+                          return const Scaffold(body: Text('设置页模拟'));
+                        },
+                      ),
+                      const Scaffold(body: Text('其它Tab模拟')),
+                    ],
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // 非激活 Tab 时直接调用被拦截
+        setHostState(() => activeTab = false);
+        await tester.pump();
+        await SettingsDataActions.showDeleteMapGrenadesDialog(
+          context: hostCtx,
+          ref: hostRef,
+        );
+        await SettingsDataActions.showDeleteCustomMapsDialog(
+          context: hostCtx,
+          ref: hostRef,
+        );
+        expect(find.byType(AlertDialog), findsNothing);
+
+        // 切回激活后可正常弹框（验证独立/激活场景兼容）
+        setHostState(() => activeTab = true);
+        await tester.pump();
+        unawaited(
+          SettingsDataActions.showDeleteCustomMapsDialog(
+            context: hostCtx,
+            ref: hostRef,
+          ),
+        );
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+          if (find.text('删除自定义地图').evaluate().isNotEmpty) break;
+        }
+        await tester.pumpAndSettle();
+        expect(find.text('删除自定义地图'), findsOneWidget);
+        await tester.tap(find.text('取消'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
+
+  group('第三十八轮 R38-S7-01 设置页二段删除弹窗全周期锁回归', () {
+    testWidgets(
+      'R38-S7-01: showDeleteMapGrenadesDialog 与 showDeleteCustomMapsDialog 二段确认及退场期间锁持续有效且删除落盘',
+      timeout: const Timeout(Duration(seconds: 30)),
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        tester.view.physicalSize = const Size(1280, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        late Directory tempDir;
+        late Isar isar;
+        await tester.runAsync(() async {
+          tempDir =
+              await Directory.systemTemp.createTemp('gh_r38_s7_01_del_');
+          isar = await _openTestIsar(tempDir, 'r38_s7_01_del');
+          final mirage = GameMap(name: 'Mirage', backgroundPath: '');
+          final mirageLayer =
+              MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          final grenade = Grenade(
+            title: 'R38测试道具',
+            type: GrenadeType.smoke,
+            xRatio: 0.4,
+            yRatio: 0.4,
+          );
+          final customMap = GameMap(name: 'CustomR38', backgroundPath: '');
+          final customLayer =
+              MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(mirage);
+            await isar.mapLayers.put(mirageLayer);
+            await isar.grenades.put(grenade);
+            mirageLayer.grenades.add(grenade);
+            await mirageLayer.grenades.save();
+            mirage.layers.add(mirageLayer);
+            await mirage.layers.save();
+            await isar.gameMaps.put(customMap);
+            await isar.mapLayers.put(customLayer);
+            customMap.layers.add(customLayer);
+            await customMap.layers.save();
+          });
+        });
+
+        const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+        final settings = SettingsService();
+        await tester.runAsync(() => settings.init());
+        addTearDown(() async {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(pathChannel, null);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            if (isar.isOpen) await isar.close(deleteFromDisk: true);
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+        });
+
+        Future<void> pumpTransition() async {
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 400));
+          await tester.pump();
+        }
+
+        Future<void> waitUntilFound(Finder finder) async {
+          for (var i = 0; i < 40; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+            await tester.pump(const Duration(milliseconds: 25));
+            if (finder.evaluate().isNotEmpty) break;
+          }
+          await pumpTransition();
+        }
+
+        // 1) AppShell + SettingsScreen 链路：验证 _isOpeningDataDialog 全周期不提前释放
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: AppShell(settingsService: settings),
+            ),
+          ),
+        );
+        await pumpTransition();
+        await tester.tap(find.text('设置'));
+        await pumpTransition();
+        await tester.tap(find.text('数据管理'));
+        await pumpTransition();
+
+        // 打开清空地图道具 D1，选择 Mirage 后点确认删除
+        await tester.ensureVisible(find.text('清空地图道具'));
+        await pumpTransition();
+        await tester.tap(find.text('清空地图道具'));
+        await waitUntilFound(find.byType(AlertDialog));
+        await tester.tap(find.byType(DropdownButtonFormField<GameMap>));
+        await pumpTransition();
+        await tester.tap(find.textContaining('Mirage').last);
+        await pumpTransition();
+        await tester.tap(find.text('确认删除'));
+        // 推进超过 D1 150ms 退场窗，此时 D1 已完全退场、D2 在屏
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.text('二次确认'), findsOneWidget);
+        expect(find.byType(AlertDialog), findsOneWidget);
+
+        final dataSection = tester.widget<DataManagementSection>(
+          find.byType(DataManagementSection),
+        );
+        dataSection.onBatchSelectDelete();
+        dataSection.onDeleteCustomMaps();
+        await tester.pump();
+        expect(find.text('二次确认'), findsOneWidget);
+        expect(find.byType(AlertDialog), findsOneWidget);
+
+        // 点击 D2 确定删除，并在 D2 退场窗内触发并发入口（验证不穿透且不静默中止）
+        await tester.tap(find.text('确定删除'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 20));
+        dataSection.onBatchSelectDelete();
+        dataSection.onInitializeBuiltinAreaMetadata();
+        dataSection.onDeleteCustomMaps();
+        await waitUntilFound(find.text('已删除「Mirage」的 1 个道具'));
+        expect(find.text('已删除「Mirage」的 1 个道具'), findsOneWidget);
+        expect(find.text('批量选择删除'), findsOneWidget);
+        await tester.runAsync(() async {
+          expect(await isar.grenades.where().count(), 0);
+        });
+        ScaffoldMessenger.of(
+          tester.element(find.byType(SettingsScreen)),
+        ).clearSnackBars();
+        await tester.pump();
+
+        // 删除完成后锁释放，可正常打开删除自定义地图 D1
+        dataSection.onDeleteCustomMaps();
+        await waitUntilFound(find.text('勾选要删除的自定义地图：'));
+        await tester.tap(find.text('CustomR38'));
+        await pumpTransition();
+        await tester.tap(find.text('删除选中'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.text('二次确认'), findsOneWidget);
+        expect(find.byType(AlertDialog), findsOneWidget);
+
+        dataSection.onBatchSelectDelete();
+        dataSection.onDeleteMapGrenades();
+        await tester.pump();
+        expect(find.text('二次确认'), findsOneWidget);
+        expect(find.byType(AlertDialog), findsOneWidget);
+
+        // D2 退场窗内并发入口同样被拦截，自定义地图确认删除稳定落盘
+        await tester.tap(find.text('确定删除'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 20));
+        dataSection.onBatchSelectDelete();
+        dataSection.onDeleteMapGrenades();
+        dataSection.onInitializeBuiltinAreaMetadata();
+        await waitUntilFound(find.text('已删除 1 张自定义地图'));
+        expect(find.text('已删除 1 张自定义地图'), findsOneWidget);
+        await tester.runAsync(() async {
+          final remainingMaps = await isar.gameMaps.where().findAll();
+          expect(remainingMaps.map((m) => m.name).toList(), ['Mirage']);
+        });
+
+        // 2) 直接调用 SettingsDataActions：验证 _activeDialogContexts 覆盖 D1->D2->退场->删除全周期
+        await tester.runAsync(() async {
+          final extraGrenade = Grenade(
+            title: 'R38直调道具',
+            type: GrenadeType.flash,
+            xRatio: 0.5,
+            yRatio: 0.5,
+          );
+          final extraCustom = GameMap(name: 'CustomDirectR38', backgroundPath: '');
+          await isar.writeTxn(() async {
+            final mirage =
+                await isar.gameMaps.filter().nameEqualTo('Mirage').findFirst();
+            await mirage!.layers.load();
+            final layer = mirage.layers.first;
+            await isar.grenades.put(extraGrenade);
+            layer.grenades.add(extraGrenade);
+            await layer.grenades.save();
+            await isar.gameMaps.put(extraCustom);
+          });
+        });
+
+        late BuildContext hostCtx;
+        late WidgetRef hostRef;
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: Consumer(
+                builder: (ctx, ref, _) {
+                  hostCtx = ctx;
+                  hostRef = ref;
+                  return const Scaffold(body: Text('SettingsDirectHost'));
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        unawaited(
+          SettingsDataActions.showDeleteMapGrenadesDialog(
+            context: hostCtx,
+            ref: hostRef,
+          ),
+        );
+        await waitUntilFound(find.text('选择要清空道具的地图：'));
+        await tester.tap(find.byType(DropdownButtonFormField<GameMap>));
+        await pumpTransition();
+        await tester.tap(find.textContaining('Mirage').last);
+        await pumpTransition();
+        await tester.tap(find.text('确认删除'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.text('二次确认'), findsOneWidget);
+
+        // D2 展示期间直接并发调用被 _activeDialogContexts 拦截
+        unawaited(
+          SettingsDataActions.showDeleteCustomMapsDialog(
+            context: hostCtx,
+            ref: hostRef,
+          ),
+        );
+        await tester.pump();
+        expect(find.text('删除自定义地图'), findsNothing);
+        expect(find.text('二次确认'), findsOneWidget);
+
+        // D2 退场窗内直接并发调用仍被 _activeDialogContexts 拦截，删除不被静默中止
+        await tester.tap(find.text('确定删除'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 20));
+        unawaited(
+          SettingsDataActions.showDeleteCustomMapsDialog(
+            context: hostCtx,
+            ref: hostRef,
+          ),
+        );
+        await waitUntilFound(find.text('已删除「Mirage」的 1 个道具'));
+        expect(find.text('删除自定义地图'), findsNothing);
+        await tester.runAsync(() async {
+          expect(await isar.grenades.where().count(), 0);
+        });
+        ScaffoldMessenger.of(hostCtx).clearSnackBars();
+        await tester.pump();
+
+        // 全周期结束后锁释放，可再次正常发起删除自定义地图并完成删除
+        unawaited(
+          SettingsDataActions.showDeleteCustomMapsDialog(
+            context: hostCtx,
+            ref: hostRef,
+          ),
+        );
+        await waitUntilFound(find.text('勾选要删除的自定义地图：'));
+        await tester.tap(find.text('CustomDirectR38'));
+        await pumpTransition();
+        await tester.tap(find.text('删除选中'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.text('二次确认'), findsOneWidget);
+        await tester.tap(find.text('确定删除'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 20));
+        unawaited(
+          SettingsDataActions.initializeBuiltinAreaMetadataForAllMaps(
+            context: hostCtx,
+            ref: hostRef,
+          ),
+        );
+        await waitUntilFound(find.text('已删除 1 张自定义地图'));
+        expect(find.text('重导入默认区域标签/数据？'), findsNothing);
+        await tester.runAsync(() async {
+          final remainingMaps = await isar.gameMaps.where().findAll();
+          expect(remainingMaps.map((m) => m.name).toList(), ['Mirage']);
+        });
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
+
+  group('第四十三轮 R43-C7 HotkeyEditorDialog 失焦与销毁监听态复位回归', () {
+    testWidgets('R43-C7-01: 监听态失焦后复位 UI 与回调且可再次点击录键保存', (tester) async {
+      final listeningStates = <bool>[];
+      HotkeyConfig? savedConfig;
+      late BuildContext hostContext;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Builder(
+            builder: (context) {
+              hostContext = context;
+              return const Scaffold(body: Text('HotkeyFocusHost'));
+            },
+          ),
+        ),
+      );
+
+      unawaited(
+        showDialog<void>(
+          context: hostContext,
+          builder: (_) => HotkeyEditorDialog(
+            action: HotkeyAction.toggleOverlay,
+            label: '显示/隐藏悬浮窗',
+            currentConfig: const HotkeyConfig(key: LogicalKeyboardKey.keyG),
+            onListeningChanged: listeningStates.add,
+            onSave: (config) async {
+              savedConfig = config;
+              return null;
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('G'), findsOneWidget);
+      await tester.tap(find.text('G'));
+      await tester.pump();
+      expect(find.text('请按下新的快捷键组合...'), findsOneWidget);
+      expect(listeningStates, [true]);
+
+      FocusManager.instance.primaryFocus?.unfocus();
+      await tester.pumpAndSettle();
+
+      expect(find.text('请按下新的快捷键组合...'), findsNothing);
+      expect(find.text('G'), findsOneWidget);
+      expect(listeningStates, [true, false]);
+
+      await tester.tap(find.text('G'));
+      await tester.pump();
+      expect(find.text('请按下新的快捷键组合...'), findsOneWidget);
+      expect(listeningStates, [true, false, true]);
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyK);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyK);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+
+      expect(find.text('Ctrl + K'), findsOneWidget);
+      expect(listeningStates, [true, false, true, false]);
+
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(HotkeyEditorDialog), findsNothing);
+      expect(savedConfig, isNotNull);
+      expect(savedConfig!.key, LogicalKeyboardKey.keyK);
+      expect(savedConfig!.modifiers, {LogicalKeyboardKey.control});
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('R43-C7-02: 监听态直接取消关闭或销毁弹窗无异常且复位监听回调', (tester) async {
+      final cancelStates = <bool>[];
+      late BuildContext hostContext;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Builder(
+            builder: (context) {
+              hostContext = context;
+              return const Scaffold(body: Text('HotkeyCancelHost'));
+            },
+          ),
+        ),
+      );
+
+      unawaited(
+        showDialog<void>(
+          context: hostContext,
+          builder: (_) => HotkeyEditorDialog(
+            action: HotkeyAction.toggleOverlay,
+            label: '显示/隐藏悬浮窗',
+            currentConfig: const HotkeyConfig(key: LogicalKeyboardKey.keyG),
+            onListeningChanged: cancelStates.add,
+            onSave: (_) async => null,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('G'));
+      await tester.pump();
+      expect(find.text('请按下新的快捷键组合...'), findsOneWidget);
+      expect(cancelStates, [true]);
+
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(HotkeyEditorDialog), findsNothing);
+      expect(cancelStates, [true, false]);
+      expect(tester.takeException(), isNull);
+
+      final disposeStates = <bool>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: HotkeyEditorDialog(
+              action: HotkeyAction.toggleOverlay,
+              label: '显示/隐藏悬浮窗',
+              currentConfig: const HotkeyConfig(key: LogicalKeyboardKey.keyG),
+              onListeningChanged: disposeStates.add,
+              onSave: (_) async => null,
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('G'));
+      await tester.pump();
+      expect(disposeStates, [true]);
+
+      // 直接卸载正在监听的弹窗验证不会触发 setState after dispose
+      await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+      await tester.pump();
+
+      expect(find.byType(HotkeyEditorDialog), findsNothing);
+      expect(disposeStates, [true, false]);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('SystemTagEnsurer SharedPreferences 脏数据防护', () {
+    test(
+        '读取或写入非预期类型脏数据时不抛 TypeError 且能安全降级与写入自愈',
+        () async {
+      final savedCustomNames = TagDimension.getCustomNames();
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_sys_tag_dirty_prefs_');
+      final isar = await _openTestIsar(tempDir, 'sys_tag_dirty_prefs');
+      addTearDown(() async {
+        TagDimension.loadFromMap(savedCustomNames);
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(
+        name: 'Mirage',
+        backgroundPath: 'assets/backgrounds/mirage.webp',
+        iconPath: 'assets/icons/mirage_icon.svg',
+      );
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+      });
+
+      final ensurer = SystemTagEnsurer(isar);
+      final areaKey = 'tag_service.deleted_builtin_area_keys.v1.${map.id}';
+      final sysKey = 'tag_service.deleted_system_tag_uuids.v1.${map.id}';
+      const dimKey = 'tag_service.custom_dimension_names.v1';
+
+      // 验证内置区域删除键在 int 与 Map 脏数据下安全降级并可写入自愈。
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        areaKey: 42,
+      });
+      expect(await ensurer.loadDeletedBuiltinAreaKeys(map.id), isEmpty);
+      await ensurer.clearDeletedBuiltinAreaKeys(map.id, [
+        (tagUuid: 'UUID-A', layerName: 'Default'),
+      ]);
+      expect(await ensurer.loadDeletedBuiltinAreaKeys(map.id), isEmpty);
+      await ensurer.markDeletedBuiltinAreaKey(map.id, ' UUID-A ', ' Default ');
+      expect(
+        await ensurer.loadDeletedBuiltinAreaKeys(map.id),
+        {'uuid-a|default'},
+      );
+      final prefsAfterAreaMark = await SharedPreferences.getInstance();
+      expect(
+        prefsAfterAreaMark.getStringList(areaKey),
+        ['uuid-a|default'],
+      );
+
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        areaKey: <String, Object>{'bad': true},
+      });
+      expect(await ensurer.loadDeletedBuiltinAreaKeys(map.id), isEmpty);
+      await ensurer.clearDeletedBuiltinAreaKeys(map.id, [
+        (tagUuid: 'UUID-A', layerName: 'Default'),
+      ]);
+      expect(await ensurer.loadDeletedBuiltinAreaKeys(map.id), isEmpty);
+
+      // 验证混合元素 List 仅保留合法 String 且清空后移除脏键。
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        areaKey: <Object>[' UUID-A | Default ', 99, <String, Object>{'x': 1}],
+      });
+      expect(
+        await ensurer.loadDeletedBuiltinAreaKeys(map.id),
+        {'uuid-a|default'},
+      );
+      await ensurer.clearDeletedBuiltinAreaKeys(map.id, [
+        (tagUuid: 'uuid-a', layerName: 'default'),
+      ]);
+      final prefsAfterAreaClear = await SharedPreferences.getInstance();
+      expect(prefsAfterAreaClear.containsKey(areaKey), isFalse);
+
+      // 验证自定义分组名称在 int、Map 与混合 List 脏数据下安全降级并写入自愈。
+      TagDimension.loadFromMap({TagDimension.custom: '旧自定义'});
+      for (final dirtyValue in <Object>[
+        123,
+        <String, Object>{'99': 'mapValue'},
+        <Object>['{"99":"bad"}', 456],
+      ]) {
+        SharedPreferences.setMockInitialValues(<String, Object>{
+          dimKey: dirtyValue,
+        });
+        expect(await ensurer.loadCustomDimensionNames(), isEmpty);
+        await ensurer.applyPersistedCustomDimensionNames();
+        expect(TagDimension.getCustomNames(), isEmpty);
+      }
+
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        dimKey: 789,
+      });
+      await ensurer.saveCustomDimensionName(TagDimension.custom, ' 战术分组 ');
+      expect(
+        await ensurer.loadCustomDimensionNames(),
+        {TagDimension.custom: '战术分组'},
+      );
+      expect(
+        TagDimension.getCustomNames()[TagDimension.custom],
+        '战术分组',
+      );
+      final prefsAfterDimSave = await SharedPreferences.getInstance();
+      expect(prefsAfterDimSave.getString(dimKey), isA<String>());
+
+      // 验证系统标签删除 UUID 在 int、Map 与混合 List 脏数据下安全降级并写入自愈。
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        sysKey: 999,
+      });
+      expect(await ensurer.loadDeletedSystemTagUuids(map.id), isEmpty);
+      await ensurer.clearDeletedSystemTagUuids(map.id, ['SYS-1']);
+      expect(await ensurer.loadDeletedSystemTagUuids(map.id), isEmpty);
+      await ensurer.markDeletedSystemTagUuid(map.id, ' SYS-1 ');
+      expect(await ensurer.loadDeletedSystemTagUuids(map.id), {'sys-1'});
+      final prefsAfterSysMark = await SharedPreferences.getInstance();
+      expect(prefsAfterSysMark.getStringList(sysKey), ['sys-1']);
+
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        sysKey: <String, Object>{'bad': 1},
+      });
+      expect(await ensurer.loadDeletedSystemTagUuids(map.id), isEmpty);
+      await ensurer.clearDeletedSystemTagUuids(map.id, ['sys-1']);
+      expect(await ensurer.loadDeletedSystemTagUuids(map.id), isEmpty);
+
+      final blockedUuid = TagUuidService.buildSystemTagUuid(
+        mapName: map.name,
+        mapIconPath: map.iconPath,
+        dimension: TagDimension.role,
+        tagName: 'CT方',
+      );
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        dimKey: <String, Object>{'corrupted': true},
+        sysKey: <Object>[blockedUuid.toUpperCase(), 123, false],
+      });
+      expect(
+        await ensurer.loadDeletedSystemTagUuids(map.id),
+        {blockedUuid.trim().toLowerCase()},
+      );
+
+      // 验证 ensureSystemTagsForAllMaps 在脏 prefs 下不崩溃且仍尊重有效删除记录。
+      final summary = await TagService(isar).ensureSystemTagsForAllMaps();
+      expect(summary.processedMaps, 1);
+      expect(summary.addedTags, greaterThan(0));
+      final tags = await TagService(isar).getAllTags(map.id);
+      expect(
+        tags.any(
+          (t) =>
+              t.dimension == TagDimension.role &&
+              t.name == 'CT方',
+        ),
+        isFalse,
+      );
+
+      await ensurer.clearDeletedSystemTagUuids(map.id, [blockedUuid]);
+      final prefsAfterSysClear = await SharedPreferences.getInstance();
+      expect(prefsAfterSysClear.containsKey(sysKey), isFalse);
+    });
+
+    test(
+        'R50-G4 Bug#13 autoTagAllGrenades 对同名多块区域 areaMatches 按 grenadeId 去重统计',
+        () async {
+      final dir = await Directory.systemTemp.createTemp('gh_r50_g4_bug13_');
+      final isar = await _openTestIsar(
+        dir,
+        'r50_g4_bug13_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await dir.exists()) {
+          await dir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(name: 'Nuke', backgroundPath: '');
+      final upperLayer = MapLayer(name: 'Upper', assetPath: '', sortOrder: 0);
+      final lowerLayer = MapLayer(name: 'Lower', assetPath: '', sortOrder: 1);
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.putAll([upperLayer, lowerLayer]);
+        map.layers.addAll([upperLayer, lowerLayer]);
+        await map.layers.save();
+      });
+
+      String box(double min, double max) => jsonEncode([
+            {
+              'isShape': true,
+              'points': [
+                {'x': min, 'y': min},
+                {'x': max, 'y': min},
+                {'x': max, 'y': max},
+                {'x': min, 'y': max},
+              ],
+            },
+          ]);
+
+      final areaService = AreaService(isar);
+      final upperBlock = await areaService.createArea(
+        name: 'A包点',
+        colorValue: 0xFF4CAF50,
+        mapId: map.id,
+        layerId: upperLayer.id,
+        strokes: box(0.1, 0.5),
+      );
+      await areaService.createArea(
+        name: 'A包点',
+        colorValue: 0xFF4CAF50,
+        mapId: map.id,
+        layerId: null,
+        existingTagId: upperBlock.tagId,
+        strokes: box(0.2, 0.7),
+      );
+
+      final gOverlap = Grenade(
+        title: '双块重叠命中',
+        type: GrenadeType.smoke,
+        xRatio: 0.3,
+        yRatio: 0.3,
+      );
+      final gLowerOnly = Grenade(
+        title: '仅全局块命中',
+        type: GrenadeType.flash,
+        xRatio: 0.6,
+        yRatio: 0.6,
+      );
+      await isar.writeTxn(() async {
+        await isar.grenades.putAll([gOverlap, gLowerOnly]);
+        gOverlap.layer.value = upperLayer;
+        gLowerOnly.layer.value = lowerLayer;
+        await gOverlap.layer.save();
+        await gLowerOnly.layer.save();
+      });
+
+      final summary = await areaService.autoTagAllGrenades(map.id);
+      expect(summary.matchedGrenades, 2);
+      expect(summary.areaMatches['A包点'], 2);
+      expect(summary.addedLinks, 2);
+    });
+
+    test(
+        'R50-G4 Bug#14 TagService.updateTag 修改非系统标签属性时推进 updatedAt 且保持未编辑标志',
+        () async {
+      final dir = await Directory.systemTemp.createTemp('gh_r50_g4_bug14_ts_');
+      final isar = await _openTestIsar(
+        dir,
+        'r50_g4_bug14_ts_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await dir.exists()) {
+          await dir.delete(recursive: true);
+        }
+      });
+
+      final oldTime = DateTime(2026, 1, 1);
+      final map = GameMap(name: 'Mirage', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      late Tag customTag;
+      late Grenade gImported;
+      late Grenade gLocalEdited;
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+        customTag = Tag(
+          tagUuid: 'custom-rename-ts-uuid',
+          name: '原始自定义',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.custom,
+          isSystem: false,
+          mapId: map.id,
+          updated: oldTime,
+        );
+        await isar.tags.put(customTag);
+        gImported = Grenade(
+          title: '导入未编辑道具',
+          type: GrenadeType.smoke,
+          xRatio: 0.3,
+          yRatio: 0.3,
+          created: oldTime,
+          updated: oldTime,
+          hasLocalEdits: false,
+        );
+        gLocalEdited = Grenade(
+          title: '本地已编辑道具',
+          type: GrenadeType.flash,
+          xRatio: 0.5,
+          yRatio: 0.5,
+          created: oldTime,
+          updated: oldTime,
+          hasLocalEdits: true,
+        );
+        await isar.grenades.putAll([gImported, gLocalEdited]);
+        await isar.grenadeTags.putAll([
+          GrenadeTag(grenadeId: gImported.id, tagId: customTag.id),
+          GrenadeTag(grenadeId: gLocalEdited.id, tagId: customTag.id),
+        ]);
+      });
+
+      final tagService = TagService(isar);
+      // 未修改名称/颜色/维度时不推进道具时间戳。
+      await tagService.updateTag(customTag);
+      expect((await isar.grenades.get(gImported.id))!.updatedAt, oldTime);
+
+      customTag
+        ..name = '改名后自定义'
+        ..colorValue = 0xFFE91E63
+        ..dimension = TagDimension.purpose;
+      await tagService.updateTag(customTag);
+
+      final updatedImported = (await isar.grenades.get(gImported.id))!;
+      final updatedLocal = (await isar.grenades.get(gLocalEdited.id))!;
+      expect(updatedImported.updatedAt.isAfter(oldTime), isTrue);
+      expect(updatedImported.hasLocalEdits, isFalse);
+      expect(updatedLocal.updatedAt.isAfter(oldTime), isTrue);
+      expect(updatedLocal.hasLocalEdits, isTrue);
+    });
+  });
+
+  group('R51 待生效设置目录同步回归', () {
+    test('源目录无 settings.json 迁移后重启前改设置同步落盘，但目标目录不存在时安全跳过',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      final prevDesktopOverride = SettingsService.debugIsDesktopOverride;
+      SettingsService.debugIsDesktopOverride = true;
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_r51_pending_sync_');
+      final appSupportDir = Directory(p.join(rootDir.path, 'app_support'))
+        ..createSync();
+      final defaultDataDir = Directory(p.join(appSupportDir.path, 'data'));
+      final targetDir = Directory(p.join(rootDir.path, 'target'));
+      final missingDir = Directory(p.join(rootDir.path, 'missing_target'));
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async {
+        if (call.method == 'getApplicationSupportDirectory') {
+          return appSupportDir.path;
+        }
+        return rootDir.path;
+      });
+      addTearDown(() async {
+        SettingsService.debugIsDesktopOverride = prevDesktopOverride;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      final settings = SettingsService();
+      await settings.init();
+      expect(
+        File(p.join(defaultDataDir.path, 'settings.json')).existsSync(),
+        isFalse,
+      );
+
+      // 模拟首启源目录无 settings.json 时点击“立即迁移”，仅创建出目标目录
+      await DesktopSettingsStorage.moveData(
+        defaultDataDir.path,
+        targetDir.path,
+      );
+      expect(targetDir.existsSync(), isTrue);
+      final targetSettingsFile = File(p.join(targetDir.path, 'settings.json'));
+      expect(targetSettingsFile.existsSync(), isFalse);
+
+      await settings.setCustomDataPath(
+        targetDir.path,
+        syncPendingSettings: true,
+      );
+      await settings.setOverlayNavSpeed(4);
+      await settings.setOverlayOpacity(0.65);
+
+      expect(targetSettingsFile.existsSync(), isTrue);
+      final synced =
+          await DesktopSettingsStorage.loadSettingsFile(targetSettingsFile);
+      expect(synced['overlay_nav_speed'], 4);
+      expect(synced['overlay_opacity'], closeTo(0.65, 1e-9));
+
+      // 模拟重启加载新目录，重启前修改的设置已生效且不丢失
+      final restarted = SettingsService();
+      await restarted.init();
+      expect(restarted.getOverlayNavSpeed(), 4);
+      expect(restarted.getOverlayOpacity(), closeTo(0.65, 1e-9));
+
+      // 若切换为不迁移或目标目录不存在，修改设置均不得重建或误写入目标目录
+      final noMigrateDir = Directory(p.join(rootDir.path, 'no_migrate'))
+        ..createSync();
+      await restarted.setCustomDataPath(
+        noMigrateDir.path,
+        syncPendingSettings: false,
+      );
+      await restarted.setOverlayNavSpeed(1);
+      expect(
+        File(p.join(noMigrateDir.path, 'settings.json')).existsSync(),
+        isFalse,
+      );
+
+      await restarted.setCustomDataPath(
+        missingDir.path,
+        syncPendingSettings: true,
+      );
+      await restarted.setOverlayNavSpeed(2);
+      expect(missingDir.existsSync(), isFalse);
+      expect(
+        File(p.join(missingDir.path, 'settings.json')).existsSync(),
+        isFalse,
+      );
+    });
+  });
+
+  group('R53 标签区域归一化、落盘 trim、UUID 墓碑小写与内置区域优先认领', () {
+    test('R53 判重归一化统一且 TagService/AreaService 写入名称 trim', () async {
+      final dir = await Directory.systemTemp.createTemp('gh_r53_norm_trim_');
+      final isar = await _openTestIsar(
+        dir,
+        'r53_norm_trim_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await dir.exists()) {
+          await dir.delete(recursive: true);
+        }
+      });
+
+      late GameMap map;
+      late MapLayer layerA;
+      late MapLayer layerB;
+      await isar.writeTxn(() async {
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        layerA = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        layerB = MapLayer(name: 'Upper', assetPath: '', sortOrder: 1);
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.putAll([layerA, layerB]);
+        map.layers.addAll([layerA, layerB]);
+        await map.layers.save();
+      });
+
+      expect(
+        normalizeTagName('\u3000Ａ１  Mid\u3000\tDoor '),
+        'a1 mid door',
+      );
+      expect(
+        buildSystemTagKey(TagDimension.area, '  Ｍｉｄ\u3000\u3000Ｄｏｏｒ '),
+        '${TagDimension.area}|mid door',
+      );
+      expect(
+        TagUuidService.buildSystemTagUuid(
+          mapName: 'Mirage',
+          dimension: TagDimension.area,
+          tagName: '  Ａ１\u3000',
+        ),
+        TagUuidService.buildSystemTagUuid(
+          mapName: 'Mirage',
+          dimension: TagDimension.area,
+          tagName: 'a1',
+        ),
+      );
+
+      final tagService = TagService(isar);
+      final areaService = AreaService(isar);
+      const strokes =
+          '[{"isShape":true,"points":[{"x":0.1,"y":0.1},{"x":0.3,"y":0.1},{"x":0.3,"y":0.3}]}]';
+
+      final t1 = await tagService.createTag(
+        map.id,
+        '  A1 烟雾  ',
+        0xFF2196F3,
+      );
+      expect(t1.name, 'A1 烟雾');
+      expect((await isar.tags.get(t1.id))!.name, 'A1 烟雾');
+      await expectLater(
+        tagService.createTag(map.id, '  ａ１\u3000\u3000烟雾 ', 0xFF2196F3),
+        throwsStateError,
+      );
+
+      final t2 = await tagService.createTag(
+        map.id,
+        'B2 闪光',
+        0xFF2196F3,
+      );
+      t2.name = '  B2 闪光点  ';
+      await tagService.updateTag(t2);
+      expect(t2.name, 'B2 闪光点');
+      expect((await isar.tags.get(t2.id))!.name, 'B2 闪光点');
+      t2.name = '  ａ１  烟雾 ';
+      await expectLater(tagService.updateTag(t2), throwsStateError);
+
+      final area1 = await areaService.createArea(
+        name: '  Mid Door  ',
+        colorValue: 0xFF4CAF50,
+        strokes: strokes,
+        mapId: map.id,
+        layerId: layerA.id,
+      );
+      expect(area1.name, 'Mid Door');
+      expect((await isar.mapAreas.get(area1.id))!.name, 'Mid Door');
+      expect((await isar.tags.get(area1.tagId))!.name, 'Mid Door');
+      await expectLater(
+        areaService.createArea(
+          name: 'ｍｉｄ\u3000\u3000ｄｏｏｒ',
+          colorValue: 0xFF4CAF50,
+          strokes: strokes,
+          mapId: map.id,
+          layerId: layerB.id,
+        ),
+        throwsStateError,
+      );
+
+      final multiAreas = await areaService.createMultiLayerAreas(
+        name: '  Cat Walk  ',
+        colorValue: 0xFF4CAF50,
+        mapId: map.id,
+        layers: [
+          (layerId: layerA.id, strokes: strokes),
+          (layerId: layerB.id, strokes: strokes),
+        ],
+      );
+      expect(multiAreas, hasLength(2));
+      for (final area in multiAreas) {
+        expect(area.name, 'Cat Walk');
+        expect((await isar.mapAreas.get(area.id))!.name, 'Cat Walk');
+      }
+      expect((await isar.tags.get(multiAreas.first.tagId))!.name, 'Cat Walk');
+      await expectLater(
+        areaService.createMultiLayerAreas(
+          name: '  ｃａｔ\u3000ｗａｌｋ ',
+          colorValue: 0xFF4CAF50,
+          mapId: map.id,
+          layers: [(layerId: layerA.id, strokes: strokes)],
+        ),
+        throwsStateError,
+      );
+
+      final savedMulti = await areaService.saveTagBoundMultiLayerAreas(
+        mapId: map.id,
+        tagId: multiAreas.first.tagId,
+        name: '  Cat  Walk  V2  ',
+        colorValue: 0xFF4CAF50,
+        emptyLayerIds: const [],
+        activeLayers: [
+          (layerId: layerA.id, strokes: strokes),
+          (layerId: layerB.id, strokes: strokes),
+        ],
+      );
+      expect(savedMulti, isNotNull);
+      expect(
+        (await isar.tags.get(multiAreas.first.tagId))!.name,
+        'Cat  Walk  V2',
+      );
+      for (final list in savedMulti!.areasByLayerId.values) {
+        expect(list.single.name, 'Cat  Walk  V2');
+      }
+      await expectLater(
+        areaService.saveTagBoundMultiLayerAreas(
+          mapId: map.id,
+          tagId: multiAreas.first.tagId,
+          name: 'ｍｉｄ\u3000ｄｏｏｒ',
+          colorValue: 0xFF4CAF50,
+          emptyLayerIds: const [],
+          activeLayers: [(layerId: layerA.id, strokes: strokes)],
+        ),
+        throwsStateError,
+      );
+
+      await areaService.updateArea(
+        area: area1,
+        name: '  Mid  Door  New  ',
+        colorValue: 0xFF4CAF50,
+        strokes: strokes,
+        layerId: layerA.id,
+      );
+      expect(area1.name, 'Mid  Door  New');
+      expect((await isar.mapAreas.get(area1.id))!.name, 'Mid  Door  New');
+      expect((await isar.tags.get(area1.tagId))!.name, 'Mid  Door  New');
+      await expectLater(
+        areaService.updateArea(
+          area: area1,
+          name: 'ｃａｔ\u3000ｗａｌｋ\u3000ｖ２',
+          colorValue: 0xFF4CAF50,
+          strokes: strokes,
+          layerId: layerA.id,
+        ),
+        throwsStateError,
+      );
+    });
+
+    test('R53 墓碑与防复活黑名单构造、写入及清理统一小写 tagUuid', () async {
+      final dir = await Directory.systemTemp.createTemp('gh_r53_uuid_lower_');
+      final isar = await _openTestIsar(
+        dir,
+        'r53_uuid_lower_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await dir.exists()) {
+          await dir.delete(recursive: true);
+        }
+      });
+
+      const upperUuidTag = 'ABCDEF01-1111-2222-3333-444455556666';
+      const lowerUuidTag = 'abcdef01-1111-2222-3333-444455556666';
+      const upperUuidArea = 'FEDCBA98-1111-2222-3333-444455556666';
+      const lowerUuidArea = 'fedcba98-1111-2222-3333-444455556666';
+      const upperUuidRestore = 'AAAABBBB-1111-2222-3333-444455556666';
+      const lowerUuidRestore = 'aaaabbbb-1111-2222-3333-444455556666';
+
+      late GameMap map;
+      late MapLayer layerDefault;
+      late Tag tagDel;
+      late Tag areaTagDel;
+      late Tag restoreTag;
+      late MapArea areaDel;
+      await isar.writeTxn(() async {
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        layerDefault = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layerDefault);
+        map.layers.add(layerDefault);
+        await map.layers.save();
+
+        tagDel = Tag(
+          tagUuid: upperUuidTag,
+          name: '系统区A',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          isSystem: true,
+          mapId: map.id,
+        );
+        areaTagDel = Tag(
+          tagUuid: upperUuidArea,
+          name: '系统区B',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          isSystem: true,
+          mapId: map.id,
+        );
+        restoreTag = Tag(
+          tagUuid: upperUuidRestore,
+          name: '系统区C',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          isSystem: true,
+          mapId: map.id,
+        );
+        await isar.tags.putAll([tagDel, areaTagDel, restoreTag]);
+
+        areaDel = MapArea(
+          name: '系统区B',
+          colorValue: 0xFF4CAF50,
+          strokes:
+              '[{"isShape":true,"points":[{"x":0.1,"y":0.1},{"x":0.2,"y":0.1},{"x":0.2,"y":0.2}]}]',
+          mapId: map.id,
+          layerId: layerDefault.id,
+          tagId: areaTagDel.id,
+          createdAt: DateTime.now(),
+        );
+        final areaTagLink = MapArea(
+          name: '系统区A',
+          colorValue: 0xFF4CAF50,
+          strokes:
+              '[{"isShape":true,"points":[{"x":0.3,"y":0.3},{"x":0.4,"y":0.3},{"x":0.4,"y":0.4}]}]',
+          mapId: map.id,
+          layerId: layerDefault.id,
+          tagId: tagDel.id,
+          createdAt: DateTime.now(),
+        );
+        await isar.mapAreas.putAll([areaDel, areaTagLink]);
+      });
+
+      final tagService = TagService(isar);
+      final areaService = AreaService(isar);
+
+      // 验证 deleteTag 与 deleteArea 写入的墓碑与黑名单均为小写 UUID。
+      await tagService.deleteTag(tagDel.id);
+      await areaService.deleteArea(areaDel, deleteTag: true);
+
+      final prefs = await SharedPreferences.getInstance();
+      final deletedTagPrefs = prefs.getStringList(
+        'tag_service.deleted_system_tag_uuids.v1.${map.id}',
+      );
+      final deletedAreaPrefs = prefs.getStringList(
+        'tag_service.deleted_builtin_area_keys.v1.${map.id}',
+      );
+      expect(deletedTagPrefs, containsAll([lowerUuidTag, lowerUuidArea]));
+      expect(
+        deletedAreaPrefs,
+        containsAll(['$lowerUuidTag|default', '$lowerUuidArea|default']),
+      );
+
+      final tombstones = await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const {
+          LanSyncEntityTombstoneType.tag,
+          LanSyncEntityTombstoneType.area,
+        },
+      );
+      final tagTombstoneA =
+          tombstones['${LanSyncEntityTombstoneType.tag}|$lowerUuidTag'];
+      final areaTombstoneA =
+          tombstones['${LanSyncEntityTombstoneType.area}|$lowerUuidTag|default'];
+      final tagTombstoneB =
+          tombstones['${LanSyncEntityTombstoneType.tag}|$lowerUuidArea'];
+      final areaTombstoneB = tombstones[
+          '${LanSyncEntityTombstoneType.area}|$lowerUuidArea|default'];
+      expect(tagTombstoneA, isNotNull);
+      expect(tagTombstoneA!.entityKey, lowerUuidTag);
+      expect(tagTombstoneA.payload['tagUuid'], lowerUuidTag);
+      expect(areaTombstoneA, isNotNull);
+      expect(areaTombstoneA!.entityKey, '$lowerUuidTag|default');
+      expect(areaTombstoneA.payload['tagUuid'], lowerUuidTag);
+      expect(tagTombstoneB, isNotNull);
+      expect(tagTombstoneB!.entityKey, lowerUuidArea);
+      expect(tagTombstoneB.payload['tagUuid'], lowerUuidArea);
+      expect(areaTombstoneB, isNotNull);
+      expect(areaTombstoneB!.entityKey, '$lowerUuidArea|default');
+      expect(areaTombstoneB.payload['tagUuid'], lowerUuidArea);
+
+      // 预设小写墓碑与黑名单后，用大写 UUID 标签重建区域应能清理对应小写墓碑与黑名单。
+      await SystemTagEnsurer(isar).markDeletedBuiltinAreaKey(
+        map.id,
+        lowerUuidRestore,
+        'Default',
+      );
+      await LanSyncLocalStore().upsertEntityTombstones([
+        LanSyncEntityTombstoneEntry(
+          entityType: LanSyncEntityTombstoneType.tag,
+          entityKey: lowerUuidRestore,
+          mapName: 'Mirage',
+          deletedAt: 1700000000000,
+          payload: {'tagUuid': lowerUuidRestore},
+        ),
+        LanSyncEntityTombstoneEntry(
+          entityType: LanSyncEntityTombstoneType.area,
+          entityKey: '$lowerUuidRestore|default',
+          mapName: 'Mirage',
+          deletedAt: 1700000000000,
+          payload: {'tagUuid': lowerUuidRestore, 'layerName': 'Default'},
+        ),
+      ]);
+      await areaService.createArea(
+        name: '系统区C',
+        colorValue: 0xFF4CAF50,
+        strokes:
+            '[{"isShape":true,"points":[{"x":0.5,"y":0.5},{"x":0.6,"y":0.5},{"x":0.6,"y":0.6}]}]',
+        mapId: map.id,
+        layerId: layerDefault.id,
+        existingTagId: restoreTag.id,
+      );
+      final afterRestoreTombstones =
+          await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const {
+          LanSyncEntityTombstoneType.tag,
+          LanSyncEntityTombstoneType.area,
+        },
+      );
+      expect(
+        afterRestoreTombstones
+            .containsKey('${LanSyncEntityTombstoneType.tag}|$lowerUuidRestore'),
+        isFalse,
+      );
+      expect(
+        afterRestoreTombstones.containsKey(
+          '${LanSyncEntityTombstoneType.area}|$lowerUuidRestore|default',
+        ),
+        isFalse,
+      );
+      final remainingBlacklist =
+          await SystemTagEnsurer(isar).loadDeletedBuiltinAreaKeys(map.id);
+      expect(
+        remainingBlacklist.contains('$lowerUuidRestore|default'),
+        isFalse,
+      );
+    });
+
+    test('R53 BuiltinAreaImporter 优先按 tagUuid 匹配自定义改名系统标签并去重预设名',
+        () async {
+      final dir = await Directory.systemTemp.createTemp('gh_r53_importer_');
+      final isar = await _openTestIsar(
+        dir,
+        'r53_importer_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await dir.exists()) {
+          await dir.delete(recursive: true);
+        }
+      });
+
+      final mirageFloors = builtinAreaRegionPresets['mirage']!;
+      final firstFloor = mirageFloors.entries.first;
+      final firstPreset = firstFloor.value.first;
+      var targetFloorAsset = firstPreset.floorKey ?? firstFloor.key;
+      if (firstPreset.floorStrokesJson != null) {
+        final decodedFloors =
+            jsonDecode(firstPreset.floorStrokesJson!) as Map<String, dynamic>;
+        targetFloorAsset = decodedFloors.keys.first;
+      }
+
+      final expectedUuid = TagUuidService.buildSystemTagUuid(
+        mapName: 'Mirage',
+        mapIconPath: 'assets/icons/mirage_icon.svg',
+        dimension: TagDimension.area,
+        tagName: firstPreset.name,
+      );
+
+      late GameMap mirage;
+      late Tag renamedSysTag;
+      await isar.writeTxn(() async {
+        mirage = GameMap(
+          name: 'Mirage',
+          backgroundPath: 'assets/maps/mirage.svg',
+          iconPath: 'assets/icons/mirage_icon.svg',
+        );
+        final layer = MapLayer(
+          name: 'Default',
+          assetPath: targetFloorAsset,
+          sortOrder: 0,
+        );
+        await isar.gameMaps.put(mirage);
+        await isar.mapLayers.put(layer);
+        layer.map.value = mirage;
+        await layer.map.save();
+        mirage.layers.add(layer);
+        await mirage.layers.save();
+
+        // 自定义改名但保留系统 tagUuid（故意用大写测试大小写归一化匹配）。
+        renamedSysTag = Tag(
+          tagUuid: expectedUuid.toUpperCase(),
+          name: '自定义改名预设区',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          isSystem: true,
+          mapId: mirage.id,
+        );
+        await isar.tags.put(renamedSysTag);
+      });
+
+      final importer = BuiltinAreaImporter(isar);
+      // 直接调用 importMissingAreasForMap 验证优先通过 normalizeTagUuid(expectedUuid) 认领。
+      await importer.importMissingAreasForMap(mirage);
+      final areas = await isar.mapAreas
+          .filter()
+          .tagIdEqualTo(renamedSysTag.id)
+          .findAll();
+      expect(areas, isNotEmpty);
+
+      // 再调用 initializeForAllMaps 验证不会因改名而重复新建同名系统标签，且归一化去重生效。
+      await importer.initializeForAllMaps();
+      final areaTags = await isar.tags
+          .filter()
+          .mapIdEqualTo(mirage.id)
+          .dimensionEqualTo(TagDimension.area)
+          .findAll();
+      final uuidHits = areaTags
+          .where((t) => normalizeTagUuid(t.tagUuid) == normalizeTagUuid(expectedUuid))
+          .toList();
+      expect(uuidHits, hasLength(1));
+      expect(uuidHits.single.id, renamedSysTag.id);
+      expect(uuidHits.single.tagUuid, expectedUuid);
+
+      final presetNames = mapAreaPresets['mirage'] ?? const <String>[];
+      final normalizedAreaTagNames =
+          areaTags.map((t) => normalizeTagName(t.name)).toSet();
+      expect(
+        normalizedAreaTagNames.contains(normalizeTagName(firstPreset.name)),
+        isFalse,
+      );
+      expect(areaTags.length, greaterThanOrEqualTo(presetNames.length));
+    });
+  });
+
+  group('R54 HotkeyConfig.tryFromJson 修饰键白名单回归', () {
+    test(
+        'R54-D1 HotkeyConfig.tryFromJson 过滤普通按键 keyId 避免混入 modifiers，且同步保护 getHotkeys 与 decodeHotkeys',
+        () async {
+      // 1) 混入普通按键 keyA / space 与合法修饰键 alt / shiftLeft 时，仅保留合法修饰键
+      final mixed = HotkeyConfig.tryFromJson({
+        'keyId': LogicalKeyboardKey.keyG.keyId,
+        'modifierIds': [
+          LogicalKeyboardKey.keyA.keyId,
+          LogicalKeyboardKey.alt.keyId,
+          LogicalKeyboardKey.space.keyId,
+          LogicalKeyboardKey.shiftLeft.keyId,
+        ],
+      });
+      expect(mixed, isNotNull);
+      expect(mixed!.key, LogicalKeyboardKey.keyG);
+      expect(
+        mixed.modifiers,
+        equals({LogicalKeyboardKey.alt, LogicalKeyboardKey.shiftLeft}),
+      );
+      expect(mixed.toDisplayString(), 'Alt + Shift + G');
+
+      // 2) modifierIds 全为普通按键时仅保留主键，未知 keyId 仍返回 null
+      final onlyNonModifier = HotkeyConfig.tryFromJson({
+        'keyId': LogicalKeyboardKey.keyK.keyId,
+        'modifierIds': [LogicalKeyboardKey.keyA.keyId],
+      });
+      expect(onlyNonModifier, isNotNull);
+      expect(onlyNonModifier!.key, LogicalKeyboardKey.keyK);
+      expect(onlyNonModifier.modifiers, isEmpty);
+      expect(
+        HotkeyConfig.tryFromJson(const {
+          'keyId': 0x00000067,
+          'modifierIds': [0x88888888],
+        }),
+        isNull,
+      );
+
+      // 3) SettingsService.getHotkeys 与 OverlayInitConfig.decodeHotkeys 均应自动过滤普通按键修饰项
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SettingsService.debugIsDesktopOverride = false;
+      addTearDown(() {
+        SettingsService.debugIsDesktopOverride = null;
+      });
+      final pollutedHotkeysJson = {
+        HotkeyAction.toggleOverlay.name: {
+          'keyId': LogicalKeyboardKey.keyH.keyId,
+          'modifierIds': [
+            LogicalKeyboardKey.keyA.keyId,
+            LogicalKeyboardKey.control.keyId,
+          ],
+        },
+      };
+      SharedPreferences.setMockInitialValues({
+        'desktop_hotkeys': jsonEncode(pollutedHotkeysJson),
+      });
+      final settings = SettingsService();
+      await settings.init();
+      final loaded = settings.getHotkeys();
+      expect(loaded[HotkeyAction.toggleOverlay]?.key, LogicalKeyboardKey.keyH);
+      expect(
+        loaded[HotkeyAction.toggleOverlay]?.modifiers,
+        equals({LogicalKeyboardKey.control}),
+      );
+
+      final decoded = OverlayInitConfig.decodeHotkeys(pollutedHotkeysJson);
+      expect(decoded[HotkeyAction.toggleOverlay]?.key, LogicalKeyboardKey.keyH);
+      expect(
+        decoded[HotkeyAction.toggleOverlay]?.modifiers,
+        equals({LogicalKeyboardKey.control}),
+      );
+    });
+  });
 }
 
 class _SettingsGateWriteTxnIsar implements Isar {
@@ -4262,14 +8540,20 @@ class _AsyncControlledSettingsService extends SettingsService {
   });
 
   @override
-  Future<void> setCustomDataPath(String? path) async {
+  Future<void> setCustomDataPath(
+    String? path, {
+    bool syncPendingSettings = false,
+  }) async {
     if (enableGates) {
       setCustomDataPathEntered = true;
       if (!customDataPathGate.isCompleted) {
         await customDataPathGate.future;
       }
     }
-    await super.setCustomDataPath(path);
+    await super.setCustomDataPath(
+      path,
+      syncPendingSettings: syncPendingSettings,
+    );
   }
 
   @override
@@ -4348,8 +8632,51 @@ class _SwitchAwaitControlledSettingsService extends SettingsService {
   }
 
   @override
-  Future<void> setCustomDataPath(String? path) async {
-    await super.setCustomDataPath(path);
+  Future<void> setCustomDataPath(
+    String? path, {
+    bool syncPendingSettings = false,
+  }) async {
+    await super.setCustomDataPath(
+      path,
+      syncPendingSettings: syncPendingSettings,
+    );
     customPathClearedOrUpdated = true;
+  }
+}
+
+class _SpyWindowService extends WindowService {
+  int addCount = 0;
+  int removeCount = 0;
+  final Set<Future<void> Function()> _trackedHooks = {};
+
+  _SpyWindowService(super.settings);
+
+  int get activeHookCount => _trackedHooks.length;
+
+  @override
+  void addBeforeCloseDatabaseHook(Future<void> Function() hook) {
+    addCount++;
+    _trackedHooks.add(hook);
+    super.addBeforeCloseDatabaseHook(hook);
+  }
+
+  @override
+  void removeBeforeCloseDatabaseHook(Future<void> Function() hook) {
+    removeCount++;
+    _trackedHooks.remove(hook);
+    super.removeBeforeCloseDatabaseHook(hook);
+  }
+}
+
+class _DelayedDirPicker extends FilePicker {
+  Future<String?>? nextFuture;
+
+  @override
+  Future<String?> getDirectoryPath({
+    String? dialogTitle,
+    bool lockParentWindow = false,
+    String? initialDirectory,
+  }) async {
+    return await (nextFuture ?? Future<String?>.value(null));
   }
 }

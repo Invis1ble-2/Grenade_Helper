@@ -3,6 +3,21 @@ import 'package:flutter/material.dart';
 import '../../models/tag.dart';
 import '../../widgets/color_picker_widget.dart';
 
+class _TagDialogCloseGuard {
+  bool _isClosing = false;
+
+  bool canClose(BuildContext context) =>
+      context.mounted &&
+      !_isClosing &&
+      (ModalRoute.of(context)?.isCurrent ?? true);
+
+  void pop<T>(BuildContext context, [T? result]) {
+    if (!canClose(context)) return;
+    _isClosing = true;
+    Navigator.pop<T>(context, result);
+  }
+}
+
 /// 可复用的地图区域模板选项。
 class AreaTemplateOption {
   final int areaId;
@@ -34,6 +49,7 @@ class TagEditDialog extends StatefulWidget {
 }
 
 class _TagEditDialogState extends State<TagEditDialog> {
+  final _closeGuard = _TagDialogCloseGuard();
   late TextEditingController _nameController;
   late int _selectedColor;
   late int _selectedDimension;
@@ -74,14 +90,24 @@ class _TagEditDialogState extends State<TagEditDialog> {
         const SizedBox(height: 16),
         DropdownButtonFormField<String>(
           initialValue: _areaSetupMode,
+          isExpanded: true,
           decoration: const InputDecoration(
             labelText: '区域数据快捷操作',
             border: OutlineInputBorder(),
           ),
           items: const [
-            DropdownMenuItem(value: 'none', child: Text('仅创建标签（稍后配置）')),
-            DropdownMenuItem(value: 'edit', child: Text('立即绘制区域')),
-            DropdownMenuItem(value: 'reuse', child: Text('复用已有区域数据')),
+            DropdownMenuItem(
+              value: 'none',
+              child: Text('仅创建标签（稍后配置）', overflow: TextOverflow.ellipsis),
+            ),
+            DropdownMenuItem(
+              value: 'edit',
+              child: Text('立即绘制区域', overflow: TextOverflow.ellipsis),
+            ),
+            DropdownMenuItem(
+              value: 'reuse',
+              child: Text('复用已有区域数据', overflow: TextOverflow.ellipsis),
+            ),
           ],
           onChanged: (val) {
             if (val == null) return;
@@ -115,6 +141,7 @@ class _TagEditDialogState extends State<TagEditDialog> {
           else
             DropdownButtonFormField<int>(
               initialValue: _sourceAreaId,
+              isExpanded: true,
               decoration: const InputDecoration(
                 labelText: '选择已有区域数据',
                 border: OutlineInputBorder(),
@@ -144,6 +171,7 @@ class _TagEditDialogState extends State<TagEditDialog> {
   }
 
   void _submit() {
+    if (!_closeGuard.canClose(context)) return;
     final name = _nameController.text.trim();
     if (name.isEmpty) {
       ScaffoldMessenger.of(context)
@@ -157,7 +185,7 @@ class _TagEditDialogState extends State<TagEditDialog> {
           .showSnackBar(const SnackBar(content: Text('请选择要复用的区域数据')));
       return;
     }
-    Navigator.pop(context, {
+    _closeGuard.pop<Map<String, dynamic>>(context, {
       'action': 'save',
       'name': name,
       'color': _selectedColor,
@@ -172,74 +200,80 @@ class _TagEditDialogState extends State<TagEditDialog> {
   Widget build(BuildContext context) {
     final isEdit = widget.initialName != null;
     return AlertDialog(
+      scrollable: true,
       title: Text(isEdit ? '编辑标签' : '新建标签'),
       content: SizedBox(
         width: 300,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              TextField(
-                controller: _nameController,
-                decoration: const InputDecoration(
-                  labelText: '标签名称',
-                  border: OutlineInputBorder(),
-                ),
-                autofocus: true,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _nameController,
+              decoration: const InputDecoration(
+                labelText: '标签名称',
+                border: OutlineInputBorder(),
               ),
-              const SizedBox(height: 16),
-              DropdownButtonFormField<int>(
-                initialValue: _selectedDimension,
-                decoration: const InputDecoration(
-                  labelText: '标签分组',
-                  border: OutlineInputBorder(),
-                ),
-                items: _availableDimensions
-                    .map(
-                      (dim) => DropdownMenuItem(
-                        value: dim,
-                        child: Text(TagDimension.getName(dim)),
+              autofocus: true,
+            ),
+            const SizedBox(height: 16),
+            DropdownButtonFormField<int>(
+              initialValue: _selectedDimension,
+              isExpanded: true,
+              decoration: const InputDecoration(
+                labelText: '标签分组',
+                border: OutlineInputBorder(),
+              ),
+              items: _availableDimensions
+                  .map(
+                    (dim) => DropdownMenuItem(
+                      value: dim,
+                      child: Text(
+                        TagDimension.getName(dim),
+                        overflow: TextOverflow.ellipsis,
                       ),
-                    )
-                    .toList(),
-                onChanged: (val) {
-                  if (val == null) return;
-                  setState(() {
-                    _selectedDimension = val;
-                    if (_selectedDimension != TagDimension.area) {
-                      _areaSetupMode = 'none';
-                      _sourceAreaId = null;
-                    }
-                  });
-                },
-              ),
-              if (_selectedDimension == TagDimension.area)
-                _buildAreaSetupSection(),
-              const SizedBox(height: 16),
-              const Text(
-                '标签颜色',
-                style: TextStyle(fontSize: 12, color: Colors.grey),
-              ),
-              const SizedBox(height: 8),
-              TagColorPicker(
-                initialColor: _selectedColor,
-                onColorSelected: (c) => _selectedColor = c,
-                showPreview: false,
-              ),
-            ],
-          ),
+                    ),
+                  )
+                  .toList(),
+              onChanged: (val) {
+                if (val == null) return;
+                setState(() {
+                  _selectedDimension = val;
+                  if (_selectedDimension != TagDimension.area) {
+                    _areaSetupMode = 'none';
+                    _sourceAreaId = null;
+                  }
+                });
+              },
+            ),
+            if (_selectedDimension == TagDimension.area)
+              _buildAreaSetupSection(),
+            const SizedBox(height: 16),
+            const Text(
+              '标签颜色',
+              style: TextStyle(fontSize: 12, color: Colors.grey),
+            ),
+            const SizedBox(height: 8),
+            TagColorPicker(
+              initialColor: _selectedColor,
+              onColorSelected: (c) => _selectedColor = c,
+              showPreview: false,
+            ),
+          ],
         ),
       ),
       actions: [
         if (isEdit)
           TextButton(
-            onPressed: () => Navigator.pop(context, {'action': 'delete'}),
+            onPressed: () => _closeGuard.pop<Map<String, dynamic>>(
+              context,
+              {'action': 'delete'},
+            ),
             style: TextButton.styleFrom(foregroundColor: Colors.red),
             child: const Text('删除'),
           ),
         TextButton(
-          onPressed: () => Navigator.pop(context),
+          onPressed: () => _closeGuard.pop(context),
           child: const Text('取消'),
         ),
         ElevatedButton(
@@ -260,20 +294,22 @@ Future<Map<String, dynamic>?> showDeleteTagConfirmDialog(
   final deleteRelatedAreas = relatedAreaCount > 0;
   final areaHint =
       deleteRelatedAreas ? '\n关联的 $relatedAreaCount 条区域数据也将一并删除。' : '';
+  final closeGuard = _TagDialogCloseGuard();
   return showDialog<Map<String, dynamic>>(
     context: context,
     builder: (ctx) => AlertDialog(
+      scrollable: true,
       title: const Text('删除标签'),
       content: Text(
         '确定要删除标签 "${tag.name}" 吗？${tag.isSystem ? "\n(警告：这是一个系统预设标签)" : ""}\n关联的道具标签也将被移除。$areaHint',
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(ctx),
+          onPressed: () => closeGuard.pop(ctx),
           child: const Text('取消'),
         ),
         ElevatedButton(
-          onPressed: () => Navigator.pop(ctx, {
+          onPressed: () => closeGuard.pop<Map<String, dynamic>>(ctx, {
             'confirm': true,
             'deleteRelatedAreas': deleteRelatedAreas,
           }),
@@ -310,6 +346,7 @@ class _RenameTagGroupDialog extends StatefulWidget {
 }
 
 class _RenameTagGroupDialogState extends State<_RenameTagGroupDialog> {
+  final _closeGuard = _TagDialogCloseGuard();
   late final TextEditingController _controller;
 
   @override
@@ -327,6 +364,7 @@ class _RenameTagGroupDialogState extends State<_RenameTagGroupDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
+      scrollable: true,
       title: const Text('重命名分组'),
       content: TextField(
         controller: _controller,
@@ -339,15 +377,16 @@ class _RenameTagGroupDialogState extends State<_RenameTagGroupDialog> {
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(context, ''),
+          onPressed: () => _closeGuard.pop<String>(context, ''),
           child: const Text('恢复默认'),
         ),
         TextButton(
-          onPressed: () => Navigator.pop(context),
+          onPressed: () => _closeGuard.pop(context),
           child: const Text('取消'),
         ),
         ElevatedButton(
-          onPressed: () => Navigator.pop(context, _controller.text.trim()),
+          onPressed: () =>
+              _closeGuard.pop<String>(context, _controller.text.trim()),
           child: const Text('保存'),
         ),
       ],

@@ -22,6 +22,7 @@ class LanSyncReceiveController extends ChangeNotifier {
   HttpServer? _server;
   bool _disposed = false;
   bool _isStarting = false;
+  int _startEpoch = 0;
   String? _lastError;
   final List<String> _localIps = [];
   final List<LanReceivedPackageTask> _tasks = [];
@@ -31,15 +32,38 @@ class LanSyncReceiveController extends ChangeNotifier {
   bool _requireAuthForUpload = false;
   String? _activePairCode;
   int? _activePairCodeExpireAtMs;
+  final Future<HttpServer> Function(
+    Object address,
+    int port, {
+    bool shared,
+  }) _bindServer;
+  final Future<List<NetworkInterface>> Function()? _listInterfaces;
   late final LanReceiveRequestRouter _router =
       LanReceiveRequestRouter(_ControllerRouterDelegate(this));
 
   LanSyncReceiveController({
     required this.isar,
     String? stableNodeId,
-  }) : _localNodeId = (stableNodeId ?? '').trim().isEmpty
+    @visibleForTesting
+    Future<HttpServer> Function(
+      Object address,
+      int port, {
+      bool shared,
+    })? serverBinder,
+    Future<List<NetworkInterface>> Function()? interfaceLister,
+  })  : _localNodeId = (stableNodeId ?? '').trim().isEmpty
             ? 'node_${LanSyncAuth.generateSecret(bytes: 9)}'
-            : stableNodeId!.trim();
+            : stableNodeId!.trim(),
+        _bindServer = serverBinder ?? _defaultBindServer,
+        _listInterfaces = interfaceLister;
+
+  static Future<HttpServer> _defaultBindServer(
+    Object address,
+    int port, {
+    bool shared = false,
+  }) {
+    return HttpServer.bind(address, port, shared: shared);
+  }
 
   bool get isStarting => _isStarting;
   bool get isRunning => _server != null;
@@ -112,14 +136,17 @@ class LanSyncReceiveController extends ChangeNotifier {
 
   Future<void> refreshLocalIps() async {
     try {
-      final interfaces = await NetworkInterface.list(
-        type: InternetAddressType.IPv4,
-        includeLoopback: false,
-      );
+      final interfaces = await (_listInterfaces?.call() ??
+          NetworkInterface.list(
+            type: InternetAddressType.IPv4,
+            includeLoopback: false,
+          ));
       final next = <String>{};
       for (final iface in interfaces) {
         for (final addr in iface.addresses) {
-          if (addr.isLoopback || addr.type != InternetAddressType.IPv4) {
+          if (addr.isLoopback ||
+              addr.isLinkLocal ||
+              addr.type != InternetAddressType.IPv4) {
             continue;
           }
           next.add(addr.address);
@@ -136,8 +163,9 @@ class LanSyncReceiveController extends ChangeNotifier {
   }
 
   Future<void> start({int preferredPort = 39527}) async {
-    if (isRunning || _isStarting) return;
+    if (_disposed || isRunning || _isStarting) return;
 
+    final epoch = ++_startEpoch;
     _isStarting = true;
     _lastError = null;
     notifyListeners();
@@ -145,20 +173,23 @@ class LanSyncReceiveController extends ChangeNotifier {
     try {
       HttpServer server;
       try {
-        server = await HttpServer.bind(
+        server = await _bindServer(
           InternetAddress.anyIPv4,
           preferredPort,
           shared: true,
         );
       } on SocketException {
-        server = await HttpServer.bind(
+        if (_disposed || epoch != _startEpoch) {
+          return;
+        }
+        server = await _bindServer(
           InternetAddress.anyIPv4,
           0,
           shared: true,
         );
       }
 
-      if (_disposed) {
+      if (_disposed || epoch != _startEpoch) {
         await server.close(force: true);
         return;
       }
@@ -167,25 +198,78 @@ class LanSyncReceiveController extends ChangeNotifier {
       server.listen(
         (request) => unawaited(_router.handleRequest(request)),
         onError: (Object e, StackTrace st) {
+          if (_disposed || !identical(_server, server)) return;
           _lastError = '接收服务异常: $e';
           notifyListeners();
+        },
+        onDone: () {
+          if (!identical(_server, server)) return;
+          _server = null;
+          if (!_disposed) {
+            notifyListeners();
+          }
         },
       );
 
       await refreshLocalIps();
+      if (_disposed || epoch != _startEpoch) {
+        if (identical(_server, server)) {
+          _server = null;
+        }
+        await server.close(force: true);
+        return;
+      }
     } catch (e) {
-      _lastError = '启动接收服务失败: $e';
+      if (!_disposed && epoch == _startEpoch) {
+        _lastError = '启动接收服务失败: $e';
+      }
     } finally {
-      _isStarting = false;
+      if (epoch == _startEpoch) {
+        _isStarting = false;
+      }
       notifyListeners();
     }
   }
 
   Future<void> stop() async {
+    _startEpoch++;
+    _isStarting = false;
     final server = _server;
     _server = null;
     if (server != null) {
       await server.close(force: true);
+    }
+    for (var i = 0; i < _incomingRequests.length; i++) {
+      final req = _incomingRequests[i];
+      if (req.status == LanIncomingTransferRequestStatus.pending ||
+          req.status == LanIncomingTransferRequestStatus.approved ||
+          req.status == LanIncomingTransferRequestStatus.uploading) {
+        _incomingRequests[i] = req.copyWith(
+          status: LanIncomingTransferRequestStatus.rejected,
+          message: '接收方已关闭接收模式',
+        );
+      }
+    }
+    final removedTasks = <LanReceivedPackageTask>[];
+    _tasks.removeWhere((task) {
+      final shouldRemove = task.status == LanReceiveTaskStatus.receiving ||
+          task.status == LanReceiveTaskStatus.failed;
+      if (shouldRemove) {
+        removedTasks.add(task);
+      }
+      return shouldRemove;
+    });
+    for (final task in removedTasks) {
+      final path = task.filePath.trim();
+      if (path.isEmpty) continue;
+      try {
+        final file = File(path);
+        if (await file.exists()) {
+          await file.delete();
+        }
+      } catch (e) {
+        debugPrint('[LanSync] Failed to delete stopped task file: $e');
+      }
     }
     notifyListeners();
   }
@@ -230,6 +314,12 @@ class LanSyncReceiveController extends ChangeNotifier {
   }
 
   Future<void> approveIncomingRequest(String requestId) async {
+    if (!isRunning || _disposed) return;
+    final current = _findIncomingRequest(requestId);
+    if (current == null ||
+        current.status != LanIncomingTransferRequestStatus.pending) {
+      return;
+    }
     await markIncomingRequestStatus(
       requestId,
       LanIncomingTransferRequestStatus.approved,
@@ -241,6 +331,14 @@ class LanSyncReceiveController extends ChangeNotifier {
     String requestId, {
     String? message,
   }) async {
+    if (!isRunning || _disposed) return;
+    final current = _findIncomingRequest(requestId);
+    if (current == null) return;
+    final canReject =
+        current.status == LanIncomingTransferRequestStatus.pending ||
+            current.status == LanIncomingTransferRequestStatus.approved ||
+            current.status == LanIncomingTransferRequestStatus.uploading;
+    if (!canReject) return;
     await markIncomingRequestStatus(
       requestId,
       LanIncomingTransferRequestStatus.rejected,
@@ -321,6 +419,8 @@ class LanSyncReceiveController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _startEpoch++;
+    _isStarting = false;
     final server = _server;
     _server = null;
     if (server != null) {
@@ -351,6 +451,9 @@ class _ControllerRouterDelegate implements LanReceiveRouterDelegate {
 
   @override
   bool get isDisposed => _controller._disposed;
+
+  @override
+  bool get isRunning => _controller.isRunning;
 
   @override
   Isar get isar => _controller.isar;
@@ -386,12 +489,32 @@ class _ControllerRouterDelegate implements LanReceiveRouterDelegate {
   LanIncomingTransferRequest? findIncomingRequest(String id) =>
       _controller._findIncomingRequest(id);
 
+  static const int _maxRetainedItems = 100;
+
+  static bool _isTerminalIncomingStatus(LanIncomingTransferRequestStatus status) {
+    return status == LanIncomingTransferRequestStatus.rejected ||
+        status == LanIncomingTransferRequestStatus.imported ||
+        status == LanIncomingTransferRequestStatus.importFailed ||
+        status == LanIncomingTransferRequestStatus.importCancelled ||
+        status == LanIncomingTransferRequestStatus.expired;
+  }
+
+  static bool _isTerminalTaskStatus(LanReceiveTaskStatus status) {
+    return status == LanReceiveTaskStatus.imported ||
+        status == LanReceiveTaskStatus.failed;
+  }
+
   @override
   void prependIncomingRequest(LanIncomingTransferRequest incoming) {
     _controller._incomingRequests.insert(0, incoming);
-    if (_controller._incomingRequests.length > 100) {
-      _controller._incomingRequests
-          .removeRange(100, _controller._incomingRequests.length);
+    while (_controller._incomingRequests.length > _maxRetainedItems) {
+      final terminalIdx = _controller._incomingRequests
+          .lastIndexWhere((req) => _isTerminalIncomingStatus(req.status));
+      if (terminalIdx >= 0) {
+        _controller._incomingRequests.removeAt(terminalIdx);
+      } else {
+        _controller._incomingRequests.removeLast();
+      }
     }
     _controller.notifyListeners();
   }
@@ -416,6 +539,12 @@ class _ControllerRouterDelegate implements LanReceiveRouterDelegate {
   @override
   void prependTask(LanReceivedPackageTask task) {
     _controller._tasks.insert(0, task);
+    while (_controller._tasks.length > _maxRetainedItems) {
+      final terminalIdx = _controller._tasks
+          .lastIndexWhere((item) => _isTerminalTaskStatus(item.status));
+      if (terminalIdx < 0) break;
+      _controller._tasks.removeAt(terminalIdx);
+    }
     _controller.notifyListeners();
   }
 

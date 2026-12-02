@@ -61,6 +61,37 @@ class GrenadeCluster {
   }
 }
 
+const double _kClusterSafeCoordLimit = 10.0;
+
+// 校验地图图像容器边界是否有效且有限
+bool isValidMapImageBounds(MapImageBounds bounds) {
+  return bounds.width.isFinite &&
+      bounds.height.isFinite &&
+      bounds.offsetX.isFinite &&
+      bounds.offsetY.isFinite &&
+      bounds.width > 0 &&
+      bounds.height > 0;
+}
+
+// 将归一化比值坐标安全钳制并转换为有限画布坐标
+Offset? resolveFiniteMapCanvasPoint(
+  double xRatio,
+  double yRatio,
+  MapImageBounds imageBounds, {
+  double minRatio = -1.0,
+  double maxRatio = 2.0,
+}) {
+  if (!xRatio.isFinite || !yRatio.isFinite || !isValidMapImageBounds(imageBounds)) {
+    return null;
+  }
+  final safeX = xRatio.clamp(minRatio, maxRatio);
+  final safeY = yRatio.clamp(minRatio, maxRatio);
+  final cx = imageBounds.offsetX + safeX * imageBounds.width;
+  final cy = imageBounds.offsetY + safeY * imageBounds.height;
+  if (!cx.isFinite || !cy.isFinite) return null;
+  return Offset(cx, cy);
+}
+
 List<GrenadeCluster> _clusterGrenadesByPoint(
   List<Grenade> grenades, {
   required double threshold,
@@ -71,13 +102,13 @@ List<GrenadeCluster> _clusterGrenadesByPoint(
   final points = <({Grenade grenade, double x, double y})>[];
   for (final grenade in grenades) {
     final point = pointOf(grenade);
-    if (point == null) continue;
+    if (point == null || !point.x.isFinite || !point.y.isFinite) continue;
     points.add((grenade: grenade, x: point.x, y: point.y));
   }
   if (points.isEmpty) return [];
 
-  // 阈值为 0 时禁用合并。
-  if (threshold <= 0) {
+  // 阈值为 0 或 NaN 时禁用合并。
+  if (threshold.isNaN || threshold <= 0) {
     return points
         .map((p) => GrenadeCluster(
               xRatio: p.x,
@@ -87,16 +118,22 @@ List<GrenadeCluster> _clusterGrenadesByPoint(
         .toList(growable: false);
   }
 
-  final thresholdSq = threshold * threshold;
-  final cellSize = threshold;
+  final safeThreshold =
+      threshold.isInfinite ? _kClusterSafeCoordLimit * 4 : threshold;
+  final thresholdSq = safeThreshold * safeThreshold;
+  final cellSize = math.max(safeThreshold, 1e-6);
   final buckets = <(int, int), List<int>>{};
   final cellXs = List<int>.filled(points.length, 0);
   final cellYs = List<int>.filled(points.length, 0);
 
   for (var i = 0; i < points.length; i++) {
     final p = points[i];
-    final cx = (p.x / cellSize).floor();
-    final cy = (p.y / cellSize).floor();
+    final safeX =
+        p.x.clamp(-_kClusterSafeCoordLimit, _kClusterSafeCoordLimit);
+    final safeY =
+        p.y.clamp(-_kClusterSafeCoordLimit, _kClusterSafeCoordLimit);
+    final cx = (safeX / cellSize).floor();
+    final cy = (safeY / cellSize).floor();
     cellXs[i] = cx;
     cellYs[i] = cy;
     buckets.putIfAbsent((cx, cy), () => <int>[]).add(i);
@@ -147,16 +184,45 @@ List<GrenadeCluster> _clusterGrenadesByPoint(
       clusterGrenades.add(p.grenade);
     }
 
+    var avgX = sumX / matchedIndices.length;
+    var avgY = sumY / matchedIndices.length;
+    if (!avgX.isFinite || !avgY.isFinite) {
+      var safeSumX = 0.0;
+      var safeSumY = 0.0;
+      for (final idx in matchedIndices) {
+        final p = points[idx];
+        safeSumX +=
+            p.x.clamp(-_kClusterSafeCoordLimit, _kClusterSafeCoordLimit);
+        safeSumY +=
+            p.y.clamp(-_kClusterSafeCoordLimit, _kClusterSafeCoordLimit);
+      }
+      avgX = safeSumX / matchedIndices.length;
+      avgY = safeSumY / matchedIndices.length;
+    }
+
     clusters.add(
       GrenadeCluster(
-        xRatio: sumX / matchedIndices.length,
-        yRatio: sumY / matchedIndices.length,
+        xRatio: avgX,
+        yRatio: avgY,
         grenades: clusterGrenades,
       ),
     );
   }
 
   return clusters;
+}
+
+// 判断是否为爆点模式下暂未设置投掷点的零长度占位道具
+bool isUnsetThrowImpactPlaceholder(Grenade g) {
+  if (g.type == GrenadeType.wallbang || !hasValidImpactPoint(g)) {
+    return false;
+  }
+  return isZeroLengthPointPair(
+    g.xRatio,
+    g.yRatio,
+    g.impactXRatio!,
+    g.impactYRatio!,
+  );
 }
 
 List<GrenadeCluster> clusterGrenades(
@@ -166,7 +232,12 @@ List<GrenadeCluster> clusterGrenades(
   return _clusterGrenadesByPoint(
     grenades,
     threshold: threshold,
-    pointOf: (g) => (x: g.xRatio, y: g.yRatio),
+    pointOf: (g) {
+      if (isUnsetThrowImpactPlaceholder(g)) return null;
+      return (g.xRatio.isFinite && g.yRatio.isFinite)
+          ? (x: g.xRatio, y: g.yRatio)
+          : null;
+    },
   );
 }
 
@@ -181,7 +252,7 @@ List<GrenadeCluster> clusterGrenadesByImpact(
       if (g.type == GrenadeType.wallbang) return null;
       final x = g.impactXRatio;
       final y = g.impactYRatio;
-      if (x == null || y == null) return null;
+      if (x == null || y == null || !x.isFinite || !y.isFinite) return null;
       return (x: x, y: y);
     },
   );
@@ -255,7 +326,10 @@ MapImageBounds computeMapImageBounds(
   double containerWidth,
   double containerHeight,
 ) {
-  if (containerWidth <= 0 || containerHeight <= 0) {
+  if (!containerWidth.isFinite ||
+      !containerHeight.isFinite ||
+      containerWidth <= 0 ||
+      containerHeight <= 0) {
     return (width: 0.0, height: 0.0, offsetX: 0.0, offsetY: 0.0);
   }
   const double imageAspectRatio = 1.0;
@@ -288,17 +362,21 @@ MapVisibleRatioRect computeVisibleImageRatioRect({
   required Offset position,
   required MapImageBounds imageBounds,
 }) {
-  if (imageBounds.width <= 0 || imageBounds.height <= 0) {
+  if (!constraints.maxWidth.isFinite ||
+      !constraints.maxHeight.isFinite ||
+      !isValidMapImageBounds(imageBounds)) {
     return (left: 0.0, top: 0.0, right: 1.0, bottom: 1.0);
   }
-  final safeScale = scale <= 0 ? 1.0 : scale;
+  final safeScale = (!scale.isFinite || scale <= 0) ? 1.0 : scale;
+  final safePosX = position.dx.isFinite ? position.dx : 0.0;
+  final safePosY = position.dy.isFinite ? position.dy : 0.0;
   final viewportCenter =
       Offset(constraints.maxWidth / 2, constraints.maxHeight / 2);
 
   double screenToChildX(double x) =>
-      ((x - viewportCenter.dx - position.dx) / safeScale) + viewportCenter.dx;
+      ((x - viewportCenter.dx - safePosX) / safeScale) + viewportCenter.dx;
   double screenToChildY(double y) =>
-      ((y - viewportCenter.dy - position.dy) / safeScale) + viewportCenter.dy;
+      ((y - viewportCenter.dy - safePosY) / safeScale) + viewportCenter.dy;
 
   final childLeft = screenToChildX(0);
   final childRight = screenToChildX(constraints.maxWidth);
@@ -325,6 +403,7 @@ bool isRatioPointVisible(
   double marginX = 0,
   double marginY = 0,
 }) {
+  if (!x.isFinite || !y.isFinite) return false;
   return x >= visibleRect.left - marginX &&
       x <= visibleRect.right + marginX &&
       y >= visibleRect.top - marginY &&
@@ -340,6 +419,9 @@ bool isRatioSegmentVisible(
   double marginX = 0,
   double marginY = 0,
 }) {
+  if (!x1.isFinite || !y1.isFinite || !x2.isFinite || !y2.isFinite) {
+    return false;
+  }
   final minX = x1 < x2 ? x1 : x2;
   final maxX = x1 > x2 ? x1 : x2;
   final minY = y1 < y2 ? y1 : y2;
@@ -438,6 +520,7 @@ SpawnGrenadePartition partitionSpawnGrenades(
   final regular = <Grenade>[];
 
   for (final g in grenades) {
+    if (isUnsetThrowImpactPlaceholder(g)) continue;
     String? nearestKey;
     var bestDistSq = maxDistSq;
     for (final c in candidates) {
@@ -459,7 +542,7 @@ SpawnGrenadePartition partitionSpawnGrenades(
   if (byKey.isEmpty) {
     return (
       occupiedKeys: const {},
-      regularGrenades: grenades,
+      regularGrenades: regular,
       spawnEntries: const [],
     );
   }

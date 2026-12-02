@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../models.dart';
 import '../services/data/package_archive_codec.dart';
+import '../services/data/package_sync_helpers.dart';
 import '../services/data_service.dart';
 import '../widgets/grenade_type_icon.dart';
 
@@ -37,19 +38,27 @@ class _GrenadePreviewScreenState extends State<GrenadePreviewScreen> {
   void didUpdateWidget(covariant GrenadePreviewScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.packageFilePath != widget.packageFilePath ||
-        oldWidget.grenade != widget.grenade) {
+        oldWidget.grenade != widget.grenade ||
+        oldWidget.packageFileHashes != widget.packageFileHashes ||
+        oldWidget.packageFileSizes != widget.packageFileSizes) {
       _packageImageFutures.clear();
     }
   }
 
-  Future<Uint8List?> _getPackageImageFuture(String lookupKey, String path) {
-    final cacheKey = '$lookupKey|$path';
+  Future<Uint8List?> _getPackageImageFuture(
+    String lookupKey,
+    String path, {
+    String? expectedSha256,
+    int? expectedSizeBytes,
+  }) {
+    final cacheKey =
+        '$lookupKey|$path|${expectedSha256 ?? ''}|${expectedSizeBytes ?? ''}';
     return _packageImageFutures.putIfAbsent(cacheKey, () async {
       final bytes = await DataService.readPackageMediaBytes(
         packageFilePath: widget.packageFilePath!,
         packageMediaPath: path,
-        expectedSha256: widget.packageFileHashes?[lookupKey],
-        expectedSizeBytes: widget.packageFileSizes?[lookupKey],
+        expectedSha256: expectedSha256,
+        expectedSizeBytes: expectedSizeBytes,
       );
       if (bytes == null || bytes.isEmpty) return null;
       return Uint8List.fromList(bytes);
@@ -145,12 +154,26 @@ class _GrenadePreviewScreenState extends State<GrenadePreviewScreen> {
             _getTypeName(widget.grenade.type),
             style: const TextStyle(fontWeight: FontWeight.bold),
           ),
-          const Spacer(),
-          Icon(Icons.map, size: 16, color: Colors.grey[600]),
-          const SizedBox(width: 4),
-          Text(
-            "${widget.grenade.mapName} - ${widget.grenade.layerName}",
-            style: TextStyle(fontSize: 12, color: Colors.grey[600]),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.map, size: 16, color: Colors.grey[600]),
+                  const SizedBox(width: 4),
+                  Flexible(
+                    child: Text(
+                      "${widget.grenade.mapName} - ${widget.grenade.layerName}",
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, color: Colors.grey[600]),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
         ],
       ),
@@ -229,21 +252,26 @@ class _GrenadePreviewScreenState extends State<GrenadePreviewScreen> {
     final path = _readString(mediaData['path']);
     final lookupKey = extractArchiveFileNameFromPackagePath(path);
     final type = _readInt(mediaData['type']) ?? 0;
-    final imageBytes = widget.memoryImages[path] ??
-        (lookupKey.isEmpty ? null : widget.memoryImages[lookupKey]);
+    final imageBytes = path.isEmpty
+        ? null
+        : resolvePackageArchiveFileEntry(path, widget.memoryImages)?.value;
     final isLocalPreview = widget.packageFilePath == null;
+    final hasManifestMetadata =
+        widget.packageFileHashes != null || widget.packageFileSizes != null;
+    final hashEntry = path.isEmpty || widget.packageFileHashes == null
+        ? null
+        : resolvePackageArchiveFileEntry(path, widget.packageFileHashes!);
+    final sizeEntry = path.isEmpty || widget.packageFileSizes == null
+        ? null
+        : resolvePackageArchiveFileEntry(path, widget.packageFileSizes!);
 
     if (type == MediaType.video) {
       // 预览外部包时禁止探测宿主机本地路径
       final hasLocalFile =
           isLocalPreview && path.isNotEmpty && File(path).existsSync();
-      final hasManifestMetadata =
-          widget.packageFileHashes != null || widget.packageFileSizes != null;
       final hasPackageEntry = widget.packageFilePath != null &&
           lookupKey.isNotEmpty &&
-          (!hasManifestMetadata ||
-              (widget.packageFileHashes?.containsKey(lookupKey) ?? false) ||
-              (widget.packageFileSizes?.containsKey(lookupKey) ?? false));
+          (!hasManifestMetadata || hashEntry != null || sizeEntry != null);
       if (imageBytes != null || hasLocalFile || hasPackageEntry) {
         return _buildMediaPlaceholder(
           icon: Icons.videocam,
@@ -269,8 +297,18 @@ class _GrenadePreviewScreenState extends State<GrenadePreviewScreen> {
             );
           }
         } else if (lookupKey.isNotEmpty) {
+          if (hasManifestMetadata && hashEntry == null && sizeEntry == null) {
+            return _buildUnavailableMediaPlaceholder();
+          }
+          // 用唯一匹配到的清单键查询归档，避免大小写偏移时跳过 SHA 与尺寸校验
+          final resolvedPackagePath = hashEntry?.key ?? sizeEntry?.key ?? path;
           return FutureBuilder<Uint8List?>(
-            future: _getPackageImageFuture(lookupKey, path),
+            future: _getPackageImageFuture(
+              lookupKey,
+              resolvedPackagePath,
+              expectedSha256: hashEntry?.value,
+              expectedSizeBytes: sizeEntry?.value,
+            ),
             builder: (context, snapshot) {
               final packageImageBytes = snapshot.data;
               if (packageImageBytes != null && packageImageBytes.isNotEmpty) {
@@ -392,9 +430,13 @@ class _GrenadePreviewScreenState extends State<GrenadePreviewScreen> {
         children: [
           const Icon(Icons.person, size: 14, color: Colors.grey),
           const SizedBox(width: 4),
-          Text(
-            "作者: ${widget.grenade.author ?? '匿名作者'}",
-            style: const TextStyle(color: Colors.grey, fontSize: 12),
+          Flexible(
+            child: Text(
+              "作者: ${widget.grenade.author ?? '匿名作者'}",
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Colors.grey, fontSize: 12),
+            ),
           ),
         ],
       ),

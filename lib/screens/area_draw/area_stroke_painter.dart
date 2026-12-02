@@ -29,10 +29,24 @@ class AreaStrokePainter extends CustomPainter {
     required this.markerScale,
   });
 
+  bool get _hasFiniteBounds =>
+      imageBounds.width.isFinite &&
+      imageBounds.height.isFinite &&
+      imageBounds.offsetX.isFinite &&
+      imageBounds.offsetY.isFinite &&
+      imageBounds.width > 0 &&
+      imageBounds.height > 0;
+
   Offset _toScreen(Offset ratio) => Offset(
         imageBounds.offsetX + ratio.dx * imageBounds.width,
         imageBounds.offsetY + ratio.dy * imageBounds.height,
       );
+
+  List<Offset> _toValidScreenPoints(List<Offset> points) => points
+      .where((p) => p.dx.isFinite && p.dy.isFinite)
+      .map(_toScreen)
+      .where((p) => p.dx.isFinite && p.dy.isFinite)
+      .toList(growable: false);
 
   void _drawStroke(
     Canvas canvas,
@@ -42,8 +56,14 @@ class AreaStrokePainter extends CustomPainter {
     bool isShape, {
     bool isSquare = false,
   }) {
-    if (points.isEmpty) return;
-    final screenPoints = points.map(_toScreen).toList(growable: false);
+    if (points.isEmpty ||
+        !_hasFiniteBounds ||
+        !widthRatio.isFinite ||
+        widthRatio <= 0) {
+      return;
+    }
+    final screenPoints = _toValidScreenPoints(points);
+    if (screenPoints.isEmpty) return;
 
     if (isShape) {
       if (screenPoints.length < 3) return;
@@ -56,12 +76,17 @@ class AreaStrokePainter extends CustomPainter {
             ..color = color.withValues(alpha: 1.0)
             ..style = PaintingStyle.fill
             ..isAntiAlias = true);
-      final path = Path()..addPolygon(screenPoints, true);
+      final path = Path()
+        ..fillType = PathFillType.evenOdd
+        ..addPolygon(screenPoints, true);
       canvas.drawPath(path, polyPaint);
       return;
     }
 
-    final diameterPx = (widthRatio * imageBounds.width).clamp(3.0, 120.0);
+    final diameterPx =
+        widthRatio.clamp(kMinAreaBrushRatio, kMaxAreaBrushRatio) *
+            imageBounds.width;
+    if (!diameterPx.isFinite || diameterPx <= 0) return;
     final radiusPx = diameterPx / 2;
 
     final fillPaint = isEraser
@@ -102,12 +127,15 @@ class AreaStrokePainter extends CustomPainter {
   }
 
   void _drawActivePenOverlay(Canvas canvas) {
-    if (penPoints.isEmpty) return;
-    final screenPts = penPoints.map(_toScreen).toList(growable: false);
+    if (penPoints.isEmpty || !_hasFiniteBounds) return;
+    final screenPts = _toValidScreenPoints(penPoints);
+    if (screenPts.isEmpty) return;
+    final safeScale =
+        (markerScale.isFinite && markerScale > 0) ? markerScale : 1.0;
 
     final outlinePaint = Paint()
       ..color = Colors.white.withValues(alpha: 0.9)
-      ..strokeWidth = (1.6 * markerScale).clamp(0.8, 2.5)
+      ..strokeWidth = (1.6 * safeScale).clamp(0.8, 2.5)
       ..style = PaintingStyle.stroke
       ..isAntiAlias = true;
 
@@ -120,7 +148,7 @@ class AreaStrokePainter extends CustomPainter {
     }
     canvas.drawPath(path, outlinePaint);
 
-    final handleRadius = (5.0 * markerScale).clamp(2.5, 7.0);
+    final handleRadius = (5.0 * safeScale).clamp(2.5, 7.0);
     for (var i = 0; i < screenPts.length; i++) {
       final isFirst = i == 0 && screenPts.length >= 3;
       final fillPaint = Paint()
@@ -128,7 +156,7 @@ class AreaStrokePainter extends CustomPainter {
         ..style = PaintingStyle.fill;
       final strokePaint = Paint()
         ..color = Colors.black87
-        ..strokeWidth = (1.4 * markerScale).clamp(0.7, 2.0)
+        ..strokeWidth = (1.4 * safeScale).clamp(0.7, 2.0)
         ..style = PaintingStyle.stroke;
 
       final r = isFirst ? handleRadius * 1.25 : handleRadius;
@@ -139,9 +167,17 @@ class AreaStrokePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    if (!size.width.isFinite ||
+        !size.height.isFinite ||
+        size.width <= 0 ||
+        size.height <= 0 ||
+        !_hasFiniteBounds) {
+      return;
+    }
+    final safeOpacity = opacity.isFinite ? opacity.clamp(0.0, 1.0) : 1.0;
     canvas.saveLayer(
       Rect.fromLTWH(0, 0, size.width, size.height),
-      Paint()..color = Colors.white.withValues(alpha: opacity),
+      Paint()..color = Colors.white.withValues(alpha: safeOpacity),
     );
 
     for (final stroke in strokes) {

@@ -62,16 +62,20 @@ class VersionedFileImage extends ImageProvider<VersionedFileImage> {
     ImageDecoderCallback decode,
   ) async {
     assert(key == this);
-    final lengthInBytes = await file.length();
-    if (lengthInBytes == 0) {
+    try {
+      final lengthInBytes = await file.length();
+      if (lengthInBytes == 0) {
+        throw StateError('$file is empty and cannot be loaded as an image.');
+      }
+      return await (file.runtimeType == File
+          ? decode(await ui.ImmutableBuffer.fromFilePath(file.path))
+          : decode(
+              await ui.ImmutableBuffer.fromUint8List(await file.readAsBytes()),
+            ));
+    } catch (_) {
       PaintingBinding.instance.imageCache.evict(key);
-      throw StateError('$file is empty and cannot be loaded as an image.');
+      rethrow;
     }
-    return file.runtimeType == File
-        ? decode(await ui.ImmutableBuffer.fromFilePath(file.path))
-        : decode(
-            await ui.ImmutableBuffer.fromUint8List(await file.readAsBytes()),
-          );
   }
 
   @override
@@ -89,11 +93,27 @@ class VersionedFileImage extends ImageProvider<VersionedFileImage> {
       Object.hash(file.path, fileSize, modifiedMicroseconds, scale);
 }
 
+// 规范化内置资源路径的斜杠与 assets/ 前缀，非资源路径返回 null。
+String? resolveNormalizedAssetPath(String path) {
+  final normalized = path.trim().replaceAll('\\', '/');
+  if (normalized.length <= 7 ||
+      normalized.substring(0, 7).toLowerCase() != 'assets/') {
+    return null;
+  }
+  final suffix = normalized.substring(7);
+  if (suffix.trim().isEmpty) {
+    return null;
+  }
+  return 'assets/$suffix';
+}
+
 /// 根据路径前缀返回内置资源或带版本指纹的本地文件 ImageProvider。
 ImageProvider<Object>? imageProviderFromPath(String path) {
+  final assetPath = resolveNormalizedAssetPath(path);
+  if (assetPath != null) return AssetImage(assetPath);
+
   final normalized = path.trim();
   if (normalized.isEmpty) return null;
-  if (normalized.startsWith('assets/')) return AssetImage(normalized);
 
   final file = File(normalized);
   final fingerprint = readFileVersionFingerprint(file);

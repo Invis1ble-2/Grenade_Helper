@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:isar_community/isar.dart';
 
 import '../models.dart';
 import 'grenade_type_icon.dart';
@@ -22,14 +23,34 @@ class SelectableGrenadeListItem extends StatelessWidget {
     this.accentColor = Colors.orange,
   });
 
+  static bool _isClosedIsarError(IsarError error) =>
+      error.message.toLowerCase().contains('closed');
+
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
-    grenade.layer.loadSync();
-    final layer = grenade.layer.value;
-    layer?.map.loadSync();
+    MapLayer? layer;
+    if (grenade.layer.isLoaded) {
+      layer = grenade.layer.value;
+    } else {
+      try {
+        grenade.layer.loadSync();
+        layer = grenade.layer.isLoaded ? grenade.layer.value : null;
+      } on IsarError catch (e) {
+        if (!_isClosedIsarError(e)) rethrow;
+      }
+    }
+    if (layer != null && !layer.map.isLoaded) {
+      try {
+        layer.map.loadSync();
+      } on IsarError catch (e) {
+        if (!_isClosedIsarError(e)) rethrow;
+      }
+    }
     final layerName = layer?.name ?? '-';
-    final mapName = layer?.map.value?.name ?? '-';
+    final mapName = (layer != null && layer.map.isLoaded)
+        ? (layer.map.value?.name ?? '-')
+        : '-';
     final hasImpact = hasValidImpactPoint(grenade);
     final hasWallbang = hasValidWallbangLine(grenade);
     final showPointBadge = hasImpact || hasWallbang;
@@ -153,13 +174,15 @@ class _MetaText extends StatelessWidget {
       children: [
         Icon(icon, size: 12, color: textColor),
         const SizedBox(width: 4),
-        ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 160),
-          child: Text(
-            text,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 12, color: textColor),
+        Flexible(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 160),
+            child: Text(
+              text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12, color: textColor),
+            ),
           ),
         ),
       ],

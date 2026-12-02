@@ -25,8 +25,20 @@ class DashedLinePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    if (!start.dx.isFinite ||
+        !start.dy.isFinite ||
+        !end.dx.isFinite ||
+        !end.dy.isFinite ||
+        !strokeWidth.isFinite ||
+        strokeWidth <= 0 ||
+        !dashLength.isFinite ||
+        !gapLength.isFinite ||
+        dashLength <= 0 ||
+        gapLength < 0) {
+      return;
+    }
     final totalLength = (end - start).distance;
-    if (totalLength < 1e-3) return;
+    if (!totalLength.isFinite || totalLength < 1e-3) return;
 
     final paint = Paint()
       ..color = color
@@ -45,6 +57,7 @@ class DashedLinePainter extends CustomPainter {
       final segmentLength = draw ? dashLength : gapLength;
       final nextLength =
           (currentLength + segmentLength).clamp(0.0, totalLength);
+      if (nextLength <= currentLength) break;
       final nextPoint = start + direction * nextLength;
 
       if (draw) {
@@ -59,7 +72,10 @@ class DashedLinePainter extends CustomPainter {
 
     canvas.drawPath(path, paint);
 
-    if (showArrow && totalLength > 2.0) {
+    if (showArrow &&
+        totalLength > 2.0 &&
+        arrowLength.isFinite &&
+        arrowLength > 0) {
       final angle = math.atan2(direction.dy, direction.dx);
       const spread = 28 * math.pi / 180;
       final wingLength = math.min(arrowLength, totalLength * 0.45);

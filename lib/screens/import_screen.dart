@@ -9,6 +9,7 @@ import 'package:isar_community/isar.dart';
 import '../models.dart';
 import '../providers.dart';
 import '../services/cloud_package_service.dart';
+import '../services/map_management_service.dart';
 import 'cloud_packages_screen.dart';
 import 'import_history_detail_screen.dart';
 import 'import_preview_screen.dart';
@@ -27,6 +28,7 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
   bool _isUrlImporting = false;
   bool _isOpeningPreview = false;
   bool _isPickingFile = false;
+  bool _isNavigating = false;
   int _urlDownloadSeq = 0;
   String? _activeUrlDownloadKey;
   List<ImportHistory> _histories = [];
@@ -35,6 +37,8 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
 
   bool get _isDesktop =>
       Platform.isWindows || Platform.isMacOS || Platform.isLinux;
+  bool get _isBusy =>
+      _isUrlImporting || _isOpeningPreview || _isPickingFile || _isNavigating;
 
   @override
   void initState() {
@@ -57,10 +61,40 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
 
   Future<void> _loadHistories() async {
     final isar = ref.read(isarProvider);
-    final histories =
-        await isar.importHistorys.where().sortByImportedAtDesc().findAll();
-    if (!mounted) return;
-    setState(() => _histories = histories);
+    if (!isar.isOpen) return;
+    try {
+      final histories =
+          await isar.importHistorys.where().sortByImportedAtDesc().findAll();
+      if (!mounted || !isar.isOpen) return;
+      setState(() => _histories = histories);
+    } on IsarError {
+      if (isar.isOpen) rethrow;
+    }
+  }
+
+  Future<void> _pushGuarded(
+    Widget page, {
+    Future<void> Function()? onReturned,
+  }) async {
+    if (_isBusy || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
+    setState(() {
+      _isNavigating = true;
+      _isDragging = false;
+    });
+    try {
+      await Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => page),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isNavigating = false);
+      } else {
+        _isNavigating = false;
+      }
+    }
+    if (!mounted || onReturned == null) return;
+    await onReturned();
   }
 
   Future<bool> _openPreviewAndHandleResult(
@@ -77,6 +111,12 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
       _isDragging = false;
     });
     try {
+      await MapManagementService.flushRegisteredPendingDeletes(
+        ref.read(isarProvider),
+      );
+      if (!mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) {
+        return false;
+      }
       final importResult = await Navigator.push<String>(
         context,
         MaterialPageRoute(
@@ -107,7 +147,7 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
   }
 
   Future<void> _handleImport() async {
-    if (_isUrlImporting || _isOpeningPreview || _isPickingFile) return;
+    if (_isBusy || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
     setState(() {
       _isPickingFile = true;
       _isDragging = false;
@@ -152,7 +192,9 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
 
   Future<void> _handleFileDrop(List<String> filePaths) async {
     for (final filePath in filePaths) {
-      if (!mounted || _isUrlImporting || _isOpeningPreview || _isPickingFile) {
+      if (!mounted ||
+          _isBusy ||
+          !(ModalRoute.of(context)?.isCurrent ?? true)) {
         return;
       }
       if (filePath.toLowerCase().endsWith('.cs2pkg')) {
@@ -162,7 +204,7 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
   }
 
   Future<void> _handleUrlImport() async {
-    if (_isUrlImporting || _isOpeningPreview || _isPickingFile) return;
+    if (_isBusy || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
     final url = _urlController.text.trim();
     if (url.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -299,10 +341,7 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
             ),
             const SizedBox(height: 40),
             ElevatedButton.icon(
-              onPressed:
-                  (_isUrlImporting || _isOpeningPreview || _isPickingFile)
-                      ? null
-                      : _handleImport,
+              onPressed: _isBusy ? null : _handleImport,
               icon: const Icon(Icons.folder_open),
               label: const Text('选择文件', style: TextStyle(fontSize: 16)),
               style: ElevatedButton.styleFrom(
@@ -327,11 +366,13 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
                     children: [
                       Icon(Icons.link, size: 18, color: Colors.orange),
                       SizedBox(width: 8),
-                      Text(
-                        '从 URL 导入',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          fontSize: 15,
+                      Flexible(
+                        child: Text(
+                          '从 URL 导入',
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 15,
+                          ),
                         ),
                       ),
                     ],
@@ -353,12 +394,13 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
                             ),
                             isDense: true,
                           ),
-                          onSubmitted: (_) => _handleUrlImport(),
+                          onSubmitted:
+                              _isBusy ? null : (_) => _handleUrlImport(),
                         ),
                       ),
                       const SizedBox(width: 12),
                       ElevatedButton(
-                        onPressed: _isUrlImporting ? null : _handleUrlImport,
+                        onPressed: _isBusy ? null : _handleUrlImport,
                         style: ElevatedButton.styleFrom(
                           backgroundColor: Colors.orange,
                           foregroundColor: Colors.white,
@@ -390,20 +432,12 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
             ),
             const SizedBox(height: 24),
             OutlinedButton.icon(
-              onPressed: () async {
-                if (_isOpeningPreview) return;
-                if (_isDragging) {
-                  setState(() => _isDragging = false);
-                }
-                await Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => const CloudPackagesScreen(),
-                  ),
-                );
-                if (!mounted) return;
-                await _loadHistories();
-              },
+              onPressed: _isBusy
+                  ? null
+                  : () => _pushGuarded(
+                        const CloudPackagesScreen(),
+                        onReturned: _loadHistories,
+                      ),
               icon: const Icon(Icons.cloud_download),
               label: const Text('浏览在线道具库', style: TextStyle(fontSize: 14)),
               style: OutlinedButton.styleFrom(
@@ -420,10 +454,8 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
 
     if (!_isDesktop) return content;
 
-    final canAcceptDrop = !_isUrlImporting &&
-        !_isOpeningPreview &&
-        !_isPickingFile &&
-        (ModalRoute.of(context)?.isCurrent ?? true);
+    final canAcceptDrop =
+        !_isBusy && (ModalRoute.of(context)?.isCurrent ?? true);
     if (!canAcceptDrop && _isDragging) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _isDragging) {
@@ -484,13 +516,16 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
   Widget _buildHistoryTab() {
     if (_histories.isEmpty) {
       return const Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(Icons.history, size: 64, color: Colors.grey),
-            SizedBox(height: 16),
-            Text('暂无导入记录', style: TextStyle(color: Colors.grey)),
-          ],
+        child: SingleChildScrollView(
+          padding: EdgeInsets.all(16),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(Icons.history, size: 64, color: Colors.grey),
+              SizedBox(height: 16),
+              Text('暂无导入记录', style: TextStyle(color: Colors.grey)),
+            ],
+          ),
         ),
       );
     }
@@ -527,7 +562,9 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
                   style: const TextStyle(fontSize: 12),
                 ),
                 const SizedBox(height: 4),
-                Row(
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
                   children: [
                     if (history.newCount > 0)
                       _buildBadge('新增 ${history.newCount}', Colors.green),
@@ -544,15 +581,11 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
                 color: Colors.green,
               ),
             ),
-            onTap: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) =>
+            onTap: _isBusy
+                ? null
+                : () => _pushGuarded(
                       ImportHistoryDetailScreen(historyId: history.id),
-                ),
-              );
-            },
+                    ),
           ),
         );
       },
@@ -561,7 +594,6 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
 
   Widget _buildBadge(String text, Color color) {
     return Container(
-      margin: const EdgeInsets.only(right: 8),
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.1),

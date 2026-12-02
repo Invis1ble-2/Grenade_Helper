@@ -36,6 +36,7 @@ class OverlayStateService extends ChangeNotifier {
   int _navSpeedLevel = 3;
   bool _navigationLocked = false;
   bool _isFullscreenPreviewActive = false;
+  bool _disposed = false;
   double _overlayOpacity = 0.9;
   int _overlaySizeIndex = 1;
   VoidCallback? _videoTogglePlayPauseCallback;
@@ -136,8 +137,11 @@ class OverlayStateService extends ChangeNotifier {
     _isFullscreenPreviewActive = active;
   }
 
+  static double normalizeOpacity(double value) =>
+      value.isFinite ? value.clamp(0.3, 1.0) : 0.9;
+
   void setOpacity(double value) {
-    _overlayOpacity = value;
+    _overlayOpacity = normalizeOpacity(value);
     notifyListeners();
   }
 
@@ -146,6 +150,7 @@ class OverlayStateService extends ChangeNotifier {
   }
 
   Future<void> setOverlaySize(int index) async {
+    if (_disposed) return;
     _overlaySizeIndex = index;
     if (_isFullscreenPreviewActive) {
       notifyListeners();
@@ -157,11 +162,13 @@ class OverlayStateService extends ChangeNotifier {
     } catch (e) {
       debugPrint('[OverlayStateService] Error resizing window: $e');
     }
+    if (_disposed) return;
     notifyListeners();
   }
 
   @override
   void dispose() {
+    _disposed = true;
     _navigationRunner.dispose();
     _snapCoordinator.dispose();
     super.dispose();
@@ -216,13 +223,14 @@ class OverlayStateService extends ChangeNotifier {
 
   void toggleFilter(int type) {
     if (_activeFilters.contains(type)) {
-      if (_activeFilters.length > 1) {
-        _activeFilters.remove(type);
+      if (_activeFilters.length <= 1) {
+        return;
       }
+      _activeFilters.remove(type);
     } else {
       _activeFilters.add(type);
     }
-    _applyFilters();
+    _applyFilters(preserveStep: true);
     notifyListeners();
   }
 
@@ -237,11 +245,13 @@ class OverlayStateService extends ChangeNotifier {
   void startNavigation(
     NavigationDirection direction, {
     bool useHeartbeat = true,
+    bool isRepeat = false,
   }) {
     if (_navigationLocked) return;
     _navigationRunner.start(
       direction,
       useHeartbeat: useHeartbeat,
+      isRepeat: isRepeat,
       onMoveTick: _updateCrosshairPosition,
       onAllStoppedByHeartbeat: _finishNavigationAndNotify,
     );
@@ -357,6 +367,9 @@ class OverlayStateService extends ChangeNotifier {
           onSnapConfirmed: notifyListeners,
         );
       }
+    }
+    if (!_snapCoordinator.isSnapped && !_navigationRunner.isActive) {
+      _evaluateSnap(ignoreCurrent: false);
     }
   }
 

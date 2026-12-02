@@ -113,6 +113,38 @@ class LanSyncRemoteManifestResponse {
   });
 }
 
+/// 局域网传输取消令牌
+class LanSyncCancelToken {
+  bool _isCancelled = false;
+  final List<void Function()> _listeners = [];
+
+  bool get isCancelled => _isCancelled;
+
+  void cancel() {
+    if (_isCancelled) return;
+    _isCancelled = true;
+    final callbacks = List<void Function()>.from(_listeners);
+    _listeners.clear();
+    for (final cb in callbacks) {
+      try {
+        cb();
+      } catch (_) {}
+    }
+  }
+
+  void _addListener(void Function() listener) {
+    if (_isCancelled) {
+      listener();
+      return;
+    }
+    _listeners.add(listener);
+  }
+
+  void _removeListener(void Function() listener) {
+    _listeners.remove(listener);
+  }
+}
+
 /// 局域网同步 HTTP 客户端
 class LanSyncTransferClient {
   static const String pairPath = '/v1/pair/request';
@@ -159,6 +191,38 @@ class LanSyncTransferClient {
         .toList(growable: false);
   }
 
+  static String? _readStringOrNull(Object? raw) {
+    return raw is String ? raw : null;
+  }
+
+  static String _readTrimmedString(Object? raw, {String fallback = ''}) {
+    return raw is String ? raw.trim() : fallback;
+  }
+
+  static int _readFiniteInt(Object? raw, {int fallback = 0}) {
+    if (raw is int) return raw;
+    if (raw is num && raw.isFinite) return raw.toInt();
+    return fallback;
+  }
+
+  static List<String> _readStringListSafe(Object? raw) {
+    if (raw is! List) return const [];
+    return _normalizeStringList(raw.whereType<String>());
+  }
+
+  static Map<String, dynamic> _toStringKeyMap(Object? raw) {
+    if (raw is! Map) return const {};
+    return {
+      for (final entry in raw.entries)
+        if (entry.key is String) entry.key as String: entry.value,
+    };
+  }
+
+  static Map<String, dynamic>? _toStringKeyMapOrNull(Object? raw) {
+    if (raw is! Map) return null;
+    return _toStringKeyMap(raw);
+  }
+
   static LanSyncTransferRequestResponse _decodeTransferRequestResponse(
     int statusCode,
     String body,
@@ -170,20 +234,14 @@ class LanSyncTransferClient {
           ok: (decoded['ok'] == true) && statusCode >= 200 && statusCode < 300,
           statusCode: statusCode,
           body: body,
-          requestId: (decoded['requestId'] as String? ?? '').trim(),
-          status: (decoded['status'] as String? ?? '').trim(),
-          message: decoded['message'] as String?,
-          syncMode: (decoded['syncMode'] as String? ?? '').trim(),
-          scopeType: (decoded['scopeType'] as String? ?? '').trim(),
-          scopeMapKeys: _normalizeStringList(
-            (decoded['scopeMapKeys'] as List?) ?? const [],
-          ),
-          syncEnvelopeId: (decoded['syncEnvelopeId'] as String? ?? '').trim(),
-          importSummary: decoded['importSummary'] is Map
-              ? Map<String, dynamic>.from(
-                  decoded['importSummary'] as Map<dynamic, dynamic>,
-                )
-              : null,
+          requestId: _readTrimmedString(decoded['requestId']),
+          status: _readTrimmedString(decoded['status']),
+          message: _readStringOrNull(decoded['message']),
+          syncMode: _readTrimmedString(decoded['syncMode']),
+          scopeType: _readTrimmedString(decoded['scopeType']),
+          scopeMapKeys: _readStringListSafe(decoded['scopeMapKeys']),
+          syncEnvelopeId: _readTrimmedString(decoded['syncEnvelopeId']),
+          importSummary: _toStringKeyMapOrNull(decoded['importSummary']),
         );
       }
     } catch (_) {}
@@ -223,10 +281,10 @@ class LanSyncTransferClient {
             ok: true,
             statusCode: statusCode,
             body: body,
-            peerId: (map['peerId'] as String? ?? '').trim(),
-            sharedSecret: (map['sharedSecret'] as String? ?? '').trim(),
-            remoteDeviceId: (map['remoteDeviceId'] as String? ?? '').trim(),
-            remoteDeviceName: (map['remoteDeviceName'] as String? ?? '').trim(),
+            peerId: _readTrimmedString(map['peerId']),
+            sharedSecret: _readTrimmedString(map['sharedSecret']),
+            remoteDeviceId: _readTrimmedString(map['remoteDeviceId']),
+            remoteDeviceName: _readTrimmedString(map['remoteDeviceName']),
           );
         }
       } catch (_) {}
@@ -247,10 +305,21 @@ class LanSyncTransferClient {
     String? sharedSecret,
     String? transferRequestId,
     void Function(int sentBytes, int totalBytes)? onSendProgress,
+    LanSyncCancelToken? cancelToken,
   }) async {
     final file = File(filePath);
     if (!await file.exists()) {
       throw StateError('同步包不存在: $filePath');
+    }
+
+    final totalBytes = await file.length();
+    final trimmedPeerId = peerId?.trim() ?? '';
+    final trimmedSecret = sharedSecret?.trim() ?? '';
+    final shouldSign = trimmedPeerId.isNotEmpty && trimmedSecret.isNotEmpty;
+    final bodySha =
+        shouldSign ? await LanSyncAuth.sha256FileHex(filePath) : null;
+    if (cancelToken?.isCancelled == true) {
+      throw const HttpException('传输已取消');
     }
 
     final fileName = p.basename(filePath);
@@ -263,59 +332,69 @@ class LanSyncTransferClient {
     );
 
     return _withClient((client) async {
-      final request = await client.postUrl(uri).timeout(_connectTimeout);
-      request.headers.contentType = ContentType.binary;
-      request.headers.set('x-file-name', Uri.encodeComponent(fileName));
-      request.headers.set('x-sync-schema', '3');
-      if (transferRequestId != null && transferRequestId.trim().isNotEmpty) {
-        request.headers.set('x-transfer-request-id', transferRequestId.trim());
-      }
-      final trimmedPeerId = peerId?.trim() ?? '';
-      final trimmedSecret = sharedSecret?.trim() ?? '';
-      if (trimmedPeerId.isNotEmpty && trimmedSecret.isNotEmpty) {
-        final ts = DateTime.now().millisecondsSinceEpoch.toString();
-        final nonce = LanSyncAuth.generateNonce();
-        final bodySha = await LanSyncAuth.sha256FileHex(filePath);
-        final payload = LanSyncAuth.buildSigningPayload(
-          method: 'POST',
-          path: uri.path,
-          timestampMs: ts,
-          nonce: nonce,
-          bodySha256: bodySha,
-          peerId: trimmedPeerId,
-        );
-        final sign = LanSyncAuth.hmacSha256Hex(
-          secret: trimmedSecret,
-          payload: payload,
-        );
-        request.headers
-          ..set('x-lan-peer-id', trimmedPeerId)
-          ..set('x-lan-ts', ts)
-          ..set('x-lan-nonce', nonce)
-          ..set('x-lan-body-sha256', bodySha)
-          ..set('x-lan-sign', sign);
-      }
-      final totalBytes = await file.length();
-      var sentBytes = 0;
-      var unflushedBytes = 0;
-      await for (final chunk in file.openRead()) {
-        request.add(chunk);
-        sentBytes += chunk.length;
-        unflushedBytes += chunk.length;
-        onSendProgress?.call(sentBytes, totalBytes);
-        if (unflushedBytes >= 1024 * 1024) {
-          await request.flush().timeout(_controlTimeout);
-          unflushedBytes = 0;
+      void onCancel() => client.close(force: true);
+      cancelToken?._addListener(onCancel);
+      try {
+        if (cancelToken?.isCancelled == true) {
+          throw const HttpException('传输已取消');
         }
-      }
+        final request = await client.postUrl(uri).timeout(_connectTimeout);
+        request.contentLength = totalBytes;
+        request.headers.contentType = ContentType.binary;
+        request.headers.set('x-file-name', Uri.encodeComponent(fileName));
+        request.headers.set('x-sync-schema', '3');
+        if (transferRequestId != null && transferRequestId.trim().isNotEmpty) {
+          request.headers
+              .set('x-transfer-request-id', transferRequestId.trim());
+        }
+        if (shouldSign && bodySha != null) {
+          final ts = DateTime.now().millisecondsSinceEpoch.toString();
+          final nonce = LanSyncAuth.generateNonce();
+          final payload = LanSyncAuth.buildSigningPayload(
+            method: 'POST',
+            path: uri.path,
+            timestampMs: ts,
+            nonce: nonce,
+            bodySha256: bodySha,
+            peerId: trimmedPeerId,
+          );
+          final sign = LanSyncAuth.hmacSha256Hex(
+            secret: trimmedSecret,
+            payload: payload,
+          );
+          request.headers
+            ..set('x-lan-peer-id', trimmedPeerId)
+            ..set('x-lan-ts', ts)
+            ..set('x-lan-nonce', nonce)
+            ..set('x-lan-body-sha256', bodySha)
+            ..set('x-lan-sign', sign);
+        }
+        var sentBytes = 0;
+        var unflushedBytes = 0;
+        await for (final chunk in file.openRead()) {
+          if (cancelToken?.isCancelled == true) {
+            throw const HttpException('传输已取消');
+          }
+          request.add(chunk);
+          sentBytes += chunk.length;
+          unflushedBytes += chunk.length;
+          onSendProgress?.call(sentBytes, totalBytes);
+          if (unflushedBytes >= 1024 * 1024) {
+            await request.flush().timeout(_controlTimeout);
+            unflushedBytes = 0;
+          }
+        }
 
-      final response = await request.close().timeout(_uploadResponseTimeout);
-      final body =
-          await utf8.decoder.bind(response).join().timeout(_controlTimeout);
-      return LanSyncTransferResponse(
-        statusCode: response.statusCode,
-        body: body,
-      );
+        final response = await request.close().timeout(_uploadResponseTimeout);
+        final body =
+            await utf8.decoder.bind(response).join().timeout(_controlTimeout);
+        return LanSyncTransferResponse(
+          statusCode: response.statusCode,
+          body: body,
+        );
+      } finally {
+        cancelToken?._removeListener(onCancel);
+      }
     });
   }
 
@@ -360,19 +439,19 @@ class LanSyncTransferClient {
   }) {
     if (raw is! Map) return const {};
     final result = <String, LanSyncRemoteManifestItem>{};
-    for (final entry in Map<String, dynamic>.from(raw).entries) {
-      final key = entry.key.trim();
-      if (key.isEmpty || entry.value is! Map) continue;
-      final value = Map<String, dynamic>.from(entry.value as Map);
-      final digest = (value['digest'] as String? ?? '').trim();
+    for (final entry in raw.entries) {
+      if (entry.key is! String || entry.value is! Map) continue;
+      final key = (entry.key as String).trim();
+      if (key.isEmpty) continue;
+      final value = _toStringKeyMap(entry.value);
+      final digest = _readTrimmedString(value['digest']);
       if (digest.isEmpty) continue;
+      final rawMapName = _readStringOrNull(value['mapName']);
       result[key] = LanSyncRemoteManifestItem(
         digest: digest,
-        updatedAtMs: value['updatedAtMs'] as int? ?? 0,
-        mapName: (value['mapName'] as String? ?? defaultMapName ?? '').trim(),
-        meta: value['meta'] is Map
-            ? Map<String, dynamic>.from(value['meta'] as Map)
-            : null,
+        updatedAtMs: _readFiniteInt(value['updatedAtMs']),
+        mapName: (rawMapName ?? defaultMapName ?? '').trim(),
+        meta: _toStringKeyMapOrNull(value['meta']),
       );
     }
     return result;
@@ -407,27 +486,21 @@ class LanSyncTransferClient {
         final decoded = jsonDecode(body);
         if (decoded is Map) {
           final grenades = <String, LanSyncRemoteManifestItem>{};
-          final grenadesByMap = decoded['grenadesByMap'];
-          if (grenadesByMap is Map) {
-            for (final mapEntry
-                in Map<String, dynamic>.from(grenadesByMap).entries) {
-              grenades.addAll(_decodeManifestItemMap(
-                mapEntry.value,
-                defaultMapName: mapEntry.key.trim(),
-              ));
-            }
+          final grenadesByMap = _toStringKeyMap(decoded['grenadesByMap']);
+          for (final mapEntry in grenadesByMap.entries) {
+            grenades.addAll(_decodeManifestItemMap(
+              mapEntry.value,
+              defaultMapName: mapEntry.key.trim(),
+            ));
           }
-          final entitiesByType = decoded['entitiesByType'];
-          final entities = entitiesByType is Map
-              ? Map<String, dynamic>.from(entitiesByType)
-              : const <String, dynamic>{};
+          final entities = _toStringKeyMap(decoded['entitiesByType']);
           return LanSyncRemoteManifestResponse(
             ok: (decoded['ok'] == true) && isOk,
             statusCode: statusCode,
             body: body,
             manifestSchemaVersion:
-                decoded['manifestSchemaVersion'] as int? ?? 0,
-            generatedAtMs: decoded['generatedAtMs'] as int? ?? 0,
+                _readFiniteInt(decoded['manifestSchemaVersion']),
+            generatedAtMs: _readFiniteInt(decoded['generatedAtMs']),
             grenades: grenades,
             tags: _decodeManifestItemMap(entities['tag']),
             areas: _decodeManifestItemMap(entities['area']),

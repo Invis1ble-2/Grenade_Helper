@@ -1,4 +1,5 @@
 import '../../models.dart';
+import '../tag_uuid_service.dart';
 
 final RegExp _mapIconKeyRegex = RegExp(
   r'assets[\\/]+icons[\\/]+(.+?)_icon\.svg$',
@@ -26,8 +27,10 @@ T? resolveMapPreset<T>(GameMap map, Map<String, T> presets) {
 
 String normalizeTagUuid(String value) => value.trim().toLowerCase();
 
+String normalizeTagName(String value) => TagUuidService.normalizeName(value);
+
 String buildSystemTagKey(int dimension, String name) =>
-    '$dimension|${name.trim().toLowerCase()}';
+    '$dimension|${normalizeTagName(name)}';
 
 String extractPathFileName(String path) {
   final normalized = path.replaceAll('\\', '/');

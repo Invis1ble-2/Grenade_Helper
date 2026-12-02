@@ -54,19 +54,20 @@ class MapIcon extends StatelessWidget {
     }
 
     final isSvg = normalized.toLowerCase().endsWith('.svg');
-    final isAsset = normalized.startsWith('assets/');
+    final assetPath = resolveNormalizedAssetPath(normalized);
 
-    if (isAsset) {
+    if (assetPath != null) {
       if (isSvg) {
         return SvgPicture.asset(
-          normalized,
+          assetPath,
           width: size,
           height: size,
           placeholderBuilder: (_) => _buildFallbackIcon(),
+          errorBuilder: (_, __, ___) => _buildFallbackIcon(),
         );
       }
       return Image.asset(
-        normalized,
+        assetPath,
         width: size,
         height: size,
         fit: BoxFit.contain,

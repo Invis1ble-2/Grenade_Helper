@@ -34,13 +34,17 @@ class ExportSelectAllBar extends StatelessWidget {
             onChanged: (_) => onToggle(),
             activeColor: Colors.orange,
           ),
-          Text(
-            label,
-            style: const TextStyle(fontWeight: FontWeight.bold),
+          Expanded(
+            child: Text(
+              label,
+              style: const TextStyle(fontWeight: FontWeight.bold),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
           if (trailing != null) ...[
-            const Spacer(),
-            trailing!,
+            const SizedBox(width: 8),
+            Flexible(child: trailing!),
           ],
         ],
       ),

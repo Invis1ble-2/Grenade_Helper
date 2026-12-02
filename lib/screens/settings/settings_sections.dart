@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
@@ -7,6 +9,70 @@ import '../../theme/app_design_system.dart';
 double _safeClampDouble(
         double value, double min, double max, double fallback) =>
     value.isFinite ? value.clamp(min, max).toDouble() : fallback;
+
+class _ResponsiveTrailingTile extends StatelessWidget {
+  static const double _narrowBreakpoint = 420;
+
+  final Widget title;
+  final Widget? subtitle;
+  final Widget trailing;
+  final Widget? narrowTrailing;
+  final bool scaleDownOnNarrow;
+
+  const _ResponsiveTrailingTile({
+    required this.title,
+    this.subtitle,
+    required this.trailing,
+    this.narrowTrailing,
+    this.scaleDownOnNarrow = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final textScale =
+            math.max(1.0, MediaQuery.textScalerOf(context).scale(1.0));
+        final effectiveWidth = constraints.maxWidth / textScale;
+        if (effectiveWidth >= _narrowBreakpoint) {
+          return ListTile(
+            title: title,
+            subtitle: subtitle,
+            trailing: trailing,
+          );
+        }
+        Widget below = narrowTrailing ?? trailing;
+        if (scaleDownOnNarrow) {
+          below = Align(
+            alignment: Alignment.centerLeft,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: below,
+            ),
+          );
+        }
+        return ListTile(
+          title: title,
+          subtitle: Padding(
+            padding: EdgeInsets.only(top: subtitle == null ? 8 : 0),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (subtitle != null) ...[
+                  subtitle!,
+                  const SizedBox(height: 8),
+                ],
+                below,
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
 
 /// 通用设置分区卡片容器
 class SettingsSectionCard extends StatelessWidget {
@@ -179,36 +245,65 @@ class DesktopHotkeySection extends StatelessWidget {
       BuildContext context, HotkeyAction action, String label) {
     final config = hotkeys[action];
     final displayStr = config?.toDisplayString() ?? '未设置';
+    final keyBadge = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: context.appTheme.subtleBorder),
+      ),
+      child: Text(
+        displayStr,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          fontFamily: 'monospace',
+          fontWeight: FontWeight.w500,
+          color: Theme.of(context).colorScheme.primary,
+        ),
+      ),
+    );
+    final editButton = IconButton(
+      icon: const Icon(Icons.edit, size: 20),
+      onPressed: () => onEditHotkey(action, label),
+    );
 
-    return ListTile(
-      title: Text(label),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            decoration: BoxDecoration(
-              color:
-                  Theme.of(context).colorScheme.primary.withValues(alpha: 0.10),
-              borderRadius: BorderRadius.circular(6),
-              border: Border.all(color: context.appTheme.subtleBorder),
-            ),
-            child: Text(
-              displayStr,
-              style: TextStyle(
-                fontFamily: 'monospace',
-                fontWeight: FontWeight.w500,
-                color: Theme.of(context).colorScheme.primary,
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final textScale =
+            math.max(1.0, MediaQuery.textScalerOf(context).scale(1.0));
+        final effectiveWidth = constraints.maxWidth / textScale;
+        if (effectiveWidth < _ResponsiveTrailingTile._narrowBreakpoint) {
+          return ListTile(
+            title: Text(label),
+            subtitle: Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Row(
+                children: [
+                  Flexible(child: keyBadge),
+                ],
               ),
             ),
+            trailing: editButton,
+          );
+        }
+        return ListTile(
+          title: Text(label),
+          trailing: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: math.max(0.0, constraints.maxWidth * 0.55),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Flexible(child: keyBadge),
+                const SizedBox(width: 8),
+                editButton,
+              ],
+            ),
           ),
-          const SizedBox(width: 8),
-          IconButton(
-            icon: const Icon(Icons.edit, size: 20),
-            onPressed: () => onEditHotkey(action, label),
-          ),
-        ],
-      ),
+        );
+      },
     );
   }
 }
@@ -238,53 +333,54 @@ class DesktopOverlaySection extends StatelessWidget {
     final safeOverlaySize = overlaySize.clamp(0, 2);
     final safeOverlayNavSpeed = overlayNavSpeed.clamp(1, 5);
 
+    final opacitySlider = Slider(
+      value: safeOverlayOpacity,
+      min: 0.3,
+      max: 1.0,
+      divisions: 14,
+      onChanged: onOverlayOpacityChanged,
+    );
+    final sizeSelector = SegmentedButton<int>(
+      segments: const [
+        ButtonSegment(value: 0, label: Text('小')),
+        ButtonSegment(value: 1, label: Text('中')),
+        ButtonSegment(value: 2, label: Text('大')),
+      ],
+      selected: {safeOverlaySize},
+      onSelectionChanged: (value) => onOverlaySizeChanged(value.first),
+    );
+    final navSpeedSlider = Slider(
+      value: safeOverlayNavSpeed.toDouble(),
+      min: 1,
+      max: 5,
+      divisions: 4,
+      label: '$safeOverlayNavSpeed 档',
+      onChanged: (value) => onOverlayNavSpeedChanged(value.round()),
+    );
+
     return SettingsSectionCard(
       iconAsset: 'assets/icons/settings_overlay.svg',
       title: '悬浮窗设置',
       children: [
-        ListTile(
+        _ResponsiveTrailingTile(
           title: const Text('透明度'),
           subtitle: Text('${(safeOverlayOpacity * 100).toInt()}%'),
-          trailing: SizedBox(
-            width: 200,
-            child: Slider(
-              value: safeOverlayOpacity,
-              min: 0.3,
-              max: 1.0,
-              divisions: 14,
-              onChanged: onOverlayOpacityChanged,
-            ),
-          ),
+          trailing: SizedBox(width: 200, child: opacitySlider),
+          narrowTrailing: opacitySlider,
         ),
-        ListTile(
+        _ResponsiveTrailingTile(
           title: const Text('窗口尺寸'),
           subtitle: Text(
             ['小 (500×800)', '中 (550×850)', '大 (600×950)'][safeOverlaySize],
           ),
-          trailing: SegmentedButton<int>(
-            segments: const [
-              ButtonSegment(value: 0, label: Text('小')),
-              ButtonSegment(value: 1, label: Text('中')),
-              ButtonSegment(value: 2, label: Text('大')),
-            ],
-            selected: {safeOverlaySize},
-            onSelectionChanged: (value) => onOverlaySizeChanged(value.first),
-          ),
+          trailing: sizeSelector,
+          scaleDownOnNarrow: true,
         ),
-        ListTile(
+        _ResponsiveTrailingTile(
           title: const Text('导航速度'),
           subtitle: Text('$safeOverlayNavSpeed 档'),
-          trailing: SizedBox(
-            width: 200,
-            child: Slider(
-              value: safeOverlayNavSpeed.toDouble(),
-              min: 1,
-              max: 5,
-              divisions: 4,
-              label: '$safeOverlayNavSpeed 档',
-              onChanged: (value) => onOverlayNavSpeedChanged(value.round()),
-            ),
-          ),
+          trailing: SizedBox(width: 200, child: navSpeedSlider),
+          narrowTrailing: navSpeedSlider,
         ),
       ],
     );
@@ -315,7 +411,7 @@ class GeneralAppearanceSection extends StatelessWidget {
       iconAsset: 'assets/icons/settings_general.svg',
       title: isDesktop ? '通用设置' : '外观设置',
       children: [
-        ListTile(
+        _ResponsiveTrailingTile(
           title: const Text('主题模式'),
           trailing: SegmentedButton<int>(
             segments: const [
@@ -338,6 +434,7 @@ class GeneralAppearanceSection extends StatelessWidget {
             selected: {safeThemeMode},
             onSelectionChanged: (value) => onThemeModeChanged(value.first),
           ),
+          scaleDownOnNarrow: true,
         ),
         if (isDesktop)
           SwitchListTile(
@@ -391,14 +488,14 @@ class MapDisplaySection extends StatelessWidget {
     final safeMapLineOpacity = _safeClampDouble(mapLineOpacity, 0.1, 1.0, 0.6);
     final safeImpactAreaOpacity =
         _safeClampDouble(impactAreaOpacity, 0.1, 1.0, 0.4);
-    final colorPicker = Row(
-      mainAxisSize: MainAxisSize.min,
+    final colorPicker = Wrap(
+      spacing: 12,
+      runSpacing: 8,
       children: _presetLineColors.map((colorValue) {
         final isSelected = mapLineColor == colorValue;
         return GestureDetector(
           onTap: () => onMapLineColorChanged(colorValue),
           child: Container(
-            margin: const EdgeInsets.only(right: 12),
             width: 24,
             height: 24,
             decoration: BoxDecoration(
@@ -425,6 +522,20 @@ class MapDisplaySection extends StatelessWidget {
         );
       }).toList(),
     );
+    final lineOpacitySlider = Slider(
+      value: safeMapLineOpacity,
+      min: 0.1,
+      max: 1.0,
+      divisions: 9,
+      onChanged: onMapLineOpacityChanged,
+    );
+    final impactAreaSlider = Slider(
+      value: safeImpactAreaOpacity,
+      min: 0.1,
+      max: 1.0,
+      divisions: 9,
+      onChanged: onImpactAreaOpacityChanged,
+    );
 
     return SettingsSectionCard(
       iconAsset: 'assets/icons/settings_map.svg',
@@ -439,34 +550,21 @@ class MapDisplaySection extends StatelessWidget {
                 )
               : colorPicker,
         ),
-        ListTile(
+        _ResponsiveTrailingTile(
           title: const Text('连接线透明度'),
           subtitle: Text('${(safeMapLineOpacity * 100).toInt()}%'),
           trailing: SizedBox(
             width: isDesktop ? 200 : 150,
-            child: Slider(
-              value: safeMapLineOpacity,
-              min: 0.1,
-              max: 1.0,
-              divisions: 9,
-              onChanged: onMapLineOpacityChanged,
-            ),
+            child: lineOpacitySlider,
           ),
+          narrowTrailing: lineOpacitySlider,
         ),
         if (isDesktop)
-          ListTile(
+          _ResponsiveTrailingTile(
             title: const Text('爆点区域透明度'),
             subtitle: Text('${(safeImpactAreaOpacity * 100).toInt()}%'),
-            trailing: SizedBox(
-              width: 200,
-              child: Slider(
-                value: safeImpactAreaOpacity,
-                min: 0.1,
-                max: 1.0,
-                divisions: 9,
-                onChanged: onImpactAreaOpacityChanged,
-              ),
-            ),
+            trailing: SizedBox(width: 200, child: impactAreaSlider),
+            narrowTrailing: impactAreaSlider,
           ),
         SwitchListTile(
           title: const Text('使用旧版道具图标'),
@@ -520,26 +618,50 @@ class MarkerOperationSection extends StatelessWidget {
         _safeClampDouble(joystickOpacity, 0.1, 1.0, 0.8);
     final safeJoystickSpeed = joystickSpeed.clamp(1, 5);
 
+    final createModeSelector = SegmentedButton<int>(
+      segments: const [
+        ButtonSegment(value: 0, label: Text('单点新增')),
+        ButtonSegment(value: 1, label: Text('长按新增')),
+      ],
+      selected: {safeGrenadeCreateMode},
+      onSelectionChanged: (value) => onGrenadeCreateModeChanged(value.first),
+    );
+    final moveModeSelector = SegmentedButton<int>(
+      segments: const [
+        ButtonSegment(value: 0, label: Text('长按选定')),
+        ButtonSegment(value: 1, label: Text('摇杆移动')),
+      ],
+      selected: {safeMarkerMoveMode},
+      onSelectionChanged: (value) => onMarkerMoveModeChanged(value.first),
+    );
+    final joystickOpacitySlider = Slider(
+      value: safeJoystickOpacity,
+      min: 0.1,
+      max: 1.0,
+      divisions: 9,
+      onChanged: onJoystickOpacityChanged,
+    );
+    final joystickSpeedSlider = Slider(
+      value: safeJoystickSpeed.toDouble(),
+      min: 1,
+      max: 5,
+      divisions: 4,
+      onChanged: (value) => onJoystickSpeedChanged(value.toInt()),
+    );
+
     return SettingsSectionCard(
       iconAsset: 'assets/icons/settings_marker.svg',
       title: '标点操作',
       children: [
-        ListTile(
+        _ResponsiveTrailingTile(
           title: const Text('新增方式'),
           subtitle: Text(
             safeGrenadeCreateMode == 0
                 ? '单点地图立即新增道具'
                 : (isDesktop ? '长按地图新增道具（鼠标左键按住）' : '长按地图新增道具'),
           ),
-          trailing: SegmentedButton<int>(
-            segments: const [
-              ButtonSegment(value: 0, label: Text('单点新增')),
-              ButtonSegment(value: 1, label: Text('长按新增')),
-            ],
-            selected: {safeGrenadeCreateMode},
-            onSelectionChanged: (value) =>
-                onGrenadeCreateModeChanged(value.first),
-          ),
+          trailing: createModeSelector,
+          scaleDownOnNarrow: true,
         ),
         SwitchListTile(
           title: const Text('地图界面显示道具列表'),
@@ -554,48 +676,25 @@ class MarkerOperationSection extends StatelessWidget {
           onChanged: onHighDensityClusterModeChanged,
         ),
         if (!isDesktop) ...[
-          ListTile(
+          _ResponsiveTrailingTile(
             title: const Text('移动模式'),
             subtitle:
                 Text(safeMarkerMoveMode == 0 ? '长按选定后点击目标位置' : '长按选定后使用摇杆'),
-            trailing: SegmentedButton<int>(
-              segments: const [
-                ButtonSegment(value: 0, label: Text('长按选定')),
-                ButtonSegment(value: 1, label: Text('摇杆移动')),
-              ],
-              selected: {safeMarkerMoveMode},
-              onSelectionChanged: (value) =>
-                  onMarkerMoveModeChanged(value.first),
-            ),
+            trailing: moveModeSelector,
+            scaleDownOnNarrow: true,
           ),
           if (safeMarkerMoveMode == 1) ...[
-            ListTile(
+            _ResponsiveTrailingTile(
               title: const Text('摇杆透明度'),
               subtitle: Text('${(safeJoystickOpacity * 100).toInt()}%'),
-              trailing: SizedBox(
-                width: 150,
-                child: Slider(
-                  value: safeJoystickOpacity,
-                  min: 0.1,
-                  max: 1.0,
-                  divisions: 9,
-                  onChanged: onJoystickOpacityChanged,
-                ),
-              ),
+              trailing: SizedBox(width: 150, child: joystickOpacitySlider),
+              narrowTrailing: joystickOpacitySlider,
             ),
-            ListTile(
+            _ResponsiveTrailingTile(
               title: const Text('移动速度'),
               subtitle: Text('$safeJoystickSpeed 档'),
-              trailing: SizedBox(
-                width: 150,
-                child: Slider(
-                  value: safeJoystickSpeed.toDouble(),
-                  min: 1,
-                  max: 5,
-                  divisions: 4,
-                  onChanged: (value) => onJoystickSpeedChanged(value.toInt()),
-                ),
-              ),
+              trailing: SizedBox(width: 150, child: joystickSpeedSlider),
+              narrowTrailing: joystickSpeedSlider,
             ),
           ],
         ],
@@ -621,12 +720,30 @@ class DesktopDataStorageSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final showResetButton =
+        currentDataPath != defaultDataPath && currentDataPath.isNotEmpty;
+    final resetButton = TextButton.icon(
+      onPressed: onResetToDefaultPath,
+      icon: const Icon(Icons.restore, size: 18),
+      label: const Text('恢复默认'),
+      style: TextButton.styleFrom(foregroundColor: Colors.grey),
+    );
+    final changeButton = ElevatedButton.icon(
+      onPressed: onChangeDataDirectory,
+      icon: const Icon(Icons.folder_open, size: 18),
+      label: const Text('更改目录'),
+      style: ElevatedButton.styleFrom(
+        backgroundColor: Colors.orange,
+        foregroundColor: Colors.black,
+      ),
+    );
+
     return SettingsSectionCard(
       iconAsset: 'assets/icons/settings_storage.svg',
       title: '数据存储',
       subtitle: '更改数据目录需要重启应用',
       children: [
-        ListTile(
+        _ResponsiveTrailingTile(
           title: const Text('当前数据目录'),
           subtitle: Text(
             currentDataPath.isEmpty ? '加载中...' : currentDataPath,
@@ -640,24 +757,17 @@ class DesktopDataStorageSection extends StatelessWidget {
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (currentDataPath != defaultDataPath &&
-                  currentDataPath.isNotEmpty)
-                TextButton.icon(
-                  onPressed: onResetToDefaultPath,
-                  icon: const Icon(Icons.restore, size: 18),
-                  label: const Text('恢复默认'),
-                  style: TextButton.styleFrom(foregroundColor: Colors.grey),
-                ),
+              if (showResetButton) resetButton,
               const SizedBox(width: 8),
-              ElevatedButton.icon(
-                onPressed: onChangeDataDirectory,
-                icon: const Icon(Icons.folder_open, size: 18),
-                label: const Text('更改目录'),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.orange,
-                  foregroundColor: Colors.black,
-                ),
-              ),
+              changeButton,
+            ],
+          ),
+          narrowTrailing: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              if (showResetButton) resetButton,
+              changeButton,
             ],
           ),
         ),

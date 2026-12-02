@@ -11,6 +11,7 @@ import 'import_preview_items.dart';
 class ImportPreviewMapSelectionView extends StatelessWidget {
   final PackagePreviewResult preview;
   final Isar isar;
+  final bool enabled;
   final ValueChanged<String> onSelectMap;
   final Widget bottomBar;
 
@@ -18,6 +19,7 @@ class ImportPreviewMapSelectionView extends StatelessWidget {
     super.key,
     required this.preview,
     required this.isar,
+    this.enabled = true,
     required this.onSelectMap,
     required this.bottomBar,
   });
@@ -54,10 +56,17 @@ class ImportPreviewMapSelectionView extends StatelessWidget {
                           normalizeMapNameKey(item.mapName) == targetMapKey,
                     )
                     .length;
-                final gameMap = isar.gameMaps
-                    .filter()
-                    .nameEqualTo(mapName.trim(), caseSensitive: false)
-                    .findFirstSync();
+                GameMap? gameMap;
+                if (isar.isOpen) {
+                  try {
+                    gameMap = isar.gameMaps
+                        .filter()
+                        .nameEqualTo(mapName.trim(), caseSensitive: false)
+                        .findFirstSync();
+                  } on IsarError {
+                    if (isar.isOpen) rethrow;
+                  }
+                }
                 var packageIconPath = '';
                 for (final mapData in preview.maps) {
                   if (normalizeMapNameKey(mapData.mapName) == targetMapKey) {
@@ -80,6 +89,7 @@ class ImportPreviewMapSelectionView extends StatelessWidget {
                 return Card(
                   margin: const EdgeInsets.only(bottom: 12),
                   child: ListTile(
+                    enabled: enabled,
                     leading: MapIcon(
                       path: iconPath,
                       size: 40,
@@ -90,7 +100,7 @@ class ImportPreviewMapSelectionView extends StatelessWidget {
                     ),
                     subtitle: Text(subtitleParts.join(' · ')),
                     trailing: const Icon(Icons.chevron_right),
-                    onTap: () => onSelectMap(mapName),
+                    onTap: enabled ? () => onSelectMap(mapName) : null,
                   ),
                 );
               },

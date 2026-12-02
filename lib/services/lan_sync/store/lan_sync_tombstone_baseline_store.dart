@@ -55,6 +55,15 @@ class LanSyncTombstoneBaselineStore {
     _ioBusy = false;
   }
 
+  static Map<String, dynamic> _decodePrefsMap(
+    SharedPreferences prefs,
+    String key,
+  ) {
+    return LanSyncStoreCodec.decodeStoredMap(
+      LanSyncStoreCodec.readStringOrNull(prefs.get(key)),
+    );
+  }
+
   Future<void> cleanupLegacySyncState() {
     return _enqueueIo(() async {
       final prefs = await SharedPreferences.getInstance();
@@ -87,18 +96,19 @@ class LanSyncTombstoneBaselineStore {
       if (peerKey.isEmpty || keys.isEmpty) return const {};
 
       final prefs = await SharedPreferences.getInstance();
-      final all = LanSyncStoreCodec.decodeStoredMap(
-        prefs.getString(_ackedMapBaselinesKey),
-      );
+      final all = _decodePrefsMap(prefs, _ackedMapBaselinesKey);
       final peerMap = LanSyncStoreCodec.toStringKeyMap(all[peerKey]);
       if (peerMap.isEmpty) return const {};
 
       final result = <String, LanSyncAckedMapBaselineEntry>{};
       for (final mapKey in keys) {
-        final entry = peerMap[mapKey];
-        if (entry is! Map) continue;
-        final baselineId = (entry['baselineId'] as String? ?? '').trim();
-        final updatedAtMs = entry['updatedAtMs'] as int? ?? 0;
+        final rawEntry = peerMap[mapKey];
+        if (rawEntry is! Map) continue;
+        final entry = LanSyncStoreCodec.toStringKeyMap(rawEntry);
+        final baselineId =
+            LanSyncStoreCodec.readTrimmedString(entry['baselineId']);
+        final updatedAtMs =
+            LanSyncStoreCodec.readFiniteInt(entry['updatedAtMs'], fallback: 0);
         if (baselineId.isNotEmpty) {
           result[mapKey] = LanSyncAckedMapBaselineEntry(
             baselineId: baselineId,
@@ -164,9 +174,7 @@ class LanSyncTombstoneBaselineStore {
       if (peerKey.isEmpty || keys.isEmpty) return const {};
 
       final prefs = await SharedPreferences.getInstance();
-      final all = LanSyncStoreCodec.decodeStoredMap(
-        prefs.getString(_mapBaselineSnapshotsKey),
-      );
+      final all = _decodePrefsMap(prefs, _mapBaselineSnapshotsKey);
       final peerMap = LanSyncStoreCodec.toStringKeyMap(all[peerKey]);
       if (peerMap.isEmpty) return const {};
 
@@ -178,16 +186,16 @@ class LanSyncTombstoneBaselineStore {
         final expectedBaselineId = (expectedBaselineIds?[mapKey] ?? '').trim();
         if (expectedBaselineId.isNotEmpty) {
           final currentBaselineId =
-              (entry['baselineId'] as String? ?? '').trim();
+              LanSyncStoreCodec.readTrimmedString(entry['baselineId']);
           if (currentBaselineId != expectedBaselineId) continue;
         }
 
         final digestsRaw = entry['grenadeDigests'];
         if (digestsRaw is! Map) continue;
         final digests = <String, String>{};
-        for (final e in Map<String, dynamic>.from(digestsRaw).entries) {
+        for (final e in LanSyncStoreCodec.toStringKeyMap(digestsRaw).entries) {
           final key = e.key.trim();
-          final value = (e.value as String? ?? '').trim();
+          final value = LanSyncStoreCodec.readTrimmedString(e.value);
           if (key.isEmpty || value.isEmpty) continue;
           digests[key] = value;
         }
@@ -252,6 +260,8 @@ class LanSyncTombstoneBaselineStore {
         final uniqueId = entry.uniqueId.trim();
         final mapName = entry.mapName.trim();
         if (uniqueId.isEmpty || mapName.isEmpty) continue;
+        final prev = normalized[uniqueId];
+        if (prev != null && prev.deletedAt > entry.deletedAt) continue;
         normalized[uniqueId] = LanSyncGrenadeTombstoneEntry(
           uniqueId: uniqueId,
           mapName: mapName,
@@ -291,12 +301,12 @@ class LanSyncTombstoneBaselineStore {
       );
       if (pruned.isEmpty) return const {};
 
-      try {
-        final result = <String, LanSyncGrenadeTombstoneEntry>{};
-        for (final rawEntry in pruned.entries) {
-          if (rawEntry.value is! Map) continue;
+      final result = <String, LanSyncGrenadeTombstoneEntry>{};
+      for (final rawEntry in pruned.entries) {
+        if (rawEntry.value is! Map) continue;
+        try {
           final entry = LanSyncGrenadeTombstoneEntry.fromJson(
-            Map<String, dynamic>.from(rawEntry.value as Map),
+            LanSyncStoreCodec.toStringKeyMap(rawEntry.value),
           );
           if (entry.uniqueId.isEmpty || entry.mapName.isEmpty) continue;
           if (targetIds != null && !targetIds.contains(entry.uniqueId)) {
@@ -307,11 +317,9 @@ class LanSyncTombstoneBaselineStore {
             continue;
           }
           result[entry.uniqueId] = entry;
-        }
-        return result;
-      } catch (_) {
-        return const {};
+        } catch (_) {}
       }
+      return result;
     });
   }
 
@@ -324,9 +332,7 @@ class LanSyncTombstoneBaselineStore {
       final targetIds = LanSyncStoreCodec.normalizeNonEmptySet(uniqueIds);
       if (targetIds.isEmpty) return;
       final prefs = await SharedPreferences.getInstance();
-      final all = LanSyncStoreCodec.decodeStoredMap(
-        prefs.getString(_grenadeTombstonesKey),
-      );
+      final all = _decodePrefsMap(prefs, _grenadeTombstonesKey);
       if (all.isEmpty) return;
 
       var changed = false;
@@ -335,7 +341,8 @@ class LanSyncTombstoneBaselineStore {
         if (raw == null) continue;
         final cutoff = entityUpdatedAtMsById?[id] ?? maxDeletedAtMs;
         if (cutoff != null && raw is Map) {
-          final deletedAt = (raw['deletedAt'] as num?)?.toInt();
+          final deletedAt =
+              LanSyncStoreCodec.readFiniteIntOrNull(raw['deletedAt']);
           if (deletedAt != null && deletedAt > cutoff) {
             continue;
           }
@@ -373,22 +380,26 @@ class LanSyncTombstoneBaselineStore {
       if (incomingList.isEmpty) return;
 
       final prefs = await SharedPreferences.getInstance();
-      final all = LanSyncStoreCodec.decodeStoredMap(
-        prefs.getString(_entityTombstonesKey),
+      // 反序列化前先裁剪损坏或过期墓碑，防止 fromJson 将坏条目续命为当前时间
+      final all = LanSyncStoreCodec.pruneRawTombstoneMap(
+        _decodePrefsMap(prefs, _entityTombstonesKey),
+        maxEntries: _maxEntityTombstones,
       );
 
       final parsedByStorageKey = <String, LanSyncEntityTombstoneEntry>{};
       for (final rawEntry in all.entries) {
         if (rawEntry.value is! Map) continue;
-        final parsed = LanSyncEntityTombstoneEntry.fromJson(
-          Map<String, dynamic>.from(rawEntry.value as Map),
-        );
-        if (!LanSyncEntityTombstoneType.values.contains(parsed.entityType) ||
-            parsed.entityKey.isEmpty ||
-            parsed.mapName.isEmpty) {
-          continue;
-        }
-        parsedByStorageKey[rawEntry.key] = parsed;
+        try {
+          final parsed = LanSyncEntityTombstoneEntry.fromJson(
+            LanSyncStoreCodec.toStringKeyMap(rawEntry.value),
+          );
+          if (!LanSyncEntityTombstoneType.values.contains(parsed.entityType) ||
+              parsed.entityKey.isEmpty ||
+              parsed.mapName.isEmpty) {
+            continue;
+          }
+          parsedByStorageKey[rawEntry.key] = parsed;
+        } catch (_) {}
       }
 
       for (final incoming in incomingList) {
@@ -416,6 +427,10 @@ class LanSyncTombstoneBaselineStore {
         }
 
         if (sameMapKey != null) {
+          final existingEntry = parsedByStorageKey[sameMapKey]!;
+          if (incoming.deletedAt < existingEntry.deletedAt) {
+            continue;
+          }
           parsedByStorageKey[sameMapKey] = incoming;
           continue;
         }
@@ -487,30 +502,32 @@ class LanSyncTombstoneBaselineStore {
       final countByPair = <String, int>{};
       for (final rawEntry in pruned.entries) {
         if (rawEntry.value is! Map) continue;
-        final entry = LanSyncEntityTombstoneEntry.fromJson(
-          Map<String, dynamic>.from(rawEntry.value as Map),
-        );
-        if (!LanSyncEntityTombstoneType.values.contains(entry.entityType) ||
-            entry.entityKey.isEmpty ||
-            entry.mapName.isEmpty) {
-          continue;
-        }
-        if (targetTypes != null && !targetTypes.contains(entry.entityType)) {
-          continue;
-        }
-        if (targetKeys != null && !targetKeys.contains(entry.entityKey)) {
-          continue;
-        }
-        if (targetMaps != null &&
-            !targetMaps.contains(entry.mapName.trim().toLowerCase())) {
-          continue;
-        }
-        matched.add(entry);
-        final pairKey = LanSyncStoreCodec.entityTombstoneCompositeKey(
-          entry.entityType,
-          entry.entityKey,
-        );
-        countByPair[pairKey] = (countByPair[pairKey] ?? 0) + 1;
+        try {
+          final entry = LanSyncEntityTombstoneEntry.fromJson(
+            LanSyncStoreCodec.toStringKeyMap(rawEntry.value),
+          );
+          if (!LanSyncEntityTombstoneType.values.contains(entry.entityType) ||
+              entry.entityKey.isEmpty ||
+              entry.mapName.isEmpty) {
+            continue;
+          }
+          if (targetTypes != null && !targetTypes.contains(entry.entityType)) {
+            continue;
+          }
+          if (targetKeys != null && !targetKeys.contains(entry.entityKey)) {
+            continue;
+          }
+          if (targetMaps != null &&
+              !targetMaps.contains(entry.mapName.trim().toLowerCase())) {
+            continue;
+          }
+          matched.add(entry);
+          final pairKey = LanSyncStoreCodec.entityTombstoneCompositeKey(
+            entry.entityType,
+            entry.entityKey,
+          );
+          countByPair[pairKey] = (countByPair[pairKey] ?? 0) + 1;
+        } catch (_) {}
       }
 
       final result = <String, LanSyncEntityTombstoneEntry>{};
@@ -554,45 +571,53 @@ class LanSyncTombstoneBaselineStore {
       if (targets.isEmpty) return;
 
       final prefs = await SharedPreferences.getInstance();
-      final all = LanSyncStoreCodec.decodeStoredMap(
-        prefs.getString(_entityTombstonesKey),
+      final rawAll = _decodePrefsMap(prefs, _entityTombstonesKey);
+      if (rawAll.isEmpty) return;
+
+      // 反序列化前先裁剪损坏或过期墓碑，防止 fromJson 将坏条目续命为当前时间
+      final all = LanSyncStoreCodec.pruneRawTombstoneMap(
+        rawAll,
+        maxEntries: _maxEntityTombstones,
       );
-      if (all.isEmpty) return;
+      final prunedDirty = all.length != rawAll.length;
 
       final keysToRemove = <String>[];
       for (final rawEntry in all.entries) {
         if (rawEntry.value is! Map) continue;
-        final entry = LanSyncEntityTombstoneEntry.fromJson(
-          Map<String, dynamic>.from(rawEntry.value as Map),
-        );
-        final entryMapNorm = entry.mapName.trim().toLowerCase();
-        final matched = targets.any(
-          (t) =>
-              t.entityType == entry.entityType &&
-              t.entityKey == entry.entityKey &&
-              (t.mapNameNorm.isEmpty || t.mapNameNorm == entryMapNorm),
-        );
-        if (!matched) continue;
+        try {
+          final entry = LanSyncEntityTombstoneEntry.fromJson(
+            LanSyncStoreCodec.toStringKeyMap(rawEntry.value),
+          );
+          final entryMapNorm = entry.mapName.trim().toLowerCase();
+          final matched = targets.any(
+            (t) =>
+                t.entityType == entry.entityType &&
+                t.entityKey == entry.entityKey &&
+                (t.mapNameNorm.isEmpty || t.mapNameNorm == entryMapNorm),
+          );
+          if (!matched) continue;
 
-        final disambiguated = LanSyncStoreCodec.disambiguatedEntityTombstoneKey(
-          entry.entityType,
-          entry.entityKey,
-          entry.mapName,
-        );
-        final composite = LanSyncStoreCodec.entityTombstoneCompositeKey(
-          entry.entityType,
-          entry.entityKey,
-        );
-        final cutoff = entityUpdatedAtMsByScopedKey?[disambiguated] ??
-            entityUpdatedAtMsByScopedKey?[composite] ??
-            maxDeletedAtMs;
-        if (cutoff != null && entry.deletedAt > cutoff) {
-          continue;
-        }
-        keysToRemove.add(rawEntry.key);
+          final disambiguated =
+              LanSyncStoreCodec.disambiguatedEntityTombstoneKey(
+            entry.entityType,
+            entry.entityKey,
+            entry.mapName,
+          );
+          final composite = LanSyncStoreCodec.entityTombstoneCompositeKey(
+            entry.entityType,
+            entry.entityKey,
+          );
+          final cutoff = entityUpdatedAtMsByScopedKey?[disambiguated] ??
+              entityUpdatedAtMsByScopedKey?[composite] ??
+              maxDeletedAtMs;
+          if (cutoff != null && entry.deletedAt > cutoff) {
+            continue;
+          }
+          keysToRemove.add(rawEntry.key);
+        } catch (_) {}
       }
 
-      if (keysToRemove.isEmpty) return;
+      if (!prunedDirty && keysToRemove.isEmpty) return;
       for (final k in keysToRemove) {
         all.remove(k);
       }
@@ -604,13 +629,11 @@ class LanSyncTombstoneBaselineStore {
     return _enqueueIo(() async {
       final prefs = await SharedPreferences.getInstance();
       final prunedGrenade = LanSyncStoreCodec.pruneRawTombstoneMap(
-        LanSyncStoreCodec.decodeStoredMap(
-            prefs.getString(_grenadeTombstonesKey)),
+        _decodePrefsMap(prefs, _grenadeTombstonesKey),
         maxEntries: _maxGrenadeTombstones,
       );
       final prunedEntity = LanSyncStoreCodec.pruneRawTombstoneMap(
-        LanSyncStoreCodec.decodeStoredMap(
-            prefs.getString(_entityTombstonesKey)),
+        _decodePrefsMap(prefs, _entityTombstonesKey),
         maxEntries: _maxEntityTombstones,
       );
       await prefs.setString(_grenadeTombstonesKey, jsonEncode(prunedGrenade));
@@ -622,13 +645,11 @@ class LanSyncTombstoneBaselineStore {
     return _enqueueIo(() async {
       final prefs = await SharedPreferences.getInstance();
       final grenade = LanSyncStoreCodec.pruneRawTombstoneMap(
-        LanSyncStoreCodec.decodeStoredMap(
-            prefs.getString(_grenadeTombstonesKey)),
+        _decodePrefsMap(prefs, _grenadeTombstonesKey),
         maxEntries: _maxGrenadeTombstones,
       );
       final entity = LanSyncStoreCodec.pruneRawTombstoneMap(
-        LanSyncStoreCodec.decodeStoredMap(
-            prefs.getString(_entityTombstonesKey)),
+        _decodePrefsMap(prefs, _entityTombstonesKey),
         maxEntries: _maxEntityTombstones,
       );
       return LanSyncTombstoneStats(
@@ -641,12 +662,8 @@ class LanSyncTombstoneBaselineStore {
   Future<List<LanSyncBaselineDebugPeerInfo>> loadBaselineDebugPeers() {
     return _enqueueIo(() async {
       final prefs = await SharedPreferences.getInstance();
-      final ackAll = LanSyncStoreCodec.decodeStoredMap(
-        prefs.getString(_ackedMapBaselinesKey),
-      );
-      final snapshotAll = LanSyncStoreCodec.decodeStoredMap(
-        prefs.getString(_mapBaselineSnapshotsKey),
-      );
+      final ackAll = _decodePrefsMap(prefs, _ackedMapBaselinesKey);
+      final snapshotAll = _decodePrefsMap(prefs, _mapBaselineSnapshotsKey);
 
       final peerIds = <String>{
         ...LanSyncStoreCodec.normalizeNonEmptySet(ackAll.keys),
@@ -670,13 +687,17 @@ class LanSyncTombstoneBaselineStore {
           final ackEntry = LanSyncStoreCodec.toStringKeyMap(ackPeer[mapKey]);
           final snapshotEntry =
               LanSyncStoreCodec.toStringKeyMap(snapshotPeer[mapKey]);
-          final baselineId = (ackEntry['baselineId'] as String? ??
-                  snapshotEntry['baselineId'] as String? ??
-                  '')
-              .trim();
+          final rawBaselineId =
+              LanSyncStoreCodec.readStringOrNull(ackEntry['baselineId']) ??
+                  LanSyncStoreCodec.readStringOrNull(
+                      snapshotEntry['baselineId']) ??
+                  '';
+          final baselineId = rawBaselineId.trim();
           final updatedAtMs = math.max(
-            ackEntry['updatedAtMs'] as int? ?? 0,
-            snapshotEntry['updatedAtMs'] as int? ?? 0,
+            LanSyncStoreCodec.readFiniteInt(ackEntry['updatedAtMs'],
+                fallback: 0),
+            LanSyncStoreCodec.readFiniteInt(snapshotEntry['updatedAtMs'],
+                fallback: 0),
           );
           final digestsRaw = snapshotEntry['grenadeDigests'];
           maps.add(LanSyncBaselineDebugMapEntry(
@@ -701,8 +722,26 @@ class LanSyncTombstoneBaselineStore {
     required int maxEntries,
   }) async {
     final prefs = await SharedPreferences.getInstance();
-    final all = LanSyncStoreCodec.decodeStoredMap(prefs.getString(storageKey));
+    final all = _decodePrefsMap(prefs, storageKey);
     for (final entry in entries.entries) {
+      final existingRaw = all[entry.key];
+      if (existingRaw is Map) {
+        final existingDeletedAt =
+            LanSyncStoreCodec.readFiniteIntOrNull(existingRaw['deletedAt']);
+        final incomingDeletedAt =
+            LanSyncStoreCodec.readFiniteIntOrNull(entry.value['deletedAt']);
+        final existingUid =
+            LanSyncStoreCodec.readTrimmedString(existingRaw['uniqueId']);
+        final existingMap =
+            LanSyncStoreCodec.readTrimmedString(existingRaw['mapName']);
+        if (existingUid.isNotEmpty &&
+            existingMap.isNotEmpty &&
+            existingDeletedAt != null &&
+            (incomingDeletedAt == null ||
+                incomingDeletedAt < existingDeletedAt)) {
+          continue;
+        }
+      }
       all[entry.key] = entry.value;
     }
     final pruned = LanSyncStoreCodec.pruneRawTombstoneMap(
@@ -717,7 +756,7 @@ class LanSyncTombstoneBaselineStore {
     required int maxEntries,
   }) async {
     final prefs = await SharedPreferences.getInstance();
-    final all = LanSyncStoreCodec.decodeStoredMap(prefs.getString(storageKey));
+    final all = _decodePrefsMap(prefs, storageKey);
     if (all.isEmpty) return const {};
 
     final pruned = LanSyncStoreCodec.pruneRawTombstoneMap(

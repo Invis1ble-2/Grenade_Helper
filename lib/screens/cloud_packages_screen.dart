@@ -85,7 +85,11 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
   }
 
   Future<void> _downloadAndImport(CloudPackage pkg) async {
-    if (_downloadingIds.isNotEmpty || _isOpeningPreview) return;
+    if (_downloadingIds.isNotEmpty ||
+        _isOpeningPreview ||
+        !(ModalRoute.of(context)?.isCurrent ?? true)) {
+      return;
+    }
     final downloadUrl = pkg.getDownloadUrl(CloudPackageService.isUsingCDN);
     final token = ++_downloadTokenSeq;
     final taskKey = '${pkg.id}#$token';
@@ -144,12 +148,14 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
             builder: (_) => ImportPreviewScreen(filePath: filePath),
           ),
         );
-        try {
-          if (mounted) {
-            postPreview = await DataService(ref.read(isarProvider))
-                .previewPackage(filePath);
-          }
-        } catch (_) {}
+        if (result != null) {
+          try {
+            if (mounted) {
+              postPreview = await DataService(ref.read(isarProvider))
+                  .previewPackage(filePath);
+            }
+          } catch (_) {}
+        }
       } finally {
         if (mounted) {
           setState(() => _isOpeningPreview = false);
@@ -171,10 +177,11 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
       final isPackageAllUpToDate = postPreview != null &&
           !hasRemainingImportable &&
           postPreview.metadataChangeCount == 0;
-      final shouldMarkImported = (hasActualImportChanges &&
-              postPreview != null &&
-              !hasRemainingImportable) ||
-          isPackageAllUpToDate;
+      final shouldMarkImported = result != null &&
+          ((hasActualImportChanges &&
+                  postPreview != null &&
+                  !hasRemainingImportable) ||
+              isPackageAllUpToDate);
       if (shouldMarkImported) {
         await CloudPackageService.markPackageImported(pkg.id, pkg.version);
         if (mounted) {
@@ -183,7 +190,11 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
           });
         }
       }
-      if (result != null && mounted) _showMessage(result);
+      if (result != null &&
+          mounted &&
+          (ModalRoute.of(context)?.isCurrent ?? true)) {
+        _showMessage(result);
+      }
     } catch (e) {
       if (mounted && _latestDownloadTokenById[pkg.id] == token) {
         _showMessage('导入失败: $e');
@@ -290,11 +301,15 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final hasBusyTask = _downloadingIds.isNotEmpty || _isOpeningPreview;
+    final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final searchBarHeight =
+        textScale <= 1.0 ? 48.0 : 48.0 + (textScale - 1.0) * 52.0;
     return Scaffold(
       appBar: AppBar(
         title: const Text('在线道具库'),
         bottom: PreferredSize(
-          preferredSize: const Size.fromHeight(48),
+          preferredSize: Size.fromHeight(searchBarHeight),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
             child: TextField(
@@ -328,6 +343,7 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
         ),
         actions: [
           PopupMenuButton<bool>(
+            enabled: !hasBusyTask,
             icon: Icon(
               CloudPackageService.isUsingCDN
                   ? Icons.speed
@@ -335,6 +351,11 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
             ),
             tooltip: '切换下载源',
             onSelected: (useCDN) {
+              if (_downloadingIds.isNotEmpty ||
+                  _isOpeningPreview ||
+                  !(ModalRoute.of(context)?.isCurrent ?? true)) {
+                return;
+              }
               CloudPackageService.switchSource(useCDN);
               _loadPackages();
             },
@@ -354,7 +375,7 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
           IconButton(
             icon: const Icon(Icons.refresh),
             tooltip: '刷新',
-            onPressed: _loadPackages,
+            onPressed: hasBusyTask ? null : _loadPackages,
           ),
         ],
       ),
@@ -368,31 +389,37 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
 
   Widget _buildErrorView() {
     return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          const Icon(Icons.cloud_off, size: 64, color: Colors.grey),
-          const SizedBox(height: 16),
-          Text(_error!, style: const TextStyle(color: Colors.grey)),
-          const SizedBox(height: 16),
-          ElevatedButton.icon(
-            onPressed: _loadPackages,
-            icon: const Icon(Icons.refresh),
-            label: const Text('重试'),
-          ),
-        ],
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Icon(Icons.cloud_off, size: 64, color: Colors.grey),
+            const SizedBox(height: 16),
+            Text(_error!, style: const TextStyle(color: Colors.grey)),
+            const SizedBox(height: 16),
+            ElevatedButton.icon(
+              onPressed: _loadPackages,
+              icon: const Icon(Icons.refresh),
+              label: const Text('重试'),
+            ),
+          ],
+        ),
       ),
     );
   }
 
   Widget _buildPackageList() {
     final filtered = _filteredPackages;
+    final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final chipBarHeight =
+        textScale <= 1.0 ? 50.0 : 50.0 + (textScale - 1.0) * 52.0;
 
     return Column(
       children: [
         if (_availableMaps.length > 1)
           Container(
-            height: 50,
+            height: chipBarHeight,
             padding: const EdgeInsets.symmetric(horizontal: 8),
             child: ListView.builder(
               scrollDirection: Axis.horizontal,
@@ -497,12 +524,12 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
                     overflow: TextOverflow.ellipsis,
                   ),
                   const SizedBox(height: 6),
-                  Row(
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
                     children: [
                       _buildTag(Icons.person, pkg.author),
-                      const SizedBox(width: 8),
                       _buildTag(Icons.tag, 'v${pkg.version}'),
-                      const SizedBox(width: 8),
                       _buildTag(Icons.update, pkg.updated),
                     ],
                   ),
@@ -561,7 +588,14 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
       children: [
         Icon(icon, size: 12, color: Colors.grey),
         const SizedBox(width: 2),
-        Text(text, style: const TextStyle(fontSize: 11, color: Colors.grey)),
+        Flexible(
+          child: Text(
+            text,
+            style: const TextStyle(fontSize: 11, color: Colors.grey),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
       ],
     );
   }

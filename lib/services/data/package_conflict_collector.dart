@@ -55,10 +55,15 @@ class PackageConflictCollector {
     final context = await buildLocalTagContext(isar, tagMapNames);
     final allTags = await isar.tags.where().findAll();
     final tagMapIdsByUuid = <String, Set<int>>{};
+    final protectedRoleTagsByMapId = <int, List<Tag>>{};
     for (final tag in allTags) {
       final uuid = tag.tagUuid.trim();
-      if (uuid.isEmpty) continue;
-      tagMapIdsByUuid.putIfAbsent(uuid, () => <int>{}).add(tag.mapId);
+      if (uuid.isNotEmpty) {
+        tagMapIdsByUuid.putIfAbsent(uuid, () => <int>{}).add(tag.mapId);
+      }
+      if (isProtectedBuiltinRoleTag(tag)) {
+        protectedRoleTagsByMapId.putIfAbsent(tag.mapId, () => <Tag>[]).add(tag);
+      }
     }
     final conflicts = <TagConflictItem>[];
     final localTagByUuid = <String, Tag>{};
@@ -81,6 +86,9 @@ class PackageConflictCollector {
       }
       localTagByUuid[scopedTagUuidKey(shared.mapName, uuid)] = localByUuid;
       localTagByUuid.putIfAbsent(uuid, () => localByUuid);
+      if (isTamperingProtectedBuiltinRoleTag(localByUuid, shared)) {
+        continue;
+      }
       final contentDifferent = isTagDifferent(localByUuid, shared);
       if (requiresManualConflictResolution(
         sharedUpdatedAtMs: shared.updatedAt,
@@ -110,6 +118,11 @@ class PackageConflictCollector {
       final semanticKey = semanticTagKey(map.id, shared.dimension, shared.name);
       final semanticTag = context.localBySemantic[semanticKey];
       if (semanticTag != null) {
+        if (isProtectedBuiltinRoleTag(semanticTag)) {
+          localTagByUuid[scopedTagUuidKey(shared.mapName, uuid)] = semanticTag;
+          localTagByUuid.putIfAbsent(uuid, () => semanticTag);
+          continue;
+        }
         if (claimedLocalTagIds.contains(semanticTag.id)) continue;
         final owners = tagMapIdsByUuid[uuid];
         final canAdoptSharedUuid =
@@ -127,6 +140,15 @@ class PackageConflictCollector {
             localTag: semanticTag,
           ));
         }
+        continue;
+      }
+      final builtinRoleTag = findProtectedBuiltinRoleTagForShared(
+        protectedRoleTagsByMapId[map.id] ?? const <Tag>[],
+        shared,
+      );
+      if (builtinRoleTag != null) {
+        localTagByUuid[scopedTagUuidKey(shared.mapName, uuid)] = builtinRoleTag;
+        localTagByUuid.putIfAbsent(uuid, () => builtinRoleTag);
       }
     }
 
@@ -205,11 +227,14 @@ class PackageConflictCollector {
       final scopedKey = scopedTagUuidKey(shared.mapName, uuid);
       final resolution = tagResolutions[scopedKey] ?? tagResolutions[uuid];
       final contentDifferent = isTagDifferent(localByUuid, shared);
-      final shouldApplyShared = resolution ==
-              ImportTagConflictResolution.shared ||
-          (resolution == null &&
-              shared.updatedAt > localByUuid.updatedAt.millisecondsSinceEpoch &&
-              contentDifferent);
+      final isTamperingProtectedRole =
+          isTamperingProtectedBuiltinRoleTag(localByUuid, shared);
+      final shouldApplyShared = !isTamperingProtectedRole &&
+          (resolution == ImportTagConflictResolution.shared ||
+              (resolution == null &&
+                  shared.updatedAt >
+                      localByUuid.updatedAt.millisecondsSinceEpoch &&
+                  contentDifferent));
       final willApply = shouldApplyShared &&
           shouldApplyIncomingUpdate(
             sharedUpdatedAtMs: shared.updatedAt,
@@ -349,7 +374,7 @@ class PackageConflictCollector {
         return b.id.compareTo(a.id);
       });
       final target = sameLayerAreas.first;
-      if (isSharedAreaEquivalent(target, area)) continue;
+      if (isSharedAreaGeometryEquivalent(target, area)) continue;
       if (!requiresManualConflictResolution(
         sharedUpdatedAtMs: area.updatedAt,
         localUpdatedAtMs: target.updatedAt.millisecondsSinceEpoch,
@@ -404,10 +429,67 @@ class PackageConflictCollector {
     final allowedMapNames =
         _resolvePartialAllowedMaps(preview, selectedUniqueIds);
     final newerLocalGrenades = <GrenadePreviewItem>[];
+    final skipItems = <GrenadePreviewItem>[];
     for (final mapItems in preview.grenadesByMap.values) {
       for (final item in mapItems) {
         if (!selectedUniqueIds.contains(item.uniqueId)) continue;
         if (item.status == ImportStatus.skip) {
+          skipItems.add(item);
+        }
+      }
+    }
+    if (skipItems.isNotEmpty) {
+      final skipRealUids = skipItems
+          .map((e) => readTrimmedJsonString(e.rawData['uniqueId']))
+          .where((e) => e.isNotEmpty)
+          .toSet();
+      final localByUid = skipRealUids.isEmpty
+          ? const <String, GrenadePreviewItem>{}
+          : await lanSyncBuilder
+              .loadLocalGrenadePreviewItemsByUniqueIds(skipRealUids);
+      final mapByNormName = <String, GameMap?>{};
+      for (final item in skipItems) {
+        final realUid = readTrimmedJsonString(item.rawData['uniqueId']);
+        if (realUid.isNotEmpty) {
+          final local = localByUid[realUid];
+          if (local != null && local.updatedAt.isAfter(item.updatedAt)) {
+            newerLocalGrenades.add(item);
+          }
+          continue;
+        }
+        final rawMapName = readJsonString(
+          item.rawData['mapName'],
+          fallback: item.mapName,
+        ).trim();
+        final normMap = normalizeMapNameKey(rawMapName);
+        if (normMap.isEmpty) continue;
+        final map = mapByNormName.containsKey(normMap)
+            ? mapByNormName[normMap]
+            : (mapByNormName[normMap] =
+                await findGameMapByNameIgnoreCase(isar, rawMapName));
+        if (map == null) continue;
+        final rawLayerName = readJsonString(
+          item.rawData['layerName'],
+          fallback: item.layerName,
+        ).trim();
+        final layer = await resolveTargetLayerForImport(
+          map,
+          rawLayerName.isEmpty ? 'Default' : rawLayerName,
+        );
+        if (layer == null) continue;
+        final title =
+            readJsonString(item.rawData['title'], fallback: item.title);
+        final xRatio = readOptionalJsonDouble(item.rawData['x']) ?? 0.0;
+        final yRatio = readOptionalJsonDouble(item.rawData['y']) ?? 0.0;
+        final local = await findExistingGrenadeForImport(
+          isar,
+          layer,
+          importedUniqueId: null,
+          title: title,
+          xRatio: xRatio,
+          yRatio: yRatio,
+        );
+        if (local != null && local.updatedAt.isAfter(item.updatedAt)) {
           newerLocalGrenades.add(item);
         }
       }
@@ -428,8 +510,7 @@ class PackageConflictCollector {
         if (!isMapNameAllowed(allowedMapNames, tombstone.mapName)) continue;
         final local = localItems[tombstone.uniqueId];
         if (local == null) continue;
-        final deletedAt =
-            DateTime.fromMillisecondsSinceEpoch(tombstone.deletedAt);
+        final deletedAt = readSafeDateTimeFromMs(tombstone.deletedAt);
         if (local.updatedAt.isAfter(deletedAt)) {
           newerLocalDeleteConflicts.add(local);
         }
@@ -453,10 +534,10 @@ class PackageConflictCollector {
       for (final tombstone in favoriteFolderTombstones) {
         if (!isMapNameAllowed(allowedMapNames, tombstone.mapName)) continue;
         final map = mapByNormName[normalizeMapNameKey(tombstone.mapName)];
-        final nameKey = normalizeFolderNameKey(
-            tombstone.payload['nameKey'] as String? ?? '');
+        final nameKey =
+            normalizeFolderNameKey(readJsonString(tombstone.payload['nameKey']));
         final renamedToNameKey = normalizeFolderNameKey(
-            tombstone.payload['renamedToNameKey'] as String? ?? '');
+            readJsonString(tombstone.payload['renamedToNameKey']));
         if (map == null || nameKey.isEmpty || renamedToNameKey.isNotEmpty) {
           continue;
         }
@@ -469,8 +550,7 @@ class PackageConflictCollector {
           return localKey == nameKey;
         }).firstOrNull;
         if (local == null) continue;
-        final deletedAt =
-            DateTime.fromMillisecondsSinceEpoch(tombstone.deletedAt);
+        final deletedAt = readSafeDateTimeFromMs(tombstone.deletedAt);
         var hasNewerLocalConflict = local.updatedAt.isAfter(deletedAt);
         if (!hasNewerLocalConflict) {
           final currentFolderRefKey = favoriteFolderRefKey(

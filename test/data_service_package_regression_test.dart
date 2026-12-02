@@ -9,13 +9,20 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:grenade_helper/main.dart' show globalWindowService;
 import 'package:grenade_helper/models.dart';
 import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/providers.dart';
 import 'package:grenade_helper/screens/cloud_packages_screen.dart';
+import 'package:grenade_helper/screens/export_select/export_bottom_action_bar.dart';
 import 'package:grenade_helper/screens/export_select_screen.dart';
+import 'package:grenade_helper/screens/grenade_detail_screen.dart';
+import 'package:grenade_helper/screens/grenade_preview_screen.dart';
+import 'package:grenade_helper/screens/import_history_detail_screen.dart';
+import 'package:grenade_helper/screens/import_preview/import_preview_items.dart';
+import 'package:grenade_helper/screens/import_preview/import_preview_map_selection_view.dart';
 import 'package:grenade_helper/screens/import_preview_screen.dart';
 import 'package:grenade_helper/screens/import_screen.dart';
 import 'package:grenade_helper/screens/share_screen.dart';
@@ -25,13 +32,21 @@ import 'package:grenade_helper/services/data/lan_sync_package_builder.dart';
 import 'package:grenade_helper/services/data/media_cleanup_delegate.dart';
 import 'package:grenade_helper/services/data/package_archive_codec.dart';
 import 'package:grenade_helper/services/data/package_export_engine.dart';
+import 'package:grenade_helper/services/data/package_import_applier.dart';
+import 'package:grenade_helper/services/data/package_import_entity_upserter.dart';
+import 'package:grenade_helper/services/data/package_preview_parser.dart';
 import 'package:grenade_helper/services/data/package_sync_helpers.dart';
 import 'package:grenade_helper/services/data/package_tombstone_and_map_importer.dart';
 import 'package:grenade_helper/services/data_service.dart';
+import 'package:grenade_helper/services/default_area_export_service.dart';
 import 'package:grenade_helper/services/favorite_folder_service.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_local_store.dart';
+import 'package:grenade_helper/services/map_management_service.dart';
 import 'package:grenade_helper/services/migration_service.dart';
+import 'package:grenade_helper/services/settings_service.dart';
 import 'package:grenade_helper/services/tag/system_tag_ensurer.dart';
+import 'package:grenade_helper/services/window_service.dart';
+import 'package:grenade_helper/widgets/selectable_grenade_list_item.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -2877,6 +2892,181 @@ void main() {
       );
     });
 
+    testWidgets(
+        'R19-S1-01: _showMobileExportSheet 与 _ExportFileNameDialog 同帧连点及校验失败后提交不弹出底层路由',
+        (tester) async {
+      late Directory dbDir;
+      late Directory tmpDir;
+      late Isar isar;
+      await tester.runAsync(() async {
+        dbDir = await Directory.systemTemp.createTemp('gh_exp_guard_db_');
+        tmpDir = await Directory.systemTemp.createTemp('gh_exp_guard_tmp_');
+        isar = await _openTestIsar(
+          dbDir,
+          'exp_guard_${DateTime.now().microsecondsSinceEpoch}',
+        );
+      });
+      var shareCalls = 0;
+      const shareChannel = MethodChannel('dev.fluttercommunity.plus/share');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(shareChannel, (call) async {
+        if (call.method == 'share') {
+          shareCalls++;
+        }
+        return 'dev.fluttercommunity.plus/share/success';
+      });
+      addTearDown(() async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(shareChannel, null);
+        await tester.runAsync(() async {
+          await isar.close();
+          for (final d in [dbDir, tmpDir]) {
+            if (await d.exists()) {
+              await d.delete(recursive: true);
+            }
+          }
+        });
+      });
+
+      late BuildContext hostContext;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (rootCtx) => Center(
+                child: ElevatedButton(
+                  onPressed: () {
+                    Navigator.of(rootCtx).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => Scaffold(
+                          body: Builder(
+                            builder: (ctx) {
+                              hostContext = ctx;
+                              return const Center(
+                                child: Text('EXPORT_HOST_PAGE'),
+                              );
+                            },
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                  child: const Text('OPEN_EXPORT_HOST'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('OPEN_EXPORT_HOST'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text('EXPORT_HOST_PAGE'), findsOneWidget);
+      expect(Navigator.of(hostContext).canPop(), isTrue);
+
+      final engine = PackageExportEngine(isar);
+
+      Future<void> waitFuture(Future<void> future) async {
+        var done = false;
+        Object? err;
+        future.then(
+          (_) => done = true,
+          onError: (Object e) {
+            err = e;
+            done = true;
+          },
+        );
+        for (var i = 0; i < 60 && !done; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+        expect(done, isTrue);
+        if (err != null) throw err!;
+      }
+
+      // 1) _showMobileExportSheet：系统分享同帧连点及切换选项仅闭合底部面板
+      final shareZipPath = p.join(tmpDir.path, 'mobile_share.cs2pkg');
+      File(shareZipPath).writeAsBytesSync(const [1, 2, 3]);
+      final shareSheetFuture =
+          engine.showMobileExportSheetForTest(hostContext, shareZipPath);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.text('系统分享 (微信/QQ)'));
+      await tester.tap(find.text('系统分享 (微信/QQ)'), warnIfMissed: false);
+      await tester.tap(find.text('保存到文件夹'), warnIfMissed: false);
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.tap(find.text('系统分享 (微信/QQ)'), warnIfMissed: false);
+      await tester.pump(const Duration(milliseconds: 350));
+      await waitFuture(shareSheetFuture);
+      expect(shareCalls, 1);
+      expect(find.text('EXPORT_HOST_PAGE'), findsOneWidget);
+      expect(Navigator.of(hostContext).canPop(), isTrue);
+
+      // 2) _showMobileExportSheet：保存到文件夹同帧连点仅打开一层文件名弹窗
+      final saveZipPath = p.join(tmpDir.path, 'mobile_save.cs2pkg');
+      File(saveZipPath).writeAsBytesSync(const [4, 5, 6]);
+      var saveSheetDone = false;
+      final saveSheetFuture = engine
+          .showMobileExportSheetForTest(hostContext, saveZipPath)
+          .whenComplete(() => saveSheetDone = true);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.text('保存到文件夹'));
+      await tester.tap(find.text('保存到文件夹'), warnIfMissed: false);
+      await tester.tap(find.text('系统分享 (微信/QQ)'), warnIfMissed: false);
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(saveSheetDone, isFalse);
+      expect(find.text('选择导出方式'), findsNothing);
+      expect(find.text('导出文件'), findsOneWidget);
+      expect(find.text('EXPORT_HOST_PAGE'), findsOneWidget);
+      expect(Navigator.of(hostContext).canPop(), isTrue);
+
+      // 3) _ExportFileNameDialog：取消按钮同帧连点不弹出底层路由
+      await tester.tap(find.text('取消'));
+      await tester.tap(find.text('取消'), warnIfMissed: false);
+      await tester.tap(find.text('选择位置'), warnIfMissed: false);
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.tap(find.text('取消'), warnIfMissed: false);
+      await tester.pump(const Duration(milliseconds: 350));
+      await waitFuture(saveSheetFuture);
+      expect(find.text('导出文件'), findsNothing);
+      expect(find.text('EXPORT_HOST_PAGE'), findsOneWidget);
+      expect(Navigator.of(hostContext).canPop(), isTrue);
+
+      // 4) _ExportFileNameDialog：校验失败不锁死，修正后 onSubmitted 与同帧点击仅闭合弹窗
+      final submitDialogFuture = engine.showExportFileNameDialogForTest(
+        hostContext,
+        defaultFileName: 'initial_pack',
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.enterText(find.byType(TextField), '   ');
+      await tester.pump();
+      await tester.tap(find.text('选择位置'));
+      await tester.pump();
+      expect(find.text('请输入有效的文件名'), findsOneWidget);
+      expect(find.text('导出文件'), findsOneWidget);
+
+      await tester.enterText(find.byType(TextField), '  fixed_pack.cs2pkg  ');
+      await tester.tap(find.byType(TextField));
+      await tester.pump();
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.tap(find.text('选择位置'), warnIfMissed: false);
+      await tester.tap(find.text('取消'), warnIfMissed: false);
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.tap(find.text('选择位置'), warnIfMissed: false);
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(await submitDialogFuture, 'fixed_pack');
+      expect(find.text('导出文件'), findsNothing);
+      expect(find.text('EXPORT_HOST_PAGE'), findsOneWidget);
+      expect(Navigator.of(hostContext).canPop(), isTrue);
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('ImportScreen URL 导入防重入、dispose 取消活跃下载与跳转在线道具库返回后刷新历史',
         (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
@@ -5209,7 +5399,6774 @@ void main() {
         }
       }, _DirectHttpOverrides());
     });
+
+    test(
+        'CORE-R2-01: FavoriteFolderService.deleteFolder 仅在 writeTxn 成功后写墓碑',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_folder_tombstone_txn_');
+      final isar = await _openTestIsar(tempDir, 'folder_tombstone_txn');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(name: 'Mirage', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+      });
+
+      final folderService = FavoriteFolderService(isar);
+      final folder = await folderService.createFolder(map.id, '常用烟');
+      final grenade = Grenade(
+        title: 'VIP烟',
+        type: GrenadeType.smoke,
+        team: TeamType.t,
+        xRatio: 0.3,
+        yRatio: 0.4,
+        isFavorite: true,
+        favoriteFolderId: folder.id,
+      );
+      await isar.writeTxn(() async {
+        await isar.grenades.put(grenade);
+        grenade.layer.value = layer;
+        await grenade.layer.save();
+      });
+
+      final failingService = FavoriteFolderService(_FailingWriteTxnIsar(isar));
+      await expectLater(
+        () => failingService.deleteFolder(
+          folder.id,
+          FavoriteFolderDeleteStrategy.unfavorite,
+        ),
+        throwsStateError,
+      );
+      expect(await LanSyncLocalStore().loadEntityTombstones(), isEmpty);
+      expect(await isar.favoriteFolders.get(folder.id), isNotNull);
+      expect((await isar.grenades.get(grenade.id))!.isFavorite, isTrue);
+
+      await folderService.deleteFolder(
+        folder.id,
+        FavoriteFolderDeleteStrategy.unfavorite,
+      );
+      final tombstones = await LanSyncLocalStore().loadEntityTombstones();
+      expect(tombstones.length, 1);
+      final tombstone = tombstones.values.first;
+      expect(
+        tombstone.entityType,
+        LanSyncEntityTombstoneType.favoriteFolder,
+      );
+      expect(tombstone.entityKey, 'mirage|常用烟');
+      expect(await isar.favoriteFolders.get(folder.id), isNull);
+    });
+
+    test(
+        'CORE-R2-06: 畸形 JSON 字段类型在预览、摘要与导入墓碑路径安全回退不抛 TypeError',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_malformed_json_pkg_');
+      final isar = await _openTestIsar(tempDir, 'malformed_json_pkg');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(name: 'Mirage', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      final t100 = DateTime.fromMillisecondsSinceEpoch(100000);
+      final t200 = DateTime.fromMillisecondsSinceEpoch(200000);
+      final existingGrenade = Grenade(
+        title: '本地保留标题',
+        type: GrenadeType.flash,
+        team: TeamType.ct,
+        xRatio: 0.2,
+        yRatio: 0.3,
+        uniqueId: 'bad-json-g2',
+        created: t100,
+        updated: t100,
+      );
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+        await isar.grenades.put(existingGrenade);
+        existingGrenade.layer.value = layer;
+        await existingGrenade.layer.save();
+      });
+
+      final pkgPath = p.join(tempDir.path, 'malformed_fields.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_malformed'),
+          zipPath: pkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            'grenades': [
+              {
+                'uniqueId': 'bad-json-g1',
+                'mapName': 'Mirage',
+                'layerName': 123,
+                'title': ['not-a-string'],
+                'type': 'smoke',
+                'author': 456,
+                'sourceUrl': false,
+                'sourceNote': {'nested': 1},
+                'description': 999,
+                'x': 'bad-x',
+                'y': true,
+                'impactX': 'bad-ix',
+                'impactY': 'bad-iy',
+                'impactAreaStrokes': 321,
+                'updatedAt': t200.millisecondsSinceEpoch,
+                'isFavorite': true,
+                'favoriteFolderRef': {'mapName': 123, 'nameKey': null},
+                'impactGroupRef': {
+                  'mapName': 'Mirage',
+                  'layerName': 123,
+                  'name': 'A',
+                  'type': '0',
+                  'impactXRatio': 'x',
+                  'impactYRatio': 0.5,
+                },
+                'steps': [
+                  {
+                    'title': 111,
+                    'description': false,
+                    'index': 'bad-idx',
+                    'medias': [
+                      'not-a-map',
+                      {'path': 222, 'type': 'img', 'sortOrder': 'x'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'uniqueId': 'bad-json-g2',
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'title': 999,
+                'x': 0.2,
+                'y': 0.3,
+                'updatedAt': t200.millisecondsSinceEpoch,
+                'steps': 'not-a-list',
+              },
+            ],
+            'entityTombstones': [
+              {
+                'entityType': LanSyncEntityTombstoneType.tag,
+                'entityKey': 't-bad',
+                'mapName': 'Mirage',
+                'deletedAt': t200.millisecondsSinceEpoch,
+                'payload': {'tagUuid': 123},
+              },
+              {
+                'entityType': LanSyncEntityTombstoneType.favoriteFolder,
+                'entityKey': 'mirage|f-bad',
+                'mapName': 'Mirage',
+                'deletedAt': t200.millisecondsSinceEpoch,
+                'payload': {
+                  'nameKey': 123,
+                  'renamedToNameKey': ['bad'],
+                  'deleteStrategy': 999,
+                },
+              },
+              {
+                'entityType': LanSyncEntityTombstoneType.impactGroup,
+                'entityKey': 'ig-bad',
+                'mapName': 'Mirage',
+                'deletedAt': t200.millisecondsSinceEpoch,
+                'payload': {
+                  'layerName': 1,
+                  'name': 2,
+                  'type': 'bad',
+                  'impactXRatio': 'bad',
+                  'impactYRatio': 'bad',
+                },
+              },
+            ],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+
+      final dataService = DataService(isar);
+      final preview = await dataService.previewPackage(
+        pkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(preview, isNotNull);
+      final previewItems = preview!.grenadesByMap['Mirage']!;
+      expect(previewItems.length, 2);
+      expect(previewItems.first.status, ImportStatus.newItem);
+      expect(previewItems.last.status, ImportStatus.update);
+
+      final selected = collectImportableGrenadeIds(preview);
+      expect(
+        () => buildSharedGrenadeDigest(
+          previewItems.first.rawData,
+          preview.packageFileHashes,
+        ),
+        returnsNormally,
+      );
+      expect(
+        () => buildIncomingFavoriteIntentByUid(preview, selected),
+        returnsNormally,
+      );
+      await expectLater(
+        dataService.collectImportConflictNotice(
+          preview,
+          selected,
+          mode: ImportPackageMode.lanSync,
+        ),
+        completes,
+      );
+
+      final importResult = await dataService.importFromPreview(
+        preview,
+        selected,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(importResult, contains('成功导入'));
+
+      final allGrenades = await isar.grenades.where().findAll();
+      final created = allGrenades.firstWhere((g) => g.uniqueId == 'bad-json-g1');
+      final updated = allGrenades.firstWhere((g) => g.uniqueId == 'bad-json-g2');
+      expect(created.title, '');
+      expect(created.description, isNull);
+      expect(created.author, isNull);
+      await created.steps.load();
+      expect(created.steps.length, 1);
+      expect(created.steps.first.title, '');
+      expect(updated.title, '本地保留标题');
+      expect(updated.updatedAt, t200);
+    });
+
+    test(
+        'R3-CORE-01: 模型 fromJson、shouldImportGrenadeOverLocal 与越界时间戳全链路安全回退',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_r3_core_01_bounds_');
+      final isar = await _openTestIsar(tempDir, 'r3_core_01_bounds');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      expect(roundRatio3(double.infinity), 0.0);
+      expect(roundRatio3(double.nan), 0.0);
+      expect(
+        () => PackageManifestFileEntry.fromJson({
+          'path': 'a.png',
+          'kind': 'media',
+          'sizeBytes': double.infinity,
+          'sha256': 'abc',
+        }),
+        returnsNormally,
+      );
+      expect(
+        () => PackageManifestData.fromJson({
+          'manifestVersion': 'bad',
+          'schemaVersion': double.nan,
+          'packageType': packageTypeLanSync,
+          'createdAt': double.infinity,
+          'files': <dynamic>[],
+          'contentHmac': '00',
+        }),
+        returnsNormally,
+      );
+      final badGrenadeTomb = PackageGrenadeTombstoneData.fromJson({
+        'uniqueId': 'g-tomb',
+        'mapName': 'Mirage',
+        'deletedAt': 'bad',
+      });
+      expect(badGrenadeTomb.deletedAt, 0);
+      final badEntityTomb = PackageEntityTombstoneData.fromJson({
+        'entityType': 'tag',
+        'entityKey': 'k1',
+        'mapName': 'Mirage',
+        'deletedAt': double.infinity,
+      });
+      expect(badEntityTomb.deletedAt, 0);
+      final badTag = PackageTagData.fromJson({
+        'tagUuid': 't-1',
+        'mapName': 'Mirage',
+        'name': 'T1',
+        'dimension': 'bad',
+        'colorValue': double.infinity,
+        'updatedAt': 'bad',
+      });
+      expect(badTag.updatedAt, 0);
+      final badArea = PackageAreaData.fromJson({
+        'tagUuid': 't-1',
+        'mapName': 'Mirage',
+        'layerName': 'Default',
+        'name': 'A1',
+        'colorValue': double.nan,
+        'createdAt': double.infinity,
+        'updatedAt': 'bad',
+      });
+      expect(badArea.createdAt, 0);
+      expect(badArea.updatedAt, 0);
+      final badFolder = PackageFavoriteFolderData.fromJson({
+        'mapName': 'Mirage',
+        'name': 'F1',
+        'nameKey': 'f1',
+        'sortOrder': 'bad',
+        'createdAt': double.infinity,
+        'updatedAt': double.nan,
+      });
+      expect(badFolder.createdAt, 0);
+      expect(badFolder.updatedAt, 0);
+      final badGroup = PackageImpactGroupData.fromJson({
+        'mapName': 'Mirage',
+        'layerName': 'Default',
+        'name': 'G1',
+        'type': 'bad',
+        'impactXRatio': double.infinity,
+        'impactYRatio': double.nan,
+        'createdAt': 'bad',
+        'updatedAt': double.infinity,
+      });
+      expect(badGroup.impactXRatio, 0.0);
+      expect(badGroup.impactYRatio, 0.0);
+      expect(badGroup.createdAt, 0);
+      expect(badGroup.updatedAt, 0);
+      expect(
+        () => PackageMapLayerData.fromJson({
+          'name': 'Default',
+          'assetPath': '',
+          'sortOrder': double.infinity,
+        }),
+        returnsNormally,
+      );
+
+      final map = GameMap(name: 'Mirage', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      final t100 = DateTime.fromMillisecondsSinceEpoch(100000);
+      final localGrenade = Grenade(
+        title: '本地道具',
+        type: GrenadeType.smoke,
+        xRatio: 0.2,
+        yRatio: 0.3,
+        uniqueId: 'r3-01-g1',
+        created: t100,
+        updated: t100,
+      );
+      final localFolder = FavoriteFolder(
+        mapId: 0,
+        name: '收藏夹1',
+        nameKey: '收藏夹1',
+        sortOrder: 0,
+        created: t100,
+        updated: t100,
+      );
+      final localTag = Tag(
+        tagUuid: 'r3-01-area-tag',
+        name: 'A区',
+        colorValue: 0xFF4CAF50,
+        dimension: TagDimension.area,
+        mapId: 0,
+        updated: t100,
+      );
+      final localGroup = ImpactGroup(
+        name: '孤立爆点',
+        type: GrenadeType.smoke,
+        impactXRatio: 0.5,
+        impactYRatio: 0.5,
+        layerId: 0,
+        created: t100,
+        updated: t100,
+      );
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+        await isar.grenades.put(localGrenade);
+        localGrenade.layer.value = layer;
+        await localGrenade.layer.save();
+        localFolder.mapId = map.id;
+        localTag.mapId = map.id;
+        localGroup.layerId = layer.id;
+        await isar.favoriteFolders.put(localFolder);
+        await isar.tags.put(localTag);
+        await isar.impactGroups.put(localGroup);
+        await isar.mapAreas.put(MapArea(
+          name: 'A区',
+          colorValue: 0xFF4CAF50,
+          strokes: '[{"points":[0.1,0.1]}]',
+          mapId: map.id,
+          layerId: layer.id,
+          tagId: localTag.id,
+          createdAt: t100,
+          updated: t100,
+        ));
+      });
+
+      final builder = LanSyncPackageBuilder(isar, PackageExportEngine(isar));
+      expect(
+        await builder.shouldImportGrenadeOverLocal(
+          localGrenade,
+          {
+            'uniqueId': 'r3-01-g1',
+            'updatedAt': 'invalid-updated-at',
+          },
+          const {},
+        ),
+        isFalse,
+      );
+      expect(
+        await builder.shouldImportGrenadeOverLocal(
+          localGrenade,
+          {
+            'uniqueId': 'r3-01-g1',
+            'updatedAt': double.infinity,
+          },
+          const {},
+        ),
+        isFalse,
+      );
+
+      // 构造超过 DateTime ±8640000000000000 上限的时间戳验证全链路不抛 RangeError
+      const overflowMs = 9000000000000000;
+      final pkgPath = p.join(tempDir.path, 'overflow_ms.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_overflow_ms'),
+          zipPath: pkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            'tags': [
+              {
+                'tagUuid': 'r3-01-new-tag',
+                'mapName': 'Mirage',
+                'name': '越界新标',
+                'dimension': TagDimension.area,
+                'colorValue': 0xFF2196F3,
+                'isSystem': false,
+                'updatedAt': overflowMs,
+              },
+            ],
+            'areas': [
+              {
+                'tagUuid': 'r3-01-new-tag',
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'name': '越界新标',
+                'colorValue': 0xFF2196F3,
+                'strokes': '[{"points":[0.2,0.2]}]',
+                'createdAt': overflowMs,
+                'updatedAt': overflowMs,
+              },
+            ],
+            'favoriteFolders': [
+              {
+                'mapName': 'Mirage',
+                'name': '越界新夹',
+                'nameKey': '越界新夹',
+                'sortOrder': 1,
+                'createdAt': overflowMs,
+                'updatedAt': overflowMs,
+              },
+            ],
+            'impactGroups': [
+              {
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'name': '越界新组',
+                'type': GrenadeType.smoke,
+                'impactXRatio': 0.8,
+                'impactYRatio': 0.8,
+                'createdAt': overflowMs,
+                'updatedAt': overflowMs,
+              },
+            ],
+            'grenades': [
+              {
+                'uniqueId': 'r3-01-g2',
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'title': '越界时间道具',
+                'type': GrenadeType.smoke,
+                'x': 0.4,
+                'y': 0.4,
+                'tagUuids': ['r3-01-new-tag'],
+                'createdAt': overflowMs,
+                'updatedAt': overflowMs,
+                'steps': const [],
+              },
+            ],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+
+      final dataService = DataService(isar);
+      final parsedPreview = await dataService.previewPackage(
+        pkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(parsedPreview, isNotNull);
+
+      final syntheticPreview = PackagePreviewResult(
+        grenadesByMap: parsedPreview!.grenadesByMap,
+        filePath: pkgPath,
+        memoryImages: parsedPreview.memoryImages,
+        schemaVersion: lanSyncSchemaVersion,
+        packageType: packageTypeLanSync,
+        isTrustedPackage: true,
+        isLegacyPackage: false,
+        tagsByUuid: parsedPreview.tagsByUuid,
+        tags: parsedPreview.tags,
+        areas: parsedPreview.areas,
+        favoriteFolders: parsedPreview.favoriteFolders,
+        impactGroups: parsedPreview.impactGroups,
+        grenadeTombstones: const [
+          PackageGrenadeTombstoneData(
+            uniqueId: 'r3-01-g1',
+            mapName: 'Mirage',
+            deletedAt: overflowMs,
+          ),
+        ],
+        entityTombstones: [
+          const PackageEntityTombstoneData(
+            entityType: LanSyncEntityTombstoneType.tag,
+            entityKey: 'r3-01-area-tag',
+            mapName: 'Mirage',
+            deletedAt: overflowMs,
+            payload: {'tagUuid': 'r3-01-area-tag'},
+          ),
+          const PackageEntityTombstoneData(
+            entityType: LanSyncEntityTombstoneType.area,
+            entityKey: 'r3-01-area-tag|default',
+            mapName: 'Mirage',
+            deletedAt: overflowMs,
+            payload: {'tagUuid': 'r3-01-area-tag', 'layerName': 'Default'},
+          ),
+          const PackageEntityTombstoneData(
+            entityType: LanSyncEntityTombstoneType.favoriteFolder,
+            entityKey: 'mirage|收藏夹1',
+            mapName: 'Mirage',
+            deletedAt: overflowMs,
+            payload: {'nameKey': '收藏夹1'},
+          ),
+          PackageEntityTombstoneData(
+            entityType: LanSyncEntityTombstoneType.impactGroup,
+            entityKey: buildImpactGroupTombstoneKey(
+              mapName: 'Mirage',
+              layerName: 'Default',
+              type: GrenadeType.smoke,
+              name: '孤立爆点',
+              impactXRatio: 0.5,
+              impactYRatio: 0.5,
+            ),
+            mapName: 'Mirage',
+            deletedAt: overflowMs,
+            payload: const {
+              'layerName': 'Default',
+              'name': '孤立爆点',
+              'type': GrenadeType.smoke,
+              'impactXRatio': 0.5,
+              'impactYRatio': 0.5,
+            },
+          ),
+        ],
+      );
+
+      final selected = collectImportableGrenadeIds(syntheticPreview);
+      await expectLater(
+        dataService.collectImportConflictNotice(
+          syntheticPreview,
+          selected,
+          mode: ImportPackageMode.lanSync,
+        ),
+        completes,
+      );
+      final importRes = await dataService.importFromPreview(
+        syntheticPreview,
+        selected,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(importRes, contains('成功导入'));
+    });
+
+    test('R3-CORE-07: 旧版包缺失 LAN ref 字段与 tagUuids 归一化后同内容摘要对称',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_r3_core_07_digest_');
+      final isar = await _openTestIsar(tempDir, 'r3_core_07_digest');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final tSame = DateTime.fromMillisecondsSinceEpoch(1700000000000);
+      final map = GameMap(name: 'Mirage', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      final folder = FavoriteFolder(
+        mapId: 0,
+        name: '常用烟',
+        nameKey: '常用烟',
+        sortOrder: 0,
+        created: tSame,
+        updated: tSame,
+      );
+      final group = ImpactGroup(
+        name: 'A点爆点组',
+        type: GrenadeType.smoke,
+        impactXRatio: 0.6,
+        impactYRatio: 0.6,
+        layerId: 0,
+        created: tSame,
+        updated: tSame,
+      );
+      final tagA = Tag(
+        tagUuid: 'tag-a',
+        name: 'A点',
+        colorValue: 0xFF4CAF50,
+        dimension: TagDimension.custom,
+        mapId: 0,
+        updated: tSame,
+      );
+      final tagB = Tag(
+        tagUuid: 'tag-b',
+        name: '快攻',
+        colorValue: 0xFF2196F3,
+        dimension: TagDimension.custom,
+        mapId: 0,
+        updated: tSame,
+      );
+      late Grenade localGrenade;
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+        folder.mapId = map.id;
+        group.layerId = layer.id;
+        tagA.mapId = map.id;
+        tagB.mapId = map.id;
+        await isar.favoriteFolders.put(folder);
+        await isar.impactGroups.put(group);
+        await isar.tags.putAll([tagA, tagB]);
+        localGrenade = Grenade(
+          title: 'VIP烟',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          xRatio: 0.2,
+          yRatio: 0.3,
+          uniqueId: 'legacy-digest-g1',
+          isFavorite: true,
+          created: tSame,
+          updated: tSame,
+        )
+          ..impactXRatio = 0.6
+          ..impactYRatio = 0.6
+          ..favoriteFolderId = folder.id
+          ..impactGroupId = group.id;
+        await isar.grenades.put(localGrenade);
+        localGrenade.layer.value = layer;
+        await localGrenade.layer.save();
+        await isar.grenadeTags.putAll([
+          GrenadeTag(grenadeId: localGrenade.id, tagId: tagB.id),
+          GrenadeTag(grenadeId: localGrenade.id, tagId: tagA.id),
+        ]);
+      });
+
+      final builder = LanSyncPackageBuilder(isar, PackageExportEngine(isar));
+      // 模拟旧版包仅含 isFavorite: true 与未排序/带空白的 tagUuids，缺失 favoriteFolderRef / impactGroupRef
+      final legacySharedItem = <String, dynamic>{
+        'uniqueId': 'legacy-digest-g1',
+        'mapName': 'Mirage',
+        'layerName': 'Default',
+        'title': 'VIP烟',
+        'type': GrenadeType.smoke,
+        'team': TeamType.t,
+        'author': null,
+        'sourceUrl': null,
+        'sourceNote': null,
+        'description': null,
+        'x': 0.2,
+        'y': 0.3,
+        'impactX': 0.6,
+        'impactY': 0.6,
+        'impactAreaStrokes': null,
+        'tagUuids': [' tag-b ', '', 'tag-a', 'tag-b'],
+        'isFavorite': true,
+        'steps': const <Map<String, dynamic>>[],
+        'createdAt': tSame.millisecondsSinceEpoch,
+        'updatedAt': tSame.millisecondsSinceEpoch,
+      };
+      expect(
+        await builder.shouldImportGrenadeOverLocal(
+          localGrenade,
+          legacySharedItem,
+          const {},
+          mode: ImportPackageMode.normal,
+        ),
+        isFalse,
+      );
+
+      final digestUnordered = buildSharedGrenadeDigest(
+        {
+          'uniqueId': 'g-norm',
+          'title': 'Test',
+          'tagUuids': [' z-tag ', '', 'a-tag', 'z-tag'],
+          'steps': const <Map<String, dynamic>>[],
+        },
+        const {},
+      );
+      final digestOrdered = buildSharedGrenadeDigest(
+        {
+          'uniqueId': 'g-norm',
+          'title': 'Test',
+          'tagUuids': ['a-tag', 'z-tag'],
+          'steps': const <Map<String, dynamic>>[],
+        },
+        const {},
+      );
+      expect(digestUnordered, digestOrdered);
+
+      final digestMissingTags = buildSharedGrenadeDigest(
+        {
+          'uniqueId': 'g-norm',
+          'title': 'Test',
+          'steps': const <Map<String, dynamic>>[],
+        },
+        const {},
+      );
+      final digestEmptyTags = buildSharedGrenadeDigest(
+        {
+          'uniqueId': 'g-norm',
+          'title': 'Test',
+          'tagUuids': const <String>[],
+          'steps': const <Map<String, dynamic>>[],
+        },
+        const {},
+      );
+      expect(digestMissingTags, digestEmptyTags);
+    });
   });
+
+  group('第四轮 R4-CORE-01/02/04/05 回归', () {
+    testWidgets(
+      'R4-CORE-01: ImportPreviewScreen 导入期间冻结返回/筛选/全选/勾选/预览且沿用初始选择快照',
+      timeout: const Timeout(Duration(seconds: 20)),
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        late Directory rootDir;
+        late Directory dbDir;
+        late String pkgPath;
+        late Isar isar;
+        await tester.runAsync(() async {
+          rootDir =
+              await Directory.systemTemp.createTemp('gh_r4_import_freeze_');
+          dbDir = Directory(p.join(rootDir.path, 'db'))..createSync();
+          pkgPath = p.join(rootDir.path, 'multi_map.cs2pkg');
+          isar = await _openTestIsar(dbDir, 'r4_import_freeze');
+          final mapA = GameMap(name: 'Mirage', backgroundPath: '');
+          final mapB = GameMap(name: 'Inferno', backgroundPath: '');
+          final layerA = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          final layerB = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isar.writeTxn(() async {
+            await isar.gameMaps.putAll([mapA, mapB]);
+            await isar.mapLayers.putAll([layerA, layerB]);
+            mapA.layers.add(layerA);
+            mapB.layers.add(layerB);
+            await mapA.layers.save();
+            await mapB.layers.save();
+            final g1 = Grenade(
+              title: '拱门烟',
+              type: GrenadeType.smoke,
+              team: TeamType.t,
+              xRatio: 0.2,
+              yRatio: 0.3,
+              uniqueId: 'r4-g1',
+            );
+            final g2 = Grenade(
+              title: '中路闪',
+              type: GrenadeType.flash,
+              team: TeamType.t,
+              xRatio: 0.4,
+              yRatio: 0.5,
+              uniqueId: 'r4-g2',
+            );
+            final g3 = Grenade(
+              title: '香蕉火',
+              type: GrenadeType.molotov,
+              team: TeamType.ct,
+              xRatio: 0.6,
+              yRatio: 0.7,
+              uniqueId: 'r4-g3',
+            );
+            await isar.grenades.putAll([g1, g2, g3]);
+            g1.layer.value = layerA;
+            g2.layer.value = layerA;
+            g3.layer.value = layerB;
+            await g1.layer.save();
+            await g2.layer.save();
+            await g3.layer.save();
+          });
+
+          final stageDir = Directory(p.join(rootDir.path, 'stage'))..createSync();
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          await packageFilesInIsolate(
+            PackageParams(
+              exportDirPath: stageDir.path,
+              zipPath: pkgPath,
+              jsonData: jsonEncode({
+                'schemaVersion': exportSchemaVersion,
+                'packageType': packageTypeExport,
+                'maps': [
+                  {'mapName': 'Mirage', 'backgroundPath': '', 'iconPath': ''},
+                  {'mapName': 'Inferno', 'backgroundPath': '', 'iconPath': ''},
+                ],
+                'grenades': [
+                  {
+                    'uniqueId': 'r4-g1',
+                    'mapName': 'Mirage',
+                    'layerName': 'Default',
+                    'title': '拱门烟',
+                    'type': GrenadeType.smoke,
+                    'team': TeamType.t,
+                    'x': 0.2,
+                    'y': 0.3,
+                    'createdAt': nowMs,
+                    'updatedAt': nowMs,
+                    'steps': const <Map<String, dynamic>>[],
+                  },
+                  {
+                    'uniqueId': 'r4-g2',
+                    'mapName': 'Mirage',
+                    'layerName': 'Default',
+                    'title': '中路闪',
+                    'type': GrenadeType.flash,
+                    'team': TeamType.t,
+                    'x': 0.4,
+                    'y': 0.5,
+                    'createdAt': nowMs,
+                    'updatedAt': nowMs,
+                    'steps': const <Map<String, dynamic>>[],
+                  },
+                  {
+                    'uniqueId': 'r4-g3',
+                    'mapName': 'Inferno',
+                    'layerName': 'Default',
+                    'title': '香蕉火',
+                    'type': GrenadeType.molotov,
+                    'team': TeamType.ct,
+                    'x': 0.6,
+                    'y': 0.7,
+                    'createdAt': nowMs,
+                    'updatedAt': nowMs,
+                    'steps': const <Map<String, dynamic>>[],
+                  },
+                ],
+              }),
+              filesToCopy: const [],
+              schemaVersion: exportSchemaVersion,
+              packageType: packageTypeExport,
+            ),
+          );
+          await isar.writeTxn(() => isar.grenades.clear());
+        });
+
+        final txnEntered = Completer<void>();
+        final txnGate = Completer<void>();
+        var gateWriteTxn = false;
+        final proxyIsar = _GateWriteTxnIsar(
+          isar,
+          onWriteTxn: () async {
+            if (!gateWriteTxn) return;
+            if (!txnEntered.isCompleted) txnEntered.complete();
+            await txnGate.future;
+          },
+        );
+
+        addTearDown(() async {
+          if (!txnGate.isCompleted) txnGate.complete();
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            if (isar.isOpen) await isar.close(deleteFromDisk: true);
+            if (await rootDir.exists()) await rootDir.delete(recursive: true);
+          });
+        });
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(proxyIsar)],
+            child: MaterialApp(
+              home: Builder(
+                builder: (ctx) => Scaffold(
+                  body: ElevatedButton(
+                    onPressed: () {
+                      Navigator.push(
+                        ctx,
+                        MaterialPageRoute(
+                          builder: (_) => ImportPreviewScreen(filePath: pkgPath),
+                        ),
+                      );
+                    },
+                    child: const Text('打开预览'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('打开预览'));
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+          if (find.byType(ImportPreviewMapSelectionView).evaluate().isNotEmpty) {
+            break;
+          }
+        }
+        expect(find.byType(ImportPreviewMapSelectionView), findsOneWidget);
+
+        await tester.tap(find.text('Mirage'));
+        await tester.pumpAndSettle();
+        expect(find.byType(ImportPreviewTypeFilterBar), findsOneWidget);
+        expect(find.byType(ImportPreviewSelectAllBar), findsOneWidget);
+
+        gateWriteTxn = true;
+        await tester.tap(find.text('确认导入 (3 个道具)'));
+        await tester.pump();
+        for (var i = 0; i < 60 && !txnEntered.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+        expect(txnEntered.isCompleted, isTrue);
+
+        final popScope = tester.widget<PopScope>(find.byType(PopScope).last);
+        expect(popScope.canPop, isFalse);
+        final backBtn = tester.widget<IconButton>(
+          find.widgetWithIcon(IconButton, Icons.arrow_back),
+        );
+        expect(backBtn.onPressed, isNull);
+
+        final smokeChip = tester.widget<FilterChip>(
+          find.ancestor(
+            of: find.text('烟雾'),
+            matching: find.byType(FilterChip),
+          ),
+        );
+        expect(smokeChip.onSelected, isNull);
+
+        final selectAllCheckbox = tester.widget<Checkbox>(
+          find.descendant(
+            of: find.byType(ImportPreviewSelectAllBar),
+            matching: find.byType(Checkbox),
+          ),
+        );
+        expect(selectAllCheckbox.onChanged, isNull);
+
+        final firstTile = tester.widget<ListTile>(
+          find.descendant(
+            of: find.byType(ImportPreviewGrenadeTile).first,
+            matching: find.byType(ListTile),
+          ),
+        );
+        expect(firstTile.enabled, isFalse);
+        expect(firstTile.onTap, isNull);
+
+        final previewBtn = tester.widget<IconButton>(
+          find.descendant(
+            of: find.byType(ImportPreviewGrenadeTile).first,
+            matching: find.byType(IconButton),
+          ),
+        );
+        expect(previewBtn.onPressed, isNull);
+
+        await Navigator.maybePop(
+          tester.element(find.byType(ImportPreviewScreen)),
+        );
+        await tester.pump();
+        expect(find.byType(ImportPreviewScreen), findsOneWidget);
+
+        txnGate.complete();
+        for (var i = 0; i < 80; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+          if (find.byType(ImportPreviewScreen).evaluate().isEmpty) break;
+        }
+        expect(find.byType(ImportPreviewScreen), findsNothing);
+        final imported = await tester.runAsync(
+          () => isar.grenades.where().findAll(),
+        );
+        expect(imported!.map((e) => e.uniqueId).toSet(), {'r4-g1', 'r4-g2', 'r4-g3'});
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ImportPreviewMapSelectionView(
+              preview: PackagePreviewResult(
+                filePath: pkgPath,
+                maps: const [],
+                grenadesByMap: const {'Mirage': []},
+                memoryImages: const {},
+              ),
+              isar: isar,
+              enabled: false,
+              onSelectMap: (_) {},
+              bottomBar: const SizedBox.shrink(),
+            ),
+          ),
+        );
+        await tester.pump();
+        final mapTile = tester.widget<ListTile>(find.byType(ListTile).first);
+        expect(mapTile.enabled, isFalse);
+        expect(mapTile.onTap, isNull);
+      },
+    );
+
+    testWidgets(
+      'R4-CORE-02: 墓碑组件对越界 deletedAt 与畸形 payload 字段类型安全回退不抛异常',
+      (tester) async {
+        const outOfRangeMs = 9999999999999999;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: ListView(
+                children: [
+                  ImportPreviewTombstoneTile(
+                    item: PackageGrenadeTombstoneData(
+                      uniqueId: 'g-oob',
+                      mapName: 'Mirage',
+                      deletedAt: outOfRangeMs,
+                    ),
+                    localGrenade: null,
+                  ),
+                  ImportPreviewEntityTombstoneTile(
+                    item: PackageEntityTombstoneData(
+                      entityType: LanSyncEntityTombstoneType.tag,
+                      entityKey: 'tag-key',
+                      mapName: 'Mirage',
+                      deletedAt: outOfRangeMs,
+                      payload: {
+                        'tagName': 123,
+                        'dimension': double.nan,
+                      },
+                    ),
+                  ),
+                  ImportPreviewEntityTombstoneTile(
+                    item: PackageEntityTombstoneData(
+                      entityType: LanSyncEntityTombstoneType.area,
+                      entityKey: 'area-key',
+                      mapName: 'Mirage',
+                      deletedAt: outOfRangeMs,
+                      payload: {
+                        'tagName': ['bad'],
+                        'layerName': {'bad': true},
+                      },
+                    ),
+                  ),
+                  ImportPreviewEntityTombstoneTile(
+                    item: PackageEntityTombstoneData(
+                      entityType: LanSyncEntityTombstoneType.favoriteFolder,
+                      entityKey: 'folder-key',
+                      mapName: 'Mirage',
+                      deletedAt: outOfRangeMs,
+                      payload: {'name': 999},
+                    ),
+                  ),
+                  ImportPreviewEntityTombstoneTile(
+                    item: PackageEntityTombstoneData(
+                      entityType: LanSyncEntityTombstoneType.impactGroup,
+                      entityKey: 'group-key',
+                      mapName: 'Mirage',
+                      deletedAt: outOfRangeMs,
+                      payload: {
+                        'name': false,
+                        'layerName': 456,
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.text('标签：tag-key'), findsOneWidget);
+        expect(find.text('区域：area-key'), findsOneWidget);
+        expect(find.text('收藏夹：folder-key'), findsOneWidget);
+        expect(find.text('爆点分组：group-key'), findsOneWidget);
+        expect(find.textContaining('Mirage · -'), findsWidgets);
+      },
+    );
+
+    test(
+      'R4-CORE-04: FavoriteFolderService Zone可重入串行锁防死锁且并发创建/改名/删夹不重名不复活',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        final tempDir =
+            await Directory.systemTemp.createTemp('gh_r4_fav_lock_');
+        final isar = await _openTestIsar(tempDir, 'r4_fav_lock');
+        addTearDown(() async {
+          if (isar.isOpen) await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) await tempDir.delete(recursive: true);
+        });
+
+        final map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.put(layer);
+          map.layers.add(layer);
+          await map.layers.save();
+        });
+
+        final service = FavoriteFolderService(isar);
+
+        // 1) 同调用链可重入不自死锁：getOrCreateDefaultFolder -> createFolder；deleteFolder(moveToDefault) -> getOrCreateDefaultFolder -> createFolder
+        final tempFolder = await service.createFolder(map.id, '临时夹');
+        final gMove = Grenade(
+          title: '待迁移烟',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          xRatio: 0.2,
+          yRatio: 0.3,
+          isFavorite: true,
+          favoriteFolderId: tempFolder.id,
+        );
+        await isar.writeTxn(() async {
+          await isar.grenades.put(gMove);
+          gMove.layer.value = layer;
+          await gMove.layer.save();
+        });
+        await service.deleteFolder(
+          tempFolder.id,
+          FavoriteFolderDeleteStrategy.moveToDefault,
+        );
+        final foldersAfterMove = await service.getFoldersByMap(map.id);
+        expect(foldersAfterMove.length, 1);
+        expect(
+          foldersAfterMove.first.name,
+          FavoriteFolderService.defaultFolderName,
+        );
+        final movedGrenade = await isar.grenades.get(gMove.id);
+        expect(movedGrenade!.favoriteFolderId, foldersAfterMove.first.id);
+
+        // 2) 并发创建同名收藏夹仅 1 个成功，另一个抛重名异常
+        final results = await Future.wait([
+          service.createFolder(map.id, '常用烟').then<Object?>((f) => f,
+              onError: (Object e) => e),
+          service.createFolder(map.id, ' 常用烟 ').then<Object?>((f) => f,
+              onError: (Object e) => e),
+        ]);
+        expect(results.whereType<FavoriteFolder>().length, 1);
+        expect(results.whereType<StateError>().length, 1);
+
+        // 3) 并发删除与改名/收藏同一收藏夹不会复活已删收藏夹
+        final target = results.whereType<FavoriteFolder>().first;
+        final gRace = Grenade(
+          title: '竞态闪',
+          type: GrenadeType.flash,
+          team: TeamType.ct,
+          xRatio: 0.4,
+          yRatio: 0.4,
+        );
+        await isar.writeTxn(() async {
+          await isar.grenades.put(gRace);
+          gRace.layer.value = layer;
+          await gRace.layer.save();
+        });
+        await Future.wait([
+          service.deleteFolder(
+            target.id,
+            FavoriteFolderDeleteStrategy.unfavorite,
+          ),
+          service.renameFolder(target.id, '新名').catchError((_) {}),
+          service
+              .setFavorite(gRace.id, favorite: true, folderId: target.id)
+              .catchError((_) {}),
+        ]);
+        expect(await isar.favoriteFolders.get(target.id), isNull);
+        final gRaceAfter = await isar.grenades.get(gRace.id);
+        expect(gRaceAfter!.favoriteFolderId, isNull);
+
+        // 4) 已删道具在 setFavorite / moveFavorite 中不会被事务外快照复活
+        final gDeleted = Grenade(
+          title: '待删雷',
+          type: GrenadeType.he,
+          team: TeamType.t,
+          xRatio: 0.5,
+          yRatio: 0.5,
+        );
+        await isar.writeTxn(() async {
+          await isar.grenades.put(gDeleted);
+          gDeleted.layer.value = layer;
+          await gDeleted.layer.save();
+        });
+        await isar.writeTxn(() => isar.grenades.delete(gDeleted.id));
+        await service.setFavorite(gDeleted.id, favorite: true);
+        expect(await isar.grenades.get(gDeleted.id), isNull);
+      },
+    );
+
+    test(
+      'R4-CORE-05: watchMapFavorites 取消后丢弃旧快照并安全关闭控制器',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        final tempDir =
+            await Directory.systemTemp.createTemp('gh_r4_fav_watch_');
+        final isar = await _openTestIsar(tempDir, 'r4_fav_watch');
+        addTearDown(() async {
+          if (isar.isOpen) await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) await tempDir.delete(recursive: true);
+        });
+
+        final map = GameMap(name: 'Mirage', backgroundPath: '');
+        await isar.writeTxn(() => isar.gameMaps.put(map));
+
+        final service = FavoriteFolderService(isar);
+        final events = <List<FolderWithGrenades>>[];
+        final errors = <Object>[];
+        final firstReceived = Completer<void>();
+
+        final sub = service.watchMapFavorites(map.id).listen(
+          (data) {
+            events.add(data);
+            if (!firstReceived.isCompleted) firstReceived.complete();
+          },
+          onError: errors.add,
+        );
+        await firstReceived.future;
+        expect(events, isNotEmpty);
+
+        // 触发连续写入并在异步加载期间立即取消订阅，不应抛错或死锁
+        unawaited(service.createFolder(map.id, 'A'));
+        unawaited(service.createFolder(map.id, 'B'));
+        await sub.cancel();
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+        expect(errors, isEmpty);
+
+        // 再次订阅后快速连续写入，最终快照应包含全部最新收藏夹
+        final latestEvents = <List<FolderWithGrenades>>[];
+        final sub2 = service.watchMapFavorites(map.id).listen(latestEvents.add);
+        await service.createFolder(map.id, 'C');
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        expect(
+          latestEvents.last.map((e) => e.folder.name).toSet(),
+          containsAll({'A', 'B', 'C'}),
+        );
+        await sub2.cancel();
+      },
+    );
+  });
+
+  group('R8 数据包导出归档、导入合并与迁移回归', () {
+    test('PKG-01: .jfif 支持、过滤无效 StepMedia、跳过并发删除对象及摘要过滤对称性',
+        () async {
+      expect(trackedImageExtensions.contains('.jfif'), isTrue);
+      expect(trackedMediaExtensions.contains('.jfif'), isTrue);
+
+      final rootDir = await Directory.systemTemp.createTemp('gh_r8_pkg01_');
+      final dbDir = Directory(p.join(rootDir.path, 'db'))..createSync();
+      final mediaDir = Directory(p.join(rootDir.path, 'media'))..createSync();
+      final isar = await _openTestIsar(dbDir, 'r8_pkg01');
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await rootDir.exists()) await rootDir.delete(recursive: true);
+      });
+
+      final jfifFile = File(p.join(mediaDir.path, 'shot.jfif'))
+        ..writeAsBytesSync(const [1, 2, 3, 4]);
+      final txtFile = File(p.join(mediaDir.path, 'notes.txt'))
+        ..writeAsStringSync('not media');
+      final missingPath = p.join(mediaDir.path, 'missing.jpg');
+
+      final map = GameMap(name: 'Mirage', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      final tSame = DateTime(2026, 11, 28, 10);
+      late Grenade liveGrenade;
+      late Grenade deletedGrenade;
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+
+        liveGrenade = Grenade(
+          title: 'A烟',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          xRatio: 0.4,
+          yRatio: 0.5,
+          uniqueId: 'pkg01-live',
+          created: tSame,
+          updated: tSame,
+        );
+        deletedGrenade = Grenade(
+          title: '待并发删除',
+          type: GrenadeType.flash,
+          team: TeamType.ct,
+          xRatio: 0.2,
+          yRatio: 0.3,
+          uniqueId: 'pkg01-deleted',
+          created: tSame,
+          updated: tSame,
+        );
+        await isar.grenades.putAll([liveGrenade, deletedGrenade]);
+        liveGrenade.layer.value = layer;
+        deletedGrenade.layer.value = layer;
+        await liveGrenade.layer.save();
+        await deletedGrenade.layer.save();
+
+        final step = GrenadeStep(title: '步骤1', description: '说明', stepIndex: 0);
+        await isar.grenadeSteps.put(step);
+        liveGrenade.steps.add(step);
+        await liveGrenade.steps.save();
+
+        final mEmpty = StepMedia(localPath: '   ', type: MediaType.image, sortOrder: 0);
+        final mMissing =
+            StepMedia(localPath: missingPath, type: MediaType.image, sortOrder: 1);
+        final mTxt =
+            StepMedia(localPath: txtFile.path, type: MediaType.image, sortOrder: 2);
+        final mJfif =
+            StepMedia(localPath: jfifFile.path, type: MediaType.image, sortOrder: 3);
+        await isar.stepMedias.putAll([mEmpty, mMissing, mTxt, mJfif]);
+        step.medias.addAll([mEmpty, mMissing, mTxt, mJfif]);
+        await step.medias.save();
+      });
+
+      // 模拟 deletedGrenade 在内存中持有但已在 Isar 中并发删除
+      await isar.writeTxn(() => isar.grenades.delete(deletedGrenade.id));
+
+      final engine = PackageExportEngine(isar);
+      final bundle = await engine.buildExportBundle([deletedGrenade, liveGrenade]);
+      expect(bundle.grenades, hasLength(1));
+      expect(bundle.grenades.single['uniqueId'], 'pkg01-live');
+      final exportedMedias = ((bundle.grenades.single['steps'] as List).single
+          as Map)['medias'] as List;
+      expect(exportedMedias, hasLength(1));
+      expect((exportedMedias.single as Map)['path'], 'shot.jfif');
+      expect(bundle.filesToZip, equals({jfifFile.path}));
+
+      final lanBuilder = LanSyncPackageBuilder(isar, engine);
+      final localDigest = await lanBuilder.buildLocalGrenadeDigest(liveGrenade);
+      final jfifHash = sha256BytesHex(jfifFile.readAsBytesSync());
+
+      // 未传 availableArchiveFiles 时保留合法媒体，传入时过滤包外缺失项并过滤不支持扩展名
+      final baseSharedPayload =
+          Map<String, dynamic>.from(bundle.grenades.single);
+      baseSharedPayload['steps'] = [
+        {
+          'title': '步骤1',
+          'description': '说明',
+          'index': 0,
+          'medias': [
+            {'path': '', 'type': MediaType.image, 'sortOrder': 0},
+            {'path': 'notes.txt', 'type': MediaType.image, 'sortOrder': 2},
+            {'path': 'shot.jfif', 'type': MediaType.image, 'sortOrder': 3},
+          ],
+        },
+      ];
+      final digestWithoutFilter = buildSharedGrenadeDigest(
+        baseSharedPayload,
+        {'shot.jfif': jfifHash},
+      );
+      expect(digestWithoutFilter, localDigest);
+
+      final pkgPayload = Map<String, dynamic>.from(bundle.grenades.single);
+      pkgPayload['steps'] = [
+        {
+          'title': '步骤1',
+          'description': '说明',
+          'index': 0,
+          'medias': [
+            {'path': 'shot.jfif', 'type': MediaType.image, 'sortOrder': 3},
+            {'path': 'absent.png', 'type': MediaType.image, 'sortOrder': 4},
+          ],
+        },
+      ];
+      final pkgPath = p.join(rootDir.path, 'pkg01_missing_media.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(rootDir.path, 'stage'),
+          zipPath: pkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': exportSchemaVersion,
+            'grenades': [pkgPayload],
+          }),
+          filesToCopy: [jfifFile.path],
+          schemaVersion: exportSchemaVersion,
+          packageType: packageTypeExport,
+        ),
+      );
+      final preview = await DataService(isar).previewPackage(pkgPath);
+      expect(preview, isNotNull);
+      expect(preview!.grenadesByMap['Mirage']!.single.status, ImportStatus.skip);
+    });
+
+    test('PKG-02: 更新道具后清理无引用且附近无存活非穿点爆点的旧 ImpactGroup 并写墓碑，保留包内显式分组',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final rootDir = await Directory.systemTemp.createTemp('gh_r8_pkg02_');
+      final dbDir = Directory(p.join(rootDir.path, 'db'))..createSync();
+      final isar = await _openTestIsar(dbDir, 'r8_pkg02');
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await rootDir.exists()) await rootDir.delete(recursive: true);
+      });
+
+      final tOld = DateTime(2026, 11, 20, 10);
+      final tNew = DateTime(2026, 11, 28, 10);
+      final map = GameMap(name: 'Mirage', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      late ImpactGroup orphanOldGroup;
+      late ImpactGroup preservedExplicitGroup;
+      late ImpactGroup nearbySurvivorGroup;
+      late Grenade updatedGrenade;
+      late Grenade neighborGrenade;
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+
+        orphanOldGroup = ImpactGroup(
+          name: '待清旧烟组',
+          type: GrenadeType.smoke,
+          impactXRatio: 0.15,
+          impactYRatio: 0.15,
+          layerId: layer.id,
+          created: tOld,
+          updated: tOld,
+        );
+        preservedExplicitGroup = ImpactGroup(
+          name: '包内显式保留组',
+          type: GrenadeType.smoke,
+          impactXRatio: 0.35,
+          impactYRatio: 0.35,
+          layerId: layer.id,
+          created: tOld,
+          updated: tOld,
+        );
+        nearbySurvivorGroup = ImpactGroup(
+          name: '邻近留存组',
+          type: GrenadeType.molotov,
+          impactXRatio: 0.60,
+          impactYRatio: 0.60,
+          layerId: layer.id,
+          created: tOld,
+          updated: tOld,
+        );
+        await isar.impactGroups.putAll([
+          orphanOldGroup,
+          preservedExplicitGroup,
+          nearbySurvivorGroup,
+        ]);
+
+        updatedGrenade = Grenade(
+          title: '移位烟',
+          type: GrenadeType.smoke,
+          xRatio: 0.1,
+          yRatio: 0.1,
+          uniqueId: 'pkg02-g1',
+          created: tOld,
+          updated: tOld,
+        )
+          ..impactXRatio = 0.15
+          ..impactYRatio = 0.15
+          ..impactGroupId = orphanOldGroup.id;
+        neighborGrenade = Grenade(
+          title: '同圈火',
+          type: GrenadeType.molotov,
+          xRatio: 0.5,
+          yRatio: 0.5,
+          uniqueId: 'pkg02-g2',
+          created: tOld,
+          updated: tOld,
+        )
+          ..impactXRatio = 0.605
+          ..impactYRatio = 0.605;
+        await isar.grenades.putAll([updatedGrenade, neighborGrenade]);
+        updatedGrenade.layer.value = layer;
+        neighborGrenade.layer.value = layer;
+        await updatedGrenade.layer.save();
+        await neighborGrenade.layer.save();
+      });
+
+      final pkgPath = p.join(rootDir.path, 'pkg02.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(rootDir.path, 'stage'),
+          zipPath: pkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            'impactGroups': [
+              {
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'name': '包内显式保留组',
+                'type': GrenadeType.smoke,
+                'impactXRatio': 0.35,
+                'impactYRatio': 0.35,
+                'createdAt': tOld.millisecondsSinceEpoch,
+                'updatedAt': tNew.millisecondsSinceEpoch,
+              },
+            ],
+            'grenades': [
+              {
+                'uniqueId': 'pkg02-g1',
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'title': '移位烟',
+                'type': GrenadeType.smoke,
+                'team': TeamType.t,
+                'x': 0.1,
+                'y': 0.1,
+                'impactX': 0.85,
+                'impactY': 0.85,
+                'steps': const <Map<String, dynamic>>[],
+                'createdAt': tOld.millisecondsSinceEpoch,
+                'updatedAt': tNew.millisecondsSinceEpoch,
+              },
+            ],
+          }),
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+
+      final dataService = DataService(isar);
+      final preview = await dataService.previewPackage(
+        pkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(preview, isNotNull);
+      await dataService.importFromPreview(
+        preview!,
+        {'pkg02-g1'},
+        mode: ImportPackageMode.lanSync,
+      );
+
+      expect(await isar.impactGroups.get(orphanOldGroup.id), isNull);
+      expect(await isar.impactGroups.get(preservedExplicitGroup.id), isNotNull);
+      expect(await isar.impactGroups.get(nearbySurvivorGroup.id), isNotNull);
+
+      final tombstones = await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: [LanSyncEntityTombstoneType.impactGroup],
+      );
+      final deletedKey = buildImpactGroupTombstoneKey(
+        mapName: 'Mirage',
+        layerName: 'Default',
+        type: GrenadeType.smoke,
+        name: '待清旧烟组',
+        impactXRatio: 0.15,
+        impactYRatio: 0.15,
+      );
+      expect(tombstones.values.any((e) => e.entityKey == deletedKey), isTrue);
+    });
+
+    test('PKG-03: normal 模式缺失或 null favoriteFolderRef 的收藏自动归档并保留同图原收藏夹',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final rootDir = await Directory.systemTemp.createTemp('gh_r8_pkg03_');
+      final dbDir = Directory(p.join(rootDir.path, 'db'))..createSync();
+      final isar = await _openTestIsar(dbDir, 'r8_pkg03');
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await rootDir.exists()) await rootDir.delete(recursive: true);
+      });
+
+      final tOld = DateTime(2026, 11, 20, 10);
+      final tNew = DateTime(2026, 11, 28, 10);
+      final map = GameMap(name: 'Mirage', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+      });
+      final customFolder =
+          await FavoriteFolderService(isar).createFolder(map.id, '常用战术');
+      late Grenade existingFav;
+      await isar.writeTxn(() async {
+        existingFav = Grenade(
+          title: '旧收藏',
+          type: GrenadeType.smoke,
+          xRatio: 0.2,
+          yRatio: 0.2,
+          uniqueId: 'pkg03-existing',
+          isFavorite: true,
+          favoriteFolderId: customFolder.id,
+          created: tOld,
+          updated: tOld,
+        );
+        await isar.grenades.put(existingFav);
+        existingFav.layer.value = layer;
+        await existingFav.layer.save();
+      });
+
+      final pkgPath = p.join(rootDir.path, 'pkg03_normal_fav.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(rootDir.path, 'stage'),
+          zipPath: pkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': exportSchemaVersion,
+            'grenades': [
+              {
+                'uniqueId': 'pkg03-new-null-ref',
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'title': '新收藏无夹引用',
+                'type': GrenadeType.smoke,
+                'team': TeamType.t,
+                'x': 0.3,
+                'y': 0.3,
+                'isFavorite': true,
+                'favoriteFolderRef': null,
+                'steps': const <Map<String, dynamic>>[],
+                'createdAt': tNew.millisecondsSinceEpoch,
+                'updatedAt': tNew.millisecondsSinceEpoch,
+              },
+              {
+                'uniqueId': 'pkg03-existing',
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'title': '更新保留原夹',
+                'type': GrenadeType.smoke,
+                'team': TeamType.t,
+                'x': 0.2,
+                'y': 0.2,
+                'isFavorite': true,
+                'steps': const <Map<String, dynamic>>[],
+                'createdAt': tOld.millisecondsSinceEpoch,
+                'updatedAt': tNew.millisecondsSinceEpoch,
+              },
+            ],
+          }),
+          filesToCopy: const [],
+          schemaVersion: exportSchemaVersion,
+          packageType: packageTypeExport,
+        ),
+      );
+
+      final dataService = DataService(isar);
+      final preview = await dataService.previewPackage(pkgPath);
+      expect(preview, isNotNull);
+      await dataService.importFromPreview(
+        preview!,
+        {'pkg03-new-null-ref', 'pkg03-existing'},
+        mode: ImportPackageMode.normal,
+      );
+
+      final defaultFolder =
+          await FavoriteFolderService(isar).getOrCreateDefaultFolder(map.id);
+      final created = await isar.grenades
+          .filter()
+          .uniqueIdEqualTo('pkg03-new-null-ref')
+          .findFirst();
+      expect(created?.isFavorite, isTrue);
+      expect(created?.favoriteFolderId, defaultFolder.id);
+
+      final updated = await isar.grenades.get(existingFav.id);
+      expect(updated?.isFavorite, isTrue);
+      expect(updated?.favoriteFolderId, customFolder.id);
+    });
+
+    test('PKG-04: 打包异常清理残留半截包且媒体缓存按区分大小写文件名与哈希隔离',
+        () async {
+      final rootDir = await Directory.systemTemp.createTemp('gh_r8_pkg04_');
+      final dbDir = Directory(p.join(rootDir.path, 'db'))..createSync();
+      final dataDir = Directory(p.join(rootDir.path, 'data'))..createSync();
+      final isar = await _openTestIsar(dbDir, 'r8_pkg04');
+      _mockTempPathProvider(rootDir);
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await rootDir.exists()) await rootDir.delete(recursive: true);
+      });
+
+      // 构造 exportDirPath 与 zipPath 父目录冲突以在写入阶段触发异常，验证不残留 zip 文件
+      final badExportDir = Directory(p.join(rootDir.path, 'conflict_dir'))
+        ..createSync();
+      final zipAsDirPath = p.join(rootDir.path, 'bad_target.cs2pkg');
+      Directory(zipAsDirPath).createSync();
+      await expectLater(
+        packageFilesInIsolate(
+          PackageParams(
+            exportDirPath: badExportDir.path,
+            zipPath: zipAsDirPath,
+            jsonData: '{}',
+            filesToCopy: const [],
+            schemaVersion: exportSchemaVersion,
+            packageType: packageTypeExport,
+          ),
+        ),
+        throwsA(anything),
+      );
+      expect(File(zipAsDirPath).existsSync(), isFalse);
+
+      final zipForCache = p.join(rootDir.path, 'case_cache.cs2pkg');
+      final bytesUpper = const [11, 22, 33];
+      final bytesLower = const [44, 55, 66];
+      final encoder = ZipFileEncoder();
+      encoder.create(zipForCache);
+      encoder.addArchiveFile(ArchiveFile.bytes('A.png', bytesUpper));
+      encoder.addArchiveFile(ArchiveFile.bytes('a.png', bytesLower));
+      await encoder.close();
+
+      final hashUpper = sha256BytesHex(bytesUpper);
+      final hashLower = sha256BytesHex(bytesLower);
+      final preview = PackagePreviewResult(
+        grenadesByMap: const {},
+        filePath: zipForCache,
+        memoryImages: const {},
+        availablePackageFiles: const {'A.png', 'a.png'},
+        packageFileHashes: {'A.png': hashUpper, 'a.png': hashLower},
+        packageFileSizes: {
+          'A.png': bytesUpper.length,
+          'a.png': bytesLower.length,
+        },
+      );
+
+      final importer = PackageTombstoneAndMapImporter(
+        isar,
+        MediaCleanupDelegate(isar),
+      );
+      final cache = <String, String>{};
+      late String? outUpper;
+      late String? outLower;
+      await withOpenedCs2PackageArchive(zipForCache, (archive) async {
+        outUpper = await importer.materializePackageMediaFile(
+          preview: preview,
+          packageArchive: archive,
+          packageMediaPath: 'A.png',
+          dataPath: dataDir.path,
+          importedMediaPathCache: cache,
+        );
+        outLower = await importer.materializePackageMediaFile(
+          preview: preview,
+          packageArchive: archive,
+          packageMediaPath: 'a.png',
+          dataPath: dataDir.path,
+          importedMediaPathCache: cache,
+        );
+      });
+      expect(outUpper, isNotNull);
+      expect(outLower, isNotNull);
+      expect(outUpper, isNot(outLower));
+      expect(File(outUpper!).readAsBytesSync(), bytesUpper);
+      expect(File(outLower!).readAsBytesSync(), bytesLower);
+      expect(cache.containsKey('A.png|$hashUpper'), isTrue);
+      expect(cache.containsKey('a.png|$hashLower'), isTrue);
+    });
+
+    test('PKG-05: upsertMapsForImport 对自定义地图 backgroundPath 拒绝 assets 路径',
+        () async {
+      final rootDir = await Directory.systemTemp.createTemp('gh_r8_pkg05_');
+      final dbDir = Directory(p.join(rootDir.path, 'db'))..createSync();
+      final dataDir = Directory(p.join(rootDir.path, 'data'))..createSync();
+      final isar = await _openTestIsar(dbDir, 'r8_pkg05');
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await rootDir.exists()) await rootDir.delete(recursive: true);
+      });
+
+      final localBg = File(p.join(dataDir.path, 'local_bg.png'))
+        ..writeAsBytesSync(const [1, 2, 3]);
+      final existingCustom =
+          GameMap(name: 'CustomExisting', backgroundPath: localBg.path);
+      final existingLayer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(existingCustom);
+        await isar.mapLayers.put(existingLayer);
+        existingCustom.layers.add(existingLayer);
+        await existingCustom.layers.save();
+      });
+
+      final importer = PackageTombstoneAndMapImporter(
+        isar,
+        MediaCleanupDelegate(isar),
+      );
+      final preview = PackagePreviewResult(
+        grenadesByMap: const {},
+        filePath: 'dummy.cs2pkg',
+        memoryImages: const {},
+        maps: [
+          PackageMapData(
+            mapName: 'CustomNew',
+            backgroundPath: 'assets/maps/hack_bg.webp',
+            iconPath: '',
+            layers: const [
+              PackageMapLayerData(name: 'Default', assetPath: '', sortOrder: 0),
+            ],
+          ),
+          PackageMapData(
+            mapName: 'CustomExisting',
+            backgroundPath: 'assets/maps/override_bg.webp',
+            iconPath: '',
+            layers: const [
+              PackageMapLayerData(name: 'Default', assetPath: '', sortOrder: 0),
+            ],
+          ),
+        ],
+      );
+
+      await importer.upsertMapsForImport(
+        preview,
+        packageArchive: null,
+        dataPath: dataDir.path,
+        importedMediaPathCache: {},
+      );
+
+      final createdMap = await isar.gameMaps
+          .filter()
+          .nameEqualTo('CustomNew')
+          .findFirst();
+      expect(createdMap, isNotNull);
+      expect(createdMap!.backgroundPath, isEmpty);
+
+      final reloadedExisting = await isar.gameMaps.get(existingCustom.id);
+      expect(reloadedExisting?.backgroundPath, localBg.path);
+    });
+
+    test('PKG-06: upsertTagsForImport 计入被合并标签且 moveToDefault 清理未迁入残留道具',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final rootDir = await Directory.systemTemp.createTemp('gh_r8_pkg06_');
+      final dbDir = Directory(p.join(rootDir.path, 'db'))..createSync();
+      final isar = await _openTestIsar(dbDir, 'r8_pkg06');
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await rootDir.exists()) await rootDir.delete(recursive: true);
+      });
+
+      final tOld = DateTime(2026, 11, 20, 10);
+      final tNew = DateTime(2026, 11, 28, 10);
+      final map = GameMap(name: 'Mirage', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      late Tag tagWinner;
+      late Tag tagOccupant;
+      late FavoriteFolder victimFolder;
+      late Grenade staleUnfavGrenade;
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+
+        tagWinner = Tag(
+          tagUuid: 'pkg06-tag-win',
+          name: '旧名A',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.custom,
+          mapId: map.id,
+          updated: tOld,
+        );
+        tagOccupant = Tag(
+          tagUuid: 'pkg06-tag-occ',
+          name: '统一名',
+          colorValue: 0xFF2196F3,
+          dimension: TagDimension.custom,
+          mapId: map.id,
+          updated: tNew,
+        );
+        await isar.tags.putAll([tagWinner, tagOccupant]);
+
+        victimFolder = FavoriteFolder(
+          mapId: map.id,
+          name: '待删夹',
+          nameKey: '待删夹',
+          created: tOld,
+          updated: tOld,
+        );
+        await isar.favoriteFolders.put(victimFolder);
+
+        staleUnfavGrenade = Grenade(
+          title: '脏关联道具',
+          type: GrenadeType.smoke,
+          xRatio: 0.2,
+          yRatio: 0.2,
+          uniqueId: 'pkg06-stale-g',
+          isFavorite: false,
+          favoriteFolderId: victimFolder.id,
+          created: tOld,
+          updated: tOld,
+        );
+        await isar.grenades.put(staleUnfavGrenade);
+        staleUnfavGrenade.layer.value = layer;
+        await staleUnfavGrenade.layer.save();
+      });
+
+      // occupant 更新时间为 tNew，winner 改名为“统一名”但时间戳为 tOld.add(1m)，将合并进 occupant 并从 toPut 移除
+      final tMid = tOld.add(const Duration(minutes: 1));
+      var changedTagCount = -1;
+      await PackageImportEntityUpserter(isar).upsertTagsForImport(
+        PackagePreviewResult(
+          grenadesByMap: const {},
+          filePath: 'dummy.cs2pkg',
+          memoryImages: const {},
+          schemaVersion: exportSchemaVersion,
+          tags: [
+            PackageTagData(
+              tagUuid: 'pkg06-tag-win',
+              mapName: 'Mirage',
+              name: '统一名',
+              dimension: TagDimension.custom,
+              colorValue: 0xFF4CAF50,
+              isSystem: false,
+              updatedAt: tMid.millisecondsSinceEpoch,
+            ),
+          ],
+        ),
+        const {'pkg06-tag-win'},
+        tagResolutions: const {},
+        onChangedCount: (count) => changedTagCount = count,
+      );
+      expect(changedTagCount, 1);
+      expect(await isar.tags.get(tagWinner.id), isNull);
+
+      final importer = PackageTombstoneAndMapImporter(
+        isar,
+        MediaCleanupDelegate(isar),
+      );
+      await importer.applyEntityTombstones(
+        PackagePreviewResult(
+          grenadesByMap: const {},
+          filePath: 'dummy.cs2pkg',
+          memoryImages: const {},
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+          isTrustedPackage: true,
+          entityTombstones: [
+            PackageEntityTombstoneData(
+              entityType: LanSyncEntityTombstoneType.favoriteFolder,
+              entityKey: buildFavoriteFolderTombstoneKey(
+                mapName: 'Mirage',
+                nameKey: '待删夹',
+              ),
+              mapName: 'Mirage',
+              deletedAt: tNew.millisecondsSinceEpoch,
+              payload: {
+                'nameKey': '待删夹',
+                'deleteStrategy': FavoriteFolderDeleteStrategy.moveToDefault.name,
+              },
+            ),
+          ],
+        ),
+      );
+      final reloadedStale = await isar.grenades.get(staleUnfavGrenade.id);
+      expect(reloadedStale?.isFavorite, isFalse);
+      expect(reloadedStale?.favoriteFolderId, isNull);
+    });
+
+    test('PKG-07: MigrationService 归并重复收藏夹/清孤儿收藏/补空白 UUID 与 strokeWidth 兜底',
+        () async {
+      final rootDir = await Directory.systemTemp.createTemp('gh_r8_pkg07_');
+      final dbDir = Directory(p.join(rootDir.path, 'db'))..createSync();
+      final isar = await _openTestIsar(dbDir, 'r8_pkg07');
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await rootDir.exists()) await rootDir.delete(recursive: true);
+      });
+
+      final map = GameMap(name: 'Mirage', backgroundPath: 'assets/bg.webp');
+      final layer =
+          MapLayer(name: 'Default', assetPath: 'assets/radar.svg', sortOrder: 0);
+      late FavoriteFolder keepFolder;
+      late FavoriteFolder dupFolder;
+      late Grenade dupMember;
+      late Grenade orphanFav;
+      late Grenade whitespaceUuid;
+      late Tag areaTag;
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+
+        keepFolder = FavoriteFolder(
+          mapId: map.id,
+          name: '战术',
+          nameKey: '战术',
+          sortOrder: 0,
+        );
+        dupFolder = FavoriteFolder(
+          mapId: map.id,
+          name: ' 战术 ',
+          nameKey: '',
+          sortOrder: 1,
+        );
+        await isar.favoriteFolders.putAll([keepFolder, dupFolder]);
+
+        dupMember = Grenade(
+          title: '成员道具',
+          type: GrenadeType.smoke,
+          xRatio: 0.2,
+          yRatio: 0.2,
+          uniqueId: '   ',
+          isFavorite: true,
+          favoriteFolderId: dupFolder.id,
+        );
+        orphanFav = Grenade(
+          title: '孤儿收藏',
+          type: GrenadeType.flash,
+          xRatio: 0.3,
+          yRatio: 0.3,
+          uniqueId: 'pkg07-orphan',
+          isFavorite: true,
+          favoriteFolderId: dupFolder.id,
+        );
+        whitespaceUuid = dupMember;
+        await isar.grenades.putAll([dupMember, orphanFav]);
+        dupMember.layer.value = layer;
+        await dupMember.layer.save();
+
+        areaTag = Tag(
+          tagUuid: 'pkg07-area-tag',
+          name: '中路',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          isSystem: true,
+          mapId: map.id,
+        );
+        await isar.tags.put(areaTag);
+        await isar.mapAreas.put(MapArea(
+          name: '中路',
+          colorValue: 0xFF4CAF50,
+          strokes: jsonEncode([
+            {
+              'strokeWidth': 32.0,
+              'points': [
+                {'x': 0.1, 'y': 0.1},
+                {'x': 0.3, 'y': 0.3},
+              ],
+            },
+          ]),
+          mapId: map.id,
+          layerId: layer.id,
+          tagId: areaTag.id,
+          createdAt: DateTime.now(),
+        ));
+      });
+
+      final migration = MigrationService(isar);
+      expect(await migration.migrateGrenadeUuids(), 1);
+      final fixedUuidGrenade = await isar.grenades.get(whitespaceUuid.id);
+      expect(fixedUuidGrenade?.uniqueId?.trim(), isNotEmpty);
+
+      expect(await migration.migrateFavoriteFolders(), greaterThanOrEqualTo(2));
+      expect(await isar.favoriteFolders.get(keepFolder.id), isNotNull);
+      expect(await isar.favoriteFolders.get(dupFolder.id), isNull);
+      final migratedMember = await isar.grenades.get(dupMember.id);
+      expect(migratedMember?.isFavorite, isTrue);
+      expect(migratedMember?.favoriteFolderId, keepFolder.id);
+      final cleanedOrphan = await isar.grenades.get(orphanFav.id);
+      expect(cleanedOrphan?.isFavorite, isFalse);
+      expect(cleanedOrphan?.favoriteFolderId, isNull);
+
+      final exported =
+          await const DefaultAreaExportService().exportCurrentMapDefaultAreaPresets(
+        map: map,
+        isar: isar,
+      );
+      expect(exported, contains('"w":40'));
+    });
+  });
+
+  group('第十轮 package_sync_helpers 与 CloudPackageService 边界及并发回归', () {
+    test('roundRatio3 与 readSafeDateTimeFromMs 覆盖 1e308 与 int64 最小值等极值边界', () {
+      expect(roundRatio3(1e308), 0.0);
+      expect(roundRatio3(-1e308), 0.0);
+      expect(roundRatio3(double.infinity), 0.0);
+      expect(roundRatio3(double.negativeInfinity), 0.0);
+      expect(roundRatio3(double.nan), 0.0);
+      expect(roundRatio3(0.1236), 0.124);
+
+      final fallback = DateTime.fromMillisecondsSinceEpoch(123456);
+      const int64Min = -0x8000000000000000;
+      expect(readSafeDateTimeFromMs(int64Min, fallback: fallback), fallback);
+      expect(readSafeDateTimeFromMs(null, fallback: fallback), fallback);
+      expect(
+        readSafeDateTimeFromMs(8640000000000001, fallback: fallback),
+        fallback,
+      );
+      expect(
+        readSafeDateTimeFromMs(-8640000000000001, fallback: fallback),
+        fallback,
+      );
+      expect(
+        readSafeDateTimeFromMs(8640000000000000, fallback: fallback),
+        DateTime.fromMillisecondsSinceEpoch(8640000000000000),
+      );
+      expect(
+        readSafeDateTimeFromMs(-8640000000000000, fallback: fallback),
+        DateTime.fromMillisecondsSinceEpoch(-8640000000000000),
+      );
+    });
+
+    test('CloudPackageService 并发同 taskKey 覆盖退出不误删新请求按 url 取消索引', () async {
+      final tmpDir =
+          await Directory.systemTemp.createTemp('gh_r10_cloud_cancel_');
+      _mockTempPathProvider(tmpDir);
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final req1Arrived = Completer<void>();
+        final req1Release = Completer<void>();
+        final req2Arrived = Completer<void>();
+        final req2Release = Completer<void>();
+        Socket? req2Socket;
+        var reqCount = 0;
+
+        addTearDown(() async {
+          if (!req1Release.isCompleted) req1Release.complete();
+          if (!req2Release.isCompleted) req2Release.complete();
+          req2Socket?.destroy();
+          await server.close(force: true);
+          if (await tmpDir.exists()) {
+            await tmpDir.delete(recursive: true);
+          }
+        });
+
+        server.listen((req) async {
+          reqCount++;
+          if (reqCount == 1) {
+            if (!req1Arrived.isCompleted) req1Arrived.complete();
+            await req1Release.future.timeout(const Duration(seconds: 5));
+            try {
+              req.response.statusCode = HttpStatus.notFound;
+              await req.response.close();
+            } catch (_) {}
+            return;
+          }
+          if (!req2Arrived.isCompleted) req2Arrived.complete();
+          final socket = await req.response.detachSocket(writeHeaders: false);
+          req2Socket = socket;
+          socket.add(
+            utf8.encode('HTTP/1.1 200 OK\r\nContent-Length: 10240\r\n\r\n'),
+          );
+          socket.add(List<int>.filled(32, 7));
+          await socket.flush();
+          await req2Release.future.timeout(const Duration(seconds: 5));
+          socket.destroy();
+        });
+
+        final url = 'http://127.0.0.1:${server.port}/concurrent_pack.cs2pkg';
+        const sharedTaskKey = 'r10-shared-task-key';
+
+        final fut1 = CloudPackageService.downloadPackage(
+          url,
+          taskKey: sharedTaskKey,
+        );
+        await req1Arrived.future;
+
+        final req2Progress = Completer<void>();
+        final fut2 = CloudPackageService.downloadPackage(
+          url,
+          taskKey: sharedTaskKey,
+          onProgress: (_, __) {
+            if (!req2Progress.isCompleted) req2Progress.complete();
+          },
+        );
+        await req2Arrived.future;
+        await req2Progress.future;
+
+        // 确保旧请求已在被替换后退出 finally，再按 url 触发取消以验证索引仍在
+        expect(await fut1, isNull);
+        CloudPackageService.cancelDownload(url);
+        expect(
+          await fut2.timeout(const Duration(seconds: 3)),
+          isNull,
+        );
+        if (!req1Release.isCompleted) req1Release.complete();
+        if (!req2Release.isCompleted) req2Release.complete();
+        expect(tmpDir.listSync(), isEmpty);
+      }, _DirectHttpOverrides());
+    });
+  });
+
+  group('R12-S2-06 导入串行锁与系统区域墓碑 prefs 序列化回归', () {
+    test('并发两次调用 importFromPreview 串行落库且不产生重复实体或悬空引用', () async {
+      SharedPreferences.setMockInitialValues({});
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_r12_concurrent_import_');
+      final srcDir = Directory(p.join(rootDir.path, 'src'))..createSync();
+      final dstDir = Directory(p.join(rootDir.path, 'dst'))..createSync();
+      final tempDir = Directory(p.join(rootDir.path, 'tmp'))..createSync();
+      _mockTempPathProvider(tempDir);
+
+      final srcIsar = await _openTestIsar(srcDir, 'r12_src');
+      final dstIsar = await _openTestIsar(dstDir, 'r12_dst');
+      addTearDown(() async {
+        if (srcIsar.isOpen) await srcIsar.close(deleteFromDisk: true);
+        if (dstIsar.isOpen) await dstIsar.close(deleteFromDisk: true);
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      final mediaBytes = List<int>.generate(64, (i) => (i * 5) % 256);
+      final mediaFile = File(p.join(srcDir.path, 'r12_spot.jpg'))
+        ..writeAsBytesSync(mediaBytes);
+      final now = DateTime.fromMillisecondsSinceEpoch(1760000000000);
+
+      final srcMap = GameMap(
+        name: 'Mirage',
+        backgroundPath: 'assets/backgrounds/mirage_bg.webp',
+        iconPath: 'assets/icons/mirage_icon.svg',
+      );
+      final srcLayer = MapLayer(
+        name: 'Default',
+        assetPath: 'assets/maps/mirage.png',
+        sortOrder: 0,
+      );
+      final dstMap = GameMap(
+        name: 'Mirage',
+        backgroundPath: 'assets/backgrounds/mirage_bg.webp',
+        iconPath: 'assets/icons/mirage_icon.svg',
+      );
+      final dstLayer = MapLayer(
+        name: 'Default',
+        assetPath: 'assets/maps/mirage.png',
+        sortOrder: 0,
+      );
+
+      late Grenade srcGrenade;
+      await srcIsar.writeTxn(() async {
+        await srcIsar.gameMaps.put(srcMap);
+        await srcIsar.mapLayers.put(srcLayer);
+        srcMap.layers.add(srcLayer);
+        await srcMap.layers.save();
+
+        final srcTag = Tag(
+          tagUuid: 'r12-tag-a-site',
+          name: 'A区',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          mapId: srcMap.id,
+          updated: now,
+        );
+        await srcIsar.tags.put(srcTag);
+
+        final srcArea = MapArea(
+          name: 'A区',
+          colorValue: 0xFF4CAF50,
+          strokes: '[{"x":0.2,"y":0.3}]',
+          mapId: srcMap.id,
+          layerId: srcLayer.id,
+          tagId: srcTag.id,
+          createdAt: now,
+          updated: now,
+        );
+        await srcIsar.mapAreas.put(srcArea);
+
+        final srcFolder = FavoriteFolder(
+          mapId: srcMap.id,
+          name: 'A点爆弹',
+          nameKey: 'a点爆弹',
+          sortOrder: 0,
+          created: now,
+          updated: now,
+        );
+        await srcIsar.favoriteFolders.put(srcFolder);
+
+        final srcGroup = ImpactGroup(
+          name: 'Jungle Smoke',
+          type: GrenadeType.smoke,
+          impactXRatio: 0.42,
+          impactYRatio: 0.58,
+          layerId: srcLayer.id,
+          created: now,
+          updated: now,
+        );
+        await srcIsar.impactGroups.put(srcGroup);
+
+        srcGrenade = Grenade(
+          title: 'VIP Jungle Smoke',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          isFavorite: true,
+          favoriteFolderId: srcFolder.id,
+          xRatio: 0.18,
+          yRatio: 0.82,
+          uniqueId: 'r12-concurrent-g1',
+          created: now,
+          updated: now,
+        )
+          ..impactXRatio = 0.42
+          ..impactYRatio = 0.58
+          ..impactGroupId = srcGroup.id;
+        await srcIsar.grenades.put(srcGrenade);
+        srcGrenade.layer.value = srcLayer;
+        await srcGrenade.layer.save();
+
+        final step = GrenadeStep(
+          title: 'JumpThrow',
+          description: 'Aim top',
+          stepIndex: 0,
+        );
+        await srcIsar.grenadeSteps.put(step);
+        step.grenade.value = srcGrenade;
+        await step.grenade.save();
+        srcGrenade.steps.add(step);
+        await srcGrenade.steps.save();
+
+        final media = StepMedia(localPath: mediaFile.path, type: MediaType.image);
+        await srcIsar.stepMedias.put(media);
+        media.step.value = step;
+        await media.step.save();
+        step.medias.add(media);
+        await step.medias.save();
+
+        await srcIsar.grenadeTags.put(
+          GrenadeTag(grenadeId: srcGrenade.id, tagId: srcTag.id),
+        );
+      });
+
+      await dstIsar.writeTxn(() async {
+        await dstIsar.gameMaps.put(dstMap);
+        await dstIsar.mapLayers.put(dstLayer);
+        dstMap.layers.add(dstLayer);
+        await dstMap.layers.save();
+      });
+
+      final srcService = DataService(srcIsar);
+      final pkgPath = await srcService.buildLanSyncPackageToTemp(
+        scopeType: 0,
+        singleGrenade: srcGrenade,
+      );
+      addTearDown(() async {
+        final pkgFile = File(pkgPath);
+        if (await pkgFile.exists()) await pkgFile.delete();
+        final lanTempDir =
+            Directory(p.join(p.dirname(pkgPath), 'lan_sync_export_temp'));
+        if (await lanTempDir.exists()) {
+          await lanTempDir.delete(recursive: true);
+        }
+      });
+
+      final dstService = DataService(dstIsar);
+      final preview = await dstService.previewPackage(
+        pkgPath,
+        mode: ImportPackageMode.lanSync,
+        requireTrustedPackage: true,
+      );
+      expect(preview, isNotNull);
+
+      final selected = {'r12-concurrent-g1'};
+      final results = await Future.wait([
+        dstService.importFromPreview(
+          preview!,
+          selected,
+          mode: ImportPackageMode.lanSync,
+        ),
+        dstService.importFromPreview(
+          preview,
+          selected,
+          mode: ImportPackageMode.lanSync,
+        ),
+      ]);
+      expect(results, everyElement(isNotEmpty));
+
+      final grenades = await dstIsar.grenades.where().findAll();
+      final tags = await dstIsar.tags.where().findAll();
+      final areas = await dstIsar.mapAreas.where().findAll();
+      final folders = await dstIsar.favoriteFolders.where().findAll();
+      final groups = await dstIsar.impactGroups.where().findAll();
+      final steps = await dstIsar.grenadeSteps.where().findAll();
+      final medias = await dstIsar.stepMedias.where().findAll();
+      final grenadeTags = await dstIsar.grenadeTags.where().findAll();
+
+      expect(grenades.length, 1);
+      expect(tags.length, 1);
+      expect(areas.length, 1);
+      expect(folders.length, 1);
+      expect(groups.length, 1);
+      expect(steps.length, 1);
+      expect(medias.length, 1);
+      expect(grenadeTags.length, 1);
+
+      final imported = grenades.single;
+      await imported.layer.load();
+      await imported.steps.load();
+      await imported.steps.first.medias.load();
+      expect(imported.layer.value?.id, dstLayer.id);
+      expect(imported.favoriteFolderId, folders.single.id);
+      expect(imported.impactGroupId, groups.single.id);
+      expect(imported.steps.single.id, steps.single.id);
+      expect(imported.steps.single.medias.single.id, medias.single.id);
+      expect(grenadeTags.single.grenadeId, imported.id);
+      expect(grenadeTags.single.tagId, tags.single.id);
+    });
+
+    test('importFromPreview 前置异常不阻塞同 Isar 队列且支持同调用链 Zone 重入', () async {
+      SharedPreferences.setMockInitialValues({});
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_r12_import_queue_');
+      final dbDir = Directory(p.join(rootDir.path, 'db'))..createSync();
+      final isar = await _openTestIsar(dbDir, 'r12_queue');
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      final map = GameMap(name: 'Mirage', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+      });
+
+      var txnCalls = 0;
+      var activeTxn = false;
+      var overlapDetected = false;
+      final firstEnteredTxn = Completer<void>();
+      final releaseFirstTxn = Completer<void>();
+      late DataService gatedService;
+
+      final gatedIsar = _GateWriteTxnIsar(
+        isar,
+        onWriteTxn: () async {
+          if (activeTxn) overlapDetected = true;
+          activeTxn = true;
+          try {
+            txnCalls++;
+            if (txnCalls == 1) {
+              if (!firstEnteredTxn.isCompleted) firstEnteredTxn.complete();
+              await releaseFirstTxn.future.timeout(const Duration(seconds: 5));
+              throw StateError('simulated import writeTxn failure');
+            }
+            // 在同调用链 Zone 内重入 importFromPreview 应直接放行而不死锁
+            final reentrantMsg = await gatedService.importFromPreview(
+              PackagePreviewResult(
+                grenadesByMap: const {},
+                filePath: 'reentrant.cs2pkg',
+                memoryImages: const {},
+              ),
+              const <String>{},
+            );
+            expect(reentrantMsg, '未选择任何道具');
+          } finally {
+            activeTxn = false;
+          }
+        },
+      );
+      gatedService = DataService(gatedIsar);
+
+      final nowMs = DateTime(2026, 11, 28, 12).millisecondsSinceEpoch;
+      PackagePreviewResult buildTagOnlyPreview(String tagUuid, String tagName) {
+        return PackagePreviewResult(
+          grenadesByMap: const {},
+          filePath: '$tagUuid.cs2pkg',
+          memoryImages: const {},
+          schemaVersion: exportSchemaVersion,
+          changedTagCount: 1,
+          tags: [
+            PackageTagData(
+              tagUuid: tagUuid,
+              mapName: 'Mirage',
+              name: tagName,
+              dimension: TagDimension.custom,
+              colorValue: 0xFF4CAF50,
+              isSystem: false,
+              updatedAt: nowMs,
+            ),
+          ],
+        );
+      }
+
+      final firstFuture = gatedService.importFromPreview(
+        buildTagOnlyPreview('r12-fail-tag', '失败标签'),
+        const <String>{},
+      );
+      await firstEnteredTxn.future;
+
+      final secondFuture = gatedService.importFromPreview(
+        buildTagOnlyPreview('r12-ok-tag', '成功标签'),
+        const <String>{},
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(txnCalls, 1);
+
+      releaseFirstTxn.complete();
+      await expectLater(firstFuture, throwsA(isA<StateError>()));
+      final secondMsg = await secondFuture.timeout(const Duration(seconds: 5));
+      expect(secondMsg, contains('标签同步 1 条'));
+      expect(overlapDetected, isFalse);
+
+      final savedTags = await isar.tags.where().findAll();
+      expect(savedTags.map((t) => t.tagUuid), ['r12-ok-tag']);
+    });
+
+    test('applyEntityTombstones 并发删除系统区域时走 SystemTagEnsurer 序列化写入不丢失 prefs 键',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_r12_sys_area_tomb_');
+      final dbDir = Directory(p.join(rootDir.path, 'db'))..createSync();
+      final isar = await _openTestIsar(dbDir, 'r12_sys_area');
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      final tOld = DateTime(2026, 11, 20, 10);
+      final tDel = DateTime(2026, 11, 28, 10);
+      final map = GameMap(name: 'Nuke', backgroundPath: '');
+      final defaultLayer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      final upperLayer = MapLayer(name: 'Upper', assetPath: '', sortOrder: 1);
+      const sysTagUuid = 'Sys-Tag-UUID-Nuke-A';
+
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.putAll([defaultLayer, upperLayer]);
+        map.layers.addAll([defaultLayer, upperLayer]);
+        await map.layers.save();
+
+        final sysTag = Tag(
+          tagUuid: sysTagUuid,
+          name: 'A点',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          mapId: map.id,
+          isSystem: true,
+          updated: tOld,
+        );
+        await isar.tags.put(sysTag);
+
+        await isar.mapAreas.putAll([
+          MapArea(
+            name: 'A点',
+            colorValue: 0xFF4CAF50,
+            strokes: '[{"x":0.1,"y":0.1}]',
+            mapId: map.id,
+            layerId: defaultLayer.id,
+            tagId: sysTag.id,
+            createdAt: tOld,
+            updated: tOld,
+          ),
+          MapArea(
+            name: 'A点',
+            colorValue: 0xFF4CAF50,
+            strokes: '[{"x":0.2,"y":0.2}]',
+            mapId: map.id,
+            layerId: upperLayer.id,
+            tagId: sysTag.id,
+            createdAt: tOld,
+            updated: tOld,
+          ),
+        ]);
+      });
+
+      final importer = PackageTombstoneAndMapImporter(
+        isar,
+        MediaCleanupDelegate(isar),
+      );
+      PackagePreviewResult buildAreaTombstonePreview(String layerName) {
+        return PackagePreviewResult(
+          grenadesByMap: const {},
+          filePath: 'area_$layerName.cs2pkg',
+          memoryImages: const {},
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+          isTrustedPackage: true,
+          entityTombstones: [
+            PackageEntityTombstoneData(
+              entityType: LanSyncEntityTombstoneType.area,
+              entityKey: buildAreaTombstoneKey(
+                tagUuid: sysTagUuid,
+                layerName: layerName,
+              ),
+              mapName: 'Nuke',
+              deletedAt: tDel.millisecondsSinceEpoch,
+              payload: {
+                'tagUuid': sysTagUuid,
+                'layerName': layerName,
+              },
+            ),
+          ],
+        );
+      }
+
+      await Future.wait([
+        importer.applyEntityTombstones(buildAreaTombstonePreview('Default')),
+        importer.applyEntityTombstones(buildAreaTombstonePreview('Upper')),
+        SystemTagEnsurer(isar)
+            .markDeletedBuiltinAreaKey(map.id, sysTagUuid, 'Lower'),
+      ]);
+
+      expect(await isar.mapAreas.where().findAll(), isEmpty);
+      final prefs = await SharedPreferences.getInstance();
+      final prefsKeys = prefs.getStringList(
+        'tag_service.deleted_builtin_area_keys.v1.${map.id}',
+      );
+      expect(
+        prefsKeys,
+        unorderedEquals([
+          'sys-tag-uuid-nuke-a|default',
+          'sys-tag-uuid-nuke-a|lower',
+          'sys-tag-uuid-nuke-a|upper',
+        ]),
+      );
+      expect(
+        await SystemTagEnsurer(isar).loadDeletedBuiltinAreaKeys(map.id),
+        equals({
+          'sys-tag-uuid-nuke-a|default',
+          'sys-tag-uuid-nuke-a|lower',
+          'sys-tag-uuid-nuke-a|upper',
+        }),
+      );
+    });
+  });
+
+  group('R24-S2 关库安全回归测试', () {
+    testWidgets(
+      'ShareScreen / SelectableGrenadeListItem / ImportPreviewMapSelectionView 在关库后重建与加载不抛 IsarError',
+      timeout: const Timeout(Duration(seconds: 30)),
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        late Directory tempDir;
+        late Isar isar;
+        late Grenade unloadedGrenade;
+        late Grenade loadedGrenade;
+        late ImportHistory history;
+
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_r24_s2_closed_');
+          isar = await _openTestIsar(
+            tempDir,
+            'r24_s2_closed_${DateTime.now().microsecondsSinceEpoch}',
+          );
+          final map = GameMap(name: 'Mirage', backgroundPath: '');
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          final g = Grenade(
+            uniqueId: 'r24-s2-g1',
+            title: '闭库回归烟',
+            type: GrenadeType.smoke,
+            team: TeamType.t,
+            xRatio: 0.3,
+            yRatio: 0.4,
+          );
+          history = ImportHistory(
+            fileName: 'r24_s2_hist.cs2pkg',
+            importedAt: DateTime(2026, 11, 29),
+            newCount: 1,
+            updatedCount: 0,
+          );
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            layer.map.value = map;
+            await layer.map.save();
+            map.layers.add(layer);
+            await map.layers.save();
+            await isar.grenades.put(g);
+            g.layer.value = layer;
+            await g.layer.save();
+            await isar.importHistorys.put(history);
+            history.grenades.add(g);
+            await history.grenades.save();
+          });
+
+          unloadedGrenade = isar.grenades.where().findAllSync().single;
+          loadedGrenade = isar.grenades.where().findAllSync().single;
+          loadedGrenade.layer.loadSync();
+          loadedGrenade.layer.value?.map.loadSync();
+        });
+        _mockTempPathProvider(tempDir);
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            if (isar.isOpen) await isar.close(deleteFromDisk: true);
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+        });
+
+        // 1) ShareScreen 与 ImportHistoryDetailScreen 先在开库下完成初始化加载，再关库并触发重建
+        final tick = ValueNotifier<int>(0);
+        addTearDown(tick.dispose);
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: ValueListenableBuilder<int>(
+              valueListenable: tick,
+              builder: (_, value, __) => MaterialApp(
+                home: DefaultTabController(
+                  length: 2,
+                  child: Column(
+                    children: [
+                      const Expanded(child: ShareScreen()),
+                      Text('tick:$value'),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+          if (find.text('数据库中共有 1 个道具').evaluate().isNotEmpty) break;
+        }
+        expect(find.text('数据库中共有 1 个道具'), findsOneWidget);
+        expect(find.text('分布在 1 张地图中'), findsOneWidget);
+
+        await tester.runAsync(() async {
+          await isar.close(deleteFromDisk: false);
+        });
+        expect(isar.isOpen, isFalse);
+
+        tick.value = 1;
+        await tester.pump();
+        await tester.tap(find.text('选择地图'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text('共有 1 张地图包含道具'), findsOneWidget);
+        expect(find.text('总计 1 个道具'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        // 2) SelectableGrenadeListItem：未加载链接遇关库安全降级，已预加载链接保留文案，未入库错误不吞
+        expect(unloadedGrenade.layer.isLoaded, isFalse);
+        expect(loadedGrenade.layer.isLoaded, isTrue);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: ListView(
+                children: [
+                  SelectableGrenadeListItem(
+                    grenade: unloadedGrenade,
+                    selected: false,
+                    onChanged: (_) {},
+                    onPreview: () {},
+                  ),
+                  SelectableGrenadeListItem(
+                    grenade: loadedGrenade,
+                    selected: true,
+                    onChanged: (_) {},
+                    onPreview: () {},
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.text('Mirage'), findsOneWidget);
+        expect(find.text('Default'), findsOneWidget);
+        expect(find.text('-'), findsNWidgets(2));
+
+        final unattachedGrenade = Grenade(
+          title: '未入库道具',
+          type: GrenadeType.smoke,
+          xRatio: 0.1,
+          yRatio: 0.1,
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SelectableGrenadeListItem(
+                grenade: unattachedGrenade,
+                selected: false,
+                onChanged: (_) {},
+                onPreview: () {},
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isA<IsarError>());
+
+        // 3) ImportPreviewMapSelectionView 在关库下构建不抛 IsarError 并安全回退
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ImportPreviewMapSelectionView(
+              preview: PackagePreviewResult(
+                filePath: p.join(tempDir.path, 'closed_preview.cs2pkg'),
+                maps: const [],
+                grenadesByMap: const {'Mirage': []},
+                memoryImages: const {},
+              ),
+              isar: isar,
+              onSelectMap: (_) {},
+              bottomBar: const SizedBox.shrink(),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.text('Mirage'), findsOneWidget);
+
+        // 4) ShareScreen / ExportSelectScreen / ImportHistoryDetailScreen / ImportScreen 在关库状态下初始化异步加载均不抛 IsarError
+        for (final screen in <Widget>[
+          const ShareScreen(),
+          const ExportSelectScreen(mode: 0),
+          ImportHistoryDetailScreen(historyId: history.id),
+          const ImportScreen(),
+        ]) {
+          await tester.pumpWidget(
+            ProviderScope(
+              key: UniqueKey(),
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: MaterialApp(home: screen),
+            ),
+          );
+          await tester.pump();
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)),
+          );
+          await tester.pump();
+          expect(tester.takeException(), isNull);
+        }
+      },
+    );
+
+    testWidgets(
+      'ImportHistoryDetailScreen 开库加载后关库重建与异步恢复后关库守卫不抛 IsarError',
+      timeout: const Timeout(Duration(seconds: 30)),
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        late Directory tempDir;
+        late Isar realIsar;
+        late ImportHistory history;
+
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_r24_s2_hist_');
+          realIsar = await _openTestIsar(
+            tempDir,
+            'r24_s2_hist_${DateTime.now().microsecondsSinceEpoch}',
+          );
+          final map = GameMap(name: 'Inferno', backgroundPath: '');
+          final layer = MapLayer(name: 'Upper', assetPath: '', sortOrder: 0);
+          final grenade = Grenade(
+            uniqueId: 'r24-s2-hist-g1',
+            title: '历史详情闭库烟',
+            type: GrenadeType.smoke,
+            team: TeamType.t,
+            xRatio: 0.4,
+            yRatio: 0.5,
+          );
+          history = ImportHistory(
+            fileName: 'r24_s2_detail.cs2pkg',
+            importedAt: DateTime(2026, 11, 29),
+            newCount: 1,
+            updatedCount: 0,
+          );
+          await realIsar.writeTxn(() async {
+            await realIsar.gameMaps.put(map);
+            await realIsar.mapLayers.put(layer);
+            layer.map.value = map;
+            await layer.map.save();
+            map.layers.add(layer);
+            await map.layers.save();
+            await realIsar.grenades.put(grenade);
+            grenade.layer.value = layer;
+            await grenade.layer.save();
+            await realIsar.importHistorys.put(history);
+            history.grenades.add(grenade);
+            await history.grenades.save();
+          });
+        });
+        _mockTempPathProvider(tempDir);
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            if (realIsar.isOpen) await realIsar.close(deleteFromDisk: true);
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+        });
+
+        final tick = ValueNotifier<int>(0);
+        addTearDown(tick.dispose);
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(realIsar)],
+            child: ValueListenableBuilder<int>(
+              valueListenable: tick,
+              builder: (_, value, __) => MaterialApp(
+                home: Column(
+                  children: [
+                    Expanded(
+                      child: ImportHistoryDetailScreen(historyId: history.id),
+                    ),
+                    Text('hist-tick:$value'),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+          if (find.text('历史详情闭库烟').evaluate().isNotEmpty) break;
+        }
+        expect(find.text('历史详情闭库烟'), findsOneWidget);
+        expect(find.text('Inferno'), findsOneWidget);
+
+        await tester.runAsync(() async {
+          await realIsar.close(deleteFromDisk: false);
+        });
+        expect(realIsar.isOpen, isFalse);
+
+        tick.value = 1;
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.text('Inferno'), findsOneWidget);
+      },
+    );
+  });
+
+  group('R25-05 关库加载态复位回归测试', () {
+    testWidgets(
+      'ShareScreen / ExportSelectScreen / ImportHistoryDetailScreen 预关库初始化不卡在转圈',
+      timeout: const Timeout(Duration(seconds: 30)),
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        late Directory tempDir;
+        late Isar closedIsar;
+
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_r25_05_pre_');
+          closedIsar = await _openTestIsar(
+            tempDir,
+            'r25_05_pre_${DateTime.now().microsecondsSinceEpoch}',
+          );
+          await closedIsar.close(deleteFromDisk: false);
+        });
+        expect(closedIsar.isOpen, isFalse);
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            if (closedIsar.isOpen) await closedIsar.close(deleteFromDisk: true);
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+        });
+
+        await tester.pumpWidget(
+          ProviderScope(
+            key: UniqueKey(),
+            overrides: [isarProvider.overrideWithValue(closedIsar)],
+            child: const MaterialApp(home: ShareScreen()),
+          ),
+        );
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+        expect(find.text('暂无道具数据'), findsOneWidget);
+
+        for (final mode in <int>[0, 1, 2]) {
+          await tester.pumpWidget(
+            ProviderScope(
+              key: UniqueKey(),
+              overrides: [isarProvider.overrideWithValue(closedIsar)],
+              child: MaterialApp(home: ExportSelectScreen(mode: mode)),
+            ),
+          );
+          await tester.pump();
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)),
+          );
+          await tester.pump();
+          expect(tester.takeException(), isNull);
+          expect(find.byType(CircularProgressIndicator), findsNothing);
+        }
+
+        await tester.pumpWidget(
+          ProviderScope(
+            key: UniqueKey(),
+            overrides: [isarProvider.overrideWithValue(closedIsar)],
+            child: const MaterialApp(
+              home: ImportHistoryDetailScreen(historyId: 1),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+        expect(find.text('记录不存在'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'ShareScreen / ExportSelectScreen / ImportHistoryDetailScreen 挂起刷新期间关库安全结束加载态',
+      timeout: const Timeout(Duration(seconds: 30)),
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        late Directory tempDir;
+        late Isar shareIsar;
+        late Isar exportIsar;
+        late Isar historyIsar;
+
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_r25_05_hang_');
+          final ts = DateTime.now().microsecondsSinceEpoch;
+          shareIsar = await _openTestIsar(tempDir, 'r25_05_share_$ts');
+          exportIsar = await _openTestIsar(tempDir, 'r25_05_export_$ts');
+          historyIsar = await _openTestIsar(tempDir, 'r25_05_hist_$ts');
+        });
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            if (shareIsar.isOpen) await shareIsar.close(deleteFromDisk: true);
+            if (exportIsar.isOpen) await exportIsar.close(deleteFromDisk: true);
+            if (historyIsar.isOpen) {
+              await historyIsar.close(deleteFromDisk: true);
+            }
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+        });
+
+        // 1) ShareScreen 在待删刷新挂起期间关库后，应退出转圈并显示空态
+        final shareEntered = Completer<void>();
+        final shareRelease = Completer<void>();
+        Future<void> shareFlusher() async {
+          if (!shareEntered.isCompleted) shareEntered.complete();
+          await shareRelease.future;
+        }
+
+        MapManagementService.registerPendingDeleteFlusher(
+          shareIsar,
+          shareFlusher,
+        );
+        addTearDown(() {
+          if (!shareRelease.isCompleted) shareRelease.complete();
+          MapManagementService.unregisterPendingDeleteFlusher(
+            shareIsar,
+            shareFlusher,
+          );
+        });
+
+        await tester.pumpWidget(
+          ProviderScope(
+            key: UniqueKey(),
+            overrides: [isarProvider.overrideWithValue(shareIsar)],
+            child: const MaterialApp(home: ShareScreen()),
+          ),
+        );
+        await tester.pump();
+        await tester.runAsync(() => shareEntered.future);
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        await tester.runAsync(() => shareIsar.close(deleteFromDisk: false));
+        shareRelease.complete();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+        expect(find.text('暂无道具数据'), findsOneWidget);
+
+        // 2) ExportSelectScreen 在待删刷新挂起期间关库后，应退出转圈
+        final exportEntered = Completer<void>();
+        final exportRelease = Completer<void>();
+        Future<void> exportFlusher() async {
+          if (!exportEntered.isCompleted) exportEntered.complete();
+          await exportRelease.future;
+        }
+
+        MapManagementService.registerPendingDeleteFlusher(
+          exportIsar,
+          exportFlusher,
+        );
+        addTearDown(() {
+          if (!exportRelease.isCompleted) exportRelease.complete();
+          MapManagementService.unregisterPendingDeleteFlusher(
+            exportIsar,
+            exportFlusher,
+          );
+        });
+
+        await tester.pumpWidget(
+          ProviderScope(
+            key: UniqueKey(),
+            overrides: [isarProvider.overrideWithValue(exportIsar)],
+            child: const MaterialApp(home: ExportSelectScreen(mode: 0)),
+          ),
+        );
+        await tester.runAsync(() => exportEntered.future);
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        await tester.runAsync(() => exportIsar.close(deleteFromDisk: false));
+        exportRelease.complete();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+
+        // 3) ImportHistoryDetailScreen 在异步查库挂起期间关库后，应退出转圈并显示记录不存在
+        final histEntered = Completer<void>();
+        final histRelease = Completer<void>();
+        addTearDown(() {
+          if (!histRelease.isCompleted) histRelease.complete();
+        });
+        final gatedHistoryIsar = _GateImportHistoryGetIsar(
+          historyIsar,
+          onGetHistory: () async {
+            if (!histEntered.isCompleted) histEntered.complete();
+            await histRelease.future;
+          },
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            key: UniqueKey(),
+            overrides: [isarProvider.overrideWithValue(gatedHistoryIsar)],
+            child: const MaterialApp(
+              home: ImportHistoryDetailScreen(historyId: 1),
+            ),
+          ),
+        );
+        await tester.runAsync(() => histEntered.future);
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        await tester.runAsync(() => historyIsar.close(deleteFromDisk: false));
+        histRelease.complete();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+        expect(find.text('记录不存在'), findsOneWidget);
+      },
+    );
+  });
+
+  group('R31-05 / R31-06 预览导航与导入导出并发互斥回归', () {
+    testWidgets(
+      'R31-05: ImportPreviewScreen 预览跳转期触发导入不重复写库、导入期禁预览并安全回传结果',
+      timeout: const Timeout(Duration(seconds: 25)),
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        late Directory rootDir;
+        late Directory dbDir;
+        late String pkgPath;
+        late Isar isar;
+        await tester.runAsync(() async {
+          rootDir =
+              await Directory.systemTemp.createTemp('gh_r31_05_import_nav_');
+          dbDir = Directory(p.join(rootDir.path, 'db'))..createSync();
+          pkgPath = p.join(rootDir.path, 'single_map.cs2pkg');
+          isar = await _openTestIsar(dbDir, 'r31_05_import_nav');
+          final map = GameMap(name: 'Mirage', backgroundPath: '');
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            map.layers.add(layer);
+            await map.layers.save();
+          });
+          final stageDir = Directory(p.join(rootDir.path, 'stage'))
+            ..createSync();
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          await packageFilesInIsolate(
+            PackageParams(
+              exportDirPath: stageDir.path,
+              zipPath: pkgPath,
+              jsonData: jsonEncode({
+                'schemaVersion': exportSchemaVersion,
+                'packageType': packageTypeExport,
+                'maps': [
+                  {'mapName': 'Mirage', 'backgroundPath': '', 'iconPath': ''},
+                ],
+                'grenades': [
+                  {
+                    'uniqueId': 'r31-05-g1',
+                    'mapName': 'Mirage',
+                    'layerName': 'Default',
+                    'title': 'R31测试烟',
+                    'type': GrenadeType.smoke,
+                    'team': TeamType.t,
+                    'x': 0.25,
+                    'y': 0.35,
+                    'createdAt': nowMs,
+                    'updatedAt': nowMs,
+                    'steps': const <Map<String, dynamic>>[],
+                  },
+                ],
+              }),
+              filesToCopy: const [],
+              schemaVersion: exportSchemaVersion,
+              packageType: packageTypeExport,
+            ),
+          );
+        });
+
+        final txnEntered = Completer<void>();
+        final txnGate = Completer<void>();
+        var gateWriteTxn = false;
+        final proxyIsar = _GateWriteTxnIsar(
+          isar,
+          onWriteTxn: () async {
+            if (!gateWriteTxn) return;
+            if (!txnEntered.isCompleted) txnEntered.complete();
+            await txnGate.future;
+          },
+        );
+
+        addTearDown(() async {
+          if (!txnGate.isCompleted) txnGate.complete();
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            if (isar.isOpen) await isar.close(deleteFromDisk: true);
+            if (await rootDir.exists()) await rootDir.delete(recursive: true);
+          });
+        });
+
+        String? importResult;
+        var hasReturnedResult = false;
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(proxyIsar)],
+            child: MaterialApp(
+              home: Builder(
+                builder: (ctx) => Scaffold(
+                  body: ElevatedButton(
+                    onPressed: () async {
+                      importResult = await Navigator.push<String>(
+                        ctx,
+                        MaterialPageRoute(
+                          builder: (_) => ImportPreviewScreen(filePath: pkgPath),
+                        ),
+                      );
+                      hasReturnedResult = true;
+                    },
+                    child: const Text('打开导入预览'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('打开导入预览'));
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+          if (find.text('R31测试烟').evaluate().isNotEmpty) break;
+        }
+        expect(find.text('R31测试烟'), findsOneWidget);
+
+        final bottomBarFinder = find.byType(ImportPreviewBottomActionBar);
+        final importBtn = tester.widget<ElevatedButton>(
+          find.descendant(
+            of: bottomBarFinder,
+            matching: find.byType(ElevatedButton),
+          ),
+        );
+        expect(importBtn.onPressed, isNotNull);
+
+        // 1) 同帧先触发预览再尝试点击/直接调用导入回调，均应被并发锁与路由校验拦截
+        final previewBtnFinder = find.descendant(
+          of: find.byType(ImportPreviewGrenadeTile).first,
+          matching: find.byType(IconButton),
+        );
+        await tester.tap(previewBtnFinder);
+        importBtn.onPressed!.call();
+        await tester.pump();
+
+        final absorbDuringNav = tester.widget<AbsorbPointer>(
+          find
+              .ancestor(
+                of: bottomBarFinder,
+                matching: find.byType(AbsorbPointer),
+              )
+              .first,
+        );
+        expect(absorbDuringNav.absorbing, isTrue);
+        await tester.tap(
+          find.descendant(
+            of: bottomBarFinder,
+            matching: find.byType(ElevatedButton),
+          ),
+          warnIfMissed: false,
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(GrenadePreviewScreen), findsOneWidget);
+        expect(find.byType(ImportPreviewScreen), findsNothing);
+        expect(hasReturnedResult, isFalse);
+        final countDuringPreview =
+            await tester.runAsync(() => isar.grenades.count());
+        expect(countDuringPreview, 0);
+
+        Navigator.of(tester.element(find.byType(GrenadePreviewScreen))).pop();
+        await tester.pumpAndSettle();
+        expect(find.byType(GrenadePreviewScreen), findsNothing);
+        expect(find.byType(ImportPreviewScreen), findsOneWidget);
+
+        // 2) 返回预览列表后，导入挂起期间应禁用预览入口，放行后安全关闭并回传结果
+        gateWriteTxn = true;
+        await tester.tap(
+          find.descendant(
+            of: bottomBarFinder,
+            matching: find.byType(ElevatedButton),
+          ),
+        );
+        await tester.pump();
+        for (var i = 0; i < 60 && !txnEntered.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+        expect(txnEntered.isCompleted, isTrue);
+
+        final previewBtnDuringImport = tester.widget<IconButton>(
+          find.descendant(
+            of: find.byType(ImportPreviewGrenadeTile).first,
+            matching: find.byType(IconButton),
+          ),
+        );
+        expect(previewBtnDuringImport.onPressed, isNull);
+        expect(find.byType(GrenadePreviewScreen), findsNothing);
+
+        txnGate.complete();
+        for (var i = 0; i < 80; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+          if (hasReturnedResult &&
+              find.byType(ImportPreviewScreen).evaluate().isEmpty) {
+            break;
+          }
+        }
+        expect(find.byType(ImportPreviewScreen), findsNothing);
+        expect(hasReturnedResult, isTrue);
+        expect(importResult, isNotNull);
+        expect(importResult, isNotEmpty);
+        final imported =
+            await tester.runAsync(() => isar.grenades.where().findAll());
+        expect(imported!.map((e) => e.uniqueId).toList(), ['r31-05-g1']);
+      },
+    );
+
+    testWidgets(
+      'R31-06: ExportSelectScreen 预览跳转期触发导出不向详情页强弹保存框且导出期禁预览',
+      timeout: const Timeout(Duration(seconds: 25)),
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        late Directory tempDir;
+        late Isar isar;
+        await tester.runAsync(() async {
+          tempDir =
+              await Directory.systemTemp.createTemp('gh_r31_06_export_nav_');
+          isar = await _openTestIsar(
+            tempDir,
+            'r31_06_export_nav_${DateTime.now().microsecondsSinceEpoch}',
+          );
+          final map = GameMap(name: 'Mirage', backgroundPath: '');
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          final grenade = Grenade(
+            uniqueId: 'r31-06-g1',
+            title: 'R31导出烟',
+            type: GrenadeType.smoke,
+            team: TeamType.t,
+            xRatio: 0.3,
+            yRatio: 0.4,
+          );
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            map.layers.add(layer);
+            await map.layers.save();
+            await isar.grenades.put(grenade);
+            grenade.layer.value = layer;
+            await grenade.layer.save();
+          });
+        });
+
+        _mockTempPathProvider(tempDir);
+        FilePicker.platform = _FakeExportDirFilePicker(null);
+        addTearDown(() async {
+          FilePicker.platform = FilePickerWindows();
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() async {
+            if (isar.isOpen) await isar.close(deleteFromDisk: true);
+            if (await tempDir.exists()) await tempDir.delete(recursive: true);
+          });
+        });
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: const MaterialApp(
+              home: ExportSelectScreen(mode: 0),
+            ),
+          ),
+        );
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+          if (find.text('Mirage').evaluate().isNotEmpty &&
+              find.textContaining('预计导出包体').evaluate().isNotEmpty) {
+            break;
+          }
+        }
+        expect(find.text('Mirage'), findsOneWidget);
+        expect(find.textContaining('预计导出包体'), findsOneWidget);
+
+        await tester.tap(find.text('Mirage'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text('R31导出烟'), findsOneWidget);
+
+        final exportBtn = tester.widget<ElevatedButton>(
+          find.widgetWithText(ElevatedButton, '分享 (1 个道具)'),
+        );
+        expect(exportBtn.onPressed, isNotNull);
+
+        // 1) 同帧先触发详情预览再尝试调用导出回调/点击底部导出，不应在下层打包并在详情页弹保存框
+        await tester.tap(find.byIcon(Icons.visibility).first);
+        exportBtn.onPressed!.call();
+        await tester.pump();
+
+        final absorbDuringNav = tester.widget<AbsorbPointer>(
+          find
+              .ancestor(
+                of: find.widgetWithText(ElevatedButton, '分享 (1 个道具)'),
+                matching: find.byType(AbsorbPointer),
+              )
+              .first,
+        );
+        expect(absorbDuringNav.absorbing, isTrue);
+        await tester.tap(
+          find.widgetWithText(ElevatedButton, '分享 (1 个道具)'),
+          warnIfMissed: false,
+        );
+        for (var i = 0; i < 20; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+        }
+
+        expect(find.byType(GrenadeDetailScreen), findsOneWidget);
+        expect(find.text('导出文件'), findsNothing);
+        expect(find.text('选择导出方式'), findsNothing);
+
+        Navigator.of(tester.element(find.byType(GrenadeDetailScreen))).pop();
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+          final absorbAfterPop = tester.widget<AbsorbPointer>(
+            find
+                .ancestor(
+                  of: find.byType(ExportBottomActionBar),
+                  matching: find.byType(AbsorbPointer),
+                )
+                .first,
+          );
+          if (find.byType(GrenadeDetailScreen).evaluate().isEmpty &&
+              !absorbAfterPop.absorbing &&
+              find.textContaining('预计导出包体').evaluate().isNotEmpty) {
+            break;
+          }
+        }
+        expect(find.byType(GrenadeDetailScreen), findsNothing);
+        expect(find.text('R31导出烟'), findsOneWidget);
+        expect(
+          tester
+              .widget<ElevatedButton>(
+                find.widgetWithText(ElevatedButton, '分享 (1 个道具)'),
+              )
+              .onPressed,
+          isNotNull,
+        );
+
+        // 2) 返回导出列表后触发导出，导出期间点击预览不压入详情页
+        await tester.tap(find.widgetWithText(ElevatedButton, '分享 (1 个道具)'));
+        await tester.pump();
+        expect(
+          find.descendant(
+            of: find.byType(ExportBottomActionBar),
+            matching: find.byType(CircularProgressIndicator),
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byIcon(Icons.visibility).first,
+          warnIfMissed: false,
+        );
+        await tester.pump();
+        expect(find.byType(GrenadeDetailScreen), findsNothing);
+
+        for (var i = 0; i < 60; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 30)),
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+          if (find.text('导出文件').evaluate().isNotEmpty ||
+              find.text('选择导出方式').evaluate().isNotEmpty) {
+            break;
+          }
+        }
+        expect(find.byType(GrenadeDetailScreen), findsNothing);
+        if (find.text('取消').evaluate().isNotEmpty) {
+          await tester.tap(find.text('取消'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 350));
+        } else if (find.text('选择导出方式').evaluate().isNotEmpty) {
+          Navigator.of(tester.element(find.text('选择导出方式'))).pop();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 350));
+        }
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
+
+  group('R33-C5 地图物化回滚与导入原子提交回归测试', () {
+    test('C5-01: upsertMapsForImport 物化中途异常与 writeTxn 失败均回滚新落盘媒体与缓存并保留旧媒体',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final rootDir = await Directory.systemTemp.createTemp('gh_r33_c5_01_');
+      final dbDir = Directory(p.join(rootDir.path, 'db'))..createSync();
+      final dataDir = Directory(p.join(rootDir.path, 'data'))..createSync();
+      final isar = await _openTestIsar(dbDir, 'r33_c5_01');
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await rootDir.exists()) await rootDir.delete(recursive: true);
+      });
+
+      final oldBg = File(p.join(dataDir.path, 'old_custom_bg.png'))
+        ..writeAsBytesSync(const [1, 2, 3, 4]);
+      final preCached = File(p.join(dataDir.path, 'pre_cached_icon.png'))
+        ..writeAsBytesSync(const [5, 6, 7, 8]);
+      final existingMap = GameMap(
+        name: 'CustomArena',
+        backgroundPath: oldBg.path,
+        iconPath: '',
+      );
+      final existingLayer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(existingMap);
+        await isar.mapLayers.put(existingLayer);
+        existingMap.layers.add(existingLayer);
+        await existingMap.layers.save();
+      });
+
+      final bg1Bytes = const [10, 20, 30, 40];
+      final icon1Bytes = const [11, 21, 31, 41];
+      final layer1Bytes = const [12, 22, 32, 42];
+      final bg2Bytes = const [13, 23, 33, 43];
+      final bg1Hash = sha256BytesHex(bg1Bytes);
+      final icon1Hash = sha256BytesHex(icon1Bytes);
+      final layer1Hash = sha256BytesHex(layer1Bytes);
+      final bg2Hash = sha256BytesHex(bg2Bytes);
+
+      // 1) 物化阶段中途抛异常时回滚此前落盘文件与新增缓存，且保留预先缓存项
+      final throwingArchive = Archive()
+        ..addFile(ArchiveFile.bytes('new_bg1.png', bg1Bytes))
+        ..addFile(ArchiveFile.bytes('new_icon1.png', icon1Bytes))
+        ..addFile(_ThrowingArchiveFile('broken_layer.png', 16));
+      final brokenHash = sha256BytesHex(const [99, 98, 97]);
+      final brokenPreview = PackagePreviewResult(
+        grenadesByMap: const {},
+        filePath: 'broken_map.cs2pkg',
+        memoryImages: const {},
+        availablePackageFiles: const {
+          'new_bg1.png',
+          'new_icon1.png',
+          'broken_layer.png',
+        },
+        packageFileHashes: {
+          'new_bg1.png': bg1Hash,
+          'new_icon1.png': icon1Hash,
+          'broken_layer.png': brokenHash,
+        },
+        packageFileSizes: {
+          'new_bg1.png': bg1Bytes.length,
+          'new_icon1.png': icon1Bytes.length,
+          'broken_layer.png': 16,
+        },
+        maps: const [
+          PackageMapData(
+            mapName: 'NewMapOne',
+            backgroundPath: 'new_bg1.png',
+            iconPath: 'new_icon1.png',
+            layers: [
+              PackageMapLayerData(
+                name: 'Default',
+                assetPath: 'broken_layer.png',
+                sortOrder: 0,
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final preCacheKey = 'pre_cached_icon.png|prehash';
+      final mediaCache = <String, String>{preCacheKey: preCached.path};
+      final importer = PackageTombstoneAndMapImporter(
+        isar,
+        MediaCleanupDelegate(isar),
+      );
+      await expectLater(
+        importer.upsertMapsForImport(
+          brokenPreview,
+          packageArchive: throwingArchive,
+          dataPath: dataDir.path,
+          importedMediaPathCache: mediaCache,
+        ),
+        throwsA(isA<StateError>()),
+      );
+      expect(mediaCache.keys.toList(), [preCacheKey]);
+      expect(mediaCache[preCacheKey], preCached.path);
+      final filesAfterMidFail = dataDir
+          .listSync()
+          .whereType<File>()
+          .map((f) => p.basename(f.path))
+          .toSet();
+      expect(filesAfterMidFail, {'old_custom_bg.png', 'pre_cached_icon.png'});
+      expect(
+        await isar.gameMaps.filter().nameEqualTo('NewMapOne').findFirst(),
+        isNull,
+      );
+
+      // 2) writeTxn 内部失败时回滚全部地图新媒体与缓存，不删旧背景且 DB 无半写
+      final validArchive = Archive()
+        ..addFile(ArchiveFile.bytes('new_bg1.png', bg1Bytes))
+        ..addFile(ArchiveFile.bytes('new_icon1.png', icon1Bytes))
+        ..addFile(ArchiveFile.bytes('new_layer1.png', layer1Bytes))
+        ..addFile(ArchiveFile.bytes('new_bg2.png', bg2Bytes));
+      final validPreview = PackagePreviewResult(
+        grenadesByMap: const {},
+        filePath: 'valid_maps.cs2pkg',
+        memoryImages: const {},
+        availablePackageFiles: const {
+          'new_bg1.png',
+          'new_icon1.png',
+          'new_layer1.png',
+          'new_bg2.png',
+        },
+        packageFileHashes: {
+          'new_bg1.png': bg1Hash,
+          'new_icon1.png': icon1Hash,
+          'new_layer1.png': layer1Hash,
+          'new_bg2.png': bg2Hash,
+        },
+        packageFileSizes: {
+          'new_bg1.png': bg1Bytes.length,
+          'new_icon1.png': icon1Bytes.length,
+          'new_layer1.png': layer1Bytes.length,
+          'new_bg2.png': bg2Bytes.length,
+        },
+        maps: const [
+          PackageMapData(
+            mapName: 'NewMapOne',
+            backgroundPath: 'new_bg1.png',
+            iconPath: 'new_icon1.png',
+            layers: [
+              PackageMapLayerData(
+                name: 'Default',
+                assetPath: 'new_layer1.png',
+                sortOrder: 0,
+              ),
+            ],
+          ),
+          PackageMapData(
+            mapName: 'CustomArena',
+            backgroundPath: 'new_bg2.png',
+            iconPath: '',
+            layers: [
+              PackageMapLayerData(name: 'Default', assetPath: '', sortOrder: 0),
+            ],
+          ),
+        ],
+      );
+
+      final failIsar = _FailInsideWriteTxnIsar(isar, failOnCall: 1);
+      final failingImporter = PackageTombstoneAndMapImporter(
+        failIsar,
+        MediaCleanupDelegate(failIsar),
+      );
+      await expectLater(
+        failingImporter.upsertMapsForImport(
+          validPreview,
+          packageArchive: validArchive,
+          dataPath: dataDir.path,
+          importedMediaPathCache: mediaCache,
+        ),
+        throwsA(isA<StateError>()),
+      );
+
+      expect(mediaCache.keys.toList(), [preCacheKey]);
+      final filesAfterTxnFail = dataDir
+          .listSync()
+          .whereType<File>()
+          .map((f) => p.basename(f.path))
+          .toSet();
+      expect(filesAfterTxnFail, {'old_custom_bg.png', 'pre_cached_icon.png'});
+      expect(oldBg.existsSync(), isTrue);
+      expect(
+        await isar.gameMaps.filter().nameEqualTo('NewMapOne').findFirst(),
+        isNull,
+      );
+      final reloadedExisting = await isar.gameMaps.get(existingMap.id);
+      expect(reloadedExisting?.backgroundPath, oldBg.path);
+    });
+
+    test(
+        'C5-02: importFromPreview 写库失败时原子回滚道具/墓碑/分组/ImportHistory 且不丢旧媒体与写脏墓碑',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final rootDir = await Directory.systemTemp.createTemp('gh_r33_c5_02_');
+      final dbDir = Directory(p.join(rootDir.path, 'db'))..createSync();
+      final stageDir = Directory(p.join(rootDir.path, 'stage'))..createSync();
+      final isar = await _openTestIsar(dbDir, 'r33_c5_02');
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await rootDir.exists()) await rootDir.delete(recursive: true);
+      });
+
+      final tOld = DateTime(2026, 11, 20, 10);
+      final tNew = DateTime(2026, 11, 29, 10);
+
+      // 预置旧媒体文件在 dbDir（即 DataService 使用的 isar.directory）
+      final oldMediaA = File(p.join(dbDir.path, 'old_media_a.jpg'))
+        ..writeAsBytesSync(const [1, 3, 5, 7]);
+      final oldMediaVictim = File(p.join(dbDir.path, 'old_media_victim.jpg'))
+        ..writeAsBytesSync(const [2, 4, 6, 8]);
+      final newMediaASource = File(p.join(stageDir.path, 'src_new_a.jpg'))
+        ..writeAsBytesSync(const [11, 13, 15, 17]);
+      final newMediaBSource = File(p.join(stageDir.path, 'src_new_b.jpg'))
+        ..writeAsBytesSync(const [21, 23, 25, 27]);
+
+      final map = GameMap(name: 'Mirage', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      late Tag sysTag;
+      late Tag keepTag;
+      late ImpactGroup oldGroup;
+      late Grenade existingGrenade;
+      late Grenade victimGrenade;
+
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+
+        sysTag = Tag(
+          tagUuid: 'c5-sys-tag-uuid',
+          name: '待删系统标',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.custom,
+          isSystem: true,
+          mapId: map.id,
+          updated: tOld,
+        );
+        keepTag = Tag(
+          tagUuid: 'c5-keep-tag-uuid',
+          name: '保留标签',
+          colorValue: 0xFF2196F3,
+          dimension: TagDimension.custom,
+          isSystem: false,
+          mapId: map.id,
+          updated: tOld,
+        );
+        await isar.tags.putAll([sysTag, keepTag]);
+
+        oldGroup = ImpactGroup(
+          name: '旧爆点组',
+          type: GrenadeType.smoke,
+          impactXRatio: 0.4,
+          impactYRatio: 0.4,
+          layerId: layer.id,
+          created: tOld,
+          updated: tOld,
+        );
+        await isar.impactGroups.put(oldGroup);
+
+        existingGrenade = Grenade(
+          uniqueId: 'c5-existing-g',
+          title: '旧标题烟',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          xRatio: 0.2,
+          yRatio: 0.2,
+          created: tOld,
+          updated: tOld,
+        )
+          ..impactXRatio = 0.4
+          ..impactYRatio = 0.4
+          ..impactGroupId = oldGroup.id;
+        await isar.grenades.put(existingGrenade);
+        existingGrenade.layer.value = layer;
+        await existingGrenade.layer.save();
+        final stepA = GrenadeStep(title: 'Old', description: 'Old', stepIndex: 0);
+        await isar.grenadeSteps.put(stepA);
+        stepA.grenade.value = existingGrenade;
+        await stepA.grenade.save();
+        existingGrenade.steps.add(stepA);
+        await existingGrenade.steps.save();
+        final mediaA = StepMedia(localPath: oldMediaA.path, type: MediaType.image);
+        await isar.stepMedias.put(mediaA);
+        mediaA.step.value = stepA;
+        await mediaA.step.save();
+        stepA.medias.add(mediaA);
+        await stepA.medias.save();
+
+        victimGrenade = Grenade(
+          uniqueId: 'c5-victim-g',
+          title: '待墓碑删除烟',
+          type: GrenadeType.smoke,
+          team: TeamType.ct,
+          xRatio: 0.6,
+          yRatio: 0.6,
+          created: tOld,
+          updated: tOld,
+        );
+        await isar.grenades.put(victimGrenade);
+        victimGrenade.layer.value = layer;
+        await victimGrenade.layer.save();
+        final stepV = GrenadeStep(title: 'Vic', description: 'Vic', stepIndex: 0);
+        await isar.grenadeSteps.put(stepV);
+        stepV.grenade.value = victimGrenade;
+        await stepV.grenade.save();
+        victimGrenade.steps.add(stepV);
+        await victimGrenade.steps.save();
+        final mediaV =
+            StepMedia(localPath: oldMediaVictim.path, type: MediaType.image);
+        await isar.stepMedias.put(mediaV);
+        mediaV.step.value = stepV;
+        await mediaV.step.save();
+        stepV.medias.add(mediaV);
+        await stepV.medias.save();
+      });
+
+      final pkgPath = p.join(rootDir.path, 'c5_atomic.cs2pkg');
+      final pkgPayload = jsonEncode({
+        'schemaVersion': lanSyncSchemaVersion,
+        'packageType': packageTypeLanSync,
+        'grenades': [
+          {
+            'uniqueId': 'c5-existing-g',
+            'mapName': 'Mirage',
+            'layerName': 'Default',
+            'title': '新标题烟',
+            'type': GrenadeType.smoke,
+            'team': TeamType.t,
+            'x': 0.2,
+            'y': 0.2,
+            'impactX': null,
+            'impactY': null,
+            'impactGroupRef': null,
+            'createdAt': tOld.millisecondsSinceEpoch,
+            'updatedAt': tNew.millisecondsSinceEpoch,
+            'steps': [
+              {
+                'title': 'NewA',
+                'description': 'StepA',
+                'index': 0,
+                'medias': [
+                  {
+                    'path': 'media/new_a.jpg',
+                    'type': MediaType.image,
+                    'sortOrder': 0,
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            'uniqueId': 'c5-new-g',
+            'mapName': 'Mirage',
+            'layerName': 'Default',
+            'title': '全新道具闪',
+            'type': GrenadeType.flash,
+            'team': TeamType.ct,
+            'x': 0.3,
+            'y': 0.3,
+            'tagUuids': ['c5-keep-tag-uuid'],
+            'createdAt': tNew.millisecondsSinceEpoch,
+            'updatedAt': tNew.millisecondsSinceEpoch,
+            'steps': [
+              {
+                'title': 'NewB',
+                'description': 'StepB',
+                'index': 0,
+                'medias': [
+                  {
+                    'path': 'media/new_b.jpg',
+                    'type': MediaType.image,
+                    'sortOrder': 0,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+        'grenadeTombstones': [
+          {
+            'uniqueId': 'c5-victim-g',
+            'mapName': 'Mirage',
+            'deletedAt': tNew.millisecondsSinceEpoch,
+          },
+        ],
+        'entityTombstones': [
+          {
+            'entityType': LanSyncEntityTombstoneType.tag,
+            'entityKey': 'c5-sys-tag-uuid',
+            'mapName': 'Mirage',
+            'deletedAt': tNew.millisecondsSinceEpoch,
+            'payload': {'tagUuid': 'c5-sys-tag-uuid'},
+          },
+        ],
+      });
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(rootDir.path, 'pack_stage'),
+          zipPath: pkgPath,
+          jsonData: pkgPayload,
+          filesToCopy: [newMediaASource.path, newMediaBSource.path],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+          archiveNameBySourcePath: {
+            newMediaASource.path: 'new_a.jpg',
+            newMediaBSource.path: 'new_b.jpg',
+          },
+        ),
+      );
+
+      final preview = await DataService(isar).previewPackage(
+        pkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(preview, isNotNull);
+
+      // 实体墓碑、道具墓碑、道具、分组清理与 ImportHistory 在单次原子 writeTxn 提交
+      final failOnGrenadeTxnIsar = _FailInsideWriteTxnIsar(isar, failOnCall: 1);
+      final failingService = DataService(failOnGrenadeTxnIsar);
+      await expectLater(
+        failingService.importFromPreview(
+          preview!,
+          const {'c5-existing-g', 'c5-new-g'},
+          mode: ImportPackageMode.lanSync,
+        ),
+        throwsA(isA<StateError>()),
+      );
+
+      // 1) 失败后 DB 原子回滚：无半写道具、无误删旧道具与爆点分组、无孤立 ImportHistory
+      final reloadedExisting = await isar.grenades.get(existingGrenade.id);
+      expect(reloadedExisting, isNotNull);
+      expect(reloadedExisting!.title, '旧标题烟');
+      expect(reloadedExisting.impactGroupId, oldGroup.id);
+      await reloadedExisting.steps.load();
+      expect(reloadedExisting.steps, hasLength(1));
+      await reloadedExisting.steps.first.medias.load();
+      expect(
+        reloadedExisting.steps.first.medias.single.localPath,
+        oldMediaA.path,
+      );
+
+      expect(await isar.grenades.get(victimGrenade.id), isNotNull);
+      expect(await isar.grenades.where().count(), 2);
+      expect(await isar.impactGroups.get(oldGroup.id), isNotNull);
+      expect(await isar.importHistorys.where().count(), 0);
+
+      // 2) 旧媒体未丢失，磁盘无本批新物化的孤儿文件，外部墓碑存储无脏写入
+      expect(oldMediaA.existsSync(), isTrue);
+      expect(oldMediaVictim.existsSync(), isTrue);
+      final mediaFilesAfterFail = dbDir
+          .listSync()
+          .whereType<File>()
+          .where((f) =>
+              trackedMediaExtensions.contains(p.extension(f.path).toLowerCase()))
+          .map((f) => p.basename(f.path))
+          .toSet();
+      expect(
+        mediaFilesAfterFail,
+        {'old_media_a.jpg', 'old_media_victim.jpg'},
+      );
+      final store = LanSyncLocalStore();
+      expect(await store.loadGrenadeTombstones(), isEmpty);
+      expect(await store.loadEntityTombstones(), isEmpty);
+      expect(
+        await SystemTagEnsurer(isar).loadDeletedSystemTagUuids(map.id),
+        isEmpty,
+      );
+
+      // 3) 恢复正常 DB 重试导入：原子成功提交，旧媒体被安全物理删除且历史与外部墓碑一致落盘
+      final okSummary = await DataService(isar).importFromPreview(
+        preview,
+        const {'c5-existing-g', 'c5-new-g'},
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(okSummary, contains('成功导入'));
+      expect(oldMediaA.existsSync(), isFalse);
+      expect(oldMediaVictim.existsSync(), isFalse);
+      expect(await isar.grenades.get(victimGrenade.id), isNull);
+      expect(await isar.impactGroups.get(oldGroup.id), isNull);
+
+      final updatedG = await isar.grenades
+          .filter()
+          .uniqueIdEqualTo('c5-existing-g')
+          .findFirst();
+      final createdG = await isar.grenades
+          .filter()
+          .uniqueIdEqualTo('c5-new-g')
+          .findFirst();
+      expect(updatedG?.title, '新标题烟');
+      expect(createdG?.title, '全新道具闪');
+      final createdTags = await isar.grenadeTags
+          .filter()
+          .grenadeIdEqualTo(createdG!.id)
+          .findAll();
+      expect(createdTags.map((t) => t.tagId).toList(), [keepTag.id]);
+
+      final histories = await isar.importHistorys.where().findAll();
+      expect(histories, hasLength(1));
+      await histories.single.grenades.load();
+      expect(
+        histories.single.grenades.map((g) => g.uniqueId).toSet(),
+        {'c5-existing-g', 'c5-new-g'},
+      );
+
+      expect(
+        (await store.loadGrenadeTombstones()).keys,
+        contains('c5-victim-g'),
+      );
+      final savedEntityTombs = await store.loadEntityTombstones();
+      expect(
+        savedEntityTombs.values.map((e) => e.entityType).toSet(),
+        containsAll([
+          LanSyncEntityTombstoneType.tag,
+          LanSyncEntityTombstoneType.impactGroup,
+        ]),
+      );
+      expect(
+        await SystemTagEnsurer(isar).loadDeletedSystemTagUuids(map.id),
+        contains('c5-sys-tag-uuid'),
+      );
+    });
+  });
+
+  group('R34-01 前置实体墓碑与副作用一致性回归测试', () {
+    test(
+        'R34-01-A: 前置实体墓碑提交后若后续道具媒体损坏中止，防复活黑名单与墓碑不丢失且已提交标签清理过期墓碑',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final rootDir = await Directory.systemTemp.createTemp('gh_r34_01_a_');
+      final dbDir = Directory(p.join(rootDir.path, 'db'));
+      await dbDir.create();
+      final stageDir = Directory(p.join(rootDir.path, 'stage'));
+      await stageDir.create();
+      final isar = await _openTestIsar(dbDir, 'r34_01_a');
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await rootDir.exists()) await rootDir.delete(recursive: true);
+      });
+
+      final tOld = DateTime(2026, 11, 20, 10);
+      final tNew = DateTime(2026, 11, 29, 10);
+      final tNewer = DateTime(2026, 11, 30, 10);
+
+      final map = GameMap(name: 'Mirage', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      late Tag sysTagToDelete;
+      late Tag sysTagForArea;
+      late MapArea builtinAreaToDelete;
+      late FavoriteFolder folderToDelete;
+      late ImpactGroup groupToDelete;
+      late Grenade linkedGrenade;
+
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+
+        sysTagToDelete = Tag(
+          tagUuid: 'r34-sys-del-uuid',
+          name: '待删系统标签',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.custom,
+          isSystem: true,
+          mapId: map.id,
+          updated: tOld,
+        );
+        sysTagForArea = Tag(
+          tagUuid: 'r34-sys-area-uuid',
+          name: '内置区域标签',
+          colorValue: 0xFF2196F3,
+          dimension: TagDimension.area,
+          isSystem: true,
+          mapId: map.id,
+          updated: tOld,
+        );
+        await isar.tags.putAll([sysTagToDelete, sysTagForArea]);
+
+        builtinAreaToDelete = MapArea(
+          name: sysTagForArea.name,
+          colorValue: sysTagForArea.colorValue,
+          strokes: '[[[0.1,0.1],[0.2,0.2]]]',
+          mapId: map.id,
+          tagId: sysTagForArea.id,
+          layerId: layer.id,
+          createdAt: tOld,
+          updated: tOld,
+        );
+        await isar.mapAreas.put(builtinAreaToDelete);
+
+        folderToDelete = FavoriteFolder(
+          mapId: map.id,
+          name: '待删收藏夹',
+          nameKey: normalizeFolderNameKey('待删收藏夹'),
+          sortOrder: 1,
+          created: tOld,
+          updated: tOld,
+        );
+        await isar.favoriteFolders.put(folderToDelete);
+
+        groupToDelete = ImpactGroup(
+          name: '待删爆点组',
+          type: GrenadeType.smoke,
+          impactXRatio: 0.45,
+          impactYRatio: 0.45,
+          layerId: layer.id,
+          created: tOld,
+          updated: tOld,
+        );
+        await isar.impactGroups.put(groupToDelete);
+
+        linkedGrenade = Grenade(
+          uniqueId: 'r34-linked-g',
+          title: '已有道具',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          xRatio: 0.2,
+          yRatio: 0.2,
+          isFavorite: true,
+          favoriteFolderId: folderToDelete.id,
+          created: tOld,
+          updated: tOld,
+        )
+          ..impactXRatio = 0.45
+          ..impactYRatio = 0.45
+          ..impactGroupId = groupToDelete.id;
+        await isar.grenades.put(linkedGrenade);
+        linkedGrenade.layer.value = layer;
+        await linkedGrenade.layer.save();
+        await isar.grenadeTags.put(
+          GrenadeTag(grenadeId: linkedGrenade.id, tagId: sysTagToDelete.id),
+        );
+      });
+
+      // 预置一条待同步新标签的旧墓碑，验证补偿清理能精确清理已提交标签而不误删前置删除墓碑
+      final store = LanSyncLocalStore();
+      await store.upsertEntityTombstones([
+        LanSyncEntityTombstoneEntry(
+          entityType: LanSyncEntityTombstoneType.tag,
+          entityKey: 'r34-new-tag-uuid',
+          mapName: 'Mirage',
+          deletedAt: tOld.millisecondsSinceEpoch,
+          payload: const {'tagUuid': 'r34-new-tag-uuid'},
+        ),
+      ]);
+
+      final mediaSource = File(p.join(stageDir.path, 'broken_grenade.jpg'));
+      await mediaSource.writeAsBytes(
+        List<int>.generate(4096, (i) => i % 29),
+      );
+      final pkgPath = p.join(rootDir.path, 'r34_corrupt_media.cs2pkg');
+      final pkgJsonMap = <String, dynamic>{
+        'schemaVersion': lanSyncSchemaVersion,
+        'packageType': packageTypeLanSync,
+        'tags': [
+          {
+            'mapName': 'Mirage',
+            'tagUuid': 'r34-new-tag-uuid',
+            'name': '同包新标签',
+            'colorValue': 0xFFFF9800,
+            'dimension': TagDimension.custom,
+            'sortOrder': 1,
+            'isSystem': false,
+            'updatedAt': tNewer.millisecondsSinceEpoch,
+          },
+        ],
+        'grenades': [
+          {
+            'uniqueId': 'r34-broken-g',
+            'mapName': 'Mirage',
+            'layerName': 'Default',
+            'title': '损坏媒体道具',
+            'type': GrenadeType.smoke,
+            'team': TeamType.t,
+            'x': 0.5,
+            'y': 0.5,
+            'tagUuids': ['r34-new-tag-uuid'],
+            'createdAt': tNew.millisecondsSinceEpoch,
+            'updatedAt': tNew.millisecondsSinceEpoch,
+            'steps': [
+              {
+                'title': 'Step1',
+                'description': 'Desc1',
+                'index': 0,
+                'medias': [
+                  {
+                    'path': 'media/broken_grenade.jpg',
+                    'type': MediaType.image,
+                    'sortOrder': 0,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+        'entityTombstones': [
+          {
+            'entityType': LanSyncEntityTombstoneType.tag,
+            'entityKey': 'r34-sys-del-uuid',
+            'mapName': 'Mirage',
+            'deletedAt': tNew.millisecondsSinceEpoch,
+            'payload': {'tagUuid': 'r34-sys-del-uuid'},
+          },
+          {
+            'entityType': LanSyncEntityTombstoneType.area,
+            'entityKey': buildAreaTombstoneKey(
+              tagUuid: 'r34-sys-area-uuid',
+              layerName: 'Default',
+            ),
+            'mapName': 'Mirage',
+            'deletedAt': tNew.millisecondsSinceEpoch,
+            'payload': {
+              'tagUuid': 'r34-sys-area-uuid',
+              'layerName': 'Default',
+            },
+          },
+          {
+            'entityType': LanSyncEntityTombstoneType.favoriteFolder,
+            'entityKey': buildFavoriteFolderTombstoneKey(
+              mapName: 'Mirage',
+              nameKey: normalizeFolderNameKey('待删收藏夹'),
+            ),
+            'mapName': 'Mirage',
+            'deletedAt': tNew.millisecondsSinceEpoch,
+            'payload': {
+              'nameKey': normalizeFolderNameKey('待删收藏夹'),
+            },
+          },
+          {
+            'entityType': LanSyncEntityTombstoneType.impactGroup,
+            'entityKey': buildImpactGroupTombstoneKey(
+              mapName: 'Mirage',
+              layerName: 'Default',
+              type: GrenadeType.smoke,
+              name: '待删爆点组',
+              impactXRatio: 0.45,
+              impactYRatio: 0.45,
+            ),
+            'mapName': 'Mirage',
+            'deletedAt': tNew.millisecondsSinceEpoch,
+            'payload': {
+              'layerName': 'Default',
+              'name': '待删爆点组',
+              'type': GrenadeType.smoke,
+              'impactXRatio': 0.45,
+              'impactYRatio': 0.45,
+            },
+          },
+        ],
+      };
+
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(rootDir.path, 'pack_stage'),
+          zipPath: pkgPath,
+          jsonData: jsonEncode(pkgJsonMap),
+          filesToCopy: [mediaSource.path],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+          archiveNameBySourcePath: {mediaSource.path: 'broken_grenade.jpg'},
+        ),
+      );
+
+      final preview = await DataService(isar).previewPackage(
+        pkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(preview, isNotNull);
+      expect(preview!.canApplyTombstones, isTrue);
+
+      // 预览通过后构造无密码归档并破坏媒体条目的 deflate 数据块，使解压道具媒体必抛 ArchiveException
+      final mediaBytes = await mediaSource.readAsBytes();
+      final rawArchive = Archive()
+        ..addFile(ArchiveFile.bytes(
+            packageDataFileName, utf8.encode(jsonEncode(pkgJsonMap))))
+        ..addFile(ArchiveFile.bytes('broken_grenade.jpg', mediaBytes));
+      final encodedZip = ZipEncoder().encode(rawArchive);
+      final namePattern = utf8.encode('broken_grenade.jpg');
+      var localNameOffset = -1;
+      for (var i = 0; i <= encodedZip.length - namePattern.length; i++) {
+        var matched = true;
+        for (var j = 0; j < namePattern.length; j++) {
+          if (encodedZip[i + j] != namePattern[j]) {
+            matched = false;
+            break;
+          }
+        }
+        if (matched) {
+          localNameOffset = i;
+          break;
+        }
+      }
+      expect(localNameOffset, greaterThanOrEqualTo(30));
+      final filenameLen =
+          encodedZip[localNameOffset - 4] | (encodedZip[localNameOffset - 3] << 8);
+      final extraLen =
+          encodedZip[localNameOffset - 2] | (encodedZip[localNameOffset - 1] << 8);
+      final payloadStart = localNameOffset + filenameLen + extraLen;
+      for (var k = 0; k < 4; k++) {
+        encodedZip[payloadStart + k] = 0xFF;
+      }
+      await File(pkgPath).writeAsBytes(encodedZip, flush: true);
+
+      await expectLater(
+        DataService(isar).importFromPreview(
+          preview,
+          const {'r34-broken-g'},
+          mode: ImportPackageMode.lanSync,
+        ),
+        throwsA(isA<FormatException>()),
+      );
+
+      // 1) DB 中前置墓碑对应实体已真实删除，道具未落库，同包新标签已提交
+      expect(
+        await isar.tags.filter().tagUuidEqualTo('r34-sys-del-uuid').findFirst(),
+        isNull,
+      );
+      expect(await isar.mapAreas.get(builtinAreaToDelete.id), isNull);
+      expect(await isar.favoriteFolders.get(folderToDelete.id), isNull);
+      expect(await isar.impactGroups.get(groupToDelete.id), isNull);
+      expect(
+        await isar.grenades.filter().uniqueIdEqualTo('r34-broken-g').findFirst(),
+        isNull,
+      );
+      expect(
+        await isar.tags.filter().tagUuidEqualTo('r34-new-tag-uuid').findFirst(),
+        isNotNull,
+      );
+
+      // 2) 防复活黑名单与实体墓碑均同步落盘不丢失，且已提交新标签的旧墓碑已被补偿清理
+      final ensurer = SystemTagEnsurer(isar);
+      expect(
+        await ensurer.loadDeletedSystemTagUuids(map.id),
+        contains('r34-sys-del-uuid'),
+      );
+      expect(
+        await ensurer.loadDeletedBuiltinAreaKeys(map.id),
+        contains(SystemTagEnsurer.buildDeletedBuiltinAreaKey(
+          'r34-sys-area-uuid',
+          'Default',
+        )),
+      );
+
+      final savedTombstones = await store.loadEntityTombstones();
+      expect(
+        savedTombstones.values.map((e) => e.entityKey).toSet(),
+        containsAll([
+          'r34-sys-del-uuid',
+          buildAreaTombstoneKey(
+            tagUuid: 'r34-sys-area-uuid',
+            layerName: 'Default',
+          ),
+          buildFavoriteFolderTombstoneKey(
+            mapName: 'Mirage',
+            nameKey: normalizeFolderNameKey('待删收藏夹'),
+          ),
+          buildImpactGroupTombstoneKey(
+            mapName: 'Mirage',
+            layerName: 'Default',
+            type: GrenadeType.smoke,
+            name: '待删爆点组',
+            impactXRatio: 0.45,
+            impactYRatio: 0.45,
+          ),
+        ]),
+      );
+      expect(
+        savedTombstones.values.any((e) => e.entityKey == 'r34-new-tag-uuid'),
+        isFalse,
+      );
+
+      // 3) 磁盘无新物化的孤儿媒体残留
+      final mediaFiles = <String>{};
+      await for (final entity in dbDir.list()) {
+        if (entity is File &&
+            trackedMediaExtensions
+                .contains(p.extension(entity.path).toLowerCase())) {
+          mediaFiles.add(p.basename(entity.path));
+        }
+      }
+      expect(mediaFiles, isEmpty);
+    });
+
+    test(
+        'R34-01-B: 前置墓碑事务自身失败时 100% 干净回滚，前置提交后后续 writeTxn 失败时黑名单与墓碑同步不分裂',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final rootDir = await Directory.systemTemp.createTemp('gh_r34_01_b_');
+      final dbDir = Directory(p.join(rootDir.path, 'db'));
+      await dbDir.create();
+      final stageDir = Directory(p.join(rootDir.path, 'stage'));
+      await stageDir.create();
+      final isar = await _openTestIsar(dbDir, 'r34_01_b');
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await rootDir.exists()) await rootDir.delete(recursive: true);
+      });
+
+      final tOld = DateTime(2026, 11, 20, 10);
+      final tNew = DateTime(2026, 11, 29, 10);
+
+      final map = GameMap(name: 'Mirage', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      late Tag sysTag;
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+        sysTag = Tag(
+          tagUuid: 'r34b-sys-tag-uuid',
+          name: '系统待删标签',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.custom,
+          isSystem: true,
+          mapId: map.id,
+          updated: tOld,
+        );
+        await isar.tags.put(sysTag);
+      });
+
+      final mapBgSource = File(p.join(stageDir.path, 'custom_bg.png'));
+      await mapBgSource.writeAsBytes(const [1, 2, 3, 4, 5]);
+      final pkgPath = p.join(rootDir.path, 'r34_b.cs2pkg');
+      final pkgPayload = jsonEncode({
+        'schemaVersion': lanSyncSchemaVersion,
+        'packageType': packageTypeLanSync,
+        'maps': [
+          {
+            'mapName': 'CustomArenaB',
+            'backgroundPath': 'custom_bg.png',
+            'iconPath': '',
+            'layers': [
+              {'name': 'Default', 'assetPath': '', 'sortOrder': 0},
+            ],
+          },
+        ],
+        'tags': [
+          {
+            'mapName': 'Mirage',
+            'tagUuid': 'r34b-new-tag-uuid',
+            'name': '新标签B',
+            'colorValue': 0xFF03A9F4,
+            'dimension': TagDimension.custom,
+            'sortOrder': 1,
+            'isSystem': false,
+            'updatedAt': tNew.millisecondsSinceEpoch,
+          },
+        ],
+        'entityTombstones': [
+          {
+            'entityType': LanSyncEntityTombstoneType.tag,
+            'entityKey': 'r34b-sys-tag-uuid',
+            'mapName': 'Mirage',
+            'deletedAt': tNew.millisecondsSinceEpoch,
+            'payload': {'tagUuid': 'r34b-sys-tag-uuid'},
+          },
+        ],
+      });
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(rootDir.path, 'pack_stage'),
+          zipPath: pkgPath,
+          jsonData: pkgPayload,
+          filesToCopy: [mapBgSource.path],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+          archiveNameBySourcePath: {mapBgSource.path: 'custom_bg.png'},
+        ),
+      );
+
+      final preview = await DataService(isar).previewPackage(
+        pkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(preview, isNotNull);
+
+      // 1) 第 1 次 writeTxn（前置 applyEntityTombstones）自身失败：尚未写入任何变更，100% 干净回滚
+      final failCall1Isar = _FailInsideWriteTxnIsar(isar, failOnCall: 1);
+      await expectLater(
+        DataService(failCall1Isar).importFromPreview(
+          preview!,
+          const {},
+          mode: ImportPackageMode.lanSync,
+        ),
+        throwsA(isA<StateError>()),
+      );
+      expect(await isar.tags.get(sysTag.id), isNotNull);
+      expect(
+        await SystemTagEnsurer(isar).loadDeletedSystemTagUuids(map.id),
+        isEmpty,
+      );
+      expect(await LanSyncLocalStore().loadEntityTombstones(), isEmpty);
+      final filesAfterCall1Fail = <String>[];
+      await for (final entity in dbDir.list()) {
+        if (entity is File &&
+            trackedMediaExtensions
+                .contains(p.extension(entity.path).toLowerCase())) {
+          filesAfterCall1Fail.add(p.basename(entity.path));
+        }
+      }
+      expect(filesAfterCall1Fail, isEmpty);
+
+      // 2) 第 1 次 writeTxn 成功、第 2 次 writeTxn（commitPreparedMaps）失败：已删实体黑名单与墓碑必须同步落盘
+      final failCall2Isar = _FailInsideWriteTxnIsar(isar, failOnCall: 2);
+      await expectLater(
+        DataService(failCall2Isar).importFromPreview(
+          preview,
+          const {},
+          mode: ImportPackageMode.lanSync,
+        ),
+        throwsA(isA<StateError>()),
+      );
+      expect(await isar.tags.get(sysTag.id), isNull);
+      expect(
+        await SystemTagEnsurer(isar).loadDeletedSystemTagUuids(map.id),
+        contains('r34b-sys-tag-uuid'),
+      );
+      final savedTombsAfterCall2 =
+          await LanSyncLocalStore().loadEntityTombstones();
+      expect(
+        savedTombsAfterCall2.values.map((e) => e.entityKey),
+        contains('r34b-sys-tag-uuid'),
+      );
+      expect(
+        await isar.gameMaps.filter().nameEqualTo('CustomArenaB').findFirst(),
+        isNull,
+      );
+      final filesAfterCall2Fail = <String>[];
+      await for (final entity in dbDir.list()) {
+        if (entity is File &&
+            trackedMediaExtensions
+                .contains(p.extension(entity.path).toLowerCase())) {
+          filesAfterCall2Fail.add(p.basename(entity.path));
+        }
+      }
+      expect(filesAfterCall2Fail, isEmpty);
+    });
+
+    test(
+        'R36-S1-01/S2-02/S4-01: 缺失时间戳不覆盖本地新数据、媒体类型按扩展名推导且导入坐标安全钳制',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_r36_pkg_fix_');
+      final dbDir = Directory(p.join(rootDir.path, 'db'));
+      await dbDir.create(recursive: true);
+      final isar = await _openTestIsar(dbDir, 'r36_pkg_fix');
+      addTearDown(() async {
+        await isar.close(deleteFromDisk: true);
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      final tLocal = DateTime(2026, 2, 1, 12, 0, 0);
+      final map = GameMap(name: 'Mirage', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      final localTag = Tag(
+        tagUuid: 'r36-tag-1',
+        name: '本地最新标签',
+        colorValue: 0xFF4CAF50,
+        dimension: TagDimension.area,
+        mapId: 0,
+        updated: tLocal,
+      );
+      final localFolder = FavoriteFolder(
+        mapId: 0,
+        name: '本地最新收藏夹',
+        nameKey: 'r36-folder-1',
+        sortOrder: 5,
+        created: tLocal,
+        updated: tLocal,
+      );
+      final localGroup = ImpactGroup(
+        name: '本地最新爆点组',
+        type: GrenadeType.smoke,
+        impactXRatio: 0.45,
+        impactYRatio: 0.55,
+        layerId: 0,
+        created: tLocal,
+        updated: tLocal,
+      );
+      final localGrenadeKeep = Grenade(
+        title: '本地保留道具',
+        type: GrenadeType.smoke,
+        xRatio: 0.35,
+        yRatio: 0.65,
+        uniqueId: 'r36-keep-g1',
+        created: tLocal,
+        updated: tLocal,
+      );
+      final localGrenadeUpdate = Grenade(
+        title: '本地待更新坐标道具',
+        type: GrenadeType.smoke,
+        xRatio: 0.42,
+        yRatio: 0.58,
+        uniqueId: 'r36-update-g2',
+        created: tLocal,
+        updated: tLocal,
+      )
+        ..impactXRatio = 0.5
+        ..impactYRatio = 0.5;
+      late MapArea localArea;
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+        localTag.mapId = map.id;
+        localFolder.mapId = map.id;
+        localGroup.layerId = layer.id;
+        await isar.tags.put(localTag);
+        await isar.favoriteFolders.put(localFolder);
+        await isar.impactGroups.put(localGroup);
+        localArea = MapArea(
+          name: '本地最新区域',
+          colorValue: 0xFF4CAF50,
+          strokes: '[{"points":[{"x":0.2,"y":0.2}]}]',
+          mapId: map.id,
+          layerId: layer.id,
+          tagId: localTag.id,
+          createdAt: tLocal,
+          updated: tLocal,
+        );
+        await isar.mapAreas.put(localArea);
+        await isar.grenades.putAll([localGrenadeKeep, localGrenadeUpdate]);
+        localGrenadeKeep.layer.value = layer;
+        localGrenadeUpdate.layer.value = layer;
+        await localGrenadeKeep.layer.save();
+        await localGrenadeUpdate.layer.save();
+      });
+
+      final sourceDir = Directory(p.join(rootDir.path, 'media_src'));
+      await sourceDir.create(recursive: true);
+      final imgFile = File(p.join(sourceDir.path, 'step_img.png'));
+      final vidFile = File(p.join(sourceDir.path, 'step_vid.mp4'));
+      await imgFile.writeAsBytes(const [137, 80, 78, 71, 13, 10, 26, 10]);
+      await vidFile.writeAsBytes(const [0, 0, 0, 24, 102, 116, 121, 112]);
+
+      final pkgPath = p.join(rootDir.path, 'r36_fix_pkg.cs2pkg');
+      final tNewer = tLocal.add(const Duration(minutes: 10));
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(rootDir.path, 'stage'),
+          zipPath: pkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': lanSyncSchemaVersion,
+            'packageType': packageTypeLanSync,
+            'tags': [
+              {
+                'tagUuid': 'r36-tag-1',
+                'mapName': 'Mirage',
+                'name': '旧包无时间戳标签',
+                'dimension': TagDimension.area,
+                'colorValue': 0xFFE91E63,
+                'isSystem': false,
+              },
+            ],
+            'areas': [
+              {
+                'tagUuid': 'r36-tag-1',
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'name': '旧包无时间戳区域',
+                'colorValue': 0xFFE91E63,
+                'strokes': '[{"points":[{"x":0.9,"y":0.9}]}]',
+              },
+            ],
+            'favoriteFolders': [
+              {
+                'mapName': 'Mirage',
+                'name': '旧包无时间戳收藏夹',
+                'nameKey': 'r36-folder-1',
+                'sortOrder': 99,
+              },
+            ],
+            'impactGroups': [
+              {
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'name': '旧包无时间戳爆点组',
+                'type': GrenadeType.smoke,
+                'impactXRatio': 0.45,
+                'impactYRatio': 0.55,
+              },
+            ],
+            'grenadeTombstones': [
+              {
+                'uniqueId': 'r36-keep-g1',
+                'mapName': 'Mirage',
+              },
+            ],
+            'entityTombstones': [
+              {
+                'entityType': LanSyncEntityTombstoneType.tag,
+                'entityKey': 'r36-tag-1',
+                'mapName': 'Mirage',
+                'deletedAt': 'bad',
+                'payload': {'tagUuid': 'r36-tag-1'},
+              },
+              {
+                'entityType': LanSyncEntityTombstoneType.favoriteFolder,
+                'entityKey': 'mirage|r36-folder-1',
+                'mapName': 'Mirage',
+                'deletedAt': 0,
+                'payload': {'nameKey': 'r36-folder-1'},
+              },
+            ],
+            'grenades': [
+              {
+                'uniqueId': 'r36-new-clamp-g3',
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'title': '越界坐标与媒体类型推导道具',
+                'type': GrenadeType.smoke,
+                'x': -0.35,
+                'y': 1.45,
+                'impactX': -0.2,
+                'impactY': 1.8,
+                'createdAt': tNewer.millisecondsSinceEpoch,
+                'updatedAt': tNewer.millisecondsSinceEpoch,
+                'steps': [
+                  {
+                    'title': '步骤1',
+                    'description': '',
+                    'index': 0,
+                    'medias': [
+                      {
+                        'path': 'step_vid.mp4',
+                        'type': 99,
+                        'sortOrder': 0,
+                      },
+                      {
+                        'path': 'step_img.png',
+                        'type': 1.5,
+                        'sortOrder': 1,
+                      },
+                      {
+                        'path': 'step_vid.mp4',
+                        'sortOrder': 2,
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }),
+          filesToCopy: [imgFile.path, vidFile.path],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+          archiveNameBySourcePath: {
+            imgFile.path: 'step_img.png',
+            vidFile.path: 'step_vid.mp4',
+          },
+        ),
+      );
+
+      final dataService = DataService(isar);
+      final preview = await dataService.previewPackage(
+        pkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(preview, isNotNull);
+      expect(preview!.tags.single.updatedAt, 0);
+      expect(preview.areas.single.createdAt, 0);
+      expect(preview.areas.single.updatedAt, 0);
+      expect(preview.favoriteFolders.single.createdAt, 0);
+      expect(preview.favoriteFolders.single.updatedAt, 0);
+      expect(preview.impactGroups.single.createdAt, 0);
+      expect(preview.impactGroups.single.updatedAt, 0);
+      expect(preview.grenadeTombstones.single.deletedAt, 0);
+      expect(preview.entityTombstones.every((e) => e.deletedAt == 0), isTrue);
+
+      final importMsg = await dataService.importFromPreview(
+        preview,
+        {'r36-new-clamp-g3'},
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(importMsg, contains('成功导入'));
+
+      // 校验缺失/非法时间戳与 0 墓碑不覆盖且不删除本地新实体
+      final afterTag = await isar.tags.get(localTag.id);
+      expect(afterTag?.name, '本地最新标签');
+      expect(afterTag?.updatedAt, tLocal);
+      final afterArea = await isar.mapAreas.get(localArea.id);
+      expect(afterArea?.name, '本地最新区域');
+      expect(afterArea?.updatedAt, tLocal);
+      final afterFolder = await isar.favoriteFolders.get(localFolder.id);
+      expect(afterFolder?.name, '本地最新收藏夹');
+      expect(afterFolder?.sortOrder, 5);
+      final afterGroup = await isar.impactGroups.get(localGroup.id);
+      expect(afterGroup?.name, '本地最新爆点组');
+      expect(await isar.grenades.get(localGrenadeKeep.id), isNotNull);
+
+      // 校验新建道具坐标钳制与媒体类型推导
+      final created = await isar.grenades
+          .filter()
+          .uniqueIdEqualTo('r36-new-clamp-g3')
+          .findFirst();
+      expect(created, isNotNull);
+      expect(created!.xRatio, 0.0);
+      expect(created.yRatio, 1.0);
+      expect(created.impactXRatio, 0.0);
+      expect(created.impactYRatio, 1.0);
+      await created.steps.load();
+      final medias = created.steps.first.medias;
+      await medias.load();
+      final sortedMedias = medias.toList()
+        ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+      expect(sortedMedias.map((m) => m.type).toList(), [
+        MediaType.video,
+        MediaType.image,
+        MediaType.video,
+      ]);
+
+      // 构造含 !isFinite 坐标的 Synthetic Preview 验证更新与新建时的非有限值回退
+      final nanPreview = PackagePreviewResult(
+        grenadesByMap: {
+          'Mirage': [
+            GrenadePreviewItem(
+              rawData: {
+                'uniqueId': 'r36-update-g2',
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'title': '非有限更新',
+                'type': GrenadeType.smoke,
+                'x': double.nan,
+                'y': 2.5,
+                'impactX': double.infinity,
+                'impactY': 0.5,
+                'description': '应随非法爆点清空',
+                'updatedAt': tNewer.millisecondsSinceEpoch,
+                'steps': const [],
+              },
+              uniqueId: 'r36-update-g2',
+              title: '非有限更新',
+              type: GrenadeType.smoke,
+              mapName: 'Mirage',
+              layerName: 'Default',
+              status: ImportStatus.update,
+              updatedAt: tNewer,
+            ),
+            GrenadePreviewItem(
+              rawData: {
+                'uniqueId': 'r36-nan-new-g4',
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'title': '非有限新建',
+                'type': GrenadeType.smoke,
+                'x': double.infinity,
+                'y': double.negativeInfinity,
+                'impactX': double.nan,
+                'impactY': 0.4,
+                'updatedAt': tNewer.millisecondsSinceEpoch,
+                'steps': const [],
+              },
+              uniqueId: 'r36-nan-new-g4',
+              title: '非有限新建',
+              type: GrenadeType.smoke,
+              mapName: 'Mirage',
+              layerName: 'Default',
+              status: ImportStatus.newItem,
+              updatedAt: tNewer,
+            ),
+          ],
+        },
+        filePath: pkgPath,
+        memoryImages: const {},
+        schemaVersion: lanSyncSchemaVersion,
+        packageType: packageTypeLanSync,
+        isTrustedPackage: true,
+        isLegacyPackage: false,
+      );
+      await dataService.importFromPreview(
+        nanPreview,
+        {'r36-update-g2', 'r36-nan-new-g4'},
+        mode: ImportPackageMode.lanSync,
+      );
+
+      final afterUpdate = await isar.grenades.get(localGrenadeUpdate.id);
+      expect(afterUpdate, isNotNull);
+      expect(afterUpdate!.xRatio, 0.42);
+      expect(afterUpdate.yRatio, 1.0);
+      expect(afterUpdate.impactXRatio, isNull);
+      expect(afterUpdate.impactYRatio, isNull);
+      expect(afterUpdate.description, isNull);
+
+      final afterNanNew = await isar.grenades
+          .filter()
+          .uniqueIdEqualTo('r36-nan-new-g4')
+          .findFirst();
+      expect(afterNanNew, isNotNull);
+      expect(afterNanNew!.xRatio, 0.0);
+      expect(afterNanNew.yRatio, 0.0);
+      expect(afterNanNew.impactXRatio, isNull);
+      expect(afterNanNew.impactYRatio, isNull);
+    });
+  });
+
+  group('R42-S2 CloudPackageService _taskKeysByUrl 清理与同 taskKey 切换 URL 回归', () {
+    test('cancelDownload(taskKey) 后精确清空 _taskKeysByUrl 且不误删同 URL 其他 taskKey',
+        () async {
+      final tmpDir =
+          await Directory.systemTemp.createTemp('gh_r42_s2_cancel_map_');
+      _mockTempPathProvider(tmpDir);
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final sockets = <Socket>[];
+        final gates = <Completer<void>>[];
+        final soloProgress = Completer<void>();
+        final packAProgress = Completer<void>();
+        final packBProgress = Completer<void>();
+        var packReqCount = 0;
+
+        addTearDown(() async {
+          for (final gate in gates) {
+            if (!gate.isCompleted) gate.complete();
+          }
+          for (final socket in sockets) {
+            socket.destroy();
+          }
+          await server.close(force: true);
+          if (await tmpDir.exists()) {
+            await tmpDir.delete(recursive: true);
+          }
+        });
+
+        server.listen((req) async {
+          final socket = await req.response.detachSocket(writeHeaders: false);
+          sockets.add(socket);
+          final gate = Completer<void>();
+          gates.add(gate);
+          socket.add(
+            utf8.encode('HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n'),
+          );
+          socket.add(List<int>.filled(16, 1));
+          await socket.flush();
+          await gate.future.timeout(const Duration(seconds: 5));
+          socket.destroy();
+        });
+
+        final soloUrl = 'http://127.0.0.1:${server.port}/r42_solo.cs2pkg';
+        final soloFut = CloudPackageService.downloadPackage(
+          soloUrl,
+          taskKey: 'r42-key-solo',
+          onProgress: (_, __) {
+            if (!soloProgress.isCompleted) soloProgress.complete();
+          },
+        );
+        await soloProgress.future.timeout(const Duration(seconds: 3));
+        expect(
+          CloudPackageService.debugTrackedTaskKeysForUrl(soloUrl),
+          {'r42-key-solo'},
+        );
+        expect(CloudPackageService.debugTrackedUrlCount, 1);
+
+        CloudPackageService.cancelDownload('r42-key-solo');
+        expect(
+          CloudPackageService.debugTrackedTaskKeysForUrl(soloUrl),
+          isEmpty,
+        );
+        expect(CloudPackageService.debugTrackedUrlCount, 0);
+        expect(await soloFut.timeout(const Duration(seconds: 3)), isNull);
+        expect(CloudPackageService.debugTrackedUrlCount, 0);
+
+        final packUrl = 'http://127.0.0.1:${server.port}/r42_shared.cs2pkg';
+        final futA = CloudPackageService.downloadPackage(
+          packUrl,
+          taskKey: 'r42-key-a',
+          onProgress: (_, __) {
+            packReqCount++;
+            if (!packAProgress.isCompleted) packAProgress.complete();
+          },
+        );
+        await packAProgress.future.timeout(const Duration(seconds: 3));
+
+        final futB = CloudPackageService.downloadPackage(
+          packUrl,
+          taskKey: 'r42-key-b',
+          onProgress: (_, __) {
+            packReqCount++;
+            if (!packBProgress.isCompleted) packBProgress.complete();
+          },
+        );
+        await packBProgress.future.timeout(const Duration(seconds: 3));
+        expect(packReqCount, greaterThanOrEqualTo(2));
+        expect(
+          CloudPackageService.debugTrackedTaskKeysForUrl(packUrl),
+          {'r42-key-a', 'r42-key-b'},
+        );
+
+        CloudPackageService.cancelDownload('r42-key-a');
+        expect(
+          CloudPackageService.debugTrackedTaskKeysForUrl(packUrl),
+          {'r42-key-b'},
+        );
+        expect(await futA.timeout(const Duration(seconds: 3)), isNull);
+
+        CloudPackageService.cancelDownload(packUrl);
+        expect(await futB.timeout(const Duration(seconds: 3)), isNull);
+        expect(CloudPackageService.debugTrackedTaskKeysForUrl(packUrl), isEmpty);
+        expect(CloudPackageService.debugTrackedUrlCount, 0);
+        expect(await tmpDir.list().toList(), isEmpty);
+      }, _DirectHttpOverrides());
+    });
+
+    test('同 taskKey 切换 URL 后 cancelDownload(oldUrl) 不误伤 newUrl 下载',
+        () async {
+      final tmpDir =
+          await Directory.systemTemp.createTemp('gh_r42_s2_switch_url_');
+      _mockTempPathProvider(tmpDir);
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final sockets = <Socket>[];
+        final oldReleaseGates = <Completer<void>>[];
+        final newGate1 = Completer<void>();
+        final newGate2 = Completer<void>();
+        final oldArrived1 = Completer<void>();
+        final oldArrived2 = Completer<void>();
+        final newProgress1 = Completer<void>();
+        final newProgress2 = Completer<void>();
+        final payload = List<int>.generate(64, (i) => (i + 11) % 256);
+
+        addTearDown(() async {
+          for (final gate in oldReleaseGates) {
+            if (!gate.isCompleted) gate.complete();
+          }
+          if (!newGate1.isCompleted) newGate1.complete();
+          if (!newGate2.isCompleted) newGate2.complete();
+          for (final socket in sockets) {
+            socket.destroy();
+          }
+          await server.close(force: true);
+          if (await tmpDir.exists()) {
+            await tmpDir.delete(recursive: true);
+          }
+        });
+
+        server.listen((req) async {
+          final path = req.uri.path;
+          if (path == '/old1.cs2pkg' || path == '/old2.cs2pkg') {
+            final socket = await req.response.detachSocket(writeHeaders: false);
+            sockets.add(socket);
+            final gate = Completer<void>();
+            oldReleaseGates.add(gate);
+            socket.add(
+              utf8.encode('HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n'),
+            );
+            socket.add(const [1, 2, 3, 4]);
+            await socket.flush();
+            if (path == '/old1.cs2pkg' && !oldArrived1.isCompleted) {
+              oldArrived1.complete();
+            }
+            if (path == '/old2.cs2pkg' && !oldArrived2.isCompleted) {
+              oldArrived2.complete();
+            }
+            await gate.future.timeout(const Duration(seconds: 5));
+            socket.destroy();
+            return;
+          }
+          if (path == '/new1.cs2pkg' || path == '/new2.cs2pkg') {
+            final gate = path == '/new1.cs2pkg' ? newGate1 : newGate2;
+            final socket = await req.response.detachSocket(writeHeaders: false);
+            sockets.add(socket);
+            socket.add(
+              utf8.encode(
+                'HTTP/1.1 200 OK\r\nContent-Length: ${payload.length}\r\n\r\n',
+              ),
+            );
+            socket.add(payload.sublist(0, 16));
+            await socket.flush();
+            await gate.future.timeout(const Duration(seconds: 5));
+            socket.add(payload.sublist(16));
+            await socket.flush();
+            await socket.close();
+            return;
+          }
+          req.response.statusCode = HttpStatus.notFound;
+          await req.response.close();
+        });
+
+        const sharedKey = 'r42-switch-task-key';
+        final oldUrl1 = 'http://127.0.0.1:${server.port}/old1.cs2pkg';
+        final newUrl1 = 'http://127.0.0.1:${server.port}/new1.cs2pkg';
+
+        // 场景一：先 cancelDownload(taskKey) 再同 key 下载 newUrl1，oldUrl1 取消不得误伤 newUrl1
+        final oldFut1 = CloudPackageService.downloadPackage(
+          oldUrl1,
+          taskKey: sharedKey,
+        );
+        await oldArrived1.future.timeout(const Duration(seconds: 3));
+        CloudPackageService.cancelDownload(sharedKey);
+        expect(
+          CloudPackageService.debugTrackedTaskKeysForUrl(oldUrl1),
+          isEmpty,
+        );
+
+        final newFut1 = CloudPackageService.downloadPackage(
+          newUrl1,
+          taskKey: sharedKey,
+          onProgress: (_, __) {
+            if (!newProgress1.isCompleted) newProgress1.complete();
+          },
+        );
+        await newProgress1.future.timeout(const Duration(seconds: 3));
+        CloudPackageService.cancelDownload(oldUrl1);
+        newGate1.complete();
+
+        expect(await oldFut1.timeout(const Duration(seconds: 3)), isNull);
+        final newPath1 = await newFut1.timeout(const Duration(seconds: 3));
+        expect(newPath1, isNotNull);
+        expect(await File(newPath1!).readAsBytes(), payload);
+        await CloudPackageService.cleanupDownloadedFile(newPath1);
+        expect(CloudPackageService.debugTrackedUrlCount, 0);
+
+        // 场景二：oldUrl2 尚未结束时直接以同 taskKey 覆盖为 newUrl2，cancelDownload(oldUrl2) 不得误伤 newUrl2
+        final oldUrl2 = 'http://127.0.0.1:${server.port}/old2.cs2pkg';
+        final newUrl2 = 'http://127.0.0.1:${server.port}/new2.cs2pkg';
+        final oldFut2 = CloudPackageService.downloadPackage(
+          oldUrl2,
+          taskKey: sharedKey,
+        );
+        await oldArrived2.future.timeout(const Duration(seconds: 3));
+
+        final newFut2 = CloudPackageService.downloadPackage(
+          newUrl2,
+          taskKey: sharedKey,
+          onProgress: (_, __) {
+            if (!newProgress2.isCompleted) newProgress2.complete();
+          },
+        );
+        await newProgress2.future.timeout(const Duration(seconds: 3));
+        expect(
+          CloudPackageService.debugTrackedTaskKeysForUrl(oldUrl2),
+          isEmpty,
+        );
+        expect(
+          CloudPackageService.debugTrackedTaskKeysForUrl(newUrl2),
+          {sharedKey},
+        );
+
+        CloudPackageService.cancelDownload(oldUrl2);
+        expect(await oldFut2.timeout(const Duration(seconds: 3)), isNull);
+        newGate2.complete();
+
+        final newPath2 = await newFut2.timeout(const Duration(seconds: 3));
+        expect(newPath2, isNotNull);
+        expect(await File(newPath2!).readAsBytes(), payload);
+        await CloudPackageService.cleanupDownloadedFile(newPath2);
+        expect(CloudPackageService.debugTrackedUrlCount, 0);
+        expect(await tmpDir.list().toList(), isEmpty);
+      }, _DirectHttpOverrides());
+    });
+  });
+
+  group('R50-G5 云包取消预览、skip 冲突排除、大小写归档与待删屏障回归', () {
+    test('Bug #17: collectImportConflictNotice 排除同时间戳无差异 skip 项且仅上报本地较新项',
+        () async {
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_r50_g5_skip_notice_');
+      final dbDir = Directory(p.join(rootDir.path, 'db'))..createSync();
+      final isar = await _openTestIsar(dbDir, 'r50_g5_skip_notice');
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await rootDir.exists()) await rootDir.delete(recursive: true);
+      });
+
+      final tSame = DateTime(2026, 11, 20, 10);
+      final tNewer = DateTime(2026, 11, 25, 10);
+      await isar.writeTxn(() async {
+        final map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        layer.map.value = map;
+        await layer.map.save();
+        map.layers.add(layer);
+        await map.layers.save();
+
+        final sameLocal = Grenade(
+          title: '同时间戳无差异',
+          type: GrenadeType.smoke,
+          team: TeamType.t,
+          xRatio: 0.2,
+          yRatio: 0.2,
+          uniqueId: 'skip-same-u1',
+          created: tSame,
+          updated: tSame,
+        );
+        final newerLocal = Grenade(
+          title: '本地更新版本',
+          type: GrenadeType.flash,
+          team: TeamType.ct,
+          xRatio: 0.5,
+          yRatio: 0.5,
+          uniqueId: 'skip-newer-u2',
+          created: tSame,
+          updated: tNewer,
+        );
+        await isar.grenades.putAll([sameLocal, newerLocal]);
+        sameLocal.layer.value = layer;
+        newerLocal.layer.value = layer;
+        await sameLocal.layer.save();
+        await newerLocal.layer.save();
+        layer.grenades.addAll([sameLocal, newerLocal]);
+        await layer.grenades.save();
+      });
+
+      final pkgPath = p.join(rootDir.path, 'skip_notice.cs2pkg');
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(rootDir.path, 'stage'),
+          zipPath: pkgPath,
+          jsonData: jsonEncode({
+            'schemaVersion': exportSchemaVersion,
+            'packageType': packageTypeExport,
+            'grenades': [
+              {
+                'uniqueId': 'skip-same-u1',
+                'title': '同时间戳无差异',
+                'type': GrenadeType.smoke,
+                'team': TeamType.t,
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'x': 0.2,
+                'y': 0.2,
+                'createdAt': tSame.millisecondsSinceEpoch,
+                'updatedAt': tSame.millisecondsSinceEpoch,
+                'steps': const [],
+              },
+              {
+                'uniqueId': 'skip-newer-u2',
+                'title': '包内较旧版本',
+                'type': GrenadeType.flash,
+                'team': TeamType.ct,
+                'mapName': 'Mirage',
+                'layerName': 'Default',
+                'x': 0.5,
+                'y': 0.5,
+                'createdAt': tSame.millisecondsSinceEpoch,
+                'updatedAt': tSame.millisecondsSinceEpoch,
+                'steps': const [],
+              },
+            ],
+          }),
+          filesToCopy: const [],
+          schemaVersion: exportSchemaVersion,
+          packageType: packageTypeExport,
+        ),
+      );
+
+      final dataService = DataService(isar);
+      final preview = await dataService.previewPackage(pkgPath);
+      expect(preview, isNotNull);
+      final notice = await dataService.collectImportConflictNotice(
+        preview!,
+        const {'skip-same-u1', 'skip-newer-u2'},
+      );
+      expect(
+        notice.newerLocalGrenades.map((e) => e.uniqueId).toList(),
+        ['skip-newer-u2'],
+      );
+    });
+
+    test('Bug #17: MapManagementService.isCustomMap 对齐大小写/反斜杠资产路径及待删屏障与归档大小写回退',
+        () async {
+      expect(
+        MapManagementService.isCustomMap(
+          GameMap(name: 'Mirage', backgroundPath: r'Assets\maps\mirage.png'),
+        ),
+        isFalse,
+      );
+      expect(
+        MapManagementService.isCustomMap(
+          GameMap(name: 'Custom', backgroundPath: '/data/custom_bg.png'),
+        ),
+        isTrue,
+      );
+
+      final rootDir =
+          await Directory.systemTemp.createTemp('gh_r50_g5_case_archive_');
+      final dbDir = Directory(p.join(rootDir.path, 'db'))..createSync();
+      final isar = await _openTestIsar(dbDir, 'r50_g5_case_archive');
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await rootDir.exists()) await rootDir.delete(recursive: true);
+      });
+
+      final bgBytes = const [1, 2, 3, 4, 5, 6, 7];
+      final pkgPath = p.join(rootDir.path, 'case_map_bg.cs2pkg');
+      final encoder = ZipFileEncoder();
+      encoder.create(pkgPath);
+      encoder.addArchiveFile(ArchiveFile.bytes('radar_map.png', bgBytes));
+      encoder.addArchiveFile(
+        ArchiveFile.string(
+          packageDataFileName,
+          jsonEncode({
+            'schemaVersion': exportSchemaVersion,
+            'maps': [
+              {
+                'mapName': 'CustomCaseMap',
+                'backgroundPath': 'Radar_Map.PNG',
+                'iconPath': '',
+                'layers': [
+                  {
+                    'name': 'Default',
+                    'assetPath': 'RADAR_MAP.PNG',
+                    'sortOrder': 0,
+                  },
+                ],
+              },
+            ],
+            'grenades': const [],
+          }),
+        ),
+      );
+      await encoder.close();
+
+      await withOpenedCs2PackageArchive(pkgPath, (archive) async {
+        expect(archive, isNotNull);
+        final matched =
+            findArchiveFileByNameOrBasename(archive!, 'Radar_Map.PNG');
+        expect(matched, isNotNull);
+        expect(matched!.content, bgBytes);
+      });
+
+      var flushCalls = 0;
+      Future<void> flusher() async {
+        flushCalls++;
+      }
+
+      MapManagementService.registerPendingDeleteFlusher(isar, flusher);
+      addTearDown(
+        () => MapManagementService.unregisterPendingDeleteFlusher(
+          isar,
+          flusher,
+        ),
+      );
+
+      final dataService = DataService(isar);
+      final preview = await dataService.previewPackage(pkgPath);
+      expect(flushCalls, 1);
+      expect(preview, isNotNull);
+      expect(preview!.maps.single.backgroundPath, 'radar_map.png');
+      expect(preview.maps.single.layers.single.assetPath, 'radar_map.png');
+
+      await dataService.importFromPreview(preview, const {});
+      expect(flushCalls, 2);
+
+      final importedMap = await isar.gameMaps
+          .filter()
+          .nameEqualTo('CustomCaseMap')
+          .findFirst();
+      expect(importedMap, isNotNull);
+      expect(File(importedMap!.backgroundPath).readAsBytesSync(), bgBytes);
+      await importedMap.layers.load();
+      expect(
+        File(importedMap.layers.single.assetPath).readAsBytesSync(),
+        bgBytes,
+      );
+    });
+
+    testWidgets('Bug #17: CloudPackagesScreen 打开全最新包后点返回取消(result==null)不误标已导入',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir =
+          Directory.systemTemp.createTempSync('gh_r50_g5_cloud_cancel_');
+      final dbDir = Directory(p.join(tempDir.path, 'db'))..createSync();
+      final dlTmpDir = Directory(p.join(tempDir.path, 'dl_tmp'))..createSync();
+      _mockTempPathProvider(dlTmpDir);
+
+      late Isar isar;
+      late HttpServer server;
+      final tSame = DateTime(2026, 11, 20, 10);
+
+      await tester.runAsync(() async {
+        isar = await _openTestIsar(dbDir, 'r50_g5_cloud_cancel');
+        await isar.writeTxn(() async {
+          final map = GameMap(name: 'Mirage', backgroundPath: '');
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.put(layer);
+          layer.map.value = map;
+          await layer.map.save();
+          map.layers.add(layer);
+          await map.layers.save();
+          final local = Grenade(
+            title: '云端已存在最新道具',
+            type: GrenadeType.smoke,
+            team: TeamType.t,
+            xRatio: 0.3,
+            yRatio: 0.3,
+            uniqueId: 'cloud-cancel-g1',
+            created: tSame,
+            updated: tSame,
+          );
+          await isar.grenades.put(local);
+          local.layer.value = layer;
+          await local.layer.save();
+          layer.grenades.add(local);
+          await layer.grenades.save();
+        });
+
+        final pkgPath = p.join(tempDir.path, 'up_to_date.cs2pkg');
+        await packageFilesInIsolate(
+          PackageParams(
+            exportDirPath: p.join(tempDir.path, 'stage'),
+            zipPath: pkgPath,
+            jsonData: jsonEncode({
+              'schemaVersion': exportSchemaVersion,
+              'packageType': packageTypeExport,
+              'grenades': [
+                {
+                  'uniqueId': 'cloud-cancel-g1',
+                  'title': '云端已存在最新道具',
+                  'type': GrenadeType.smoke,
+                  'team': TeamType.t,
+                  'mapName': 'Mirage',
+                  'layerName': 'Default',
+                  'x': 0.3,
+                  'y': 0.3,
+                  'createdAt': tSame.millisecondsSinceEpoch,
+                  'updatedAt': tSame.millisecondsSinceEpoch,
+                  'steps': const [],
+                },
+              ],
+            }),
+            filesToCopy: const [],
+            schemaVersion: exportSchemaVersion,
+            packageType: packageTypeExport,
+          ),
+        );
+        final pkgBytes = File(pkgPath).readAsBytesSync();
+
+        server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        server.listen((req) async {
+          if (req.uri.path.endsWith('/index.json')) {
+            final indexBytes = utf8.encode(
+              jsonEncode({
+                'version': 1,
+                'packages': [
+                  {
+                    'id': 'pkg_cancel_check',
+                    'name': '云端取消检查包',
+                    'description': '已有全最新道具',
+                    'author': 'Tester',
+                    'version': '1.0.0',
+                    'updated': '2026-11-20',
+                    'map': 'mirage',
+                    'url':
+                        'http://127.0.0.1:${server.port}/up_to_date.cs2pkg',
+                    'grenadeCount': 1,
+                  },
+                ],
+              }),
+            );
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.json;
+            req.response.contentLength = indexBytes.length;
+            req.response.add(indexBytes);
+            await req.response.close();
+            return;
+          }
+          req.response.statusCode = HttpStatus.ok;
+          req.response.contentLength = pkgBytes.length;
+          req.response.add(pkgBytes);
+          await req.response.close();
+        });
+      });
+
+      final prevBaseUrl = CloudPackageService.kIndexBaseUrl;
+      CloudPackageService.kIndexBaseUrl = 'http://127.0.0.1:${server.port}/';
+
+      try {
+        await HttpOverrides.runWithHttpOverrides(() async {
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: const MaterialApp(home: CloudPackagesScreen()),
+            ),
+          );
+          for (var i = 0; i < 60; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 25)),
+            );
+            await tester.pump();
+            if (find.text('云端取消检查包').evaluate().isNotEmpty) break;
+          }
+          expect(find.text('云端取消检查包'), findsOneWidget);
+
+          await tester.tap(find.byIcon(Icons.download));
+          await tester.pump();
+          for (var i = 0; i < 100; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 25)),
+            );
+            await tester.pump();
+            if (find.byType(ImportPreviewScreen).evaluate().isNotEmpty &&
+                find.text('云端已存在最新道具').evaluate().isNotEmpty) {
+              break;
+            }
+          }
+          expect(find.byType(ImportPreviewScreen), findsOneWidget);
+
+          // 用户直接返回取消预览 (result == null)，绝不应标记为已导入
+          Navigator.of(tester.element(find.byType(ImportPreviewScreen))).pop();
+          for (var i = 0; i < 40; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+            await tester.pump();
+            if (find.byType(CloudPackagesScreen).evaluate().isNotEmpty &&
+                find.byType(ImportPreviewScreen).evaluate().isEmpty) {
+              break;
+            }
+          }
+          expect(
+            await CloudPackageService.getLastImportedVersion(
+                'pkg_cancel_check'),
+            isNull,
+          );
+          expect(find.byIcon(Icons.check_circle), findsNothing);
+        }, _DirectHttpOverrides());
+      } finally {
+        CloudPackageService.kIndexBaseUrl = prevBaseUrl;
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        await tester.runAsync(() async {
+          await server.close(force: true);
+          if (isar.isOpen) await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) await tempDir.delete(recursive: true);
+        });
+      }
+    });
+  });
+
+  group('R51-4 归档查找大小写无关对齐与精确优先契约', () {
+    test('resolvePackageArchiveFileKey 与 Entry 精确优先且仅在唯一时大小写回退', () {
+      const files = {'Pic.PNG', 'Shot.png', 'shot.png'};
+      final hashes = {
+        'Pic.PNG': 'h_pic',
+        'Shot.png': 'h_upper_shot',
+        'shot.png': 'h_lower_shot',
+      };
+
+      expect(resolvePackageArchiveFileKey('Shot.png', files), 'Shot.png');
+      expect(resolvePackageArchiveFileKey('shot.png', files), 'shot.png');
+      expect(resolvePackageArchiveFileKey('SHOT.PNG', files), isNull);
+      expect(resolvePackageArchiveFileKey('pic.png', files), 'Pic.PNG');
+      expect(resolvePackageArchiveFileKey('media/pic.png', files), 'Pic.PNG');
+
+      expect(
+        resolvePackageArchiveFileEntry('Shot.png', hashes)?.value,
+        'h_upper_shot',
+      );
+      expect(
+        resolvePackageArchiveFileEntry('shot.png', hashes)?.value,
+        'h_lower_shot',
+      );
+      expect(resolvePackageArchiveFileEntry('SHOT.PNG', hashes), isNull);
+      expect(
+        resolvePackageArchiveFileEntry('media/pic.png', hashes)?.value,
+        'h_pic',
+      );
+    });
+
+    test(
+        'buildSharedGrenadeDigest、isLocalFileEquivalentToPackagePath 与 materializePackageMediaFile 对齐大小写无关查找',
+        () async {
+      final rootDir = await Directory.systemTemp.createTemp('gh_r51_4_case_');
+      final dbDir = Directory(p.join(rootDir.path, 'db'))..createSync();
+      final dataDir = Directory(p.join(rootDir.path, 'data'))..createSync();
+      final isar = await _openTestIsar(dbDir, 'r51_4_case');
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await rootDir.exists()) await rootDir.delete(recursive: true);
+      });
+
+      final picBytes = const [1, 2, 3, 4, 5];
+      final shotUpperBytes = const [11, 22, 33];
+      final shotLowerBytes = const [44, 55, 66];
+      final picHash = sha256BytesHex(picBytes);
+      final shotUpperHash = sha256BytesHex(shotUpperBytes);
+      final shotLowerHash = sha256BytesHex(shotLowerBytes);
+
+      final localPic = File(p.join(dataDir.path, 'local_pic.png'))
+        ..writeAsBytesSync(picBytes);
+      final localMismatch = File(p.join(dataDir.path, 'local_bad.png'))
+        ..writeAsBytesSync(const [9, 9, 9]);
+
+      final hashes = {
+        'Pic.PNG': picHash,
+        'Shot.png': shotUpperHash,
+        'shot.png': shotLowerHash,
+      };
+      const available = {'Pic.PNG', 'Shot.png', 'shot.png'};
+
+      // 大小写不一致但归档内唯一存在时，哈希校验与 missing-noop 均不得失灵
+      expect(
+        await isLocalFileEquivalentToPackagePath(
+          localPath: localPic.path,
+          sharedRawPath: 'media/pic.png',
+          packageFileHashes: hashes,
+          availablePackageFiles: available,
+          treatMissingPackageFileAsNoop: true,
+        ),
+        isTrue,
+      );
+      expect(
+        await isLocalFileEquivalentToPackagePath(
+          localPath: localMismatch.path,
+          sharedRawPath: 'media/pic.png',
+          packageFileHashes: hashes,
+          availablePackageFiles: available,
+          treatMissingPackageFileAsNoop: true,
+        ),
+        isFalse,
+      );
+      expect(
+        await isLocalFileEquivalentToPackagePath(
+          localPath: localPic.path,
+          sharedRawPath: 'pic.png',
+          packageFileHashes: hashes,
+        ),
+        isTrue,
+      );
+
+      // 摘要计算对唯一大小写差异媒体保持一致，且对共存大小写条目保持精确优先
+      Map<String, dynamic> buildItem(String mediaPath) => {
+            'uniqueId': 'r51-4-g',
+            'title': '测试道具',
+            'type': GrenadeType.smoke,
+            'x': 0.25,
+            'y': 0.75,
+            'steps': [
+              {
+                'index': 0,
+                'title': 's1',
+                'description': 'd1',
+                'medias': [
+                  {'type': MediaType.image, 'sortOrder': 0, 'path': mediaPath},
+                ],
+              },
+            ],
+          };
+
+      expect(
+        buildSharedGrenadeDigest(
+          buildItem('media/pic.png'),
+          hashes,
+          availableArchiveFiles: available,
+        ),
+        buildSharedGrenadeDigest(
+          buildItem('Pic.PNG'),
+          hashes,
+          availableArchiveFiles: available,
+        ),
+      );
+      expect(
+        buildSharedGrenadeDigest(
+          buildItem('media/pic.png'),
+          hashes,
+        ),
+        buildSharedGrenadeDigest(
+          buildItem('Pic.PNG'),
+          hashes,
+        ),
+      );
+      expect(
+        buildSharedGrenadeDigest(
+          buildItem('Shot.png'),
+          hashes,
+          availableArchiveFiles: available,
+        ),
+        isNot(
+          buildSharedGrenadeDigest(
+            buildItem('shot.png'),
+            hashes,
+            availableArchiveFiles: available,
+          ),
+        ),
+      );
+
+      // materializePackageMediaFile 通过媒体路径大小写回退提取并校验哈希
+      final zipPath = p.join(rootDir.path, 'case_fallback.cs2pkg');
+      final encoder = ZipFileEncoder();
+      encoder.create(zipPath);
+      encoder.addArchiveFile(ArchiveFile.bytes('Pic.PNG', picBytes));
+      await encoder.close();
+
+      final preview = PackagePreviewResult(
+        grenadesByMap: const {},
+        filePath: zipPath,
+        memoryImages: const {},
+        availablePackageFiles: const {'Pic.PNG'},
+        packageFileHashes: {'Pic.PNG': picHash},
+        packageFileSizes: {'Pic.PNG': picBytes.length},
+      );
+      final importer = PackageTombstoneAndMapImporter(
+        isar,
+        MediaCleanupDelegate(isar),
+      );
+      final cache = <String, String>{};
+      late String? outPath;
+      await withOpenedCs2PackageArchive(zipPath, (archive) async {
+        outPath = await importer.materializePackageMediaFile(
+          preview: preview,
+          packageArchive: archive,
+          packageMediaPath: 'media/pic.png',
+          dataPath: dataDir.path,
+          importedMediaPathCache: cache,
+        );
+      });
+      expect(outPath, isNotNull);
+      expect(File(outPath!).readAsBytesSync(), picBytes);
+      expect(cache.containsKey('Pic.PNG|$picHash'), isTrue);
+    });
+  });
+
+  group('R52-5 云包下载异步挂起点取消与任务替换清理回归', () {
+    late Directory tmpDir;
+    late HttpServer server;
+    final sockets = <Socket>[];
+
+    setUp(() async {
+      tmpDir = await Directory.systemTemp.createTemp('gh_r52_5_cloud_cancel_');
+      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() async {
+        const pathProviderChannel =
+            MethodChannel('plugins.flutter.io/path_provider');
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathProviderChannel, null);
+        for (final socket in sockets) {
+          socket.destroy();
+        }
+        sockets.clear();
+        await server.close(force: true);
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+    });
+
+    test('R52-5 在 getTemporaryDirectory 挂起期间 cancelDownload 返回 null 且无目录残留',
+        () async {
+      final tempDirRequested = Completer<void>();
+      final releaseTempDir = Completer<void>();
+      const pathProviderChannel =
+          MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathProviderChannel, (call) async {
+        if (!tempDirRequested.isCompleted) {
+          tempDirRequested.complete();
+        }
+        await releaseTempDir.future.timeout(const Duration(seconds: 5));
+        return tmpDir.path;
+      });
+      addTearDown(() {
+        if (!releaseTempDir.isCompleted) {
+          releaseTempDir.complete();
+        }
+      });
+
+      final payload = List<int>.generate(64, (i) => (i + 3) % 256);
+      server.listen((req) async {
+        if (req.uri.path == '/r52_5_tempdir.cs2pkg') {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.headers.contentLength = payload.length;
+          req.response.add(payload);
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = HttpStatus.notFound;
+        await req.response.close();
+      });
+
+      await HttpOverrides.runWithHttpOverrides(() async {
+        const taskKey = 'r52-5-tempdir-cancel';
+        final url = 'http://127.0.0.1:${server.port}/r52_5_tempdir.cs2pkg';
+        final downloadFut = CloudPackageService.downloadPackage(
+          url,
+          taskKey: taskKey,
+        );
+        await tempDirRequested.future.timeout(const Duration(seconds: 3));
+        CloudPackageService.cancelDownload(taskKey);
+        releaseTempDir.complete();
+
+        expect(await downloadFut.timeout(const Duration(seconds: 3)), isNull);
+        expect(tmpDir.listSync(recursive: true), isEmpty);
+        expect(CloudPackageService.debugTrackedTaskKeysForUrl(url), isEmpty);
+        expect(CloudPackageService.debugTrackedUrlCount, 0);
+      }, _DirectHttpOverrides());
+    });
+
+    test('R52-5 在下载落盘期间触发 cancelDownload 返回 null 且彻底删除 .dl_* 临时目录',
+        () async {
+      _mockTempPathProvider(tmpDir);
+      final payload = List<int>.generate(128, (i) => (i * 5) % 256);
+      server.listen((req) async {
+        if (req.uri.path == '/r52_5_flush_cancel.cs2pkg') {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.headers.contentLength = payload.length;
+          req.response.add(payload);
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = HttpStatus.notFound;
+        await req.response.close();
+      });
+
+      await HttpOverrides.runWithHttpOverrides(() async {
+        const taskKey = 'r52-5-disk-cancel';
+        final url = 'http://127.0.0.1:${server.port}/r52_5_flush_cancel.cs2pkg';
+        var cancelledDuringDiskWrite = false;
+        var sawWorkDirBeforeCancel = false;
+
+        final result = await CloudPackageService.downloadPackage(
+          url,
+          taskKey: taskKey,
+          onProgress: (received, total) {
+            if (!cancelledDuringDiskWrite && received == total) {
+              cancelledDuringDiskWrite = true;
+              sawWorkDirBeforeCancel = tmpDir
+                  .listSync()
+                  .any((e) => p.basename(e.path).startsWith('.dl_'));
+              CloudPackageService.cancelDownload(taskKey);
+            }
+          },
+        );
+
+        expect(cancelledDuringDiskWrite, isTrue);
+        expect(sawWorkDirBeforeCancel, isTrue);
+        expect(result, isNull);
+        expect(tmpDir.listSync(recursive: true), isEmpty);
+        expect(CloudPackageService.debugTrackedTaskKeysForUrl(url), isEmpty);
+        expect(CloudPackageService.debugTrackedUrlCount, 0);
+      }, _DirectHttpOverrides());
+    });
+
+    test('R52-5 异步挂起恢复时发现已被同 taskKey 新任务替换则中止且不误删新任务注册表项',
+        () async {
+      var tempDirCalls = 0;
+      final oldTempDirRequested = Completer<void>();
+      final releaseOldTempDir = Completer<void>();
+      const pathProviderChannel =
+          MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathProviderChannel, (call) async {
+        final callIndex = ++tempDirCalls;
+        if (callIndex == 1) {
+          if (!oldTempDirRequested.isCompleted) {
+            oldTempDirRequested.complete();
+          }
+          await releaseOldTempDir.future.timeout(const Duration(seconds: 5));
+        }
+        return tmpDir.path;
+      });
+
+      final newStreamGate = Completer<void>();
+      final newProgressArrived = Completer<void>();
+      addTearDown(() {
+        if (!releaseOldTempDir.isCompleted) {
+          releaseOldTempDir.complete();
+        }
+        if (!newStreamGate.isCompleted) {
+          newStreamGate.complete();
+        }
+      });
+
+      final oldPayload = List<int>.generate(32, (i) => i);
+      final newPayload = List<int>.generate(64, (i) => (i + 7) % 256);
+      server.listen((req) async {
+        if (req.uri.path == '/r52_5_old.cs2pkg') {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.headers.contentLength = oldPayload.length;
+          req.response.add(oldPayload);
+          await req.response.close();
+          return;
+        }
+        if (req.uri.path == '/r52_5_new.cs2pkg') {
+          final socket = await req.response.detachSocket(writeHeaders: false);
+          sockets.add(socket);
+          socket.add(
+            utf8.encode(
+              'HTTP/1.1 200 OK\r\nContent-Length: ${newPayload.length}\r\n\r\n',
+            ),
+          );
+          socket.add(newPayload.sublist(0, 16));
+          await socket.flush();
+          await newStreamGate.future.timeout(const Duration(seconds: 5));
+          socket.add(newPayload.sublist(16));
+          await socket.flush();
+          await socket.close();
+          return;
+        }
+        req.response.statusCode = HttpStatus.notFound;
+        await req.response.close();
+      });
+
+      await HttpOverrides.runWithHttpOverrides(() async {
+        const sharedKey = 'r52-5-shared-key';
+        final oldUrl = 'http://127.0.0.1:${server.port}/r52_5_old.cs2pkg';
+        final newUrl = 'http://127.0.0.1:${server.port}/r52_5_new.cs2pkg';
+
+        final oldFut = CloudPackageService.downloadPackage(
+          oldUrl,
+          taskKey: sharedKey,
+        );
+        await oldTempDirRequested.future.timeout(const Duration(seconds: 3));
+
+        final newFut = CloudPackageService.downloadPackage(
+          newUrl,
+          taskKey: sharedKey,
+          onProgress: (_, __) {
+            if (!newProgressArrived.isCompleted) {
+              newProgressArrived.complete();
+            }
+          },
+        );
+        await newProgressArrived.future.timeout(const Duration(seconds: 3));
+
+        releaseOldTempDir.complete();
+        expect(await oldFut.timeout(const Duration(seconds: 3)), isNull);
+        expect(
+          CloudPackageService.debugTrackedTaskKeysForUrl(oldUrl),
+          isEmpty,
+        );
+        expect(
+          CloudPackageService.debugTrackedTaskKeysForUrl(newUrl),
+          {sharedKey},
+        );
+
+        newStreamGate.complete();
+        final newPath = await newFut.timeout(const Duration(seconds: 3));
+        expect(newPath, isNotNull);
+        expect(await File(newPath!).readAsBytes(), newPayload);
+
+        await CloudPackageService.cleanupDownloadedFile(newPath);
+        expect(tmpDir.listSync(recursive: true), isEmpty);
+        expect(CloudPackageService.debugTrackedUrlCount, 0);
+      }, _DirectHttpOverrides());
+    });
+  });
+
+  group('R53-E2 POSIX路径归一化与basename末段点过滤回归', () {
+    test('normalizePackageArchivePath与extractArchiveFileNameFromPackagePath边界正确',
+        () {
+      expect(normalizePackageArchivePath('./dir2/smoke.png'), 'dir2/smoke.png');
+      expect(normalizePackageArchivePath(r'dir2\smoke.png'), 'dir2/smoke.png');
+      expect(
+        normalizePackageArchivePath(r'.\dir1\.\dir2//smoke.png'),
+        'dir1/dir2/smoke.png',
+      );
+      expect(normalizePackageArchivePath('./'), '');
+      expect(normalizePackageArchivePath('.'), '');
+
+      expect(extractArchiveFileNameFromPackagePath('./'), '');
+      expect(extractArchiveFileNameFromPackagePath('.'), '');
+      expect(extractArchiveFileNameFromPackagePath('dir/.'), '');
+      expect(extractArchiveFileNameFromPackagePath('dir/./'), '');
+      expect(extractArchiveFileNameFromPackagePath(r'dir\.'), '');
+      expect(extractArchiveFileNameFromPackagePath('/'), '');
+      expect(
+        extractArchiveFileNameFromPackagePath('./dir2/smoke.png'),
+        'smoke.png',
+      );
+      expect(
+        extractArchiveFileNameFromPackagePath(r'dir2\smoke.png'),
+        'smoke.png',
+      );
+    });
+
+    test('resolvePackageArchiveFileKey与Entry精确锁定归一化路径并保留大小写回退',
+        () {
+      const files = {'smoke.png', 'dir1/smoke.png', 'dir2/smoke.png', 'Pic.PNG'};
+      final hashes = {
+        'smoke.png': 'h_root',
+        'dir1/smoke.png': 'h_dir1',
+        'dir2/smoke.png': 'h_dir2',
+        'Pic.PNG': 'h_pic',
+      };
+
+      expect(resolvePackageArchiveFileKey('./dir2/smoke.png', files), 'dir2/smoke.png');
+      expect(resolvePackageArchiveFileKey(r'dir2\smoke.png', files), 'dir2/smoke.png');
+      expect(
+        resolvePackageArchiveFileKey('./dir2//./smoke.png', files),
+        'dir2/smoke.png',
+      );
+      expect(
+        resolvePackageArchiveFileEntry('./dir2/smoke.png', hashes)?.value,
+        'h_dir2',
+      );
+      expect(
+        resolvePackageArchiveFileEntry(r'dir2\smoke.png', hashes)?.value,
+        'h_dir2',
+      );
+      expect(resolvePackageArchiveFileKey('./', files), isNull);
+      expect(resolvePackageArchiveFileKey('dir/.', files), isNull);
+      expect(resolvePackageArchiveFileEntry('dir/.', hashes), isNull);
+      expect(resolvePackageArchiveFileKey('media/pic.png', files), 'Pic.PNG');
+
+      // 包内原始键带前缀时返回原始键，确保包哈希字典直接命中
+      final prefixedHashes = {
+        './dir2/smoke.png': 'h_prefixed_dir2',
+        'dir1/smoke.png': 'h_dir1',
+      };
+      final matchedKey = resolvePackageArchiveFileKey(
+        r'dir2\smoke.png',
+        prefixedHashes.keys,
+      );
+      expect(matchedKey, './dir2/smoke.png');
+      expect(prefixedHashes[matchedKey], 'h_prefixed_dir2');
+    });
+  });
+
+  group('R58 导入解析与写库关库防护回归', () {
+    test('R58-01 PackagePreviewParser.previewPackage 损坏包仍返回 null 且关库 IsarError 向调用方透传', () async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir = await Directory.systemTemp.createTemp('gh_r58_01_');
+      final isar = await _openTestIsar(
+        tempDir,
+        'r58_01_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        if (isar.isOpen) {
+          await isar.close(deleteFromDisk: true);
+        }
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final brokenPkgPath = p.join(tempDir.path, 'broken_r58.cs2pkg');
+      await File(brokenPkgPath).writeAsString('not-a-valid-cs2pkg-archive');
+      final lanSyncBuilder =
+          LanSyncPackageBuilder(isar, PackageExportEngine(isar));
+      final parser = PackagePreviewParser(isar, lanSyncBuilder);
+
+      expect(await parser.previewPackage(brokenPkgPath), isNull);
+
+      final validPkgPath = p.join(tempDir.path, 'valid_r58.cs2pkg');
+      final payload = jsonEncode({
+        'version': 1,
+        'grenades': [
+          {
+            'uniqueId': 'r58-01-grenade',
+            'mapName': 'Mirage',
+            'layerName': 'Default',
+            'title': 'R58 烟雾弹',
+            'type': GrenadeType.smoke,
+            'team': TeamType.t,
+            'x': 0.4,
+            'y': 0.5,
+            'steps': [],
+          },
+        ],
+      });
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(tempDir.path, 'stage_01'),
+          zipPath: validPkgPath,
+          jsonData: payload,
+          filesToCopy: const [],
+          schemaVersion: exportSchemaVersion,
+          packageType: packageTypeExport,
+        ),
+      );
+
+      await isar.close();
+      await expectLater(
+        parser.previewPackage(validPkgPath),
+        throwsA(isA<IsarError>()),
+      );
+    });
+
+    test('R58-02 PackageImportApplier.importFromPreview 关库钩子保护与写库中途关库安全跳过清理并收口', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prevDesktop = SettingsService.debugIsDesktopOverride;
+      final prevWindowService = globalWindowService;
+      SettingsService.debugIsDesktopOverride = true;
+
+      final rootDir = await Directory.systemTemp.createTemp('gh_r58_02_');
+      final docsDir = Directory(p.join(rootDir.path, 'docs'));
+      final dbDir = Directory(p.join(rootDir.path, 'db'));
+      await docsDir.create(recursive: true);
+      await dbDir.create(recursive: true);
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      const winChannel = MethodChannel('window_manager');
+      const trayChannel = MethodChannel('tray_manager');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => docsDir.path);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(winChannel, (call) async => true);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(trayChannel, (call) async => true);
+
+      final isar = await _openTestIsar(
+        dbDir,
+        'r58_02_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      final settings = SettingsService();
+      await settings.init();
+      final windowService = WindowService(settings);
+      globalWindowService = windowService;
+
+      addTearDown(() async {
+        SettingsService.debugIsDesktopOverride = prevDesktop;
+        globalWindowService = prevWindowService;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(winChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(trayChannel, null);
+        await windowService.dispose();
+        if (isar.isOpen) {
+          await isar.close(deleteFromDisk: true);
+        }
+        if (await rootDir.exists()) {
+          await rootDir.delete(recursive: true);
+        }
+      });
+
+      late GameMap mirageMap;
+      await isar.writeTxn(() async {
+        mirageMap = GameMap(name: 'Mirage', backgroundPath: '', iconPath: '');
+        await isar.gameMaps.put(mirageMap);
+        final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        await isar.mapLayers.put(layer);
+        layer.map.value = mirageMap;
+        await layer.map.save();
+        mirageMap.layers.add(layer);
+        await mirageMap.layers.save();
+      });
+
+      final pkgPath = p.join(rootDir.path, 'r58_02.cs2pkg');
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final pkgPayload = jsonEncode({
+        'version': lanSyncSchemaVersion,
+        'packageType': packageTypeLanSync,
+        'tags': [
+          {
+            'tagUuid': 'r58-02-tag-uuid',
+            'mapName': 'Mirage',
+            'name': 'R58标签',
+            'dimension': TagDimension.custom,
+            'colorValue': 0xFF2196F3,
+            'groupName': '自定义',
+            'isSystem': false,
+            'updatedAt': nowMs,
+          },
+        ],
+        'grenades': [
+          {
+            'uniqueId': 'r58-02-grenade',
+            'mapName': 'Mirage',
+            'layerName': 'Default',
+            'title': 'R58 导入道具',
+            'type': GrenadeType.smoke,
+            'team': TeamType.t,
+            'x': 0.3,
+            'y': 0.6,
+            'updatedAt': nowMs,
+            'tagUuids': ['r58-02-tag-uuid'],
+            'steps': [],
+          },
+        ],
+      });
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(rootDir.path, 'stage_02'),
+          zipPath: pkgPath,
+          jsonData: pkgPayload,
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+
+      final preview = await DataService(isar).previewPackage(
+        pkgPath,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(preview, isNotNull);
+
+      var closeDbCalls = 0;
+      windowService.onCloseDatabase = () async {
+        closeDbCalls++;
+      };
+
+      final txnEntered = Completer<void>();
+      final txnRelease = Completer<void>();
+      final gatedIsar = _GateWriteTxnIsar(
+        isar,
+        onWriteTxn: () async {
+          if (!txnEntered.isCompleted) {
+            txnEntered.complete();
+          }
+          await txnRelease.future;
+        },
+      );
+      final gatedApplier = _buildTestImportApplier(gatedIsar);
+      final importFuture = gatedApplier.importFromPreview(
+        preview!,
+        const {'r58-02-grenade'},
+        mode: ImportPackageMode.lanSync,
+      );
+
+      await txnEntered.future;
+      final exitFuture = windowService.forceExitApp();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(closeDbCalls, 0);
+
+      txnRelease.complete();
+      final importSummary = await importFuture;
+      expect(importSummary, contains('成功导入'));
+      await exitFuture;
+      expect(closeDbCalls, 1);
+
+      // 场景 2：tags 已落库后在道具写事务阶段突发关库，catch 与 stale tombstone 清理应安全跳过
+      final closeIsar = _CloseOnWriteTxnCallIsar(isar, closeOnCall: 2);
+      final closeApplier = _buildTestImportApplier(closeIsar);
+      final pkg2Path = p.join(rootDir.path, 'r58_02_b.cs2pkg');
+      final pkg2Payload = jsonEncode({
+        'version': lanSyncSchemaVersion,
+        'packageType': packageTypeLanSync,
+        'tags': [
+          {
+            'tagUuid': 'r58-02-tag-uuid-2',
+            'mapName': 'Mirage',
+            'name': 'R58标签2',
+            'dimension': TagDimension.custom,
+            'colorValue': 0xFF4CAF50,
+            'groupName': '自定义',
+            'isSystem': false,
+            'updatedAt': nowMs + 10,
+          },
+        ],
+        'grenades': [
+          {
+            'uniqueId': 'r58-02-grenade-2',
+            'mapName': 'Mirage',
+            'layerName': 'Default',
+            'title': 'R58 导入道具2',
+            'type': GrenadeType.flash,
+            'team': TeamType.ct,
+            'x': 0.5,
+            'y': 0.5,
+            'updatedAt': nowMs + 10,
+            'tagUuids': ['r58-02-tag-uuid-2'],
+            'steps': [],
+          },
+        ],
+      });
+      await packageFilesInIsolate(
+        PackageParams(
+          exportDirPath: p.join(rootDir.path, 'stage_02_b'),
+          zipPath: pkg2Path,
+          jsonData: pkg2Payload,
+          filesToCopy: const [],
+          schemaVersion: lanSyncSchemaVersion,
+          packageType: packageTypeLanSync,
+        ),
+      );
+      final preview2 = await DataService(isar).previewPackage(
+        pkg2Path,
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(preview2, isNotNull);
+
+      final closedResult = await closeApplier.importFromPreview(
+        preview2!,
+        const {'r58-02-grenade-2'},
+        mode: ImportPackageMode.lanSync,
+      );
+      expect(closedResult, '数据库已关闭');
+      expect(isar.isOpen, isFalse);
+    });
+  });
+
+  group('R63 数据导入导出与在线库高倍缩放回归', () {
+    testWidgets(
+      'R63-01 PackageExportEngine._showMobileExportSheet 与 _ExportFileNameDialog 在高倍缩放与矮视口可滚动不溢出',
+      (tester) async {
+        final tmpDir =
+            Directory.systemTemp.createTempSync('gh_r63_mobile_export_');
+        final dbDir = Directory(p.join(tmpDir.path, 'db'))..createSync();
+        late Isar isar;
+        await tester.runAsync(() async {
+          isar = await _openTestIsar(dbDir, 'r63_mobile_export');
+        });
+        addTearDown(() async {
+          tester.view.reset();
+          await tester.runAsync(() async {
+            if (isar.isOpen) {
+              await isar.close(deleteFromDisk: true);
+            }
+            if (tmpDir.existsSync()) {
+              tmpDir.deleteSync(recursive: true);
+            }
+          });
+        });
+
+        final engine = PackageExportEngine(isar);
+        late BuildContext hostContext;
+
+        Future<void> pumpHost(Size size, double scale) async {
+          tester.view.physicalSize = size;
+          tester.view.devicePixelRatio = 1.0;
+          await tester.pumpWidget(
+            MaterialApp(
+              builder: (context, child) => MediaQuery(
+                data: MediaQuery.of(context).copyWith(
+                  textScaler: TextScaler.linear(scale),
+                ),
+                child: child!,
+              ),
+              home: Scaffold(
+                body: Builder(
+                  builder: (ctx) {
+                    hostContext = ctx;
+                    return const Text('HOST');
+                  },
+                ),
+              ),
+            ),
+          );
+        }
+
+        Future<void> waitSheetFuture(Future<void> future) async {
+          var done = false;
+          Object? err;
+          future.then(
+            (_) => done = true,
+            onError: (Object e) {
+              err = e;
+              done = true;
+            },
+          );
+          for (var i = 0; i < 60 && !done; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+            await tester.pump(const Duration(milliseconds: 20));
+          }
+          expect(done, isTrue);
+          if (err != null) throw err!;
+        }
+
+        await pumpHost(const Size(800, 600), 1.0);
+        final normalZip = p.join(tmpDir.path, 'normal.cs2pkg');
+        File(normalZip).writeAsBytesSync(const [1, 2, 3]);
+        final normalFuture =
+            engine.showMobileExportSheetForTest(hostContext, normalZip);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        final sheetMaterialRect = tester.getRect(
+          find.ancestor(
+            of: find.text('选择导出方式'),
+            matching: find.byType(Material),
+          ).first,
+        );
+        expect(sheetMaterialRect.height, lessThan(260));
+        expect(tester.takeException(), isNull);
+        Navigator.of(hostContext).pop();
+        await tester.pump(const Duration(milliseconds: 350));
+        await waitSheetFuture(normalFuture);
+
+        await pumpHost(const Size(300, 260), 2.2);
+        final scaledZip = p.join(tmpDir.path, 'scaled.cs2pkg');
+        File(scaledZip).writeAsBytesSync(const [4, 5, 6]);
+        final scaledFuture =
+            engine.showMobileExportSheetForTest(hostContext, scaledZip);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.byType(SingleChildScrollView), findsWidgets);
+        expect(tester.takeException(), isNull);
+        Navigator.of(hostContext).pop();
+        await tester.pump(const Duration(milliseconds: 350));
+        await waitSheetFuture(scaledFuture);
+
+        await pumpHost(const Size(300, 240), 2.2);
+        final dialogFuture = engine.showExportFileNameDialogForTest(
+          hostContext,
+          defaultFileName: 'r63_pack',
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(
+          tester.widget<AlertDialog>(find.byType(AlertDialog)).scrollable,
+          isTrue,
+        );
+        expect(tester.takeException(), isNull);
+        await tester.ensureVisible(find.text('取消'));
+        await tester.tap(find.text('取消'));
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(await dialogFuture, isNull);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'R63-02 ImportScreen URL 标题行与历史双徽章在极窄高倍缩放下不横向溢出',
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        final tmpDir = Directory.systemTemp.createTempSync('gh_r63_import_');
+        final dbDir = Directory(p.join(tmpDir.path, 'db'))..createSync();
+        late Isar isar;
+        await tester.runAsync(() async {
+          isar = await _openTestIsar(dbDir, 'r63_import_ui');
+          await isar.writeTxn(() async {
+            await isar.importHistorys.put(
+              ImportHistory(
+                fileName: 'r63_very_long_history_package_name.cs2pkg',
+                importedAt: DateTime(2026, 12, 1, 10, 30),
+                newCount: 15,
+                updatedCount: 9,
+                skippedCount: 0,
+              ),
+            );
+          });
+        });
+        addTearDown(() async {
+          tester.view.reset();
+          await tester.runAsync(() async {
+            if (isar.isOpen) {
+              await isar.close(deleteFromDisk: true);
+            }
+            if (tmpDir.existsSync()) {
+              tmpDir.deleteSync(recursive: true);
+            }
+          });
+        });
+
+        tester.view.physicalSize = const Size(240, 560);
+        tester.view.devicePixelRatio = 1.0;
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              builder: (context, child) => MediaQuery(
+                data: MediaQuery.of(context).copyWith(
+                  textScaler: const TextScaler.linear(2.0),
+                ),
+                child: child!,
+              ),
+              home: const ImportScreen(),
+            ),
+          ),
+        );
+        for (var i = 0; i < 30; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+
+        expect(
+          find.ancestor(
+            of: find.text('从 URL 导入'),
+            matching: find.byType(Flexible),
+          ),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+
+        await tester.tap(find.text('导入历史'));
+        await tester.pumpAndSettle();
+
+        final badgeWrapFinder = find.ancestor(
+          of: find.text('新增 15'),
+          matching: find.byType(Wrap),
+        );
+        expect(badgeWrapFinder, findsOneWidget);
+        final badgeWrap = tester.widget<Wrap>(badgeWrapFinder);
+        expect(badgeWrap.spacing, 8);
+        expect(badgeWrap.runSpacing, 4);
+        expect(find.text('更新 9'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'R63-03 CloudPackagesScreen 搜索栏与筛选芯片栏在 1.0x 保持 48/50 且高倍缩放不被上下裁剪',
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        final tmpDir = Directory.systemTemp.createTempSync('gh_r63_cloud_');
+        final dbDir = Directory(p.join(tmpDir.path, 'db'))..createSync();
+        late Isar isar;
+        late HttpServer server;
+
+        await tester.runAsync(() async {
+          isar = await _openTestIsar(dbDir, 'r63_cloud_ui');
+          server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          server.listen((req) async {
+            final indexBytes = utf8.encode(
+              jsonEncode({
+                'version': 1,
+                'packages': [
+                  {
+                    'id': 'pkg-mirage',
+                    'name': 'Mirage 道具合集',
+                    'description': 'Mirage package',
+                    'author': 'Tester',
+                    'version': '1.0.0',
+                    'updated': '2026-12-01',
+                    'map': 'mirage',
+                    'url': 'http://127.0.0.1:${server.port}/a.cs2pkg',
+                  },
+                  {
+                    'id': 'pkg-dust2',
+                    'name': 'Dust2 道具合集',
+                    'description': 'Dust2 package',
+                    'author': 'Tester',
+                    'version': '1.0.0',
+                    'updated': '2026-12-01',
+                    'map': 'dust2',
+                    'url': 'http://127.0.0.1:${server.port}/b.cs2pkg',
+                  },
+                ],
+              }),
+            );
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.json;
+            req.response.contentLength = indexBytes.length;
+            req.response.add(indexBytes);
+            await req.response.close();
+          });
+        });
+
+        final prevBaseUrl = CloudPackageService.kIndexBaseUrl;
+        CloudPackageService.kIndexBaseUrl = 'http://127.0.0.1:${server.port}/';
+        addTearDown(() async {
+          CloudPackageService.kIndexBaseUrl = prevBaseUrl;
+          tester.view.reset();
+          await tester.runAsync(() async {
+            await server.close(force: true);
+            if (isar.isOpen) {
+              await isar.close(deleteFromDisk: true);
+            }
+            if (tmpDir.existsSync()) {
+              tmpDir.deleteSync(recursive: true);
+            }
+          });
+        });
+
+        Future<void> pumpCloud(Size size, double scale) async {
+          tester.view.physicalSize = size;
+          tester.view.devicePixelRatio = 1.0;
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: MaterialApp(
+                builder: (context, child) => MediaQuery(
+                  data: MediaQuery.of(context).copyWith(
+                    textScaler: TextScaler.linear(scale),
+                  ),
+                  child: child!,
+                ),
+                home: const CloudPackagesScreen(),
+              ),
+            ),
+          );
+          for (var i = 0; i < 60; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+            await tester.pump(const Duration(milliseconds: 20));
+            if (find.text('Mirage 道具合集').evaluate().isNotEmpty) break;
+          }
+        }
+
+        await HttpOverrides.runWithHttpOverrides(() async {
+          await pumpCloud(const Size(360, 640), 1.0);
+          final prefFinder1x = find.descendant(
+            of: find.byType(AppBar),
+            matching: find.byType(PreferredSize),
+          );
+          expect(
+            tester.widget<PreferredSize>(prefFinder1x).preferredSize.height,
+            48.0,
+          );
+          final chipBarFinder1x = find.ancestor(
+            of: find.byType(FilterChip).first,
+            matching: find.byType(Container),
+          ).first;
+          expect(tester.getRect(chipBarFinder1x).height, closeTo(50.0, 0.5));
+          expect(tester.takeException(), isNull);
+
+          await pumpCloud(const Size(320, 640), 2.0);
+          final prefFinder2x = find.descendant(
+            of: find.byType(AppBar),
+            matching: find.byType(PreferredSize),
+          );
+          final appBarRect2x = tester.getRect(find.byType(AppBar));
+          final prefRect2x = tester.getRect(prefFinder2x);
+          final textFieldRect2x = tester.getRect(find.byType(TextField));
+          expect(
+            tester.widget<PreferredSize>(prefFinder2x).preferredSize.height,
+            greaterThan(48.0),
+          );
+          expect(textFieldRect2x.top, greaterThanOrEqualTo(appBarRect2x.top));
+          expect(textFieldRect2x.bottom, lessThanOrEqualTo(appBarRect2x.bottom));
+          expect(textFieldRect2x.top, greaterThanOrEqualTo(prefRect2x.top));
+          expect(textFieldRect2x.bottom, lessThanOrEqualTo(prefRect2x.bottom));
+
+          final chipBarFinder2x = find.ancestor(
+            of: find.byType(FilterChip).first,
+            matching: find.byType(Container),
+          ).first;
+          final chipBarRect2x = tester.getRect(chipBarFinder2x);
+          final chipRect2x = tester.getRect(find.byType(FilterChip).first);
+          expect(chipBarRect2x.height, greaterThan(50.0));
+          expect(chipRect2x.top, greaterThanOrEqualTo(chipBarRect2x.top - 0.5));
+          expect(
+            chipRect2x.bottom,
+            lessThanOrEqualTo(chipBarRect2x.bottom + 0.5),
+          );
+          expect(tester.takeException(), isNull);
+        }, _DirectHttpOverrides());
+      },
+    );
+  });
+}
+
+class _GateWriteTxnIsar implements Isar {
+  final Isar _inner;
+  final Future<void> Function() onWriteTxn;
+
+  _GateWriteTxnIsar(this._inner, {required this.onWriteTxn});
+
+  @override
+  IsarCollection<T> collection<T>() => _inner.collection<T>();
+
+  @override
+  Future<T> writeTxn<T>(
+    Future<T> Function() callback, {
+    bool silent = false,
+  }) async {
+    await onWriteTxn();
+    return _inner.writeTxn(callback, silent: silent);
+  }
+
+  @override
+  bool get isOpen => _inner.isOpen;
+
+  @override
+  String get name => _inner.name;
+
+  @override
+  String? get directory => _inner.directory;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FailingWriteTxnIsar implements Isar {
+  final Isar _inner;
+
+  _FailingWriteTxnIsar(this._inner);
+
+  @override
+  IsarCollection<T> collection<T>() => _inner.collection<T>();
+
+  @override
+  Future<T> writeTxn<T>(
+    Future<T> Function() callback, {
+    bool silent = false,
+  }) {
+    return Future<T>.error(StateError('simulated writeTxn failure'));
+  }
+
+  @override
+  bool get isOpen => _inner.isOpen;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _SingleFileGatePicker extends FilePicker {
@@ -5240,4 +12197,155 @@ class _SingleFileGatePicker extends FilePicker {
       PlatformFile(name: p.basename(filePath), path: filePath, size: 10),
     ]);
   }
+}
+
+class _GateGetImportHistoryCollection implements IsarCollection<ImportHistory> {
+  final IsarCollection<ImportHistory> _inner;
+  final Future<void> Function() onGet;
+  final bool Function() isOpenCheck;
+
+  _GateGetImportHistoryCollection(
+    this._inner, {
+    required this.onGet,
+    required this.isOpenCheck,
+  });
+
+  @override
+  Future<ImportHistory?> get(Id id) async {
+    await onGet();
+    if (!isOpenCheck()) return null;
+    return _inner.get(id);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _GateImportHistoryGetIsar implements Isar {
+  final Isar _inner;
+  final Future<void> Function() onGetHistory;
+
+  _GateImportHistoryGetIsar(this._inner, {required this.onGetHistory});
+
+  @override
+  IsarCollection<T> collection<T>() {
+    final col = _inner.collection<T>();
+    if (T == ImportHistory) {
+      return _GateGetImportHistoryCollection(
+        col as IsarCollection<ImportHistory>,
+        onGet: onGetHistory,
+        isOpenCheck: () => _inner.isOpen,
+      ) as IsarCollection<T>;
+    }
+    return col;
+  }
+
+  @override
+  bool get isOpen => _inner.isOpen;
+
+  @override
+  String get name => _inner.name;
+
+  @override
+  String? get directory => _inner.directory;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FailInsideWriteTxnIsar implements Isar {
+  final Isar _inner;
+  final int failOnCall;
+  int _writeTxnCount = 0;
+
+  _FailInsideWriteTxnIsar(this._inner, {this.failOnCall = 1});
+
+  @override
+  IsarCollection<T> collection<T>() => _inner.collection<T>();
+
+  @override
+  Future<T> writeTxn<T>(
+    Future<T> Function() callback, {
+    bool silent = false,
+  }) {
+    final current = ++_writeTxnCount;
+    return _inner.writeTxn(() async {
+      final result = await callback();
+      if (current == failOnCall) {
+        throw StateError('simulated mid-txn failure #$current');
+      }
+      return result;
+    }, silent: silent);
+  }
+
+  @override
+  bool get isOpen => _inner.isOpen;
+
+  @override
+  String get name => _inner.name;
+
+  @override
+  String? get directory => _inner.directory;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _ThrowingArchiveFile extends ArchiveFile {
+  _ThrowingArchiveFile(String name, int size)
+      : super(name, size, const <int>[]);
+
+  @override
+  Uint8List get content => throw StateError('simulated archive read failure');
+}
+
+PackageImportApplier _buildTestImportApplier(Isar isar) {
+  final mediaCleanup = MediaCleanupDelegate(isar);
+  final lanSyncBuilder = LanSyncPackageBuilder(isar, PackageExportEngine(isar));
+  final previewParser = PackagePreviewParser(isar, lanSyncBuilder);
+  final entityUpserter = PackageImportEntityUpserter(isar);
+  final tombstoneImporter = PackageTombstoneAndMapImporter(isar, mediaCleanup);
+  return PackageImportApplier(
+    isar,
+    mediaCleanupDelegate: mediaCleanup,
+    lanSyncBuilder: lanSyncBuilder,
+    previewParser: previewParser,
+    entityUpserter: entityUpserter,
+    tombstoneAndMapImporter: tombstoneImporter,
+  );
+}
+
+class _CloseOnWriteTxnCallIsar implements Isar {
+  final Isar _inner;
+  final int closeOnCall;
+  int _writeTxnCount = 0;
+
+  _CloseOnWriteTxnCallIsar(this._inner, {required this.closeOnCall});
+
+  @override
+  IsarCollection<T> collection<T>() => _inner.collection<T>();
+
+  @override
+  Future<T> writeTxn<T>(
+    Future<T> Function() callback, {
+    bool silent = false,
+  }) async {
+    final current = ++_writeTxnCount;
+    if (current == closeOnCall && _inner.isOpen) {
+      await _inner.close();
+    }
+    return _inner.writeTxn(callback, silent: silent);
+  }
+
+  @override
+  bool get isOpen => _inner.isOpen;
+
+  @override
+  String get name => _inner.name;
+
+  @override
+  String? get directory => _inner.directory;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

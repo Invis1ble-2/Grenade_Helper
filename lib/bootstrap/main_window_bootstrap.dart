@@ -257,8 +257,11 @@ void _initDesktopServices(Isar isar) {
     });
   }
   for (final entry in _directionalOverlayNavActions.entries) {
-    globalHotkeyService!.registerHandler(entry.key, () {
-      sendOverlayCommand('start_navigation', {'direction': entry.value});
+    globalHotkeyService!.registerHandlerWithRepeat(entry.key, (isRepeat) {
+      sendOverlayCommand('start_navigation', {
+        'direction': entry.value,
+        'isRepeat': isRepeat,
+      });
     });
     globalHotkeyService!.registerKeyUpHandler(entry.key, () {
       sendOverlayCommand('stop_navigation', {'direction': entry.value});
@@ -279,6 +282,11 @@ Future<void> initMapData(Isar isar) async {
   final addedCount = await ensureBuiltinMaps(isar);
 
   if (isFirstRun) {
+    final tagService = TagService(isar);
+    final createdMaps = await isar.gameMaps.where().findAll();
+    for (final map in createdMaps) {
+      await tagService.clearDeletedSystemTagRecordsForMap(map.id);
+    }
     debugPrint("地图数据写入完成！");
   } else if (addedCount > 0) {
     debugPrint("已补充官方地图：$addedCount 张");

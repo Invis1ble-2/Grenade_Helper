@@ -168,9 +168,13 @@ class _TagColorPickerState extends State<TagColorPicker> {
             color: Colors.grey,
           ),
           const SizedBox(width: 4),
-          Text(
-            _showHSLPicker ? '收起自定义' : '自定义颜色',
-            style: const TextStyle(fontSize: 12, color: Colors.grey),
+          Flexible(
+            child: Text(
+              _showHSLPicker ? '收起自定义' : '自定义颜色',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12, color: Colors.grey),
+            ),
           ),
         ],
       ),
@@ -207,18 +211,33 @@ class _ColorPreviewRow extends StatelessWidget {
           ),
         ),
         const SizedBox(width: 12),
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              '当前颜色',
-              style: TextStyle(fontSize: 12, color: Colors.grey),
-            ),
-            Text(
-              '#${hex.toUpperCase()}',
-              style: const TextStyle(fontSize: 14, fontFamily: 'monospace'),
-            ),
-          ],
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  '当前颜色',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12, color: Colors.grey),
+                ),
+              ),
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  '#${hex.toUpperCase()}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 14, fontFamily: 'monospace'),
+                ),
+              ),
+            ],
+          ),
         ),
       ],
     );
@@ -231,24 +250,46 @@ Future<int?> showTagColorPickerDialog(
   int? initialColor,
 }) async {
   int selectedColor = initialColor ?? presetColors.first;
+  var isClosing = false;
+  void closeDialog(BuildContext dialogContext, [int? result]) {
+    if (isClosing || !dialogContext.mounted) return;
+    final route = ModalRoute.of(dialogContext);
+    if (route != null && (!route.isActive || !route.isCurrent)) return;
+    isClosing = true;
+    Navigator.pop(dialogContext, result);
+  }
+
   return showDialog<int>(
     context: context,
-    builder: (context) => AlertDialog(
-      title: const Text('选择颜色'),
-      content: TagColorPicker(
-        initialColor: selectedColor,
-        onColorSelected: (color) => selectedColor = color,
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('取消'),
+    builder: (dialogContext) {
+      final width = MediaQuery.sizeOf(dialogContext).width;
+      final textScale = MediaQuery.textScalerOf(dialogContext).scale(1.0);
+      final compactDialog = width < 360 || textScale > 1.3;
+      return AlertDialog(
+        scrollable: true,
+        insetPadding: compactDialog
+            ? const EdgeInsets.symmetric(horizontal: 16, vertical: 16)
+            : const EdgeInsets.symmetric(horizontal: 40, vertical: 24),
+        title: const Text(
+          '选择颜色',
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
         ),
-        ElevatedButton(
-          onPressed: () => Navigator.pop(context, selectedColor),
-          child: const Text('确定'),
+        content: TagColorPicker(
+          initialColor: selectedColor,
+          onColorSelected: (color) => selectedColor = color,
         ),
-      ],
-    ),
+        actions: [
+          TextButton(
+            onPressed: () => closeDialog(dialogContext),
+            child: const Text('取消'),
+          ),
+          ElevatedButton(
+            onPressed: () => closeDialog(dialogContext, selectedColor),
+            child: const Text('确定'),
+          ),
+        ],
+      );
+    },
   );
 }

@@ -30,6 +30,20 @@ class AppShell extends StatefulWidget {
 class _AppShellState extends State<AppShell> {
   final GlobalKey _stackKey = GlobalKey();
   int _index = 0;
+  bool _isOpeningAbout = false;
+
+  Future<void> _openAboutScreen() async {
+    if (_isOpeningAbout || !mounted) return;
+    if (!(ModalRoute.of(context)?.isCurrent ?? true)) return;
+    _isOpeningAbout = true;
+    try {
+      await Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => const AboutScreen()),
+      );
+    } finally {
+      _isOpeningAbout = false;
+    }
+  }
 
   List<Widget> get _pages => [
         HomeScreen(embedded: true, isActiveTab: _index == 0),
@@ -82,9 +96,7 @@ class _AppShellState extends State<AppShell> {
                 expanded: expanded,
                 onDestinationSelected: (value) =>
                     setState(() => _index = value),
-                onOpenAbout: () => Navigator.of(context).push(
-                  MaterialPageRoute(builder: (_) => const AboutScreen()),
-                ),
+                onOpenAbout: _openAboutScreen,
               ),
               VerticalDivider(width: 1, color: context.appTheme.subtleBorder),
               Expanded(child: content),

@@ -82,8 +82,17 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   int _mutationEpoch = 0;
   int _dataPathEpoch = 0;
   bool _isSwitchingDataDirectory = false;
+  bool _isOpeningDataDialog = false;
+  bool _isUpdatingHotkeys = false;
 
   bool get _isDesktop => SettingsService.isDesktop;
+
+  bool get _canPresentSettingsDialog =>
+      mounted &&
+      context.mounted &&
+      (ModalRoute.of(context)?.isCurrent ?? true) &&
+      Visibility.of(context) &&
+      TickerMode.valuesOf(context).enabled;
 
   @override
   void initState() {
@@ -153,6 +162,30 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   void _updateStateSetting(VoidCallback apply) {
     _mutationEpoch++;
     setState(apply);
+  }
+
+  Future<void> _persistSetting(
+    Future<void>? saveFuture, {
+    VoidCallback? onSuccess,
+  }) async {
+    if (saveFuture == null) return;
+    try {
+      await saveFuture;
+      onSuccess?.call();
+    } catch (e) {
+      debugPrint('[Settings] Failed to save setting: $e');
+      final service = widget.settingsService;
+      if (mounted && service != null) {
+        setState(() => _applyServiceValues(service));
+        _syncVisualProviders(service);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('保存设置失败，请重试'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    }
   }
 
   void _updateDataPath(String path) {
@@ -317,40 +350,57 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         Container(
           width: 224,
           padding: const EdgeInsets.all(12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(10, 10, 10, 14),
-                child: Text(
-                  '设置分类',
-                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                        color: context.appTheme.mutedText,
+          child: CustomScrollView(
+            primary: false,
+            slivers: [
+              SliverFillRemaining(
+                hasScrollBody: false,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(10, 10, 10, 14),
+                      child: Text(
+                        '设置分类',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                              color: context.appTheme.mutedText,
+                            ),
                       ),
-                ),
-              ),
-              for (var index = 0; index < categories.length; index++)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: ListTile(
-                    selected: safeIndex == index,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(6),
                     ),
-                    leading: Icon(categories[index].icon, size: 21),
-                    title: Text(categories[index].label),
-                    onTap: () => setState(() => _selectedCategory = index),
-                  ),
-                ),
-              const Spacer(),
-              Padding(
-                padding: const EdgeInsets.all(10),
-                child: Text(
-                  'Grenade Helper',
-                  style: Theme.of(context)
-                      .textTheme
-                      .bodySmall
-                      ?.copyWith(color: context.appTheme.mutedText),
+                    for (var index = 0; index < categories.length; index++)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 4),
+                        child: ListTile(
+                          selected: safeIndex == index,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          leading: Icon(categories[index].icon, size: 21),
+                          title: Text(
+                            categories[index].label,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          onTap: () =>
+                              setState(() => _selectedCategory = index),
+                        ),
+                      ),
+                    const Spacer(),
+                    Padding(
+                      padding: const EdgeInsets.all(10),
+                      child: Text(
+                        'Grenade Helper',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context)
+                            .textTheme
+                            .bodySmall
+                            ?.copyWith(color: context.appTheme.mutedText),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ],
@@ -408,11 +458,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             onThemeModeChanged: (value) async {
               _mutationEpoch++;
               ref.read(themeModeProvider.notifier).state = value;
-              await widget.settingsService?.setThemeMode(value);
+              await _persistSetting(widget.settingsService?.setThemeMode(value));
             },
             onCloseToTrayChanged: (value) async {
               _updateStateSetting(() => _closeToTray = value);
-              await widget.settingsService!.setCloseToTray(value);
+              await _persistSetting(
+                widget.settingsService?.setCloseToTray(value),
+              );
             },
           ),
           MapDisplaySection(
@@ -424,23 +476,32 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             onMapLineColorChanged: (colorValue) async {
               _updateStateSetting(() => _mapLineColor = colorValue);
               ref.read(mapLineColorProvider.notifier).state = colorValue;
-              await widget.settingsService?.setMapLineColor(colorValue);
+              await _persistSetting(
+                widget.settingsService?.setMapLineColor(colorValue),
+              );
             },
             onMapLineOpacityChanged: (value) async {
               _updateStateSetting(() => _mapLineOpacity = value);
               ref.read(mapLineOpacityProvider.notifier).state = value;
-              await widget.settingsService?.setMapLineOpacity(value);
+              await _persistSetting(
+                widget.settingsService?.setMapLineOpacity(value),
+              );
             },
             onImpactAreaOpacityChanged: (value) async {
               _updateStateSetting(() => _impactAreaOpacity = value);
               ref.read(impactAreaOpacityProvider.notifier).state = value;
-              await widget.settingsService?.setImpactAreaOpacity(value);
+              await _persistSetting(
+                widget.settingsService?.setImpactAreaOpacity(value),
+              );
             },
             onMapMarkerUseEmojiChanged: (value) async {
               _updateStateSetting(() => _mapMarkerUseEmoji = value);
               GrenadeTypeIcon.useLegacy = value;
-              sendOverlayCommand('set_legacy_icons', {'value': value});
-              await widget.settingsService?.setMapMarkerUseEmoji(value);
+              await _persistSetting(
+                widget.settingsService?.setMapMarkerUseEmoji(value),
+                onSuccess: () =>
+                    sendOverlayCommand('set_legacy_icons', {'value': value}),
+              );
             },
           ),
           MarkerOperationSection(
@@ -453,27 +514,39 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             joystickSpeed: _joystickSpeed,
             onGrenadeCreateModeChanged: (value) async {
               _updateStateSetting(() => _grenadeCreateMode = value);
-              await widget.settingsService?.setGrenadeCreateMode(value);
+              await _persistSetting(
+                widget.settingsService?.setGrenadeCreateMode(value),
+              );
             },
             onShowMapGrenadeListChanged: (value) async {
               _updateStateSetting(() => _showMapGrenadeList = value);
-              await widget.settingsService?.setShowMapGrenadeList(value);
+              await _persistSetting(
+                widget.settingsService?.setShowMapGrenadeList(value),
+              );
             },
             onHighDensityClusterModeChanged: (value) async {
               _updateStateSetting(() => _highDensityClusterMode = value);
-              await widget.settingsService?.setHighDensityClusterMode(value);
+              await _persistSetting(
+                widget.settingsService?.setHighDensityClusterMode(value),
+              );
             },
             onMarkerMoveModeChanged: (value) async {
               _updateStateSetting(() => _markerMoveMode = value);
-              await widget.settingsService?.setMarkerMoveMode(value);
+              await _persistSetting(
+                widget.settingsService?.setMarkerMoveMode(value),
+              );
             },
             onJoystickOpacityChanged: (value) async {
               _updateStateSetting(() => _joystickOpacity = value);
-              await widget.settingsService?.setJoystickOpacity(value);
+              await _persistSetting(
+                widget.settingsService?.setJoystickOpacity(value),
+              );
             },
             onJoystickSpeedChanged: (value) async {
               _updateStateSetting(() => _joystickSpeed = value);
-              await widget.settingsService?.setJoystickSpeed(value);
+              await _persistSetting(
+                widget.settingsService?.setJoystickSpeed(value),
+              );
             },
           ),
         ],
@@ -494,18 +567,29 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               overlayNavSpeed: _overlayNavSpeed,
               onOverlayOpacityChanged: (value) async {
                 _updateStateSetting(() => _overlayOpacity = value);
-                await widget.settingsService!.setOverlayOpacity(value);
-                sendOverlayCommand('update_opacity', {'opacity': value});
+                await _persistSetting(
+                  widget.settingsService?.setOverlayOpacity(value),
+                  onSuccess: () =>
+                      sendOverlayCommand('update_opacity', {'opacity': value}),
+                );
               },
               onOverlaySizeChanged: (newSize) async {
                 _updateStateSetting(() => _overlaySize = newSize);
-                await widget.settingsService!.setOverlaySize(newSize);
-                sendOverlayCommand('update_size', {'sizeIndex': newSize});
+                await _persistSetting(
+                  widget.settingsService?.setOverlaySize(newSize),
+                  onSuccess: () =>
+                      sendOverlayCommand('update_size', {'sizeIndex': newSize}),
+                );
               },
               onOverlayNavSpeedChanged: (speedLevel) async {
                 _updateStateSetting(() => _overlayNavSpeed = speedLevel);
-                await widget.settingsService!.setOverlayNavSpeed(speedLevel);
-                sendOverlayCommand('update_nav_speed', {'speed': speedLevel});
+                await _persistSetting(
+                  widget.settingsService?.setOverlayNavSpeed(speedLevel),
+                  onSuccess: () => sendOverlayCommand(
+                    'update_nav_speed',
+                    {'speed': speedLevel},
+                  ),
+                );
               },
             ),
           ],
@@ -539,31 +623,37 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ),
             ),
           DataManagementSection(
-            onInitializeBuiltinAreaMetadata: () =>
-                SettingsDataActions.initializeBuiltinAreaMetadataForAllMaps(
-              context: context,
-              ref: ref,
-            ),
-            onDeleteMapGrenades: () =>
-                SettingsDataActions.showDeleteMapGrenadesDialog(
-              context: context,
-              ref: ref,
-            ),
-            onDeleteCustomMaps: () =>
-                SettingsDataActions.showDeleteCustomMapsDialog(
-              context: context,
-              ref: ref,
-            ),
-            onBatchSelectDelete: () => Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (_) => const GrenadeSelectDeleteScreen(),
+            onInitializeBuiltinAreaMetadata: () => _runDataDialog(
+              () => SettingsDataActions.initializeBuiltinAreaMetadataForAllMaps(
+                context: context,
+                ref: ref,
               ),
             ),
-            onCleanupOrphanMediaFiles: () =>
-                SettingsDataActions.scanAndCleanupOrphanMediaFiles(
-              context: context,
-              ref: ref,
+            onDeleteMapGrenades: () => _runDataDialog(
+              () => SettingsDataActions.showDeleteMapGrenadesDialog(
+                context: context,
+                ref: ref,
+              ),
+            ),
+            onDeleteCustomMaps: () => _runDataDialog(
+              () => SettingsDataActions.showDeleteCustomMapsDialog(
+                context: context,
+                ref: ref,
+              ),
+            ),
+            onBatchSelectDelete: () => _runDataDialog(
+              () => Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => const GrenadeSelectDeleteScreen(),
+                ),
+              ),
+            ),
+            onCleanupOrphanMediaFiles: () => _runDataDialog(
+              () => SettingsDataActions.scanAndCleanupOrphanMediaFiles(
+                context: context,
+                ref: ref,
+              ),
             ),
           ),
         ],
@@ -587,7 +677,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Future<void> _runDataDirectorySwitch(Future<void> Function() action) async {
-    if (_isSwitchingDataDirectory) return;
+    if (_isSwitchingDataDirectory ||
+        _isOpeningDataDialog ||
+        !_canPresentSettingsDialog) {
+      return;
+    }
     _isSwitchingDataDirectory = true;
     try {
       await action();
@@ -596,53 +690,91 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     }
   }
 
+  Future<void> _runDataDialog(Future<void> Function() action) async {
+    if (_isOpeningDataDialog ||
+        _isSwitchingDataDirectory ||
+        !_canPresentSettingsDialog) {
+      return;
+    }
+    _isOpeningDataDialog = true;
+    try {
+      await action();
+    } finally {
+      _isOpeningDataDialog = false;
+    }
+  }
+
   Future<void> _resetHotkeysToDefault() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('恢复默认快捷键？'),
-        content: const Text('这将重置所有快捷键为默认配置，确定继续吗？'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.orange,
-              foregroundColor: Colors.black,
+    if (_isUpdatingHotkeys || !_canPresentSettingsDialog) return;
+    _isUpdatingHotkeys = true;
+    try {
+      final closeGuard = DialogCloseGuard();
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          scrollable: true,
+          title: const Text('恢复默认快捷键？'),
+          content: const Text('这将重置所有快捷键为默认配置，确定继续吗？'),
+          actions: [
+            TextButton(
+              onPressed: () => closeGuard.pop(ctx, false),
+              child: const Text('取消'),
             ),
-            child: const Text('确定'),
-          ),
-        ],
-      ),
-    );
+            ElevatedButton(
+              onPressed: () => closeGuard.pop(ctx, true),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.orange,
+                foregroundColor: Colors.black,
+              ),
+              child: const Text('确定'),
+            ),
+          ],
+        ),
+      );
 
-    if (confirmed == true && widget.settingsService != null) {
-      _mutationEpoch++;
-      await widget.settingsService!.resetHotkeys();
-      final hotkeys = widget.settingsService!.getHotkeys();
-      if (mounted) {
-        setState(() {
-          _hotkeys = hotkeys;
-        });
-      } else {
-        _hotkeys = hotkeys;
-      }
-      await widget.onHotkeysReset?.call();
-      _notifyOverlayReloadHotkeys(_hotkeys);
-      debugPrint('[Settings] Hotkeys reset, notified overlay to reload');
+      if (confirmed == true && widget.settingsService != null) {
+        try {
+          _mutationEpoch++;
+          await widget.settingsService!.resetHotkeys();
+          final hotkeys = widget.settingsService!.getHotkeys();
+          if (mounted) {
+            setState(() {
+              _hotkeys = hotkeys;
+            });
+          } else {
+            _hotkeys = hotkeys;
+          }
+          await widget.onHotkeysReset?.call();
+          _notifyOverlayReloadHotkeys(_hotkeys);
+          debugPrint('[Settings] Hotkeys reset, notified overlay to reload');
 
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('快捷键已恢复默认')),
-        );
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('快捷键已恢复默认')),
+            );
+          }
+        } catch (e) {
+          debugPrint('[Settings] Failed to reset hotkeys: $e');
+          if (mounted) {
+            final hotkeys = widget.settingsService!.getHotkeys();
+            setState(() => _hotkeys = hotkeys);
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text('重置快捷键失败，请重试'),
+                backgroundColor: Colors.red,
+              ),
+            );
+          }
+        }
       }
+    } finally {
+      _isUpdatingHotkeys = false;
     }
   }
 
   Future<void> _showHotkeyEditor(HotkeyAction action, String label) async {
+    if (_isUpdatingHotkeys || !_canPresentSettingsDialog) return;
+    _isUpdatingHotkeys = true;
     final pauseToken = globalHotkeyService?.acquireRecordingPause();
     try {
       await showDialog<void>(
@@ -692,6 +824,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       );
     } finally {
       globalHotkeyService?.releaseRecordingPause(pauseToken);
+      _isUpdatingHotkeys = false;
     }
   }
 

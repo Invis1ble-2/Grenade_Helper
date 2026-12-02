@@ -9,6 +9,8 @@ import '../../data/builtin_maps.dart';
 import '../../models.dart';
 import '../../models/map_area.dart';
 import '../../models/tag.dart';
+import '../../widgets/tag_editor/tag_role_helpers.dart';
+import '../tag_uuid_service.dart';
 import 'data_package_models.dart';
 import 'package_archive_codec.dart';
 
@@ -132,7 +134,11 @@ SimulatedTagMergeState simulateTagSlotSyncAndMerges(
     }
     final occUpdatedAtMs =
         effectiveUpdatedAtById[occ.id] ?? occ.updatedAt.millisecondsSinceEpoch;
-    if (occUpdatedAtMs > item.shared.updatedAt) {
+    final occProtected = isProtectedBuiltinRoleTag(occ);
+    final winnerProtected = isProtectedBuiltinRoleTag(winner);
+    if ((occProtected && !winnerProtected) ||
+        (occProtected == winnerProtected &&
+            occUpdatedAtMs > item.shared.updatedAt)) {
       recordMerge(winner, occ);
       context.localBySemantic[newKey] = occ;
     } else {
@@ -161,7 +167,7 @@ Map<String, IncomingFavoriteIntent> buildIncomingFavoriteIntentByUid(
           !item.rawData.containsKey('favoriteFolderRef')) {
         continue;
       }
-      final rawUid = (item.rawData['uniqueId'] as String? ?? '').trim();
+      final rawUid = readTrimmedJsonString(item.rawData['uniqueId']);
       final uid = rawUid.isNotEmpty ? rawUid : item.uniqueId.trim();
       if (uid.isEmpty) continue;
       final isFavorite = item.rawData['isFavorite'] == true;
@@ -172,7 +178,7 @@ Map<String, IncomingFavoriteIntent> buildIncomingFavoriteIntentByUid(
               mapName: ref.mapName,
               nameKey: ref.nameKey,
             );
-      final updatedAtMs = (item.rawData['updatedAt'] as num?)?.toInt() ??
+      final updatedAtMs = readOptionalJsonInt(item.rawData['updatedAt']) ??
           item.updatedAt.millisecondsSinceEpoch;
       final previous = result[uid];
       if (previous == null || updatedAtMs >= previous.updatedAtMs) {
@@ -295,7 +301,11 @@ String normalizeImpactGroupName(String value) {
   return value.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
 }
 
-double roundRatio3(double value) => (value * 1000).round() / 1000.0;
+double roundRatio3(double value) {
+  final scaled = value * 1000;
+  if (!value.isFinite || !scaled.isFinite) return 0.0;
+  return scaled.round() / 1000.0;
+}
 
 String impactGroupSemanticKey({
   required String mapName,
@@ -370,7 +380,7 @@ Map<String, dynamic> normalizePayloadForSyncDigest(
   bool removeHasLocalEdits = false,
 }) {
   final normalized =
-      Map<String, dynamic>.from(canonicalizePackageJsonValue(value) as Map);
+      readJsonMap(canonicalizePackageJsonValue(value)) ?? <String, dynamic>{};
   normalized.remove('createdAt');
   normalized.remove('updatedAt');
   if (removeHasLocalEdits) {
@@ -378,7 +388,7 @@ Map<String, dynamic> normalizePayloadForSyncDigest(
   }
   if (normalized['steps'] is List) {
     normalized['steps'] = normalizeOrderedGrenadeSteps(
-      normalized['steps'] as List,
+      readJsonList(normalized['steps']),
     );
   }
   return normalized;
@@ -396,7 +406,7 @@ List<Map<String, dynamic>> normalizeOrderedGrenadeSteps(
     if (rawMedias is List) {
       step['medias'] = normalizeOrderedStepMedias(rawMedias);
     }
-    final sortKey = (step['index'] as num?)?.toInt() ?? i;
+    final sortKey = readJsonInt(step['index'], fallback: i);
     indexedSteps.add((originalIndex: i, sortKey: sortKey, step: step));
   }
   indexedSteps.sort((a, b) {
@@ -413,7 +423,7 @@ List<Map<String, dynamic>> normalizeOrderedStepMedias(List<dynamic> rawMedias) {
     final raw = rawMedias[i];
     if (raw is! Map) continue;
     final media = Map<String, dynamic>.from(raw);
-    final sortKey = (media['sortOrder'] as num?)?.toInt() ?? i;
+    final sortKey = readJsonInt(media['sortOrder'], fallback: i);
     indexedMedias.add((originalIndex: i, sortKey: sortKey, media: media));
   }
   indexedMedias.sort((a, b) {
@@ -443,11 +453,89 @@ String normalizeStructuredJsonString(String value) {
   }
 }
 
+bool isSharedAreaGeometryEquivalent(MapArea local, PackageAreaData shared) {
+  return normalizeStructuredJsonString(local.strokes) ==
+      normalizeStructuredJsonString(shared.strokes);
+}
+
 bool isSharedAreaEquivalent(MapArea local, PackageAreaData shared) {
   return local.name == shared.name &&
       local.colorValue == shared.colorValue &&
-      normalizeStructuredJsonString(local.strokes) ==
-          normalizeStructuredJsonString(shared.strokes);
+      isSharedAreaGeometryEquivalent(local, shared);
+}
+
+String? resolvePackageArchiveFileKey(
+  String rawPathOrFileName,
+  Iterable<String> candidateKeys,
+) {
+  final trimmed = rawPathOrFileName.trim();
+  if (trimmed.isEmpty) return null;
+  final fileName = extractArchiveFileNameFromPackagePath(trimmed);
+  if (fileName.isEmpty) return null;
+
+  if (candidateKeys is Set<String> && candidateKeys.contains(trimmed)) {
+    return trimmed;
+  }
+
+  final trimmedNorm = normalizePackageArchivePath(trimmed);
+  final trimmedNormLower = trimmedNorm.toLowerCase();
+  final targetLower = fileName.toLowerCase();
+
+  String? normalizedFullPathMatch;
+  String? exactFileNameMatch;
+  String? exactBasenameMatch;
+  String? lowerMatch;
+  var lowerCount = 0;
+
+  for (final key in candidateKeys) {
+    if (key == trimmed) return key;
+    final keyNorm = normalizePackageArchivePath(key);
+    if (normalizedFullPathMatch == null &&
+        trimmedNorm.isNotEmpty &&
+        keyNorm == trimmedNorm) {
+      normalizedFullPathMatch = key;
+    }
+    if (exactFileNameMatch == null &&
+        (key == fileName || keyNorm == fileName)) {
+      exactFileNameMatch = key;
+    }
+    final keyBase = extractArchiveFileNameFromPackagePath(key);
+    if (exactBasenameMatch == null && keyBase == fileName) {
+      exactBasenameMatch = key;
+    }
+    final keyLower = key.toLowerCase();
+    final keyNormLower = keyNorm.toLowerCase();
+    final keyBaseLower = keyBase.toLowerCase();
+    if ((trimmedNormLower.isNotEmpty && keyNormLower == trimmedNormLower) ||
+        keyLower == targetLower ||
+        keyBaseLower == targetLower) {
+      if (lowerCount == 0) lowerMatch = key;
+      lowerCount++;
+    }
+  }
+
+  if (normalizedFullPathMatch != null) return normalizedFullPathMatch;
+  if (exactFileNameMatch != null) return exactFileNameMatch;
+  if (exactBasenameMatch != null) return exactBasenameMatch;
+  // 仅当大小写无关候选唯一时才回退，防止同目录下大小写混用条目互相串用
+  return lowerCount == 1 ? lowerMatch : null;
+}
+
+MapEntry<String, T>? resolvePackageArchiveFileEntry<T>(
+  String rawPathOrFileName,
+  Map<String, T> entries,
+) {
+  if (entries.isEmpty) return null;
+  final trimmed = rawPathOrFileName.trim();
+  if (trimmed.isEmpty) return null;
+  final fileName = extractArchiveFileNameFromPackagePath(trimmed);
+  if (fileName.isEmpty) return null;
+  if (entries.containsKey(trimmed)) {
+    return MapEntry(trimmed, entries[trimmed] as T);
+  }
+  final resolvedKey = resolvePackageArchiveFileKey(trimmed, entries.keys);
+  if (resolvedKey == null) return null;
+  return MapEntry(resolvedKey, entries[resolvedKey] as T);
 }
 
 Future<bool> isLocalFileEquivalentToPackagePath({
@@ -467,13 +555,21 @@ Future<bool> isLocalFileEquivalentToPackagePath({
     return normalizedLocal == normalizedShared;
   }
   final fileName = extractArchiveFileNameFromPackagePath(normalizedShared);
+  final resolvedAvailableKey = availablePackageFiles != null
+      ? resolvePackageArchiveFileKey(normalizedShared, availablePackageFiles)
+      : null;
   if (treatMissingPackageFileAsNoop &&
       fileName.isNotEmpty &&
-      !(availablePackageFiles?.contains(fileName) ?? false)) {
+      resolvedAvailableKey == null) {
     return true;
   }
   if (normalizedLocal.isEmpty) return false;
-  final expectedHash = packageFileHashes[fileName] ?? '';
+  final hashLookupTarget = resolvedAvailableKey ?? normalizedShared;
+  final expectedHash = resolvePackageArchiveFileEntry(
+        hashLookupTarget,
+        packageFileHashes,
+      )?.value ??
+      '';
   if (expectedHash.isEmpty) {
     return normalizedLocal == normalizedShared;
   }
@@ -536,8 +632,45 @@ Future<bool> isSharedMapEquivalentToLocal(
   return true;
 }
 
+bool isProtectedBuiltinRoleTag(Tag tag) => tag.isSystem && isRoleTeamTag(tag);
+
+int? roleTeamForSharedTag(PackageTagData shared) {
+  if (shared.dimension != TagDimension.role) return null;
+  return roleTagToTeamType(Tag(
+    tagUuid: '',
+    name: shared.name,
+    colorValue: 0,
+    dimension: shared.dimension,
+    mapId: 0,
+  ));
+}
+
+bool isTamperingProtectedBuiltinRoleTag(Tag local, PackageTagData shared) {
+  if (!isProtectedBuiltinRoleTag(local)) return false;
+  final localTeam = roleTagToTeamType(local);
+  return localTeam != null &&
+      (shared.dimension != TagDimension.role ||
+          roleTeamForSharedTag(shared) != localTeam ||
+          !shared.isSystem);
+}
+
+Tag? findProtectedBuiltinRoleTagForShared(
+  Iterable<Tag> mapTags,
+  PackageTagData shared,
+) {
+  final sharedRoleTeam = roleTeamForSharedTag(shared);
+  if (sharedRoleTeam == null) return null;
+  for (final candidate in mapTags) {
+    if (isProtectedBuiltinRoleTag(candidate) &&
+        roleTagToTeamType(candidate) == sharedRoleTeam) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
 String semanticTagKey(int mapId, int dimension, String name) {
-  return '$mapId|$dimension|${name.trim().toLowerCase()}';
+  return '$mapId|$dimension|${TagUuidService.normalizeName(name)}';
 }
 
 bool isTagDifferent(Tag local, PackageTagData shared) {
@@ -582,8 +715,8 @@ List<String> readTagUuids(Map<String, dynamic> item) {
 PackageFavoriteFolderRef? readFavoriteFolderRef(Map<String, dynamic> item) {
   final raw = item['favoriteFolderRef'];
   if (raw is! Map) return null;
-  final mapName = (raw['mapName'] as String? ?? '').trim();
-  final nameKey = normalizeFolderNameKey(raw['nameKey'] as String? ?? '');
+  final mapName = readTrimmedJsonString(raw['mapName']);
+  final nameKey = normalizeFolderNameKey(readJsonString(raw['nameKey']));
   if (mapName.isEmpty || nameKey.isEmpty) return null;
   return PackageFavoriteFolderRef(mapName: mapName, nameKey: nameKey);
 }
@@ -591,12 +724,12 @@ PackageFavoriteFolderRef? readFavoriteFolderRef(Map<String, dynamic> item) {
 PackageImpactGroupRef? readImpactGroupRef(Map<String, dynamic> item) {
   final raw = item['impactGroupRef'];
   if (raw is! Map) return null;
-  final mapName = (raw['mapName'] as String? ?? '').trim();
-  final layerName = (raw['layerName'] as String? ?? '').trim();
-  final name = (raw['name'] as String? ?? '').trim();
-  final type = (raw['type'] as num?)?.toInt();
-  final x = (raw['impactXRatio'] as num?)?.toDouble();
-  final y = (raw['impactYRatio'] as num?)?.toDouble();
+  final mapName = readTrimmedJsonString(raw['mapName']);
+  final layerName = readTrimmedJsonString(raw['layerName']);
+  final name = readTrimmedJsonString(raw['name']);
+  final type = readOptionalJsonInt(raw['type']);
+  final x = readOptionalJsonDouble(raw['impactXRatio']);
+  final y = readOptionalJsonDouble(raw['impactYRatio']);
   if (mapName.isEmpty ||
       layerName.isEmpty ||
       name.isEmpty ||
@@ -725,7 +858,7 @@ Set<String> collectSelectedMapNames(
   for (final entry in preview.grenadesByMap.entries) {
     for (final item in entry.value) {
       if (!selectedUniqueIds.contains(item.uniqueId)) continue;
-      final rawMapName = (item.rawData['mapName'] as String?)?.trim() ?? '';
+      final rawMapName = readTrimmedJsonString(item.rawData['mapName']);
       final mapName = rawMapName.isNotEmpty
           ? rawMapName
           : (item.mapName.trim().isNotEmpty
@@ -858,9 +991,76 @@ Future<LocalTagContext> buildLocalTagContext(
   );
 }
 
+const int _maxDateTimeMilliseconds = 8640000000000000;
+
+String? readOptionalJsonString(Object? value) {
+  return value is String ? value : null;
+}
+
+String readJsonString(Object? value, {String fallback = ''}) {
+  return value is String ? value : fallback;
+}
+
+String readTrimmedJsonString(Object? value, {String fallback = ''}) {
+  return value is String ? value.trim() : fallback;
+}
+
+int? readOptionalJsonInt(Object? value) {
+  return value is num && value.isFinite ? value.toInt() : null;
+}
+
+int readJsonInt(Object? value, {int fallback = 0}) {
+  return readOptionalJsonInt(value) ?? fallback;
+}
+
+double? readOptionalJsonDouble(Object? value) {
+  return value is num && value.isFinite ? value.toDouble() : null;
+}
+
+double readJsonDouble(Object? value, {double fallback = 0.0}) {
+  return readOptionalJsonDouble(value) ?? fallback;
+}
+
+List<dynamic> readJsonList(Object? value) {
+  return value is List ? value : const [];
+}
+
+Map<String, dynamic>? readJsonMap(Object? value) {
+  return value is Map ? Map<String, dynamic>.from(value) : null;
+}
+
+List<Map<String, dynamic>> readJsonMapList(Object? value) {
+  if (value is! List) return const [];
+  return value
+      .whereType<Map>()
+      .map((e) => Map<String, dynamic>.from(e))
+      .toList(growable: false);
+}
+
+DateTime readSafeDateTimeFromMs(int? ms, {DateTime? fallback}) {
+  if (ms == null ||
+      ms < -_maxDateTimeMilliseconds ||
+      ms > _maxDateTimeMilliseconds) {
+    return fallback ?? DateTime.now();
+  }
+  return DateTime.fromMillisecondsSinceEpoch(ms);
+}
+
+String buildImportedMediaCacheKey(
+  String fileName,
+  Map<String, String> packageFileHashes,
+) {
+  if (fileName.isEmpty) return '';
+  final entry = resolvePackageArchiveFileEntry(fileName, packageFileHashes);
+  final resolvedName = entry?.key ?? fileName;
+  final hash = entry?.value ?? '';
+  return '$resolvedName|$hash';
+}
+
 String buildSharedGrenadeDigest(
   Map<String, dynamic> item,
   Map<String, String> packageFileHashes, {
+  Set<String>? availableArchiveFiles,
   bool ignoreFavoriteFields = false,
 }) {
   final normalized = normalizeGrenadePayloadForSync(item);
@@ -868,24 +1068,38 @@ String buildSharedGrenadeDigest(
     normalized.remove('isFavorite');
     normalized.remove('favoriteFolderRef');
   }
-  final sharedSteps = ((normalized['steps'] as List?) ?? const [])
-      .map((e) => Map<String, dynamic>.from(e as Map))
-      .toList(growable: false);
+  final sortedTagUuids = readTagUuids(normalized).toList()..sort();
+  normalized['tagUuids'] =
+      sortedTagUuids.isEmpty ? const <String>[] : sortedTagUuids;
+  final sharedSteps = readJsonMapList(normalized['steps']);
   for (var i = 0; i < sharedSteps.length; i++) {
-    final medias =
-        ((sharedSteps[i]['medias'] as List?) ?? const []).cast<dynamic>();
+    final medias = readJsonMapList(sharedSteps[i]['medias']);
     final normalizedMedias = <Map<String, dynamic>>[];
     for (var j = 0; j < medias.length; j++) {
-      final mediaMap = Map<String, dynamic>.from(medias[j] as Map);
-      final fileName = extractArchiveFileNameFromPackagePath(
-          mediaMap['path'] as String? ?? '');
-      final mediaHash =
-          fileName.isNotEmpty && packageFileHashes.containsKey(fileName)
-              ? packageFileHashes[fileName]!
-              : '';
+      final mediaMap = medias[j];
+      final rawMediaPath = readJsonString(mediaMap['path']);
+      final fileName = extractArchiveFileNameFromPackagePath(rawMediaPath);
+      final extension = p.extension(fileName).toLowerCase();
+      if (fileName.isEmpty || !trackedMediaExtensions.contains(extension)) {
+        continue;
+      }
+      var lookupKey = rawMediaPath;
+      if (availableArchiveFiles != null) {
+        final resolvedKey =
+            resolvePackageArchiveFileKey(rawMediaPath, availableArchiveFiles);
+        if (resolvedKey == null) {
+          continue;
+        }
+        lookupKey = resolvedKey;
+      }
+      final mediaHash = resolvePackageArchiveFileEntry(
+            lookupKey,
+            packageFileHashes,
+          )?.value ??
+          '';
       normalizedMedias.add({
         'type': mediaMap['type'],
-        'sortOrder': (mediaMap['sortOrder'] as num?)?.toInt() ?? j,
+        'sortOrder': readJsonInt(mediaMap['sortOrder'], fallback: j),
         'contentHash': mediaHash,
       });
     }
@@ -915,6 +1129,15 @@ Future<MapLayer?> resolveTargetLayerForImport(
   return map.layers.isNotEmpty ? map.layers.first : null;
 }
 
+Future<Grenade?> findExistingGrenadeByUniqueId(
+  Isar isar,
+  String? importedUniqueId,
+) async {
+  if (importedUniqueId == null || importedUniqueId.isEmpty) return null;
+  final allGrenades = await isar.grenades.where().findAll();
+  return allGrenades.where((g) => g.uniqueId == importedUniqueId).firstOrNull;
+}
+
 Future<Grenade?> findExistingGrenadeForImport(
   Isar isar,
   MapLayer layer, {
@@ -924,9 +1147,8 @@ Future<Grenade?> findExistingGrenadeForImport(
   required double yRatio,
 }) async {
   if (importedUniqueId != null && importedUniqueId.isNotEmpty) {
-    final allGrenades = await isar.grenades.where().findAll();
     final matched =
-        allGrenades.where((g) => g.uniqueId == importedUniqueId).firstOrNull;
+        await findExistingGrenadeByUniqueId(isar, importedUniqueId);
     if (matched != null) return matched;
   }
   if (importedUniqueId == null) {

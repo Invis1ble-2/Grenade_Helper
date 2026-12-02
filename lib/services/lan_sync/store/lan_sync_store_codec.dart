@@ -35,8 +35,34 @@ abstract final class LanSyncStoreCodec {
         .millisecondsSinceEpoch;
   }
 
+  static String? readStringOrNull(Object? raw) {
+    return raw is String ? raw : null;
+  }
+
+  static String readTrimmedString(Object? raw, {String fallback = ''}) {
+    return raw is String ? raw.trim() : fallback;
+  }
+
+  static int? readFiniteIntOrNull(Object? raw) {
+    if (raw is int) return raw;
+    if (raw is num && raw.isFinite) return raw.toInt();
+    return null;
+  }
+
+  static int readFiniteInt(Object? raw, {required int fallback}) {
+    return readFiniteIntOrNull(raw) ?? fallback;
+  }
+
+  static bool readBool(Object? raw, {required bool fallback}) {
+    return raw is bool ? raw : fallback;
+  }
+
   static Map<String, dynamic> toStringKeyMap(Object? raw) {
-    return raw is Map ? Map<String, dynamic>.from(raw) : <String, dynamic>{};
+    if (raw is! Map) return <String, dynamic>{};
+    return {
+      for (final entry in raw.entries)
+        if (entry.key is String) entry.key as String: entry.value,
+    };
   }
 
   static Set<String> normalizeNonEmptySet(Iterable<String>? values) {
@@ -48,9 +74,7 @@ abstract final class LanSyncStoreCodec {
     if (raw == null || raw.trim().isEmpty) return <String, dynamic>{};
     try {
       final decoded = jsonDecode(raw);
-      if (decoded is Map) {
-        return Map<String, dynamic>.from(decoded);
-      }
+      return toStringKeyMap(decoded);
     } catch (_) {}
     return <String, dynamic>{};
   }
@@ -62,7 +86,7 @@ abstract final class LanSyncStoreCodec {
       if (decoded is! List) return const [];
       return decoded
           .whereType<Map>()
-          .map((e) => Map<String, dynamic>.from(e))
+          .map(toStringKeyMap)
           .toList(growable: false);
     } catch (_) {
       return const [];
@@ -73,17 +97,19 @@ abstract final class LanSyncStoreCodec {
     Map<String, dynamic> source, {
     required int maxEntries,
   }) {
+    if (maxEntries <= 0) return <String, dynamic>{};
     final cutoffMs = tombstoneCutoffMs();
-    final entries = <MapEntry<String, Map<String, dynamic>>>[];
+    final entries =
+        <({String key, Map<String, dynamic> value, int deletedAt})>[];
     for (final rawEntry in source.entries) {
       if (rawEntry.value is! Map) continue;
-      final value = Map<String, dynamic>.from(rawEntry.value as Map);
-      final deletedAt = value['deletedAt'] as int?;
+      final value = toStringKeyMap(rawEntry.value);
+      final deletedAt = readFiniteIntOrNull(value['deletedAt']);
       if (deletedAt == null || deletedAt < cutoffMs) continue;
-      entries.add(MapEntry(rawEntry.key, value));
+      value['deletedAt'] = deletedAt;
+      entries.add((key: rawEntry.key, value: value, deletedAt: deletedAt));
     }
-    entries.sort((a, b) =>
-        (b.value['deletedAt'] as int).compareTo(a.value['deletedAt'] as int));
+    entries.sort((a, b) => b.deletedAt.compareTo(a.deletedAt));
     if (entries.length > maxEntries) {
       entries.removeRange(maxEntries, entries.length);
     }
@@ -98,7 +124,7 @@ abstract final class LanSyncStoreCodec {
     required String peerKey,
     required void Function(Map<String, dynamic> peerMap) update,
   }) async {
-    final all = decodeStoredMap(prefs.getString(storageKey));
+    final all = decodeStoredMap(readStringOrNull(prefs.get(storageKey)));
     final peerMap = toStringKeyMap(all[peerKey]);
     update(peerMap);
     all[peerKey] = peerMap;

@@ -17,6 +17,7 @@ class WindowService with TrayListener, WindowListener {
   bool _isOverlayVisible = false;
   bool _targetOverlayVisible = false;
   bool _isMainWindowVisible = true;
+  bool _isMainWindowFocused = false;
   bool _isExiting = false;
   bool _isDisposed = false;
   int _overlayOpEpoch = 0;
@@ -44,6 +45,7 @@ class WindowService with TrayListener, WindowListener {
 
   void setHotkeyService(HotkeyService service) {
     _hotkeyService = service;
+    service.setMainWindowFocused(_isMainWindowFocused);
   }
 
   bool get isOverlayVisible => _isOverlayVisible;
@@ -54,6 +56,13 @@ class WindowService with TrayListener, WindowListener {
   }
 
   bool get isMainWindowVisible => _isMainWindowVisible;
+  bool get isMainWindowFocused => _isMainWindowFocused;
+
+  void _setMainWindowFocused(bool focused) {
+    if (_isMainWindowFocused == focused) return;
+    _isMainWindowFocused = focused;
+    _hotkeyService?.setMainWindowFocused(focused);
+  }
 
   Future<void> init() async {
     if (!SettingsService.isDesktop || _isDisposed) return;
@@ -74,6 +83,15 @@ class WindowService with TrayListener, WindowListener {
       await windowManager.focus();
     });
     if (_isDisposed) return;
+
+    var focused = true;
+    try {
+      focused = await windowManager.isFocused();
+    } catch (_) {
+      focused = true;
+    }
+    if (_isDisposed) return;
+    _setMainWindowFocused(focused);
 
     // 拦截窗口关闭以支持最小化到托盘
     await windowManager.setPreventClose(true);
@@ -157,6 +175,21 @@ class WindowService with TrayListener, WindowListener {
   }
 
   @override
+  void onWindowFocus() {
+    _setMainWindowFocused(true);
+  }
+
+  @override
+  void onWindowBlur() {
+    _setMainWindowFocused(false);
+  }
+
+  @override
+  void onWindowMinimize() {
+    _setMainWindowFocused(false);
+  }
+
+  @override
   void onWindowClose() {
     _guardAsync(_handleWindowClose(), 'onWindowClose');
   }
@@ -170,6 +203,7 @@ class WindowService with TrayListener, WindowListener {
     if (_settings.getCloseToTray()) {
       await windowManager.hide();
       _isMainWindowVisible = false;
+      _setMainWindowFocused(false);
     } else {
       await forceExitApp();
     }
@@ -180,12 +214,14 @@ class WindowService with TrayListener, WindowListener {
     await windowManager.show();
     await windowManager.focus();
     _isMainWindowVisible = true;
+    _setMainWindowFocused(true);
     onShowMainWindow?.call();
   }
 
   Future<void> hideMainWindow() async {
     await windowManager.hide();
     _isMainWindowVisible = false;
+    _setMainWindowFocused(false);
   }
 
   Future<void> showOverlay() {
@@ -320,6 +356,7 @@ class WindowService with TrayListener, WindowListener {
 
   Future<void> dispose() async {
     _isDisposed = true;
+    _setMainWindowFocused(false);
     _beforeCloseDatabaseHooks.clear();
     _removeListeners();
   }

@@ -18,7 +18,7 @@ class MigrationService {
   Future<int> migrateGrenadeUuids() async {
     final allGrenades = await isar.grenades.where().findAll();
     final grenadesNeedingUuid = allGrenades
-        .where((g) => g.uniqueId == null || g.uniqueId!.isEmpty)
+        .where((g) => g.uniqueId == null || g.uniqueId!.trim().isEmpty)
         .toList();
     if (grenadesNeedingUuid.isEmpty) return 0;
 
@@ -48,17 +48,40 @@ class MigrationService {
     final defaultFolderByMap = <int, FavoriteFolder>{};
     final foldersToFix = <FavoriteFolder>[];
     final defaultNameKey = _normalizeName(_defaultFolderName);
+    final foldersByMapAndKey = <String, List<FavoriteFolder>>{};
 
     for (final folder in allFolders) {
-      folderById[folder.id] = folder;
-      final normalized = _normalizeName(folder.name);
+      final normalized = folder.name.trim().isNotEmpty
+          ? _normalizeName(folder.name)
+          : _normalizeName(folder.nameKey);
       if (folder.nameKey != normalized) {
         folder.nameKey = normalized;
         folder.updatedAt = DateTime.now();
         foldersToFix.add(folder);
       }
-      if (normalized == defaultNameKey) {
-        defaultFolderByMap[folder.mapId] = folder;
+      foldersByMapAndKey
+          .putIfAbsent('${folder.mapId}|$normalized', () => <FavoriteFolder>[])
+          .add(folder);
+    }
+
+    final duplicateWinnerById = <int, int>{};
+    final duplicateFolderIdsToDelete = <int>[];
+    for (final group in foldersByMapAndKey.values) {
+      group.sort((a, b) {
+        final orderCmp = a.sortOrder.compareTo(b.sortOrder);
+        if (orderCmp != 0) return orderCmp;
+        final createdCmp = a.createdAt.compareTo(b.createdAt);
+        if (createdCmp != 0) return createdCmp;
+        return a.id.compareTo(b.id);
+      });
+      final winner = group.first;
+      folderById[winner.id] = winner;
+      if (winner.nameKey == defaultNameKey) {
+        defaultFolderByMap[winner.mapId] = winner;
+      }
+      for (final loser in group.skip(1)) {
+        duplicateWinnerById[loser.id] = winner.id;
+        duplicateFolderIdsToDelete.add(loser.id);
       }
     }
 
@@ -76,7 +99,8 @@ class MigrationService {
           await isar.favoriteFolders.filter().mapIdEqualTo(mapId).findAll();
       FavoriteFolder? folder;
       for (final item in folders) {
-        if (_normalizeName(item.name) == defaultNameKey) {
+        if (!duplicateWinnerById.containsKey(item.id) &&
+            _normalizeName(item.name) == defaultNameKey) {
           folder = item;
           break;
         }
@@ -104,57 +128,73 @@ class MigrationService {
     }
 
     final allGrenades = await isar.grenades.where().findAll();
-    if (allGrenades.isEmpty) return 0;
-
-    final layerMapCache = <int, int>{};
-
-    Future<int?> resolveMapId(Grenade grenade) async {
-      await grenade.layer.load();
-      final layer = grenade.layer.value;
-      if (layer == null) return null;
-
-      final cached = layerMapCache[layer.id];
-      if (cached != null) return cached;
-
-      await layer.map.load();
-      final map = layer.map.value;
-      if (map == null) return null;
-      layerMapCache[layer.id] = map.id;
-      return map.id;
-    }
-
     final grenadesToFix = <Grenade>[];
-    for (final grenade in allGrenades) {
-      var changed = false;
-      if (!grenade.isFavorite) {
-        if (grenade.favoriteFolderId != null) {
-          grenade.favoriteFolderId = null;
-          changed = true;
-        }
-      } else {
-        final mapId = await resolveMapId(grenade);
-        if (mapId != null) {
-          final folderId = grenade.favoriteFolderId;
-          final folder = folderId == null ? null : folderById[folderId];
-          if (folderId == null || folder == null || folder.mapId != mapId) {
-            grenade.favoriteFolderId = await ensureDefaultFolderId(mapId);
+    if (allGrenades.isNotEmpty) {
+      final layerMapCache = <int, int>{};
+
+      Future<int?> resolveMapId(Grenade grenade) async {
+        await grenade.layer.load();
+        final layer = grenade.layer.value;
+        if (layer == null) return null;
+
+        final cached = layerMapCache[layer.id];
+        if (cached != null) return cached;
+
+        await layer.map.load();
+        final map = layer.map.value;
+        if (map == null) return null;
+        layerMapCache[layer.id] = map.id;
+        return map.id;
+      }
+
+      for (final grenade in allGrenades) {
+        var changed = false;
+        if (!grenade.isFavorite) {
+          if (grenade.favoriteFolderId != null) {
+            grenade.favoriteFolderId = null;
             changed = true;
           }
+        } else {
+          final mapId = await resolveMapId(grenade);
+          if (mapId == null) {
+            grenade.isFavorite = false;
+            grenade.favoriteFolderId = null;
+            changed = true;
+          } else {
+            var folderId = grenade.favoriteFolderId;
+            final remappedId =
+                folderId == null ? null : duplicateWinnerById[folderId];
+            if (remappedId != null && remappedId != folderId) {
+              folderId = remappedId;
+              grenade.favoriteFolderId = remappedId;
+              changed = true;
+            }
+            final folder = folderId == null ? null : folderById[folderId];
+            if (folderId == null || folder == null || folder.mapId != mapId) {
+              grenade.favoriteFolderId = await ensureDefaultFolderId(mapId);
+              changed = true;
+            }
+          }
+        }
+
+        if (changed) {
+          grenade.updatedAt = DateTime.now();
+          grenadesToFix.add(grenade);
         }
       }
-
-      if (changed) {
-        grenade.updatedAt = DateTime.now();
-        grenadesToFix.add(grenade);
-      }
     }
 
-    if (grenadesToFix.isNotEmpty) {
+    if (grenadesToFix.isNotEmpty || duplicateFolderIdsToDelete.isNotEmpty) {
       await isar.writeTxn(() async {
-        await isar.grenades.putAll(grenadesToFix);
+        if (grenadesToFix.isNotEmpty) {
+          await isar.grenades.putAll(grenadesToFix);
+        }
+        if (duplicateFolderIdsToDelete.isNotEmpty) {
+          await isar.favoriteFolders.deleteAll(duplicateFolderIdsToDelete);
+        }
       });
     }
-    return grenadesToFix.length;
+    return grenadesToFix.length + duplicateFolderIdsToDelete.length;
   }
 
   /// 将迁出当前数据目录的本地媒体路径重定向回当前目录对应文件。

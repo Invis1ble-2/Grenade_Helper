@@ -20,9 +20,13 @@ class OverlayNavigationRunner {
   void start(
     NavigationDirection direction, {
     bool useHeartbeat = true,
+    bool isRepeat = false,
     required VoidCallback onMoveTick,
     required VoidCallback onAllStoppedByHeartbeat,
   }) {
+    if (isRepeat && !_activeDirections.contains(direction)) {
+      return;
+    }
     final now = DateTime.now();
     // 反向按键按下时立即取消原方向，避免轴向抵消滞留
     final opposite = OverlayNavigationGeometry.oppositeDirection(direction);

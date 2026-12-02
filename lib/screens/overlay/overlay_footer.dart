@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import '../../models/overlay_snapshot.dart';
@@ -69,17 +71,21 @@ class OverlayFooter extends StatelessWidget {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              _OverlayNavStepper(
-                text: '道具 ${clusterIndex + 1}/$clusterTotal',
-                onPrev: onPrevGrenade,
-                onNext: onNextGrenade,
-                color: Colors.orange,
+              Flexible(
+                child: _OverlayNavStepper(
+                  text: '道具 ${clusterIndex + 1}/$clusterTotal',
+                  onPrev: onPrevGrenade,
+                  onNext: onNextGrenade,
+                  color: Colors.orange,
+                ),
               ),
-              _OverlayNavStepper(
-                text: '$stepLabel $stepNumber/${steps.length}',
-                onPrev: onPrevStep,
-                onNext: onNextStep,
-                color: Colors.blue,
+              Flexible(
+                child: _OverlayNavStepper(
+                  text: '$stepLabel $stepNumber/${steps.length}',
+                  onPrev: onPrevStep,
+                  onNext: onNextStep,
+                  color: Colors.blue,
+                ),
               ),
             ],
           ),
@@ -119,28 +125,35 @@ class _OverlayNavStepper extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        IconButton(
-          icon: const Icon(Icons.chevron_left, size: 22),
-          color: color,
-          padding: EdgeInsets.zero,
-          constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-          onPressed: onPrev,
-        ),
-        Text(
-          text,
-          style: const TextStyle(color: Colors.white, fontSize: 13),
-        ),
-        IconButton(
-          icon: const Icon(Icons.chevron_right, size: 22),
-          color: color,
-          padding: EdgeInsets.zero,
-          constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-          onPressed: onNext,
-        ),
-      ],
+    return ExcludeFocus(
+      excluding: Platform.isWindows,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IconButton(
+            icon: const Icon(Icons.chevron_left, size: 22),
+            color: color,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+            onPressed: onPrev,
+          ),
+          Flexible(
+            child: Text(
+              text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Colors.white, fontSize: 13),
+            ),
+          ),
+          IconButton(
+            icon: const Icon(Icons.chevron_right, size: 22),
+            color: color,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+            onPressed: onNext,
+          ),
+        ],
+      ),
     );
   }
 }

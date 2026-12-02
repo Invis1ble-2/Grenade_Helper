@@ -6,12 +6,16 @@ import 'package:path/path.dart' as p;
 
 import '../bootstrap/app_globals.dart' show sendOverlayCommand;
 import '../models.dart';
+import 'data/package_sync_helpers.dart' as sync_helpers;
 import 'data_service.dart';
 import 'favorite_folder_service.dart';
 import 'tag_service.dart';
 
 /// 自定义地图级联删除与资源清理服务
 class MapManagementService {
+  static final Map<String, Set<Future<void> Function()>>
+      _pendingDeleteFlushers = <String, Set<Future<void> Function()>>{};
+
   final Isar isar;
   final DataService _dataService;
   final TagService _tagService;
@@ -22,9 +26,60 @@ class MapManagementService {
         _tagService = TagService(isar),
         _favoriteFolderService = FavoriteFolderService(isar);
 
+  static String _buildIsarKey(Isar isar) {
+    try {
+      return '${isar.name}::${isar.directory ?? ''}';
+    } catch (_) {
+      return '${identityHashCode(isar)}';
+    }
+  }
+
+  /// 按 Isar 实例注册待删地图刷新回调
+  static void registerPendingDeleteFlusher(
+    Isar isar,
+    Future<void> Function() flusher,
+  ) {
+    final key = _buildIsarKey(isar);
+    _pendingDeleteFlushers
+        .putIfAbsent(key, () => <Future<void> Function()>{})
+        .add(flusher);
+  }
+
+  /// 按 Isar 实例与精确回调引用注销待删地图刷新回调
+  static void unregisterPendingDeleteFlusher(
+    Isar isar,
+    Future<void> Function() flusher,
+  ) {
+    final key = _buildIsarKey(isar);
+    final flushers = _pendingDeleteFlushers[key];
+    if (flushers != null && flushers.remove(flusher)) {
+      if (flushers.isEmpty) {
+        _pendingDeleteFlushers.remove(key);
+      }
+      return;
+    }
+    // Isar 关闭后键名可能退化，按回调引用兜底移除防泄漏
+    _pendingDeleteFlushers.removeWhere((_, registered) {
+      registered.remove(flusher);
+      return registered.isEmpty;
+    });
+  }
+
+  /// 等待指定 Isar 实例已注册的待删刷新回调全部完成，异常不阻塞后续
+  static Future<void> flushRegisteredPendingDeletes(Isar isar) async {
+    final key = _buildIsarKey(isar);
+    final flushers = _pendingDeleteFlushers[key];
+    if (flushers == null || flushers.isEmpty) return;
+    for (final flusher in List<Future<void> Function()>.of(flushers)) {
+      try {
+        await flusher();
+      } catch (_) {}
+    }
+  }
+
   static bool isCustomMap(GameMap map) => !_isAssetPath(map.backgroundPath);
 
-  static bool _isAssetPath(String path) => path.trim().startsWith('assets/');
+  static bool _isAssetPath(String path) => sync_helpers.isAssetPath(path);
 
   Future<int> deleteCustomMaps(List<GameMap> maps) async {
     final targets = maps.where(isCustomMap).toList(growable: false);

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' show Abi;
 import 'dart:io';
@@ -17,7 +18,11 @@ import 'package:grenade_helper/screens/grenade_detail/detail_badges_and_menus.da
 import 'package:grenade_helper/screens/grenade_detail_screen.dart';
 import 'package:grenade_helper/screens/impact_picker/impact_picker_painters.dart';
 import 'package:grenade_helper/screens/impact_point_picker_screen.dart';
+import 'package:grenade_helper/screens/tag_manager_screen.dart';
 import 'package:grenade_helper/services/area_service.dart';
+import 'package:grenade_helper/services/favorite_folder_service.dart';
+import 'package:grenade_helper/services/tag/builtin_area_importer.dart';
+import 'package:grenade_helper/services/tag/system_tag_ensurer.dart';
 import 'package:grenade_helper/services/tag_service.dart';
 import 'package:grenade_helper/theme/app_design_system.dart';
 import 'package:grenade_helper/widgets/grenade_tag_editor.dart';
@@ -27,6 +32,8 @@ import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:photo_view/photo_view.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+// ignore: depend_on_referenced_packages
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 import 'package:video_player/video_player.dart';
 
 Future<void> _initIsarCoreForTest() async {
@@ -1685,4 +1692,1435 @@ void main() {
       externalFocus.dispose();
     }
   });
+
+  testWidgets(
+      'GrenadeTagEditor 并发删除目标角色标签时不写孤儿关联，且 removeTagFromGrenade 单事务更新并安全退出',
+      timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+    late Directory tempDir;
+    late Isar isar;
+    late GameMap map;
+    late MapLayer layer;
+    late Tag roleAll;
+    late Tag roleCt;
+    late Tag roleT;
+    late Tag customTag;
+    late Grenade grenade;
+
+    await tester.runAsync(() async {
+      tempDir = await Directory.systemTemp.createTemp('gh_role_concurrent_');
+      isar = await _openTestIsar(tempDir, 'role_concurrent_test');
+      map = GameMap(name: 'Mirage', backgroundPath: '');
+      layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      roleAll = Tag(
+        name: '通用',
+        colorValue: 0xFF9C27B0,
+        dimension: TagDimension.role,
+        isSystem: true,
+        sortOrder: 0,
+        mapId: 0,
+      );
+      roleCt = Tag(
+        name: 'CT方',
+        colorValue: 0xFF9C27B0,
+        dimension: TagDimension.role,
+        isSystem: true,
+        sortOrder: 1,
+        mapId: 0,
+      );
+      roleT = Tag(
+        name: 'T方',
+        colorValue: 0xFF9C27B0,
+        dimension: TagDimension.role,
+        isSystem: true,
+        sortOrder: 2,
+        mapId: 0,
+      );
+      customTag = Tag(
+        name: '快烟',
+        colorValue: 0xFF4CAF50,
+        dimension: TagDimension.custom,
+        isSystem: false,
+        sortOrder: 3,
+        mapId: 0,
+      );
+      grenade = Grenade(
+        title: '并发测试道具',
+        type: GrenadeType.smoke,
+        team: TeamType.all,
+        hasLocalEdits: false,
+        xRatio: 0.3,
+        yRatio: 0.4,
+        updated: DateTime(2026, 1, 1),
+      );
+
+      isar.writeTxnSync(() {
+        isar.gameMaps.putSync(map);
+        isar.mapLayers.putSync(layer);
+        map.layers.add(layer);
+        map.layers.saveSync();
+        for (final tag in [roleAll, roleCt, roleT, customTag]) {
+          tag.mapId = map.id;
+        }
+        isar.tags.putAllSync([roleAll, roleCt, roleT, customTag]);
+        isar.grenades.putSync(grenade);
+        grenade.layer.value = layer;
+        grenade.layer.saveSync();
+        isar.grenadeTags.putSync(
+          GrenadeTag(grenadeId: grenade.id, tagId: customTag.id),
+        );
+      });
+    });
+
+    try {
+      final tagService = TagService(isar);
+      final beforeRemove = isar.grenades.getSync(grenade.id)!;
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await tagService.removeTagFromGrenade(grenade.id, customTag.id);
+      });
+      final afterRemove = isar.grenades.getSync(grenade.id)!;
+      expect(
+        isar.grenadeTags.filter().grenadeIdEqualTo(grenade.id).findAllSync(),
+        isEmpty,
+      );
+      expect(afterRemove.hasLocalEdits, isTrue);
+      expect(afterRemove.updatedAt.isAfter(beforeRemove.updatedAt), isTrue);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: GrenadeTagEditor(
+              grenadeId: grenade.id,
+              mapId: map.id,
+              tagService: tagService,
+            ),
+          ),
+        ),
+      );
+      await _pumpUntil(
+        tester,
+        () => find.text('T方').evaluate().isNotEmpty,
+      );
+
+      late Completer<void> mapQueueGate;
+      late Future<void> gateTask;
+      late Future<void> deleteFuture;
+      await tester.runAsync(() async {
+        mapQueueGate = Completer<void>();
+        gateTask = SystemTagEnsurer.runSerializedForMap(
+          isar,
+          map.id,
+          () => mapQueueGate.future,
+        );
+        deleteFuture = tagService.deleteTag(roleT.id);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      });
+
+      await tester.tap(find.text('T方'));
+      await tester.pump();
+
+      await tester.runAsync(() async {
+        mapQueueGate.complete();
+        await gateTask;
+        await deleteFuture;
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+      });
+      await _pumpUntil(
+        tester,
+        () => find.text('T方').evaluate().isEmpty,
+      );
+
+      expect(
+        isar.grenadeTags
+            .filter()
+            .grenadeIdEqualTo(grenade.id)
+            .tagIdEqualTo(roleT.id)
+            .findAllSync(),
+        isEmpty,
+      );
+      expect(isar.grenades.getSync(grenade.id)?.team, TeamType.all);
+
+      // 卸载页面并关闭数据库后调用写接口应安全退出。
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      await tester.runAsync(() async {
+        await isar.close(deleteFromDisk: true);
+        await tagService.removeTagFromGrenade(grenade.id, customTag.id);
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+      expect(tester.takeException(), isNull);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() async {
+        if (isar.isOpen) {
+          await isar.close(deleteFromDisk: true);
+        }
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+    }
+  });
+
+  testWidgets(
+      'FavoriteFolderService.watchMapFavorites 单次初始快照并在关闭数据库后安全退出',
+      timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+    late Directory tempDir;
+    late Isar isar;
+    late GameMap map;
+
+    await tester.runAsync(() async {
+      tempDir = await Directory.systemTemp.createTemp('gh_fav_watch_');
+      isar = await _openTestIsar(tempDir, 'fav_watch_test');
+      map = GameMap(name: 'Mirage', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        map.layers.add(layer);
+        await map.layers.save();
+      });
+    });
+
+    try {
+      final favService = FavoriteFolderService(isar);
+      final snapshots = <List<FolderWithGrenades>>[];
+      late StreamSubscription<List<FolderWithGrenades>> sub;
+      await tester.runAsync(() async {
+        await favService.createFolder(map.id, '常用烟');
+        sub = favService.watchMapFavorites(map.id).listen(snapshots.add);
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+      });
+
+      expect(snapshots, hasLength(1));
+      expect(snapshots.single.map((e) => e.folder.name), ['常用烟']);
+
+      await tester.runAsync(() async {
+        await isar.close(deleteFromDisk: true);
+        await sub.cancel();
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+      expect(tester.takeException(), isNull);
+    } finally {
+      await tester.runAsync(() async {
+        if (isar.isOpen) {
+          await isar.close(deleteFromDisk: true);
+        }
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+    }
+  });
+
+  testWidgets(
+      'R31-04: GrenadeTagEditor 连续切换标签后立即卸载仍应完成队列落盘并触发 onTagsChanged',
+      timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+    late Directory tempDir;
+    late Isar isar;
+    late GameMap map;
+    late MapLayer layer;
+    late Tag roleAll;
+    late Tag roleCt;
+    late Tag roleT;
+    late Tag tagA;
+    late Tag tagB;
+    late Grenade grenade;
+
+    await tester.runAsync(() async {
+      tempDir = await Directory.systemTemp.createTemp('gh_r31_04_toggle_');
+      isar = await _openTestIsar(tempDir, 'r31_04_toggle_test');
+      map = GameMap(name: 'Mirage', backgroundPath: '');
+      layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      roleAll = Tag(
+        name: '通用',
+        colorValue: 0xFF9C27B0,
+        dimension: TagDimension.role,
+        isSystem: true,
+        sortOrder: 2,
+        mapId: 0,
+      );
+      roleCt = Tag(
+        name: 'CT方',
+        colorValue: 0xFF9C27B0,
+        dimension: TagDimension.role,
+        isSystem: true,
+        sortOrder: 1,
+        mapId: 0,
+      );
+      roleT = Tag(
+        name: 'T方',
+        colorValue: 0xFF9C27B0,
+        dimension: TagDimension.role,
+        isSystem: true,
+        sortOrder: 0,
+        mapId: 0,
+      );
+      tagA = Tag(
+        name: '过点烟',
+        colorValue: 0xFF4CAF50,
+        dimension: TagDimension.custom,
+        sortOrder: 3,
+        mapId: 0,
+      );
+      tagB = Tag(
+        name: '单向烟',
+        colorValue: 0xFF2196F3,
+        dimension: TagDimension.custom,
+        sortOrder: 4,
+        mapId: 0,
+      );
+      grenade = Grenade(
+        title: 'VIP 烟',
+        type: GrenadeType.smoke,
+        team: TeamType.all,
+        hasLocalEdits: false,
+        xRatio: 0.3,
+        yRatio: 0.4,
+      );
+
+      isar.writeTxnSync(() {
+        isar.gameMaps.putSync(map);
+        isar.mapLayers.putSync(layer);
+        map.layers.add(layer);
+        map.layers.saveSync();
+        for (final tag in [roleAll, roleCt, roleT, tagA, tagB]) {
+          tag.mapId = map.id;
+        }
+        isar.tags.putAllSync([roleAll, roleCt, roleT, tagA, tagB]);
+        isar.grenades.putSync(grenade);
+        grenade.layer.value = layer;
+        grenade.layer.saveSync();
+      });
+    });
+
+    try {
+      var changeCallbacks = 0;
+      var teamCallbacks = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: GrenadeTagEditor(
+              grenadeId: grenade.id,
+              mapId: map.id,
+              tagService: TagService(isar),
+              grenadeTeam: grenade.team,
+              onTeamChanged: (_) => teamCallbacks++,
+              onTagsChanged: () => changeCallbacks++,
+            ),
+          ),
+        ),
+      );
+      await _pumpUntil(
+        tester,
+        () => find.text('单向烟').evaluate().isNotEmpty,
+      );
+
+      // 卡住地图写队列，确保连续点击全部在卸载前处于排队态。
+      late Completer<void> mapQueueGate;
+      late Future<void> gateTask;
+      await tester.runAsync(() async {
+        mapQueueGate = Completer<void>();
+        gateTask = SystemTagEnsurer.runSerializedForMap(
+          isar,
+          map.id,
+          () => mapQueueGate.future,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      });
+
+      await tester.tap(find.text('过点烟'));
+      await tester.tap(find.text('单向烟'));
+      await tester.tap(find.text('T方'));
+      await tester.pump();
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(find.byType(GrenadeTagEditor), findsNothing);
+
+      await tester.runAsync(() async {
+        mapQueueGate.complete();
+        await gateTask;
+      });
+      await _pumpUntil(tester, () => changeCallbacks == 3);
+
+      final links =
+          isar.grenadeTags.filter().grenadeIdEqualTo(grenade.id).findAllSync();
+      final updatedGrenade = isar.grenades.getSync(grenade.id);
+      expect(links.map((e) => e.tagId).toSet(), {tagA.id, tagB.id, roleT.id});
+      expect(updatedGrenade?.team, TeamType.t);
+      expect(updatedGrenade?.hasLocalEdits, isTrue);
+      expect(changeCallbacks, 3);
+      expect(teamCallbacks, 0);
+      expect(tester.takeException(), isNull);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() async {
+        if (isar.isOpen) {
+          await isar.close(deleteFromDisk: true);
+        }
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+    }
+  });
+
+  testWidgets(
+      'R31-04: 确认快速建标后立即卸载 GrenadeTagEditor 仍应建标绑定并触发 onTagsChanged',
+      timeout: const Timeout(Duration(seconds: 30)), (tester) async {
+    late Directory tempDir;
+    late Isar isar;
+    late GameMap map;
+    late MapLayer layer;
+    late Grenade grenade;
+
+    await tester.runAsync(() async {
+      tempDir = await Directory.systemTemp.createTemp('gh_r31_04_quick_');
+      isar = await _openTestIsar(tempDir, 'r31_04_quick_test');
+      map = GameMap(name: 'Mirage', backgroundPath: '');
+      layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+      grenade = Grenade(
+        title: 'A1 闪光',
+        type: GrenadeType.flash,
+        team: TeamType.all,
+        hasLocalEdits: false,
+        xRatio: 0.2,
+        yRatio: 0.5,
+      );
+
+      isar.writeTxnSync(() {
+        isar.gameMaps.putSync(map);
+        isar.mapLayers.putSync(layer);
+        map.layers.add(layer);
+        map.layers.saveSync();
+        isar.grenades.putSync(grenade);
+        grenade.layer.value = layer;
+        grenade.layer.saveSync();
+      });
+    });
+
+    try {
+      var changeCallbacks = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: GrenadeTagEditor(
+              grenadeId: grenade.id,
+              mapId: map.id,
+              tagService: TagService(isar),
+              grenadeTeam: grenade.team,
+              onTagsChanged: () => changeCallbacks++,
+            ),
+          ),
+        ),
+      );
+      await _pumpUntil(
+        tester,
+        () => find.byIcon(Icons.add_circle_outline).evaluate().isNotEmpty,
+      );
+
+      await tester.tap(find.byIcon(Icons.add_circle_outline));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '瞬爆闪');
+      await tester.pump();
+
+      // 卡住地图写队列，模拟确认创建后立即退出详情页的场景。
+      late Completer<void> mapQueueGate;
+      late Future<void> gateTask;
+      await tester.runAsync(() async {
+        mapQueueGate = Completer<void>();
+        gateTask = SystemTagEnsurer.runSerializedForMap(
+          isar,
+          map.id,
+          () => mapQueueGate.future,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      });
+
+      await tester.tap(find.text('创建'));
+      await tester.pump();
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(find.byType(GrenadeTagEditor), findsNothing);
+
+      await tester.runAsync(() async {
+        mapQueueGate.complete();
+        await gateTask;
+      });
+      await _pumpUntil(tester, () => changeCallbacks == 1);
+
+      final createdTags = isar.tags
+          .filter()
+          .mapIdEqualTo(map.id)
+          .and()
+          .nameEqualTo('瞬爆闪')
+          .findAllSync();
+      expect(createdTags, hasLength(1));
+      final links =
+          isar.grenadeTags.filter().grenadeIdEqualTo(grenade.id).findAllSync();
+      expect(links.map((e) => e.tagId).toSet(), {createdTags.single.id});
+      expect(isar.grenades.getSync(grenade.id)?.hasLocalEdits, isTrue);
+      expect(changeCallbacks, 1);
+      expect(tester.takeException(), isNull);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() async {
+        if (isar.isOpen) {
+          await isar.close(deleteFromDisk: true);
+        }
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+    }
+  });
+
+  group('R33-C3 回归测试', () {
+    test('C3-01: saveCustomDimensionName 持久化失败时不污染内存分组名', () async {
+      final basePrefsStore = SharedPreferencesStorePlatform.instance;
+      addTearDown(() {
+        SharedPreferencesStorePlatform.instance = basePrefsStore;
+        TagDimension.loadFromMap(const {});
+      });
+
+      final tempDir = await Directory.systemTemp.createTemp('gh_c3_01_');
+      final isar = await _openTestIsar(tempDir, 'c3_01_test');
+      try {
+        final store = _ConfigurableFaultPrefsStore();
+        SharedPreferencesStorePlatform.instance = store;
+        final ensurer = SystemTagEnsurer(isar);
+
+        await ensurer.saveCustomDimensionName(TagDimension.role, '初始阵营');
+        expect(TagDimension.getName(TagDimension.role), '初始阵营');
+
+        store.failSet = true;
+        await expectLater(
+          ensurer.saveCustomDimensionName(TagDimension.role, '脏分组名'),
+          throwsStateError,
+        );
+        expect(TagDimension.getName(TagDimension.role), '初始阵营');
+        final persistedAfterSetFail =
+            (await store.getAll())['flutter.tag_service.custom_dimension_names.v1']
+                as String?;
+        expect(persistedAfterSetFail, isNotNull);
+        expect(jsonDecode(persistedAfterSetFail!)['0'], '初始阵营');
+
+        store.failSet = false;
+        store.failRemove = true;
+        await expectLater(
+          ensurer.saveCustomDimensionName(TagDimension.role, ''),
+          throwsStateError,
+        );
+        expect(TagDimension.getName(TagDimension.role), '初始阵营');
+      } finally {
+        if (isar.isOpen) {
+          await isar.close(deleteFromDisk: true);
+        }
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      }
+    });
+
+    testWidgets(
+      'C3-02: 目标并发删除时不误更新选中态与回调，且写入异常被安全提示不抛出未捕获异步异常',
+      timeout: const Timeout(Duration(seconds: 30)),
+      (tester) async {
+        late Directory tempDir;
+        late Isar isar;
+        late GameMap map;
+        late MapLayer layer;
+        late Tag tagDeleted;
+        late Tag tagBound;
+        late Tag tagFail;
+        late Grenade grenade;
+
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_c3_02_');
+          isar = await _openTestIsar(tempDir, 'c3_02_test');
+          map = GameMap(name: 'Mirage', backgroundPath: '');
+          layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          tagDeleted = Tag(
+            name: '并发被删标签',
+            colorValue: 0xFF4CAF50,
+            dimension: TagDimension.custom,
+            sortOrder: 0,
+            mapId: 0,
+          );
+          tagBound = Tag(
+            name: '已绑定标签',
+            colorValue: 0xFF2196F3,
+            dimension: TagDimension.custom,
+            sortOrder: 1,
+            mapId: 0,
+          );
+          tagFail = Tag(
+            name: '异常标签',
+            colorValue: 0xFFFF9800,
+            dimension: TagDimension.custom,
+            sortOrder: 2,
+            mapId: 0,
+          );
+          grenade = Grenade(
+            title: 'A 点烟',
+            type: GrenadeType.smoke,
+            team: TeamType.all,
+            xRatio: 0.3,
+            yRatio: 0.4,
+          );
+
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            map.layers.add(layer);
+            await map.layers.save();
+            for (final t in [tagDeleted, tagBound, tagFail]) {
+              t.mapId = map.id;
+            }
+            await isar.tags.putAll([tagDeleted, tagBound, tagFail]);
+            await isar.grenades.put(grenade);
+            grenade.layer.value = layer;
+            await grenade.layer.save();
+            await isar.grenadeTags.put(
+              GrenadeTag(grenadeId: grenade.id, tagId: tagBound.id),
+            );
+          });
+        });
+
+        try {
+          var changeCount = 0;
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: AppTheme.dark(),
+              home: Scaffold(
+                body: GrenadeTagEditor(
+                  grenadeId: grenade.id,
+                  mapId: map.id,
+                  tagService: TagService(isar),
+                  onTagsChanged: () => changeCount++,
+                ),
+              ),
+            ),
+          );
+          await _pumpUntil(
+            tester,
+            () => find.text('并发被删标签').evaluate().isNotEmpty,
+          );
+          expect(find.text('1 个已选'), findsOneWidget);
+
+          // 卡住写队列并并发删除 tagDeleted，随后点击该标签不应假选中或触发回调。
+          late Completer<void> queueGate;
+          late Future<void> gateTask;
+          await tester.runAsync(() async {
+            queueGate = Completer<void>();
+            gateTask = SystemTagEnsurer.runSerializedForMap(
+              isar,
+              map.id,
+              () => queueGate.future,
+            );
+            await isar.writeTxn(() async {
+              await isar.tags.delete(tagDeleted.id);
+            });
+          });
+
+          await tester.tap(find.text('并发被删标签'));
+          await tester.pump();
+
+          await tester.runAsync(() async {
+            queueGate.complete();
+            await gateTask;
+            await Future<void>.delayed(const Duration(milliseconds: 50));
+          });
+          await tester.pump();
+
+          expect(changeCount, 0);
+          expect(
+            isar.grenadeTags
+                .filter()
+                .grenadeIdEqualTo(grenade.id)
+                .tagIdEqualTo(tagDeleted.id)
+                .findAllSync(),
+            isEmpty,
+          );
+          expect(find.text('1 个已选'), findsOneWidget);
+
+          // 并发删除道具后点击已绑定标签试图移除，不应减少选中态或误触发回调。
+          await tester.runAsync(() async {
+            await isar.writeTxn(() async {
+              await isar.grenades.delete(grenade.id);
+            });
+          });
+          await tester.tap(find.text('已绑定标签'));
+          await tester.pump();
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)),
+          );
+          await tester.pump();
+          expect(changeCount, 0);
+          expect(find.text('1 个已选'), findsOneWidget);
+
+          // 注入写入异常时 unawaited(_toggleTag) 应安全捕获并弹提示，不抛未捕获异常。
+          final failingService = _FailingAddTagService(isar);
+          var failWidgetChanges = 0;
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: AppTheme.dark(),
+              home: Scaffold(
+                body: GrenadeTagEditor(
+                  key: const ValueKey('failing_toggle_editor'),
+                  grenadeId: grenade.id,
+                  mapId: map.id,
+                  tagService: failingService,
+                  onTagsChanged: () => failWidgetChanges++,
+                ),
+              ),
+            ),
+          );
+          await _pumpUntil(
+            tester,
+            () => find.text('异常标签').evaluate().isNotEmpty,
+          );
+          await tester.tap(find.text('异常标签'));
+          await _pumpUntil(
+            tester,
+            () => find.textContaining('模拟绑定异常').evaluate().isNotEmpty,
+          );
+          expect(find.textContaining('模拟绑定异常'), findsOneWidget);
+          expect(failWidgetChanges, 0);
+          expect(tester.takeException(), isNull);
+        } finally {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.runAsync(() async {
+            if (isar.isOpen) {
+              await isar.close(deleteFromDisk: true);
+            }
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+        }
+      },
+    );
+
+    testWidgets(
+      'C3-03: updateTag 与 _editTag 在 writeTxn 提交成功前不原地修改传入 Tag 字段',
+      timeout: const Timeout(Duration(seconds: 30)),
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        late Directory tempDir;
+        late Isar isar;
+        late GameMap map;
+        late Tag sysTag;
+        late Tag duplicateTarget;
+
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_c3_03_');
+          isar = await _openTestIsar(tempDir, 'c3_03_test');
+          map = GameMap(name: 'Mirage', backgroundPath: '');
+          sysTag = Tag(
+            tagUuid: 'sys-uuid-a1',
+            name: '系统点位',
+            colorValue: 0xFF4CAF50,
+            dimension: TagDimension.area,
+            isSystem: true,
+            sortOrder: 0,
+            mapId: 0,
+          );
+          duplicateTarget = Tag(
+            tagUuid: 'custom-uuid-b1',
+            name: '已有区域',
+            colorValue: 0xFF2196F3,
+            dimension: TagDimension.area,
+            isSystem: false,
+            sortOrder: 1,
+            mapId: 0,
+          );
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            sysTag.mapId = map.id;
+            duplicateTarget.mapId = map.id;
+            await isar.tags.putAll([sysTag, duplicateTarget]);
+          });
+        });
+
+        try {
+          final originalUpdatedAt = DateTime(2025, 1, 1);
+          final editedInput = Tag(
+            tagUuid: sysTag.tagUuid,
+            name: '新自定义名',
+            colorValue: 0xFFFF5722,
+            dimension: TagDimension.custom,
+            isSystem: true,
+            sortOrder: 0,
+            mapId: map.id,
+            updated: originalUpdatedAt,
+          )..id = sysTag.id;
+
+          final failingTxnIsar = _C3InterceptIsar(
+            isar,
+            onWriteTxn: <T>(run) async {
+              throw StateError('模拟事务失败');
+            },
+          );
+          await tester.runAsync(() async {
+            await expectLater(
+              TagService(failingTxnIsar).updateTag(editedInput),
+              throwsStateError,
+            );
+          });
+          expect(editedInput.isSystem, isTrue);
+          expect(editedInput.tagUuid, 'sys-uuid-a1');
+          expect(editedInput.updatedAt, originalUpdatedAt);
+          expect(isar.tags.getSync(sysTag.id)?.name, '系统点位');
+          expect(isar.tags.getSync(sysTag.id)?.isSystem, isTrue);
+
+          // 校验 TagManagerScreen._editTag 重名失败时，列表中的原 tag 对象保持干净未脏改。
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: MaterialApp(
+                theme: AppTheme.dark(),
+                home: TagManagerScreen(mapId: map.id, mapName: map.name),
+              ),
+            ),
+          );
+          await _pumpUntil(
+            tester,
+            () =>
+                find.byType(CircularProgressIndicator).evaluate().isEmpty &&
+                find.text('系统点位').evaluate().isNotEmpty,
+          );
+
+          await tester.ensureVisible(find.text('系统点位'));
+          await tester.pump();
+          await tester.tap(find.text('系统点位'));
+          await _pumpUntil(
+            tester,
+            () => find.byType(AlertDialog).evaluate().isNotEmpty,
+          );
+          await tester.enterText(
+            find.descendant(
+              of: find.byType(AlertDialog),
+              matching: find.byType(TextField),
+            ).first,
+            '已有区域',
+          );
+          await tester.pump();
+          await tester.tap(
+            find.descendant(
+              of: find.byType(AlertDialog),
+              matching: find.text('保存'),
+            ),
+          );
+          await _pumpUntil(
+            tester,
+            () => find.textContaining('当前分组下已存在同名标签').evaluate().isNotEmpty,
+          );
+
+          expect(find.textContaining('当前分组下已存在同名标签'), findsOneWidget);
+          expect(find.text('系统点位'), findsOneWidget);
+          expect(isar.tags.getSync(sysTag.id)?.name, '系统点位');
+          expect(tester.takeException(), isNull);
+        } finally {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.runAsync(() async {
+            if (isar.isOpen) {
+              await isar.close(deleteFromDisk: true);
+            }
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+        }
+      },
+    );
+
+    testWidgets(
+      'C3-04: _loadData 在读取异常与关库/空快照下必复位 _isLoading，不再卡在加载圈',
+      timeout: const Timeout(Duration(seconds: 30)),
+      (tester) async {
+        late Directory tempDir;
+        late Isar isar;
+        late GameMap map;
+        late Grenade grenade;
+
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_c3_04_');
+          isar = await _openTestIsar(tempDir, 'c3_04_test');
+          map = GameMap(name: 'Mirage', backgroundPath: '');
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          grenade = Grenade(
+            title: '加载测试',
+            type: GrenadeType.smoke,
+            team: TeamType.all,
+            xRatio: 0.2,
+            yRatio: 0.2,
+          );
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            map.layers.add(layer);
+            await map.layers.save();
+            await isar.grenades.put(grenade);
+            grenade.layer.value = layer;
+            await grenade.layer.save();
+          });
+        });
+
+        try {
+          // 1) 读取标签抛异常时复位加载圈并显示错误提示。
+          final failLoadService = _FailingLoadTagService(isar);
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: AppTheme.dark(),
+              home: Scaffold(
+                body: GrenadeTagEditor(
+                  grenadeId: grenade.id,
+                  mapId: map.id,
+                  tagService: failLoadService,
+                ),
+              ),
+            ),
+          );
+          await _pumpUntil(
+            tester,
+            () => find.byType(CircularProgressIndicator).evaluate().isEmpty,
+          );
+          expect(find.byType(CircularProgressIndicator), findsNothing);
+          expect(find.textContaining('模拟加载异常'), findsOneWidget);
+          expect(tester.takeException(), isNull);
+
+          // 2) 加载门闸挂起期间关闭数据库（snapshot == null），应安全复位 _isLoading。
+          final gatedLoadService = _GatedLoadTagService(isar);
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: AppTheme.dark(),
+              home: Scaffold(
+                body: GrenadeTagEditor(
+                  key: const ValueKey('gated_editor'),
+                  grenadeId: grenade.id,
+                  mapId: map.id,
+                  tagService: gatedLoadService,
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          expect(find.byType(CircularProgressIndicator), findsOneWidget);
+
+          await tester.runAsync(() async {
+            await isar.close(deleteFromDisk: true);
+            gatedLoadService.loadGate.complete();
+          });
+          await _pumpUntil(
+            tester,
+            () => find.byType(CircularProgressIndicator).evaluate().isEmpty,
+          );
+          expect(find.byType(CircularProgressIndicator), findsNothing);
+          expect(tester.takeException(), isNull);
+        } finally {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.runAsync(() async {
+            if (isar.isOpen) {
+              await isar.close(deleteFromDisk: true);
+            }
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+        }
+      },
+    );
+
+    test(
+      'C3-05: forceOverwrite 仅在 writeTxn 成功后清黑名单，且 deleteTag 优先落盘黑名单并对墓碑容错',
+      () async {
+        final basePrefsStore = SharedPreferencesStorePlatform.instance;
+        addTearDown(() => SharedPreferencesStorePlatform.instance = basePrefsStore);
+
+        final tempDir = await Directory.systemTemp.createTemp('gh_c3_05_');
+        final isar = await _openTestIsar(tempDir, 'c3_05_test');
+        try {
+          final store = _ConfigurableFaultPrefsStore();
+          SharedPreferencesStorePlatform.instance = store;
+
+          final map = GameMap(name: 'Mirage', backgroundPath: '');
+          final layer = MapLayer(
+            name: 'Default',
+            assetPath: 'assets/maps/mirage.png',
+            sortOrder: 0,
+          );
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            map.layers.add(layer);
+            await map.layers.save();
+          });
+
+          // 1) 初始化系统标签与内置区域后删除带预设区域的标签，检查防复活黑名单。
+          final ensurer = SystemTagEnsurer(isar);
+          final importer = BuiltinAreaImporter(isar);
+          await ensurer.ensureForAllMaps();
+          await importer.initializeForAllMaps();
+
+          final areaTag = await isar.tags
+              .filter()
+              .mapIdEqualTo(map.id)
+              .dimensionEqualTo(TagDimension.area)
+              .nameEqualTo('Jungle')
+              .findFirst();
+          expect(areaTag, isNotNull);
+          final deletedUuid = areaTag!.tagUuid;
+
+          // 模拟墓碑写入抛错，deleteTag 仍应先落盘防复活黑名单并完成本地删除。
+          store.failKeySubstring = 'lan_sync_entity_tombstones_v1';
+          await TagService(isar).deleteTag(areaTag.id, deleteRelatedAreas: true);
+
+          expect(await isar.tags.get(areaTag.id), isNull);
+          expect(
+            await ensurer.loadDeletedSystemTagUuids(map.id),
+            contains(deletedUuid.trim().toLowerCase()),
+          );
+          expect(await ensurer.loadDeletedBuiltinAreaKeys(map.id), isNotEmpty);
+
+          // 普通启动确保不会复活已删系统标签。
+          await ensurer.ensureForAllMaps();
+          final resurrected = await isar.tags
+              .filter()
+              .mapIdEqualTo(map.id)
+              .tagUuidEqualTo(deletedUuid)
+              .findFirst();
+          expect(resurrected, isNull);
+
+          // 2) forceOverwrite 时若 writeTxn 抛错，不得提前清除删除黑名单。
+          store.failKeySubstring = null;
+          final failingImporterIsar = _C3InterceptIsar(
+            isar,
+            onWriteTxn: <T>(run) async {
+              throw StateError('模拟导入事务失败');
+            },
+          );
+          await expectLater(
+            BuiltinAreaImporter(failingImporterIsar)
+                .initializeForAllMaps(forceOverwrite: true),
+            throwsStateError,
+          );
+          expect(
+            await ensurer.loadDeletedSystemTagUuids(map.id),
+            contains(deletedUuid.trim().toLowerCase()),
+          );
+          expect(await ensurer.loadDeletedBuiltinAreaKeys(map.id), isNotEmpty);
+
+          // 正常 forceOverwrite 成功后才清除删除黑名单并恢复标签。
+          await importer.initializeForAllMaps(forceOverwrite: true);
+          expect(await ensurer.loadDeletedSystemTagUuids(map.id), isEmpty);
+          expect(await ensurer.loadDeletedBuiltinAreaKeys(map.id), isEmpty);
+          final restored = await isar.tags
+              .filter()
+              .mapIdEqualTo(map.id)
+              .tagUuidEqualTo(deletedUuid)
+              .findFirst();
+          expect(restored, isNotNull);
+        } finally {
+          if (isar.isOpen) {
+            await isar.close(deleteFromDisk: true);
+          }
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        }
+      },
+    );
+
+    test(
+      'R50-G4 Bug#14 TagService 维护 TagDimension.role 与 Grenade.team 双向一致性',
+      () async {
+        final tempDir =
+            await Directory.systemTemp.createTemp('gh_r50_g4_role_sync_');
+        final isar = await _openTestIsar(
+          tempDir,
+          'r50_g4_role_sync_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        try {
+          final map = GameMap(name: 'Mirage', backgroundPath: '');
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          late Tag roleAll;
+          late Tag roleCt;
+          late Tag roleT;
+          late Tag customRole;
+          late Tag customTag;
+          late Grenade g1;
+          late Grenade g2;
+
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            map.layers.add(layer);
+            await map.layers.save();
+
+            roleAll = Tag(
+              name: '通用',
+              colorValue: 0xFF9C27B0,
+              dimension: TagDimension.role,
+              isSystem: true,
+              sortOrder: 0,
+              mapId: map.id,
+            );
+            roleCt = Tag(
+              name: 'CT方',
+              colorValue: 0xFF9C27B0,
+              dimension: TagDimension.role,
+              isSystem: true,
+              sortOrder: 1,
+              mapId: map.id,
+            );
+            roleT = Tag(
+              name: 'T方',
+              colorValue: 0xFF9C27B0,
+              dimension: TagDimension.role,
+              isSystem: true,
+              sortOrder: 2,
+              mapId: map.id,
+            );
+            customRole = Tag(
+              name: '狙击手',
+              colorValue: 0xFF2196F3,
+              dimension: TagDimension.role,
+              isSystem: false,
+              sortOrder: 3,
+              mapId: map.id,
+            );
+            customTag = Tag(
+              name: '过点烟',
+              colorValue: 0xFF4CAF50,
+              dimension: TagDimension.custom,
+              isSystem: false,
+              sortOrder: 4,
+              mapId: map.id,
+            );
+            await isar.tags.putAll([
+              roleAll,
+              roleCt,
+              roleT,
+              customRole,
+              customTag,
+            ]);
+
+            g1 = Grenade(
+              title: '双向同步道具1',
+              type: GrenadeType.smoke,
+              team: TeamType.all,
+              hasLocalEdits: false,
+              xRatio: 0.3,
+              yRatio: 0.3,
+            );
+            g2 = Grenade(
+              title: '双向同步道具2',
+              type: GrenadeType.flash,
+              team: TeamType.t,
+              hasLocalEdits: false,
+              xRatio: 0.5,
+              yRatio: 0.5,
+            );
+            await isar.grenades.putAll([g1, g2]);
+            g1.layer.value = layer;
+            g2.layer.value = layer;
+            await g1.layer.save();
+            await g2.layer.save();
+          });
+
+          final tagService = TagService(isar);
+
+          // 1) addTagToGrenade 互斥切换角色标签并同步 team，脏数据同标重绑亦修正 team。
+          await tagService.addTagToGrenade(g1.id, roleCt.id);
+          expect((await isar.grenades.get(g1.id))!.team, TeamType.ct);
+          expect(await tagService.getGrenadeTagIds(g1.id), {roleCt.id});
+
+          await tagService.addTagToGrenade(g1.id, roleT.id);
+          expect((await isar.grenades.get(g1.id))!.team, TeamType.t);
+          expect(await tagService.getGrenadeTagIds(g1.id), {roleT.id});
+
+          await isar.writeTxn(() async {
+            final dirty = (await isar.grenades.get(g1.id))!;
+            dirty.team = TeamType.all;
+            await isar.grenades.put(dirty);
+          });
+          await tagService.addTagToGrenade(g1.id, roleT.id);
+          expect((await isar.grenades.get(g1.id))!.team, TeamType.t);
+
+          // 2) removeTagFromGrenade 移除生效角色标签后 team 回到 all 且不补插通用。
+          await tagService.removeTagFromGrenade(g1.id, roleT.id);
+          expect((await isar.grenades.get(g1.id))!.team, TeamType.all);
+          expect(await tagService.getGrenadeTagIds(g1.id), isEmpty);
+
+          // 3) setGrenadeTags 互斥保留单个角色标签并在全摘除时归位 all。
+          await tagService.setGrenadeTags(
+            g1.id,
+            {roleCt.id, roleT.id, customTag.id},
+          );
+          expect(
+            await tagService.getGrenadeTagIds(g1.id),
+            {roleT.id, customTag.id},
+          );
+          expect((await isar.grenades.get(g1.id))!.team, TeamType.t);
+
+          await tagService.setGrenadeTags(g1.id, {customTag.id});
+          expect(await tagService.getGrenadeTagIds(g1.id), {customTag.id});
+          expect((await isar.grenades.get(g1.id))!.team, TeamType.all);
+
+          // 4) updateTag 改维度/改名导致角色映射变化时同步修正道具 team 与互斥标签。
+          await tagService.addTagToGrenade(g1.id, customRole.id);
+          await tagService.addTagToGrenade(g1.id, roleT.id);
+          customRole.name = 'CT';
+          await tagService.updateTag(customRole);
+          expect((await isar.grenades.get(g1.id))!.team, TeamType.ct);
+          expect(
+            await tagService.getGrenadeTagIds(g1.id),
+            {customTag.id, customRole.id},
+          );
+
+          customRole
+            ..name = '已转普通'
+            ..dimension = TagDimension.custom;
+          await tagService.updateTag(customRole);
+          expect((await isar.grenades.get(g1.id))!.team, TeamType.all);
+
+          // 5) deleteTag 删除角色标签后受影响道具 team 回退为 all。
+          await tagService.addTagToGrenade(g2.id, roleCt.id);
+          expect((await isar.grenades.get(g2.id))!.team, TeamType.ct);
+          await tagService.deleteTag(roleCt.id);
+          expect((await isar.grenades.get(g2.id))!.team, TeamType.all);
+        } finally {
+          await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        }
+      },
+    );
+  });
+
+  group('R53 roleTagToTeamType 全角与空白容错回归', () {
+    test('R53 roleTagToTeamType 兼容全角字母、全半角空格及大小写混合', () {
+      Tag makeRole(String name, {int dimension = TagDimension.role}) => Tag(
+            name: name,
+            colorValue: 0xFF9C27B0,
+            dimension: dimension,
+            mapId: 1,
+          );
+
+      expect(roleTagToTeamType(makeRole('ＣＴ')), TeamType.ct);
+      expect(roleTagToTeamType(makeRole('\u3000ｃｔ方 ')), TeamType.ct);
+      expect(roleTagToTeamType(makeRole('\u3000Ｔ\u3000')), TeamType.t);
+      expect(roleTagToTeamType(makeRole('  ｔ方\u3000')), TeamType.t);
+      expect(roleTagToTeamType(makeRole('\u3000通用 ')), TeamType.all);
+      expect(roleTagToTeamType(makeRole('ＣＴ 方')), isNull);
+      expect(
+        roleTagToTeamType(
+          makeRole('ＣＴ', dimension: TagDimension.custom),
+        ),
+        isNull,
+      );
+    });
+  });
+
+  group('R56 SelectableGrenadeListItem 窄屏 _MetaText 溢出回归', () {
+    testWidgets(
+      'R56 SelectableGrenadeListItem renders without RenderFlex overflow under narrow constraints and long meta labels',
+      timeout: const Timeout(Duration(seconds: 30)),
+      (tester) async {
+        late Directory tempDir;
+        late Isar isar;
+        late Grenade grenade;
+
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_r56_');
+          isar = await _openTestIsar(tempDir, 'r56_test');
+          final map = GameMap(
+            name: '超长测试地图名称_VeryLongCompetitiveMapNameForOverflowCheck',
+            backgroundPath: '',
+          );
+          final layer = MapLayer(
+            name: '超长测试层级名称_VeryLongFloorLayerNameForNarrowCardLayout',
+            assetPath: '',
+            sortOrder: 0,
+          );
+          grenade = Grenade(
+            title: '超长道具标题用于验证窄屏下的卡片排版与截断效果是否正常',
+            type: GrenadeType.wallbang,
+            xRatio: 0.1,
+            yRatio: 0.1,
+          )
+            ..author = '超长作者名称_VeryLongAuthorNameForMetaTextOverflowCheck'
+            ..impactXRatio = 0.5
+            ..impactYRatio = 0.5;
+
+          isar.writeTxnSync(() {
+            isar.gameMaps.putSync(map);
+            isar.mapLayers.putSync(layer);
+            map.layers.add(layer);
+            map.layers.saveSync();
+            isar.grenades.putSync(grenade);
+            grenade.layer.value = layer;
+            grenade.layer.saveSync();
+          });
+        });
+
+        final capturedErrors = <FlutterErrorDetails>[];
+        final prevOnError = FlutterError.onError;
+        FlutterError.onError = (details) {
+          capturedErrors.add(details);
+          prevOnError?.call(details);
+        };
+
+        try {
+          // 320px/304px 卡片宽度下 Wrap 区域剩余宽度窄于 160px，验证内部 _MetaText 不溢出
+          for (final width in [320.0, 304.0]) {
+            await tester.pumpWidget(
+              MaterialApp(
+                theme: AppTheme.dark(),
+                home: Scaffold(
+                  body: Align(
+                    alignment: Alignment.topLeft,
+                    child: SizedBox(
+                      width: width,
+                      child: SelectableGrenadeListItem(
+                        grenade: grenade,
+                        selected: width == 320.0,
+                        onChanged: (_) {},
+                        onPreview: () {},
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            );
+            await tester.pump();
+            expect(tester.takeException(), isNull);
+          }
+
+          expect(
+            capturedErrors.where(
+              (d) => d.exceptionAsString().contains('RenderFlex'),
+            ),
+            isEmpty,
+          );
+          expect(find.text('穿线'), findsOneWidget);
+        } finally {
+          FlutterError.onError = prevOnError;
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.runAsync(() async {
+            await isar.close(deleteFromDisk: true);
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+        }
+      },
+    );
+  });
+}
+
+class _ConfigurableFaultPrefsStore extends InMemorySharedPreferencesStore {
+  bool failSet = false;
+  bool failRemove = false;
+  String? failKeySubstring;
+
+  _ConfigurableFaultPrefsStore() : super.empty();
+
+  @override
+  Future<bool> setValue(String valueType, String key, Object value) {
+    if (failSet ||
+        (failKeySubstring != null && key.contains(failKeySubstring!))) {
+      if (failKeySubstring != null && key.contains(failKeySubstring!)) {
+        return Future<bool>.error(StateError('模拟墓碑写入异常'));
+      }
+      return Future<bool>.value(false);
+    }
+    return super.setValue(valueType, key, value);
+  }
+
+  @override
+  Future<bool> remove(String key) {
+    if (failRemove) {
+      return Future<bool>.value(false);
+    }
+    return super.remove(key);
+  }
+}
+
+class _FailingAddTagService extends TagService {
+  _FailingAddTagService(super.isar);
+
+  @override
+  Future<void> addTagToGrenade(int grenadeId, int tagId) {
+    return Future<void>.error(StateError('模拟绑定异常'));
+  }
+}
+
+class _FailingLoadTagService extends TagService {
+  _FailingLoadTagService(super.isar);
+
+  @override
+  Future<List<Tag>> getAllTags(int mapId) {
+    return Future<List<Tag>>.error(StateError('模拟加载异常'));
+  }
+}
+
+class _GatedLoadTagService extends TagService {
+  final Completer<void> loadGate = Completer<void>();
+
+  _GatedLoadTagService(super.isar);
+
+  @override
+  Future<List<Tag>> getAllTags(int mapId) async {
+    await loadGate.future;
+    return super.getAllTags(mapId);
+  }
+}
+
+class _C3InterceptIsar implements Isar {
+  final Isar _real;
+  final Future<T> Function<T>(Future<T> Function() run)? onWriteTxn;
+
+  _C3InterceptIsar(this._real, {this.onWriteTxn});
+
+  @override
+  bool get isOpen => _real.isOpen;
+
+  @override
+  String get name => _real.name;
+
+  @override
+  String? get directory => _real.directory;
+
+  @override
+  IsarCollection<T> collection<T>() => _real.collection<T>();
+
+  @override
+  Future<T> writeTxn<T>(
+    Future<T> Function() callback, {
+    bool silent = false,
+  }) {
+    final handler = onWriteTxn;
+    if (handler != null) {
+      return handler<T>(() => _real.writeTxn(callback, silent: silent));
+    }
+    return _real.writeTxn(callback, silent: silent);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

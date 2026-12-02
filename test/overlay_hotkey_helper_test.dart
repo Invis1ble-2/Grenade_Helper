@@ -1374,6 +1374,40 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+
+  group('R53 HotkeyConfig.fromJson 容错回归', () {
+    test('R53-A3 HotkeyConfig.fromJson 缺失 modifierIds 与脏类型字段安全降级回退', () {
+      final noModifiers = HotkeyConfig.fromJson({
+        'keyId': LogicalKeyboardKey.keyF.keyId,
+      });
+      expect(noModifiers.key, LogicalKeyboardKey.keyF);
+      expect(noModifiers.modifiers, isEmpty);
+
+      final dirtyAll = HotkeyConfig.fromJson({
+        'keyId': 'not-an-int',
+        'modifierIds': 'not-a-list',
+      });
+      expect(dirtyAll.key, LogicalKeyboardKey.keyG);
+      expect(dirtyAll.modifiers, isEmpty);
+
+      final mixedModifiers = HotkeyConfig.fromJson({
+        'keyId': LogicalKeyboardKey.keyK.keyId.toString(),
+        'modifierIds': [
+          null,
+          'bad',
+          -999,
+          LogicalKeyboardKey.keyA.keyId,
+          LogicalKeyboardKey.control.keyId,
+          LogicalKeyboardKey.shiftLeft.keyId,
+        ],
+      });
+      expect(mixedModifiers.key, LogicalKeyboardKey.keyK);
+      expect(
+        mixedModifiers.modifiers,
+        equals({LogicalKeyboardKey.control, LogicalKeyboardKey.shiftLeft}),
+      );
+    });
+  });
 }
 
 class _FailingOnceQueueHotkeyService extends HotkeyService {

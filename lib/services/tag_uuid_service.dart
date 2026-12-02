@@ -38,7 +38,23 @@ class TagUuidService {
     return _normalize(mapName);
   }
 
-  static String _normalize(String value) {
-    return value.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+  static String normalizeName(String value) {
+    final buffer = StringBuffer();
+    for (final codeUnit in value.codeUnits) {
+      if (codeUnit == 0x3000) {
+        buffer.writeCharCode(0x20);
+      } else if (codeUnit >= 0xFF01 && codeUnit <= 0xFF5E) {
+        buffer.writeCharCode(codeUnit - 0xFEE0);
+      } else {
+        buffer.writeCharCode(codeUnit);
+      }
+    }
+    return buffer
+        .toString()
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim()
+        .toLowerCase();
   }
+
+  static String _normalize(String value) => normalizeName(value);
 }

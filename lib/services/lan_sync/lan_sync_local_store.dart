@@ -72,7 +72,8 @@ class LanSyncLocalStore {
   Future<String> loadOrCreateStableNodeId() {
     return _enqueueIo(() async {
       final prefs = await SharedPreferences.getInstance();
-      final existing = (prefs.getString(_stableNodeIdKey) ?? '').trim();
+      final existing =
+          LanSyncStoreCodec.readTrimmedString(prefs.get(_stableNodeIdKey));
       if (existing.isNotEmpty) return existing;
       final created = 'node_${const Uuid().v4()}';
       await prefs.setString(_stableNodeIdKey, created);
@@ -205,15 +206,34 @@ class LanSyncLocalStore {
   Future<List<LanSyncBaselineDebugPeerInfo>> loadBaselineDebugPeers() =>
       _tombstoneBaselineStore.loadBaselineDebugPeers();
 
+  static List<T> _decodeValidEntries<T>(
+    SharedPreferences prefs,
+    String key,
+    T Function(Map<String, dynamic> json) fromJson,
+    bool Function(T entry) isValid,
+  ) {
+    final result = <T>[];
+    final raw = LanSyncStoreCodec.readStringOrNull(prefs.get(key));
+    for (final item in LanSyncStoreCodec.decodeStoredObjectList(raw)) {
+      try {
+        final entry = fromJson(item);
+        if (isValid(entry)) {
+          result.add(entry);
+        }
+      } catch (_) {}
+    }
+    return result;
+  }
+
   Future<List<LanSyncPeerEntry>> loadPeers() {
     return _enqueueIo(() async {
       final prefs = await SharedPreferences.getInstance();
-      final peers = LanSyncStoreCodec.decodeStoredObjectList(
-        prefs.getString(_peersKey),
-      )
-          .map(LanSyncPeerEntry.fromJson)
-          .where((e) => e.id.isNotEmpty && e.host.isNotEmpty)
-          .toList();
+      final peers = _decodeValidEntries(
+        prefs,
+        _peersKey,
+        LanSyncPeerEntry.fromJson,
+        (e) => e.id.isNotEmpty && e.host.isNotEmpty,
+      );
       peers.sort((a, b) {
         final aUsed = a.lastUsedAt ?? a.updatedAt;
         final bUsed = b.lastUsedAt ?? b.updatedAt;
@@ -234,9 +254,12 @@ class LanSyncLocalStore {
   }
 
   List<LanSyncHistoryEntry> _loadHistoryUnlocked(SharedPreferences prefs) {
-    final logs = LanSyncStoreCodec.decodeStoredObjectList(
-      prefs.getString(_historyKey),
-    ).map(LanSyncHistoryEntry.fromJson).where((e) => e.id.isNotEmpty).toList();
+    final logs = _decodeValidEntries(
+      prefs,
+      _historyKey,
+      LanSyncHistoryEntry.fromJson,
+      (e) => e.id.isNotEmpty,
+    );
     logs.sort((a, b) => b.createdAt.compareTo(a.createdAt));
     return logs;
   }
@@ -276,7 +299,10 @@ class LanSyncLocalStore {
   Future<bool> loadReceiveSilentImportEnabled() {
     return _enqueueIo(() async {
       final prefs = await SharedPreferences.getInstance();
-      return prefs.getBool(_receiveSilentImportEnabledKey) ?? false;
+      return LanSyncStoreCodec.readBool(
+        prefs.get(_receiveSilentImportEnabledKey),
+        fallback: false,
+      );
     });
   }
 

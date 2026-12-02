@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../../models.dart';
@@ -325,29 +327,48 @@ class AddCustomMapCard extends StatelessWidget {
         child: InkWell(
           borderRadius: BorderRadius.circular(8),
           onTap: onTap,
-          child: Center(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  Icons.add_photo_alternate_outlined,
-                  size: 32,
-                  color: context.appTheme.mutedText,
-                ),
-                const SizedBox(height: 12),
-                const Text(
-                  '添加自定义地图',
-                  style: TextStyle(fontWeight: FontWeight.w600),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  '导入雷达图并建立自己的点位库',
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: context.appTheme.mutedText,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              const padding = 12.0;
+              final maxContentWidth =
+                  math.max(0.0, constraints.maxWidth - padding * 2);
+              return Padding(
+                padding: const EdgeInsets.all(padding),
+                child: Center(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(maxWidth: maxContentWidth),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.add_photo_alternate_outlined,
+                            size: 32,
+                            color: context.appTheme.mutedText,
+                          ),
+                          const SizedBox(height: 12),
+                          const Text(
+                            '添加自定义地图',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '导入雷达图并建立自己的点位库',
+                            textAlign: TextAlign.center,
+                            style:
+                                Theme.of(context).textTheme.bodySmall?.copyWith(
+                                      color: context.appTheme.mutedText,
+                                    ),
+                          ),
+                        ],
                       ),
+                    ),
+                  ),
                 ),
-              ],
-            ),
+              );
+            },
           ),
         ),
       ),

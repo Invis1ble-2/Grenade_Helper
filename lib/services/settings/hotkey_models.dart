@@ -116,15 +116,36 @@ class HotkeyConfig {
         'modifierIds': modifiers.map((m) => m.keyId).toList(),
       };
 
+  static final Set<int> _allowedModifierKeyIds = {
+    for (final group in _modifierGroups)
+      for (final key in group.keys) key.keyId,
+  };
+
+  static int? _tryParseKeyId(Object? raw) {
+    if (raw is int) return raw;
+    if (raw is num && raw.isFinite && raw == raw.truncateToDouble()) {
+      return raw.toInt();
+    }
+    if (raw is String) return int.tryParse(raw.trim());
+    return null;
+  }
+
   factory HotkeyConfig.fromJson(Map<String, dynamic> json) {
-    return HotkeyConfig(
-      key: LogicalKeyboardKey.findKeyByKeyId(json['keyId'] as int) ??
-          LogicalKeyboardKey.keyG,
-      modifiers: (json['modifierIds'] as List<dynamic>)
-          .map((id) => LogicalKeyboardKey.findKeyByKeyId(id as int))
-          .whereType<LogicalKeyboardKey>()
-          .toSet(),
-    );
+    final keyId = _tryParseKeyId(json['keyId']);
+    final key =
+        (keyId != null ? LogicalKeyboardKey.findKeyByKeyId(keyId) : null) ??
+            LogicalKeyboardKey.keyG;
+    final rawModifiers = json['modifierIds'];
+    final modifiers = <LogicalKeyboardKey>{};
+    if (rawModifiers is List) {
+      for (final item in rawModifiers) {
+        final modId = _tryParseKeyId(item);
+        if (modId == null || !_allowedModifierKeyIds.contains(modId)) continue;
+        final mod = LogicalKeyboardKey.findKeyByKeyId(modId);
+        if (mod != null) modifiers.add(mod);
+      }
+    }
+    return HotkeyConfig(key: key, modifiers: modifiers);
   }
 
   static HotkeyConfig? tryFromJson(Object? raw) {
@@ -142,6 +163,8 @@ class HotkeyConfig {
         if (item is! int) return null;
         final mod = LogicalKeyboardKey.findKeyByKeyId(item);
         if (mod == null) return null;
+        // 仅保留合法修饰键，剔除混入的普通按键
+        if (!_allowedModifierKeyIds.contains(item)) continue;
         modifiers.add(mod);
       }
     }

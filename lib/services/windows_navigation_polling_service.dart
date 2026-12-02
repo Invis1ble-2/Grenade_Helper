@@ -7,14 +7,20 @@ import 'settings/hotkey_models.dart' show normalizeHotkeyPrimaryKey;
 import 'settings_service.dart';
 
 typedef HotkeyActionCallback = void Function(HotkeyAction action);
+typedef HotkeyActionWithRepeatCallback = void Function(
+  HotkeyAction action, {
+  bool isRepeat,
+});
 
 // 通过平台通道同步 Win32 底层热键绑定并分发按压/抬起事件
 class WindowsHotkeyPollingService {
   WindowsHotkeyPollingService(
     this._settings, {
     required HotkeyActionCallback onKeyDown,
+    HotkeyActionWithRepeatCallback? onKeyDownWithRepeat,
     HotkeyActionCallback? onKeyUp,
   })  : _onKeyDown = onKeyDown,
+        _onKeyDownWithRepeat = onKeyDownWithRepeat,
         _onKeyUp = onKeyUp;
 
   static const MethodChannel _channel =
@@ -152,7 +158,9 @@ class WindowsHotkeyPollingService {
 
   final SettingsService _settings;
   final HotkeyActionCallback _onKeyDown;
+  final HotkeyActionWithRepeatCallback? _onKeyDownWithRepeat;
   final HotkeyActionCallback? _onKeyUp;
+  final Set<HotkeyAction> _pressedActions = <HotkeyAction>{};
 
   bool _overlayHotkeysEnabled = false;
   bool _isDisposed = false;
@@ -174,6 +182,9 @@ class WindowsHotkeyPollingService {
 
   Future<void> setOverlayHotkeysEnabled(bool enabled) async {
     if (!isSupportedPlatform || _isDisposed) return;
+    if (!enabled) {
+      _pressedActions.clear();
+    }
     if (_overlayHotkeysEnabled == enabled) return;
 
     _overlayHotkeysEnabled = enabled;
@@ -182,12 +193,14 @@ class WindowsHotkeyPollingService {
 
   Future<void> reloadBindings() async {
     if (!isSupportedPlatform || _isDisposed) return;
+    _pressedActions.clear();
     await _syncBindings();
   }
 
   Future<void> dispose() async {
     if (_isDisposed) return;
     _isDisposed = true;
+    _pressedActions.clear();
     _channel.setMethodCallHandler(null);
     try {
       await _channel.invokeMethod<void>('clearHotkeyBindings');
@@ -210,8 +223,15 @@ class WindowsHotkeyPollingService {
     if (action == null) return null;
 
     if (pressed) {
-      _onKeyDown(action);
+      final isRepeat = !_pressedActions.add(action);
+      final onKeyDownWithRepeat = _onKeyDownWithRepeat;
+      if (onKeyDownWithRepeat != null) {
+        onKeyDownWithRepeat(action, isRepeat: isRepeat);
+      } else {
+        _onKeyDown(action);
+      }
     } else {
+      _pressedActions.remove(action);
       _onKeyUp?.call(action);
     }
     return null;

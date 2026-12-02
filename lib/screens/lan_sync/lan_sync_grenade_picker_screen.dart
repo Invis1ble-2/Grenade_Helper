@@ -30,6 +30,7 @@ class _LanSyncGrenadePickerScreenState
   late final Set<int> _selectedIds;
   int? _filterType;
   String? _filterMapName;
+  bool _isNavigatingOrClosing = false;
 
   @override
   void initState() {
@@ -40,6 +41,7 @@ class _LanSyncGrenadePickerScreenState
   }
 
   List<Grenade> get _visibleGrenades {
+    if (!ref.read(isarProvider).isOpen) return const [];
     return _grenades.where((grenade) {
       if (_filterType != null && grenade.type != _filterType) {
         return false;
@@ -54,6 +56,7 @@ class _LanSyncGrenadePickerScreenState
   }
 
   List<_LanSyncMapFilterOption> get _availableMaps {
+    if (!ref.read(isarProvider).isOpen) return const [];
     final optionsByName = <String, _LanSyncMapFilterOption>{};
     for (final grenade in _grenades) {
       grenade.layer.loadSync();
@@ -74,39 +77,53 @@ class _LanSyncGrenadePickerScreenState
   }
 
   Future<void> _previewGrenade(Grenade grenade) async {
-    await Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => GrenadeDetailScreen(
-          grenadeId: grenade.id,
-          isEditing: false,
-        ),
-      ),
-    );
-    if (!mounted) return;
-    final isar = ref.read(isarProvider);
-    final refreshed = await isar.grenades.get(grenade.id);
-    if (refreshed != null) {
-      await refreshed.layer.load();
-      await refreshed.layer.value?.map.load();
+    if (!mounted ||
+        _isNavigatingOrClosing ||
+        !(ModalRoute.of(context)?.isCurrent ?? true)) {
+      return;
     }
-    if (!mounted) return;
-    setState(() {
-      final idx = _grenades.indexWhere((g) => g.id == grenade.id);
-      if (idx != -1) {
-        if (refreshed != null) {
-          _grenades[idx] = refreshed;
-        } else {
-          _grenades.removeAt(idx);
+    if (!ref.read(isarProvider).isOpen) return;
+    try {
+      _isNavigatingOrClosing = true;
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => GrenadeDetailScreen(
+            grenadeId: grenade.id,
+            isEditing: false,
+          ),
+        ),
+      );
+      if (!mounted) return;
+      final isar = ref.read(isarProvider);
+      if (!isar.isOpen) return;
+      final refreshed = await isar.grenades.get(grenade.id);
+      if (!mounted || !isar.isOpen) return;
+      if (refreshed != null) {
+        await refreshed.layer.load();
+        if (!mounted || !isar.isOpen) return;
+        await refreshed.layer.value?.map.load();
+      }
+      if (!mounted || !isar.isOpen) return;
+      setState(() {
+        final idx = _grenades.indexWhere((g) => g.id == grenade.id);
+        if (idx != -1) {
+          if (refreshed != null) {
+            _grenades[idx] = refreshed;
+          } else {
+            _grenades.removeAt(idx);
+          }
         }
-      }
-      final liveIds = _grenades.map((g) => g.id).toSet();
-      _selectedIds.removeWhere((id) => !liveIds.contains(id));
-      if (_filterMapName != null &&
-          !_availableMaps.any((m) => m.name == _filterMapName)) {
-        _filterMapName = null;
-      }
-    });
+        final liveIds = _grenades.map((g) => g.id).toSet();
+        _selectedIds.removeWhere((id) => !liveIds.contains(id));
+        if (_filterMapName != null &&
+            !_availableMaps.any((m) => m.name == _filterMapName)) {
+          _filterMapName = null;
+        }
+      });
+    } finally {
+      _isNavigatingOrClosing = false;
+    }
   }
 
   void _toggleSelection(int id) {
@@ -132,8 +149,28 @@ class _LanSyncGrenadePickerScreenState
     });
   }
 
+  void _confirmSelection() {
+    if (_isNavigatingOrClosing ||
+        !(ModalRoute.of(context)?.isCurrent ?? true)) {
+      return;
+    }
+    _isNavigatingOrClosing = true;
+    Navigator.pop(context, _selectedIds.toList());
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (!ref.read(isarProvider).isOpen) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('选择道具')),
+        body: const Center(
+          child: Text(
+            '当前筛选下没有道具',
+            style: TextStyle(color: Colors.grey),
+          ),
+        ),
+      );
+    }
     final visibleGrenades = _visibleGrenades;
     final selectedInVisible =
         visibleGrenades.where((e) => _selectedIds.contains(e.id)).length;
@@ -206,7 +243,7 @@ class _LanSyncGrenadePickerScreenState
         ),
         child: SafeArea(
           child: FilledButton.icon(
-            onPressed: () => Navigator.pop(context, _selectedIds.toList()),
+            onPressed: _confirmSelection,
             icon: const Icon(Icons.check),
             label: Text('确认选择 (${_selectedIds.length})'),
           ),
@@ -224,6 +261,7 @@ class _LanSyncGrenadePickerScreenState
       child: DropdownButtonFormField<String?>(
         key: ValueKey(_filterMapName),
         initialValue: _filterMapName,
+        isExpanded: true,
         decoration: const InputDecoration(
           labelText: '选择地图',
           border: OutlineInputBorder(),
@@ -305,19 +343,27 @@ class _LanSyncGrenadePickerScreenState
       child: Row(
         children: [
           Checkbox(
-            value: total > 0 && selected == total,
-            tristate: selected > 0 && selected < total,
+            tristate: true,
+            value: selected == 0 ? false : (selected == total ? true : null),
             onChanged: (_) => _toggleSelectAllVisible(),
             activeColor: Colors.orange,
           ),
-          Text(
-            '当前筛选全选 ($selected/$total)',
-            style: const TextStyle(fontWeight: FontWeight.bold),
+          Expanded(
+            child: Text(
+              '当前筛选全选 ($selected/$total)',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
           ),
-          const Spacer(),
-          Text(
-            '总计已选 ${_selectedIds.length} 个',
-            style: TextStyle(color: Colors.grey[600], fontSize: 12),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              '总计已选 ${_selectedIds.length} 个',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: Colors.grey[600], fontSize: 12),
+            ),
           ),
         ],
       ),
@@ -356,8 +402,7 @@ class _LanSyncMapDropdownLabel extends StatelessWidget {
       children: [
         icon,
         const SizedBox(width: 10),
-        ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 220),
+        Flexible(
           child: Text(text, maxLines: 1, overflow: TextOverflow.ellipsis),
         ),
       ],

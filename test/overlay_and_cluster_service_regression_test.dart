@@ -3,8 +3,11 @@ import 'dart:convert';
 import 'dart:ffi' show Abi;
 import 'dart:io';
 
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:grenade_helper/bootstrap/app_globals.dart' as app_globals;
+import 'package:grenade_helper/bootstrap/overlay_process_bootstrap.dart';
 import 'package:grenade_helper/models.dart';
 import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
@@ -20,6 +23,7 @@ import 'package:grenade_helper/services/overlay_ipc_server.dart';
 import 'package:grenade_helper/services/overlay_state_service.dart';
 import 'package:grenade_helper/services/settings_service.dart';
 import 'package:grenade_helper/services/window_service.dart';
+import 'package:grenade_helper/services/windows_navigation_polling_service.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -274,6 +278,64 @@ void main() {
 
       state.toggleFilter(GrenadeType.smoke);
       expect(state.filteredGrenades, hasLength(2));
+    });
+
+    test('toggleFilter 重按唯一激活过滤器不重置步骤与通知，切换无关过滤器保留步骤，过滤当前道具则归零', () {
+      final state = OverlayStateService();
+      addTearDown(state.dispose);
+
+      final smoke = _makeGrenade(
+        id: 1,
+        x: 0.2,
+        y: 0.2,
+        type: GrenadeType.smoke,
+        steps: [_makeStep(0), _makeStep(1), _makeStep(2)],
+      );
+      final flash = _makeGrenade(
+        id: 2,
+        x: 0.6,
+        y: 0.6,
+        type: GrenadeType.flash,
+        steps: [_makeStep(0), _makeStep(1)],
+      );
+      state.applyMapSnapshot(_makeSnapshot(grenades: [smoke, flash]));
+      expect(state.currentGrenade?.id, 1);
+
+      state.nextStep();
+      state.nextStep();
+      expect(state.currentStepIndex, 2);
+
+      // 切换无关过滤器（关闭再打开闪光弹）应保留当前烟雾弹的进度步骤
+      state.toggleFilter(GrenadeType.flash);
+      expect(state.currentGrenade?.id, 1);
+      expect(state.currentStepIndex, 2);
+      state.toggleFilter(GrenadeType.flash);
+      expect(state.currentGrenade?.id, 1);
+      expect(state.currentStepIndex, 2);
+
+      // 仅保留唯一激活过滤器 smoke 时，当前步骤仍保持不变
+      state.toggleFilter(GrenadeType.flash);
+      state.toggleFilter(GrenadeType.molotov);
+      state.toggleFilter(GrenadeType.he);
+      state.toggleFilter(GrenadeType.wallbang);
+      expect(state.activeFilters, {GrenadeType.smoke});
+      expect(state.currentStepIndex, 2);
+
+      // 重按唯一激活过滤器 smoke 直接返回，不重置步骤且不触发通知
+      var notificationsAfterSingle = 0;
+      state.addListener(() => notificationsAfterSingle++);
+      state.toggleFilter(GrenadeType.smoke);
+      expect(state.activeFilters, {GrenadeType.smoke});
+      expect(state.currentGrenade?.id, 1);
+      expect(state.currentStepIndex, 2);
+      expect(notificationsAfterSingle, 0);
+
+      // 开启 flash 后关闭当前所在类型 smoke，当前道具被过滤掉则切到 flash 并重置步骤为 0
+      state.toggleFilter(GrenadeType.flash);
+      expect(state.currentStepIndex, 2);
+      state.toggleFilter(GrenadeType.smoke);
+      expect(state.currentGrenade?.id, 2);
+      expect(state.currentStepIndex, 0);
     });
 
     test('cluster grenade navigation and step cycling respect boundaries', () {
@@ -1972,6 +2034,1078 @@ void main() {
       expect(state.isSnapped, isTrue);
     });
   });
+
+  group('第八轮 OVL-01 方向连发防吞键与筛选后重吸附回归', () {
+    test('OverlayNavigationRunner 忽略已被反向键取消的旧方向 isRepeat 心跳', () {
+      final runner = OverlayNavigationRunner();
+      addTearDown(runner.dispose);
+
+      var moveTicks = 0;
+      runner.start(
+        NavigationDirection.left,
+        isRepeat: false,
+        onMoveTick: () => moveTicks++,
+        onAllStoppedByHeartbeat: () {},
+      );
+      expect(runner.activeDirections, equals({NavigationDirection.left}));
+
+      runner.start(
+        NavigationDirection.right,
+        isRepeat: false,
+        onMoveTick: () => moveTicks++,
+        onAllStoppedByHeartbeat: () {},
+      );
+      expect(runner.activeDirections, equals({NavigationDirection.right}));
+
+      // 旧方向 left 的连发心跳应被直接忽略，不得取消新按下的 right
+      runner.start(
+        NavigationDirection.left,
+        isRepeat: true,
+        onMoveTick: () => moveTicks++,
+        onAllStoppedByHeartbeat: () {},
+      );
+      expect(runner.activeDirections, equals({NavigationDirection.right}));
+
+      // 当前激活方向 right 的连发心跳应正常续期且不取消
+      runner.start(
+        NavigationDirection.right,
+        isRepeat: true,
+        onMoveTick: () => moveTicks++,
+        onAllStoppedByHeartbeat: () {},
+      );
+      expect(runner.activeDirections, equals({NavigationDirection.right}));
+
+      // 松开后重新非连发按下 left 应正常接管方向
+      runner.start(
+        NavigationDirection.left,
+        isRepeat: false,
+        onMoveTick: () => moveTicks++,
+        onAllStoppedByHeartbeat: () {},
+      );
+      expect(runner.activeDirections, equals({NavigationDirection.left}));
+    });
+
+    test(
+        'WindowsHotkeyPollingService 与 HotkeyService 准确追踪 _pressedActions 并在停用/重载/销毁时清理',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      SettingsService.debugIsDesktopOverride = true;
+      const navChannel = MethodChannel('grenade_helper/windows_navigation');
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      final tmpDir = await Directory.systemTemp.createTemp('gh_ovl_repeat_');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(navChannel, (call) async => null);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+      addTearDown(() async {
+        SettingsService.debugIsDesktopOverride = null;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(navChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+
+      final settings = SettingsService();
+      await settings.init();
+      final hotkeyService = HotkeyService(settings);
+      final recordedRepeats = <bool>[];
+      hotkeyService.registerHandlerWithRepeat(
+        HotkeyAction.navigateLeft,
+        (isRepeat) => recordedRepeats.add(isRepeat),
+      );
+      await hotkeyService.init();
+      await hotkeyService.registerOverlayHotkeys();
+
+      Future<void> emitNativeHotkey(String action, bool pressed) async {
+        final data = const StandardMethodCodec().encodeMethodCall(
+          MethodCall('onHotkeyEvent', {'action': action, 'pressed': pressed}),
+        );
+        await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .handlePlatformMessage(navChannel.name, data, (_) {});
+      }
+
+      if (WindowsHotkeyPollingService.isSupportedPlatform) {
+        await emitNativeHotkey('navigateLeft', true);
+        await emitNativeHotkey('navigateLeft', true);
+        await emitNativeHotkey('navigateLeft', false);
+        await emitNativeHotkey('navigateLeft', true);
+        expect(recordedRepeats, [false, true, false]);
+
+        // 停用热键与重载绑定时应清空 _pressedActions，恢复后首次按下不为 repeat
+        await hotkeyService.unregisterOverlayHotkeys();
+        await hotkeyService.registerOverlayHotkeys();
+        await emitNativeHotkey('navigateLeft', true);
+        await hotkeyService.reloadFromSettings();
+        await emitNativeHotkey('navigateLeft', true);
+        expect(recordedRepeats, [false, true, false, false, false]);
+      }
+
+      await hotkeyService.dispose();
+    });
+
+    test('OverlayStateService._applyFilters 在未吸附非移动态评估重吸附，移动中不抢占吸附', () {
+      final state = OverlayStateService();
+      addTearDown(state.dispose);
+
+      // 初始仅存在烟雾弹，远离中心且被移动脱离到中心位置 (0.5, 0.5)
+      final smokeFar = _makeGrenade(
+        id: 1,
+        x: 0.20,
+        y: 0.20,
+        type: GrenadeType.smoke,
+        steps: [_makeStep(0)],
+      );
+      state.applyMapSnapshot(
+        _makeSnapshot(mapId: 1, layerId: 10, grenades: [smokeFar]),
+      );
+      for (var i = 0; i < 4 && state.isSnapped; i++) {
+        state.navigateDirection(NavigationDirection.right);
+      }
+      expect(state.isSnapped, isFalse);
+
+      // 同图层刷新后在当前准星位置旁新增一颗道具，非移动未吸附态应立即重吸附
+      final nearCrosshair = _makeGrenade(
+        id: 2,
+        x: state.crosshairX,
+        y: state.crosshairY,
+        type: GrenadeType.flash,
+        steps: [_makeStep(0)],
+      );
+      state.applyMapSnapshot(
+        _makeSnapshot(
+          mapId: 1,
+          layerId: 10,
+          grenades: [smokeFar, nearCrosshair],
+        ),
+      );
+      expect(state.isSnapped, isTrue);
+      expect(state.currentGrenade?.id, 2);
+
+      // 若正在持续移动（_navigationRunner.isActive），过滤刷新时不得强制抢占吸附
+      state.startNavigation(NavigationDirection.right, useHeartbeat: false);
+      state.applyMapSnapshot(
+        _makeSnapshot(
+          mapId: 1,
+          layerId: 10,
+          grenades: [
+            smokeFar,
+            _makeGrenade(
+              id: 3,
+              x: state.crosshairX,
+              y: state.crosshairY,
+              type: GrenadeType.he,
+              steps: [_makeStep(0)],
+            ),
+          ],
+        ),
+      );
+      expect(state.isSnapped, isFalse);
+      state.stopAllNavigation();
+    });
+  });
+
+  group('R43 主窗口文本输入态抑制悬浮窗全局热键回归', () {
+    testWidgets(
+        '主窗口聚焦 TextField 时抑制悬浮窗热键并发送停止导航与禁用指令，主窗口失焦或输入框失焦后立即恢复，且拦截无修饰键 toggleOverlay',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      SettingsService.debugIsDesktopOverride = true;
+      const navChannel = MethodChannel('grenade_helper/windows_navigation');
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      const winChannel = MethodChannel('window_manager');
+      const trayChannel = MethodChannel('tray_manager');
+
+      late Directory tmpDir;
+      late Isar isar;
+      await tester.runAsync(() async {
+        await _initIsarCoreForOverlayTest();
+        tmpDir = await Directory.systemTemp.createTemp('gh_r43_text_input_');
+        isar = await Isar.open(
+          [
+            GameMapSchema,
+            MapLayerSchema,
+            GrenadeSchema,
+            GrenadeStepSchema,
+            StepMediaSchema,
+            ImportHistorySchema,
+            ImpactGroupSchema,
+            FavoriteFolderSchema,
+            TagSchema,
+            GrenadeTagSchema,
+            MapAreaSchema,
+          ],
+          directory: tmpDir.path,
+          name: 'r43_text_input_${DateTime.now().microsecondsSinceEpoch}',
+        );
+      });
+
+      final overlayEnabledCalls = <bool>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(navChannel, (call) async {
+        if (call.method == 'setOverlayHotkeysEnabled') {
+          overlayEnabledCalls.add(call.arguments as bool);
+        }
+        return null;
+      });
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(winChannel, (call) async {
+        if (call.method == 'isFocused') return true;
+        return true;
+      });
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(trayChannel, (call) async => true);
+
+      final settings = SettingsService();
+      await tester.runAsync(() => settings.init());
+      final ipcServer = _RecordingCommandOverlayIpcServer(
+        isar: isar,
+        settingsService: settings,
+      );
+      app_globals.globalOverlayServer = ipcServer;
+      final hotkeyService = HotkeyService(settings);
+      final windowService = WindowService(settings)
+        ..setHotkeyService(hotkeyService);
+
+      addTearDown(() async {
+        app_globals.globalOverlayServer = null;
+        SettingsService.debugIsDesktopOverride = null;
+        await windowService.dispose();
+        await hotkeyService.dispose();
+        await tester.runAsync(() async {
+          await ipcServer.dispose();
+          await isar.close(deleteFromDisk: true);
+          if (await tmpDir.exists()) {
+            await tmpDir.delete(recursive: true);
+          }
+        });
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(navChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(winChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(trayChannel, null);
+      });
+
+      final triggeredDown = <HotkeyAction>[];
+      final triggeredUp = <HotkeyAction>[];
+      for (final action in [
+        HotkeyAction.toggleOverlay,
+        HotkeyAction.toggleSmoke,
+        HotkeyAction.toggleFlash,
+        HotkeyAction.toggleMolotov,
+        HotkeyAction.toggleHE,
+        HotkeyAction.decreaseNavSpeed,
+        HotkeyAction.increaseNavSpeed,
+        HotkeyAction.hideOverlay,
+      ]) {
+        hotkeyService.registerHandler(action, () => triggeredDown.add(action));
+      }
+      for (final dir in [
+        HotkeyAction.navigateUp,
+        HotkeyAction.navigateDown,
+        HotkeyAction.navigateLeft,
+        HotkeyAction.navigateRight,
+      ]) {
+        hotkeyService.registerHandlerWithRepeat(
+          dir,
+          (_) => triggeredDown.add(dir),
+        );
+        hotkeyService.registerKeyUpHandler(dir, () => triggeredUp.add(dir));
+      }
+
+      await hotkeyService.init();
+      await hotkeyService.registerOverlayHotkeys();
+      await tester.pump();
+      if (!WindowsHotkeyPollingService.isSupportedPlatform) return;
+      expect(overlayEnabledCalls, contains(true));
+
+      final textFocusNode = FocusNode();
+      final otherFocusNode = FocusNode();
+      addTearDown(() {
+        textFocusNode.dispose();
+        otherFocusNode.dispose();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Column(
+              children: [
+                TextField(focusNode: textFocusNode),
+                Focus(
+                  focusNode: otherFocusNode,
+                  child: const SizedBox(width: 40, height: 40),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      Future<void> emitNativeHotkey(String action, bool pressed) async {
+        final data = const StandardMethodCodec().encodeMethodCall(
+          MethodCall('onHotkeyEvent', {'action': action, 'pressed': pressed}),
+        );
+        await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .handlePlatformMessage(navChannel.name, data, (_) {});
+      }
+
+      Future<void> flushSyncQueue() async {
+        await tester.pump();
+      }
+
+      // 1) 主窗口聚焦且 TextField 聚焦时，悬浮窗热键应被完全抑制
+      overlayEnabledCalls.clear();
+      ipcServer.recordedCommands.clear();
+      textFocusNode.requestFocus();
+      await tester.pump();
+      windowService.onWindowFocus();
+      await flushSyncQueue();
+
+      expect(windowService.isMainWindowFocused, isTrue);
+      expect(hotkeyService.isTextInputSuppressed, isTrue);
+      expect(ipcServer.recordedCommands, contains('stop_all_navigation'));
+      expect(overlayEnabledCalls, contains(false));
+      expect(overlayEnabledCalls.last, isFalse);
+
+      triggeredDown.clear();
+      triggeredUp.clear();
+      for (final action in [
+        HotkeyAction.toggleSmoke,
+        HotkeyAction.toggleFlash,
+        HotkeyAction.toggleMolotov,
+        HotkeyAction.toggleHE,
+        HotkeyAction.decreaseNavSpeed,
+        HotkeyAction.increaseNavSpeed,
+        HotkeyAction.navigateUp,
+        HotkeyAction.navigateDown,
+        HotkeyAction.navigateLeft,
+        HotkeyAction.navigateRight,
+        HotkeyAction.hideOverlay,
+      ]) {
+        await emitNativeHotkey(action.name, true);
+        await emitNativeHotkey(action.name, false);
+      }
+      expect(triggeredDown, isEmpty);
+      expect(triggeredUp, isEmpty);
+
+      // 默认带 Alt 修饰的 toggleOverlay 仍应允许触发
+      await emitNativeHotkey(HotkeyAction.toggleOverlay.name, true);
+      await emitNativeHotkey(HotkeyAction.toggleOverlay.name, false);
+      expect(triggeredDown, [HotkeyAction.toggleOverlay]);
+
+      // 2) 主窗口失焦时，即使 TextField 仍保持 primaryFocus 也应立即恢复热键响应
+      triggeredDown.clear();
+      triggeredUp.clear();
+      overlayEnabledCalls.clear();
+      windowService.onWindowBlur();
+      await flushSyncQueue();
+
+      expect(windowService.isMainWindowFocused, isFalse);
+      expect(hotkeyService.isTextInputSuppressed, isFalse);
+      expect(overlayEnabledCalls.last, isTrue);
+
+      await emitNativeHotkey(HotkeyAction.toggleSmoke.name, true);
+      await emitNativeHotkey(HotkeyAction.increaseNavSpeed.name, true);
+      await emitNativeHotkey(HotkeyAction.navigateLeft.name, true);
+      await emitNativeHotkey(HotkeyAction.navigateLeft.name, false);
+      await emitNativeHotkey(HotkeyAction.hideOverlay.name, true);
+      expect(triggeredDown, [
+        HotkeyAction.toggleSmoke,
+        HotkeyAction.increaseNavSpeed,
+        HotkeyAction.navigateLeft,
+        HotkeyAction.hideOverlay,
+      ]);
+      expect(triggeredUp, [HotkeyAction.navigateLeft]);
+
+      // 3) 重新聚焦主窗口进入抑制态后，验证无修饰键/Shift toggleOverlay 被拦截、功能键放行，且输入框失焦后恢复
+      windowService.onWindowFocus();
+      await flushSyncQueue();
+      expect(hotkeyService.isTextInputSuppressed, isTrue);
+
+      await tester.runAsync(
+        () => settings.saveHotkey(
+          HotkeyAction.toggleOverlay,
+          const HotkeyConfig(key: LogicalKeyboardKey.keyG),
+        ),
+      );
+      await hotkeyService.reloadFromSettings();
+      triggeredDown.clear();
+      await emitNativeHotkey(HotkeyAction.toggleOverlay.name, true);
+      await emitNativeHotkey(HotkeyAction.toggleOverlay.name, false);
+      expect(triggeredDown, isEmpty);
+
+      await tester.runAsync(
+        () => settings.saveHotkey(
+          HotkeyAction.toggleOverlay,
+          HotkeyConfig(
+            key: LogicalKeyboardKey.keyG,
+            modifiers: {LogicalKeyboardKey.shift},
+          ),
+        ),
+      );
+      await hotkeyService.reloadFromSettings();
+      await emitNativeHotkey(HotkeyAction.toggleOverlay.name, true);
+      await emitNativeHotkey(HotkeyAction.toggleOverlay.name, false);
+      expect(triggeredDown, isEmpty);
+
+      await tester.runAsync(
+        () => settings.saveHotkey(
+          HotkeyAction.toggleOverlay,
+          const HotkeyConfig(key: LogicalKeyboardKey.f8),
+        ),
+      );
+      await hotkeyService.reloadFromSettings();
+      await emitNativeHotkey(HotkeyAction.toggleOverlay.name, true);
+      await emitNativeHotkey(HotkeyAction.toggleOverlay.name, false);
+      expect(triggeredDown, [HotkeyAction.toggleOverlay]);
+
+      await tester.runAsync(
+        () => settings.saveHotkey(
+          HotkeyAction.toggleOverlay,
+          const HotkeyConfig(key: LogicalKeyboardKey.keyG),
+        ),
+      );
+      await hotkeyService.reloadFromSettings();
+      triggeredDown.clear();
+      overlayEnabledCalls.clear();
+      otherFocusNode.requestFocus();
+      await tester.pump();
+      await flushSyncQueue();
+
+      expect(hotkeyService.isTextInputSuppressed, isFalse);
+      expect(overlayEnabledCalls.last, isTrue);
+      await emitNativeHotkey(HotkeyAction.toggleOverlay.name, true);
+      await emitNativeHotkey(HotkeyAction.toggleSmoke.name, true);
+      expect(
+        triggeredDown,
+        [HotkeyAction.toggleOverlay, HotkeyAction.toggleSmoke],
+      );
+    });
+
+    test(
+        'WindowService 在 init/show/hide/minimize/closeToTray/dispose 时同步主窗口焦点到 HotkeyService',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      SettingsService.debugIsDesktopOverride = true;
+      const navChannel = MethodChannel('grenade_helper/windows_navigation');
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      const winChannel = MethodChannel('window_manager');
+      const trayChannel = MethodChannel('tray_manager');
+      const screenChannel = MethodChannel('dev.leanflutter.plugins/screen_retriever');
+      final tmpDir = await Directory.systemTemp.createTemp('gh_r43_win_focus_');
+
+      var throwOnIsFocused = false;
+      var nativeFocused = false;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(navChannel, (call) async => null);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(trayChannel, (call) async => true);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(screenChannel, (call) async {
+        final mockDisplay = <String, dynamic>{
+          'id': '1',
+          'name': 'MockDisplay',
+          'size': {'width': 1920.0, 'height': 1080.0},
+          'visiblePosition': {'dx': 0.0, 'dy': 0.0},
+          'visibleSize': {'width': 1920.0, 'height': 1040.0},
+          'scaleFactor': 1.0,
+        };
+        if (call.method == 'getCursorScreenPoint') {
+          return <String, double>{'dx': 100.0, 'dy': 100.0};
+        }
+        if (call.method == 'getPrimaryDisplay') {
+          return mockDisplay;
+        }
+        if (call.method == 'getAllDisplays') {
+          return <String, dynamic>{
+            'displays': [mockDisplay],
+          };
+        }
+        return null;
+      });
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(winChannel, (call) async {
+        if (call.method == 'waitUntilReadyToShow') return true;
+        if (call.method == 'isFullScreen' ||
+            call.method == 'isMaximized' ||
+            call.method == 'isMinimized') {
+          return false;
+        }
+        if (call.method == 'getBounds') {
+          return <String, double>{
+            'x': 0.0,
+            'y': 0.0,
+            'width': 1200.0,
+            'height': 800.0,
+          };
+        }
+        if (call.method == 'isFocused') {
+          if (throwOnIsFocused) {
+            throw PlatformException(code: 'focus_query_failed');
+          }
+          return nativeFocused;
+        }
+        return true;
+      });
+
+      final settings = SettingsService();
+      await settings.init();
+      await settings.setCloseToTray(true);
+      final hotkeyService = _SpyFocusHotkeyService(settings);
+      await hotkeyService.init();
+      final windowService = WindowService(settings)
+        ..setHotkeyService(hotkeyService);
+
+      addTearDown(() async {
+        SettingsService.debugIsDesktopOverride = null;
+        await windowService.dispose();
+        await hotkeyService.dispose();
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(navChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(winChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(trayChannel, null);
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(screenChannel, null);
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+
+      expect(windowService.isMainWindowFocused, isFalse);
+      expect(hotkeyService.recordedFocusStates, [false]);
+
+      await windowService.init();
+      expect(windowService.isMainWindowFocused, isFalse);
+
+      await windowService.showMainWindow();
+      expect(windowService.isMainWindowFocused, isTrue);
+
+      windowService.onWindowMinimize();
+      expect(windowService.isMainWindowFocused, isFalse);
+
+      windowService.onWindowFocus();
+      expect(windowService.isMainWindowFocused, isTrue);
+
+      await windowService.hideMainWindow();
+      expect(windowService.isMainWindowFocused, isFalse);
+
+      await windowService.showMainWindow();
+      expect(windowService.isMainWindowFocused, isTrue);
+
+      windowService.onWindowClose();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(windowService.isMainWindowFocused, isFalse);
+      expect(
+        hotkeyService.recordedFocusStates,
+        [false, true, false, true, false, true, false],
+      );
+
+      // 查询 windowManager.isFocused 抛异常时回退为 true
+      throwOnIsFocused = true;
+      final fallbackWindowService = WindowService(settings)
+        ..setHotkeyService(hotkeyService);
+      addTearDown(fallbackWindowService.dispose);
+      await fallbackWindowService.init();
+      expect(fallbackWindowService.isMainWindowFocused, isTrue);
+      expect(hotkeyService.recordedFocusStates.last, isTrue);
+
+      await fallbackWindowService.dispose();
+      expect(fallbackWindowService.isMainWindowFocused, isFalse);
+      expect(hotkeyService.recordedFocusStates.last, isFalse);
+    });
+  });
+
+  group('R53 悬浮窗指令与 SettingsService 容错回归', () {
+    test('R53-A2 overlay_process_bootstrap 指令解析容忍脏参数与非有限数并钳位', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const winChannel = MethodChannel('window_manager');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(winChannel, (call) async => true);
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(winChannel, null);
+      });
+
+      final state = OverlayStateService();
+      addTearDown(state.dispose);
+
+      await handleOverlayCommandForTesting(
+        command: 'update_nav_speed',
+        cmdArgs: {'speed': '4'},
+        overlayState: state,
+      );
+      expect(state.navSpeedLevel, 4);
+
+      await handleOverlayCommandForTesting(
+        command: 'update_nav_speed',
+        cmdArgs: {'speed': double.nan},
+        overlayState: state,
+      );
+      expect(state.navSpeedLevel, 3);
+
+      await handleOverlayCommandForTesting(
+        command: 'update_nav_speed',
+        cmdArgs: {'speed': 99},
+        overlayState: state,
+      );
+      expect(state.navSpeedLevel, 5);
+
+      await handleOverlayCommandForTesting(
+        command: 'update_size',
+        cmdArgs: {'sizeIndex': double.infinity},
+        overlayState: state,
+      );
+      expect(state.overlaySizeIndex, 1);
+
+      await handleOverlayCommandForTesting(
+        command: 'update_size',
+        cmdArgs: {'sizeIndex': '8'},
+        overlayState: state,
+      );
+      expect(state.overlaySizeIndex, 2);
+
+      await handleOverlayCommandForTesting(
+        command: 'update_opacity',
+        cmdArgs: {'opacity': '0.55'},
+        overlayState: state,
+      );
+      expect(state.overlayOpacity, 0.55);
+
+      await handleOverlayCommandForTesting(
+        command: 'update_opacity',
+        cmdArgs: {'opacity': 'bad'},
+        overlayState: state,
+      );
+      expect(state.overlayOpacity, 0.9);
+
+      await handleOverlayCommandForTesting(
+        command: 'start_navigation',
+        cmdArgs: {'direction': 123},
+        overlayState: state,
+      );
+      await handleOverlayCommandForTesting(
+        command: 'release_media',
+        cmdArgs: {'requestId': double.nan, 'paths': 'not-a-list'},
+        overlayState: state,
+      );
+    });
+
+    test('R53-A4 SettingsService 空白自定义路径一致清理且非有限数值忽略写入', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      SettingsService.debugIsDesktopOverride = true;
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      final tmpDir = await Directory.systemTemp.createTemp('gh_r53_settings_');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tmpDir.path);
+      addTearDown(() async {
+        SettingsService.debugIsDesktopOverride = null;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      });
+
+      final settings = SettingsService();
+      await settings.init();
+
+      final customDir = p.join(tmpDir.path, 'custom_data');
+      await settings.setCustomDataPath('  $customDir  ');
+      expect(settings.getCustomDataPath(), customDir);
+      expect(await settings.getEffectiveDataPath(), customDir);
+
+      await settings.setCustomDataPath('   \t\n  ');
+      expect(settings.getCustomDataPath(), isNull);
+      final defaultPath = await SettingsService.getDefaultDataPath();
+      expect(await settings.getEffectiveDataPath(), defaultPath);
+
+      final configFile = File(p.join(tmpDir.path, 'custom_data_path.txt'));
+      await configFile.writeAsString('   \n  ');
+      expect(await settings.getEffectiveDataPath(), defaultPath);
+
+      await settings.setOverlayOpacity(0.75);
+      await settings.setOverlayPosition(120.0, 240.0);
+
+      var notifyCount = 0;
+      settings.addListener(() => notifyCount++);
+
+      await settings.setOverlayOpacity(double.nan);
+      await settings.setOverlayOpacity(double.infinity);
+      await settings.setMapLineOpacity(double.negativeInfinity);
+      await settings.setOverlayPosition(double.nan, 300.0);
+      await settings.setOverlayPosition(300.0, double.infinity);
+
+      expect(notifyCount, 0);
+      expect(settings.getOverlayOpacity(), 0.75);
+      expect(settings.getOverlayX(), 120.0);
+      expect(settings.getOverlayY(), 240.0);
+    });
+  });
+
+  group('R54 OverlayIpcServer sizeIndex 钳位一致性回归', () {
+    test(
+        'R54-D2 OverlayIpcServer._buildInitConfig 与 _sanitizeNormalizedPosition 钳位越界 sizeIndex 确保位置与窗口尺寸一致',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      await _initIsarCoreForOverlayTest();
+      SharedPreferences.setMockInitialValues({});
+      SettingsService.debugIsDesktopOverride = true;
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_r54_ipc_clamp_');
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+      debugDisplayMonitorsOverride = () => const [
+            DisplayMonitorInfo(
+              monitorRectPx: Rect.fromLTWH(0, 0, 1000, 1000),
+              workRectPx: Rect.fromLTWH(0, 0, 1000, 1000),
+              devicePixelRatio: 1.0,
+              isPrimary: true,
+            ),
+          ];
+
+      final isar = await Isar.open(
+        [
+          GameMapSchema,
+          MapLayerSchema,
+          GrenadeSchema,
+          GrenadeStepSchema,
+          StepMediaSchema,
+          ImportHistorySchema,
+          ImpactGroupSchema,
+          FavoriteFolderSchema,
+          TagSchema,
+          GrenadeTagSchema,
+          MapAreaSchema,
+        ],
+        directory: tempDir.path,
+        name: 'r54_ipc_clamp_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        debugDisplayMonitorsOverride = null;
+        SettingsService.debugIsDesktopOverride = null;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        if (isar.isOpen) {
+          await isar.close(deleteFromDisk: true);
+        }
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final settings = SettingsService();
+      await settings.init();
+
+      // 1) 正向越界 sizeIndex=99 应钳位为 2 (600x950)，工作区 1000x1000 下完全离屏坐标应钳位到 (400, 50) 而非 (450, 150)
+      await settings.setOverlaySize(99);
+      await settings.setOverlayPosition(1200.0, 1200.0);
+
+      final upperServer = OverlayIpcServer(
+        isar: isar,
+        settingsService: settings,
+      );
+      final upperInfo = await upperServer.startServerForTesting();
+      final upperWs = await WebSocket.connect(
+        'ws://127.0.0.1:${upperInfo.port}/?token=${upperInfo.token}',
+      );
+      final upperInitCompleter = Completer<Map<String, dynamic>>();
+      final upperSub = upperWs.listen((raw) {
+        if (raw is String && !upperInitCompleter.isCompleted) {
+          final decoded = jsonDecode(raw) as Map<String, dynamic>;
+          if (decoded['cmd'] == 'init') {
+            upperInitCompleter.complete(
+              Map<String, dynamic>.from(decoded['args'] as Map),
+            );
+          }
+        }
+      });
+      addTearDown(upperSub.cancel);
+      addTearDown(() => upperWs.close().catchError((Object _) {}));
+
+      final upperInitArgs = await upperInitCompleter.future.timeout(
+        const Duration(seconds: 2),
+      );
+      expect(upperInitArgs['sizeIndex'], 2);
+      expect(upperInitArgs['x'], 400.0);
+      expect(upperInitArgs['y'], 50.0);
+
+      upperWs.add(jsonEncode({
+        'event': 'bounds_changed',
+        'args': {'x': 1300.0, 'y': 1300.0},
+      }));
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await upperServer.dispose();
+      expect(settings.getOverlayX(), 400.0);
+      expect(settings.getOverlayY(), 50.0);
+
+      // 2) 负向越界 sizeIndex=-3 应钳位为 0 (500x800)，工作区 1000x1000 下完全离屏坐标应钳位到 (500, 200) 而非 (450, 150)
+      await settings.setOverlaySize(-3);
+      await settings.setOverlayPosition(1200.0, 1200.0);
+
+      final lowerServer = OverlayIpcServer(
+        isar: isar,
+        settingsService: settings,
+      );
+      final lowerInfo = await lowerServer.startServerForTesting();
+      final lowerWs = await WebSocket.connect(
+        'ws://127.0.0.1:${lowerInfo.port}/?token=${lowerInfo.token}',
+      );
+      final lowerInitCompleter = Completer<Map<String, dynamic>>();
+      final lowerSub = lowerWs.listen((raw) {
+        if (raw is String && !lowerInitCompleter.isCompleted) {
+          final decoded = jsonDecode(raw) as Map<String, dynamic>;
+          if (decoded['cmd'] == 'init') {
+            lowerInitCompleter.complete(
+              Map<String, dynamic>.from(decoded['args'] as Map),
+            );
+          }
+        }
+      });
+      addTearDown(lowerSub.cancel);
+      addTearDown(() => lowerWs.close().catchError((Object _) {}));
+
+      final lowerInitArgs = await lowerInitCompleter.future.timeout(
+        const Duration(seconds: 2),
+      );
+      expect(lowerInitArgs['sizeIndex'], 0);
+      expect(lowerInitArgs['x'], 500.0);
+      expect(lowerInitArgs['y'], 200.0);
+
+      lowerWs.add(jsonEncode({
+        'event': 'bounds_changed',
+        'args': {'x': 1300.0, 'y': 1300.0},
+      }));
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await lowerServer.dispose();
+      expect(settings.getOverlayX(), 500.0);
+      expect(settings.getOverlayY(), 200.0);
+    });
+  });
+
+  group('R58 OverlayIpcServer 与 OverlayStateService 关库/销毁竞态回归', () {
+    test('R58-1 OverlayIpcServer 在关库后跳过 watch 重绑、防抖回调与 clear_map 推送', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      await _initIsarCoreForOverlayTest();
+      SharedPreferences.setMockInitialValues({});
+      SettingsService.debugIsDesktopOverride = true;
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_r58_ipc_close_');
+      const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+
+      final isar = await Isar.open(
+        [
+          GameMapSchema,
+          MapLayerSchema,
+          GrenadeSchema,
+          GrenadeStepSchema,
+          StepMediaSchema,
+          ImportHistorySchema,
+          ImpactGroupSchema,
+          FavoriteFolderSchema,
+          TagSchema,
+          GrenadeTagSchema,
+          MapAreaSchema,
+        ],
+        directory: tempDir.path,
+        name: 'r58_ipc_close_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      final settings = SettingsService();
+      await settings.init();
+      final ipcServer = OverlayIpcServer(
+        isar: isar,
+        settingsService: settings,
+      );
+      WebSocket? ws;
+      StreamSubscription<dynamic>? wsSub;
+      addTearDown(() async {
+        await wsSub?.cancel();
+        await ws?.close().catchError((Object _) {});
+        await ipcServer.dispose();
+        SettingsService.debugIsDesktopOverride = null;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, null);
+        if (isar.isOpen) {
+          await isar.close(deleteFromDisk: true);
+        }
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final gameMap = GameMap(name: 'Mirage', iconPath: '', backgroundPath: '');
+      final layer = MapLayer(name: 'Default', assetPath: 'assets/m.png', sortOrder: 0);
+      final g1 = Grenade(
+        title: 'Initial Smoke',
+        type: GrenadeType.smoke,
+        team: TeamType.all,
+        xRatio: 0.3,
+        yRatio: 0.4,
+      );
+      await isar.writeTxn(() async {
+        await isar.gameMaps.put(gameMap);
+        await isar.mapLayers.put(layer);
+        await isar.grenades.put(g1);
+        layer.map.value = gameMap;
+        await layer.map.save();
+        g1.layer.value = layer;
+        await g1.layer.save();
+      });
+
+      final info = await ipcServer.startServerForTesting();
+      ws = await WebSocket.connect(
+        'ws://127.0.0.1:${info.port}/?token=${info.token}',
+      );
+      final receivedCmds = <String>[];
+      final initReady = Completer<void>();
+      final firstSnapshotReady = Completer<void>();
+      wsSub = ws.listen((raw) {
+        if (raw is! String) return;
+        final decoded = jsonDecode(raw) as Map<String, dynamic>;
+        final cmd = decoded['cmd'] as String?;
+        if (cmd == null) return;
+        receivedCmds.add(cmd);
+        if (cmd == 'init' && !initReady.isCompleted) {
+          initReady.complete();
+        }
+        if (cmd == 'set_map_snapshot' && !firstSnapshotReady.isCompleted) {
+          firstSnapshotReady.complete();
+        }
+      });
+
+      await initReady.future.timeout(const Duration(seconds: 2));
+      ipcServer.setActiveMap(gameMap, layer);
+      await firstSnapshotReady.future.timeout(const Duration(seconds: 2));
+
+      // 写入新道具触发 50ms 防抖并在窗口期内立即关库
+      final g2 = Grenade(
+        title: 'Race Smoke',
+        type: GrenadeType.smoke,
+        team: TeamType.all,
+        xRatio: 0.5,
+        yRatio: 0.5,
+      );
+      await isar.writeTxn(() async {
+        await isar.grenades.put(g2);
+        g2.layer.value = layer;
+        await g2.layer.save();
+      });
+      await isar.close(deleteFromDisk: false);
+
+      ipcServer.setActiveMap(gameMap, layer);
+      expect(ipcServer.trySendCommand('reload_data'), isFalse);
+
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      expect(receivedCmds.contains('clear_map'), isFalse);
+      expect(
+        receivedCmds.where((cmd) => cmd == 'set_map_snapshot'),
+        hasLength(1),
+      );
+    });
+
+    test('R58-3 OverlayStateService.setOverlaySize 在异步期间 dispose 不触发 notifyListeners',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const channel = MethodChannel('window_manager');
+      final setSizeStarted = Completer<void>();
+      final setSizeGate = Completer<void>();
+      var setSizeCalls = 0;
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'setBounds') {
+          setSizeCalls++;
+          if (!setSizeStarted.isCompleted) {
+            setSizeStarted.complete();
+          }
+          await setSizeGate.future;
+          return true;
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null);
+      });
+
+      final state = OverlayStateService();
+      var notifyCount = 0;
+      var disposed = false;
+      state.addListener(() {
+        if (disposed) {
+          fail('disposed 后不应再触发 notifyListeners');
+        }
+        notifyCount++;
+      });
+
+      final pending = state.setOverlaySize(2);
+      await setSizeStarted.future.timeout(const Duration(seconds: 2));
+
+      disposed = true;
+      state.dispose();
+      setSizeGate.complete();
+      await pending;
+
+      expect(setSizeCalls, 1);
+      expect(notifyCount, 0);
+
+      await state.setOverlaySize(0);
+      expect(setSizeCalls, 1);
+      expect(notifyCount, 0);
+    });
+  });
+}
+
+class _SpyFocusHotkeyService extends HotkeyService {
+  final List<bool> recordedFocusStates = [];
+
+  _SpyFocusHotkeyService(super.settings);
+
+  @override
+  void setMainWindowFocused(bool focused) {
+    recordedFocusStates.add(focused);
+    super.setMainWindowFocused(focused);
+  }
+}
+
+class _RecordingCommandOverlayIpcServer extends OverlayIpcServer {
+  final List<String> recordedCommands = [];
+
+  _RecordingCommandOverlayIpcServer({
+    required super.isar,
+    required super.settingsService,
+  });
+
+  @override
+  bool get isConnected => true;
+
+  @override
+  Future<void> ensureRunning() async {}
+
+  @override
+  bool trySendCommand(String command, [Map<String, dynamic>? args]) {
+    recordedCommands.add(command);
+    return true;
+  }
 }
 
 class _FailingShowOverlayIpcServer extends OverlayIpcServer {

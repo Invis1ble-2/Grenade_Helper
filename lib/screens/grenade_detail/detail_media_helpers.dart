@@ -1,7 +1,8 @@
 import 'dart:io';
-import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:isar_community/isar.dart';
 import 'package:pasteboard/pasteboard.dart';
@@ -24,41 +25,54 @@ Future<DetailMediaSource?> showDetailMediaSourcePicker(
   BuildContext context,
   bool isImage,
 ) {
+  var isClosing = false;
+  void selectSource(BuildContext ctx, DetailMediaSource source) {
+    if (isClosing || !ctx.mounted) return;
+    final route = ModalRoute.of(ctx);
+    if (route != null && (!route.isActive || !route.isCurrent)) return;
+    isClosing = true;
+    Navigator.pop(ctx, source);
+  }
+
   return showModalBottomSheet<DetailMediaSource>(
     context: context,
+    isScrollControlled: true,
     backgroundColor: Theme.of(context).colorScheme.surface,
     shape: const RoundedRectangleBorder(
       borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
     ),
     builder: (ctx) => Padding(
       padding: const EdgeInsets.all(20),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(
-            isImage ? '选择图片来源' : '选择视频来源',
-            style: TextStyle(
-              fontSize: 18,
-              fontWeight: FontWeight.bold,
-              color: Theme.of(ctx).textTheme.bodyLarge?.color,
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              isImage ? '选择图片来源' : '选择视频来源',
+              style: TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.bold,
+                color: Theme.of(ctx).textTheme.bodyLarge?.color,
+              ),
             ),
-          ),
-          const SizedBox(height: 20),
-          ListTile(
-            leading: const Icon(Icons.photo_library, color: Colors.blueAccent),
-            title: const Text('从图库选择'),
-            onTap: () => Navigator.pop(ctx, DetailMediaSource.gallery),
-          ),
-          ListTile(
-            leading:
-                const Icon(Icons.content_paste, color: Colors.orangeAccent),
-            title: const Text('从剪切板粘贴'),
-            subtitle: const Text('读取已复制的媒体文件'),
-            onTap: () => Navigator.pop(ctx, DetailMediaSource.clipboard),
-          ),
-          const SizedBox(height: 10),
-        ],
+            const SizedBox(height: 20),
+            ListTile(
+              leading:
+                  const Icon(Icons.photo_library, color: Colors.blueAccent),
+              title: const Text('从图库选择'),
+              onTap: () => selectSource(ctx, DetailMediaSource.gallery),
+            ),
+            ListTile(
+              leading:
+                  const Icon(Icons.content_paste, color: Colors.orangeAccent),
+              title: const Text('从剪切板粘贴'),
+              subtitle: const Text('读取已复制的媒体文件'),
+              onTap: () => selectSource(ctx, DetailMediaSource.clipboard),
+            ),
+            const SizedBox(height: 10),
+          ],
+        ),
       ),
     ),
   );
@@ -282,45 +296,203 @@ ProImageEditorConfigs buildDetailImageEditorConfigs() {
   );
 }
 
+/// 生成防同名覆盖的唯一媒体文件路径。
+String buildUniqueDetailMediaPath(
+  String dataPath, {
+  required String extension,
+  DateTime? timestamp,
+}) {
+  final normalizedExt = extension.isEmpty || extension.startsWith('.')
+      ? extension
+      : '.$extension';
+  final stem = (timestamp ?? DateTime.now()).millisecondsSinceEpoch.toString();
+  var candidate = p.join(dataPath, '$stem$normalizedExt');
+  var suffix = 1;
+  while (File(candidate).existsSync()) {
+    candidate = p.join(dataPath, '${stem}_$suffix$normalizedExt');
+    suffix++;
+  }
+  return candidate;
+}
+
+bool _canOpenDetailImageEditor(
+  BuildContext context, {
+  bool Function()? isCancelled,
+}) {
+  if (!context.mounted) return false;
+  if (isCancelled?.call() == true) return false;
+  return ModalRoute.of(context)?.isCurrent ?? true;
+}
+
 /// 打开图片涂鸦编辑器并在确认后触发回调与关闭编辑器路由。
 Future<void> openDetailImageEditor(
   BuildContext context, {
   required File file,
   required Future<void> Function(Uint8List bytes) onSave,
+  bool Function()? isCancelled,
 }) async {
+  if (!_canOpenDetailImageEditor(context, isCancelled: isCancelled)) return;
+  var isSaving = false;
+  var isClosing = false;
+  var suppressNextMainClose = false;
+  var isDoneEditingFlow = false;
   await Navigator.push<void>(
     context,
     MaterialPageRoute(
-      builder: (editorContext) => ProImageEditor.file(
-        file,
-        callbacks: ProImageEditorCallbacks(
-          onImageEditingComplete: (Uint8List bytes) async {
-            await onSave(bytes);
-            if (editorContext.mounted) {
+      builder: (editorContext) {
+        final editorRoute = ModalRoute.of(editorContext);
+        void closeEditorRoute() {
+          if (isClosing || !editorContext.mounted) return;
+          final isCurrentRoute = editorRoute == null
+              ? (ModalRoute.of(editorContext)?.isCurrent ?? true)
+              : (editorRoute.isActive && editorRoute.isCurrent);
+          if (!isCurrentRoute) return;
+          isClosing = true;
+          Navigator.pop(editorContext);
+        }
+
+        return ProImageEditor.file(
+          file,
+          callbacks: ProImageEditorCallbacks(
+            onImageEditingStarted: () {
+              isDoneEditingFlow = true;
+            },
+            cropRotateEditorCallbacks: CropRotateEditorCallbacks(
+              onDone: () {
+                // 裁剪子编辑器完成也会触发 onImageEditingStarted，此处及时复位避免误判
+                isDoneEditingFlow = false;
+              },
+            ),
+            onImageEditingComplete: (Uint8List bytes) async {
+              if (isSaving || isClosing) return;
+              isSaving = true;
+              suppressNextMainClose = false;
+              try {
+                await onSave(bytes);
+                closeEditorRoute();
+              } catch (e) {
+                debugPrint('Image editing save error: $e');
+                if (!isDoneEditingFlow) rethrow;
+                // doneEditing 未包裹 try/finally，吞并异常使 hide() 与状态复位继续执行
+                suppressNextMainClose = true;
+                final messenger = editorContext.mounted
+                    ? ScaffoldMessenger.maybeOf(editorContext)
+                    : (context.mounted
+                        ? ScaffoldMessenger.maybeOf(context)
+                        : null);
+                messenger?.showSnackBar(
+                  SnackBar(content: Text('保存失败: $e')),
+                );
+              } finally {
+                // 复位流程标志与保存锁以兼容重试，成功关闭时已由 isClosing 锁住后续闭合
+                isDoneEditingFlow = false;
+                isSaving = false;
+              }
+            },
+            onCloseEditor: (editorMode) {
+              if (isSaving) return;
+              if (editorMode == EditorMode.main) {
+                if (suppressNextMainClose) {
+                  suppressNextMainClose = false;
+                  return;
+                }
+                closeEditorRoute();
+                return;
+              }
+              // 子编辑器独立路由退场不置位 isClosing，且主路由恢复顶层后阻断同帧连点穿透
+              if (isClosing || !editorContext.mounted) return;
+              final hasSubEditorOnTop = editorRoute == null ||
+                  (editorRoute.isActive && !editorRoute.isCurrent);
+              if (!hasSubEditorOnTop) return;
               Navigator.pop(editorContext);
-            }
-          },
-        ),
-        configs: buildDetailImageEditorConfigs(),
-      ),
+            },
+          ),
+          configs: buildDetailImageEditorConfigs(),
+        );
+      },
     ),
   );
+}
+
+Future<bool> _validateEditableImageFile(
+  BuildContext context,
+  File file, {
+  bool Function()? isCancelled,
+}) async {
+  var isValid = false;
+  ui.Codec? codec;
+  ui.FrameInfo? frame;
+  try {
+    final bytes = await file.readAsBytes();
+    if (bytes.isNotEmpty) {
+      codec = await ui.instantiateImageCodec(bytes);
+      frame = await codec.getNextFrame();
+      isValid = frame.image.width > 0 && frame.image.height > 0;
+    }
+  } catch (e) {
+    debugPrint('Image decode validation error: $e');
+    isValid = false;
+  } finally {
+    frame?.image.dispose();
+    codec?.dispose();
+  }
+
+  if (!isValid &&
+      context.mounted &&
+      _canOpenDetailImageEditor(context, isCancelled: isCancelled)) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('图片文件无效或已损坏，无法打开编辑器')),
+    );
+  }
+  return isValid;
+}
+
+String _formatDetailMediaError(String prefix, Object error) {
+  debugPrint('$prefix: $error');
+  final detail = switch (error) {
+    PlatformException e => e.message ?? e.code,
+    FileSystemException e => e.message,
+    _ => error.toString(),
+  };
+  return '$prefix: $detail';
 }
 
 Future<String?> _editAndSaveNewImage(
   BuildContext context,
   File sourceFile,
-  String dataPath,
-) async {
+  String dataPath, {
+  bool Function()? isCancelled,
+}) async {
+  if (!_canOpenDetailImageEditor(context, isCancelled: isCancelled)) return null;
+  final isValid = await _validateEditableImageFile(
+    context,
+    sourceFile,
+    isCancelled: isCancelled,
+  );
+  if (!isValid ||
+      !context.mounted ||
+      !_canOpenDetailImageEditor(context, isCancelled: isCancelled)) {
+    return null;
+  }
   String? resultPath;
   await openDetailImageEditor(
     context,
     file: sourceFile,
+    isCancelled: isCancelled,
     onSave: (bytes) async {
-      final fileName = '${DateTime.now().millisecondsSinceEpoch}.jpg';
-      final savePath = p.join(dataPath, fileName);
-      await File(savePath).writeAsBytes(bytes);
-      resultPath = savePath;
+      if (isCancelled?.call() == true) return;
+      final savePath = buildUniqueDetailMediaPath(dataPath, extension: '.jpg');
+      var committed = false;
+      try {
+        await File(savePath).writeAsBytes(bytes);
+        if (isCancelled?.call() == true) return;
+        resultPath = savePath;
+        committed = true;
+      } finally {
+        if (!committed) {
+          await DataService.deleteMediaFile(savePath);
+        }
+      }
     },
   );
   return resultPath;
@@ -329,47 +501,66 @@ Future<String?> _editAndSaveNewImage(
 /// 从剪贴板读取图片并经涂鸦编辑器保存为步骤图片文件。
 Future<String?> processImageFromClipboard(
   BuildContext context,
-  String dataPath,
-) async {
-  final imageBytes = await Pasteboard.image;
+  String dataPath, {
+  bool Function()? isCancelled,
+}) async {
+  if (isCancelled?.call() == true || !context.mounted) return null;
   File? tempFile;
-  var createdTempFile = false;
-
-  if (imageBytes != null && imageBytes.isNotEmpty) {
-    final tempDir = await getTemporaryDirectory();
-    final tempPath = p.join(
-      tempDir.path,
-      '_clipboard_temp_${DateTime.now().millisecondsSinceEpoch}.png',
-    );
-    tempFile = File(tempPath);
-    await tempFile.writeAsBytes(imageBytes);
-    createdTempFile = true;
-  } else {
-    final files = await Pasteboard.files();
-    for (final filePath in files) {
-      final ext = p.extension(filePath).toLowerCase();
-      if (DataService.trackedImageExtensions.contains(ext) && ext != '.svg') {
-        tempFile = File(filePath);
-        break;
-      }
-    }
-  }
-
-  if (tempFile == null || !tempFile.existsSync()) {
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('剪切板中没有找到图片')),
-      );
-    }
-    return null;
-  }
+  String? createdTempPath;
 
   try {
-    if (!context.mounted) return null;
-    return await _editAndSaveNewImage(context, tempFile, dataPath);
+    final imageBytes = await Pasteboard.image;
+    if (isCancelled?.call() == true || !context.mounted) return null;
+
+    if (imageBytes != null && imageBytes.isNotEmpty) {
+      final tempDir = await getTemporaryDirectory();
+      if (isCancelled?.call() == true || !context.mounted) return null;
+      final tempPath = p.join(
+        tempDir.path,
+        '_clipboard_temp_${DateTime.now().millisecondsSinceEpoch}.png',
+      );
+      createdTempPath = tempPath;
+      tempFile = File(tempPath);
+      await tempFile.writeAsBytes(imageBytes);
+      if (isCancelled?.call() == true || !context.mounted) return null;
+    } else {
+      final files = await Pasteboard.files();
+      if (isCancelled?.call() == true || !context.mounted) return null;
+      for (final filePath in files) {
+        final ext = p.extension(filePath).toLowerCase();
+        if (DataService.trackedImageExtensions.contains(ext) && ext != '.svg') {
+          tempFile = File(filePath);
+          break;
+        }
+      }
+    }
+
+    if (tempFile == null || !await tempFile.exists()) {
+      if (context.mounted && isCancelled?.call() != true) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('剪切板中没有找到图片')),
+        );
+      }
+      return null;
+    }
+
+    if (isCancelled?.call() == true || !context.mounted) return null;
+    return await _editAndSaveNewImage(
+      context,
+      tempFile,
+      dataPath,
+      isCancelled: isCancelled,
+    );
+  } catch (e) {
+    if (e is! PlatformException && e is! FileSystemException) rethrow;
+    final msg = _formatDetailMediaError('读取剪切板图片失败', e);
+    if (context.mounted && isCancelled?.call() != true) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    }
+    return null;
   } finally {
-    if (createdTempFile) {
-      await DataService.deleteMediaFile(tempFile.path);
+    if (createdTempPath != null) {
+      await DataService.deleteMediaFile(createdTempPath);
     }
   }
 }
@@ -377,9 +568,22 @@ Future<String?> processImageFromClipboard(
 /// 从剪贴板文件列表中读取视频并复制到数据目录。
 Future<String?> processVideoFromClipboard(
   BuildContext context,
-  String dataPath,
-) async {
-  final files = await Pasteboard.files();
+  String dataPath, {
+  bool Function()? isCancelled,
+}) async {
+  if (isCancelled?.call() == true || !context.mounted) return null;
+  final List<String> files;
+  try {
+    files = await Pasteboard.files();
+  } catch (e) {
+    if (e is! PlatformException && e is! FileSystemException) rethrow;
+    final msg = _formatDetailMediaError('读取剪切板视频失败', e);
+    if (context.mounted && isCancelled?.call() != true) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    }
+    return null;
+  }
+  if (isCancelled?.call() == true || !context.mounted) return null;
   if (files.isEmpty) {
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -407,18 +611,25 @@ Future<String?> processVideoFromClipboard(
     return null;
   }
 
+  String? savePath;
   try {
-    final fileName =
-        '${DateTime.now().millisecondsSinceEpoch}${p.extension(videoPath)}';
-    final savePath = p.join(dataPath, fileName);
+    savePath = buildUniqueDetailMediaPath(
+      dataPath,
+      extension: p.extension(videoPath),
+    );
     await File(videoPath).copy(savePath);
+    if (isCancelled?.call() == true || !context.mounted) {
+      await DataService.deleteMediaFile(savePath);
+      return null;
+    }
     return savePath;
   } catch (e) {
-    debugPrint('Video copy error: $e');
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('复制视频失败: $e')),
-      );
+    if (savePath != null) {
+      await DataService.deleteMediaFile(savePath);
+    }
+    final msg = _formatDetailMediaError('复制视频失败', e);
+    if (context.mounted && isCancelled?.call() != true) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
     }
     return null;
   }
@@ -429,35 +640,65 @@ Future<String?> pickAndProcessDetailMedia(
   BuildContext context, {
   required String dataPath,
   required bool isImage,
+  bool Function()? isCancelled,
 }) async {
+  if (isCancelled?.call() == true || !context.mounted) return null;
   // 仅桌面端提供来源选择，移动端直接打开系统图库
   final isDesktop = SettingsService.isDesktop;
   if (isDesktop) {
     final source = await showDetailMediaSourcePicker(context, isImage);
-    if (source == null || !context.mounted) return null;
+    if (source == null || isCancelled?.call() == true || !context.mounted) {
+      return null;
+    }
     if (source == DetailMediaSource.clipboard) {
       return isImage
-          ? processImageFromClipboard(context, dataPath)
-          : processVideoFromClipboard(context, dataPath);
+          ? processImageFromClipboard(
+              context,
+              dataPath,
+              isCancelled: isCancelled,
+            )
+          : processVideoFromClipboard(
+              context,
+              dataPath,
+              isCancelled: isCancelled,
+            );
     }
   }
 
   final picker = ImagePicker();
   if (isImage) {
     final xFile = await picker.pickImage(source: ImageSource.gallery);
-    if (xFile == null || !context.mounted) return null;
-    return _editAndSaveNewImage(context, File(xFile.path), dataPath);
+    if (xFile == null || isCancelled?.call() == true || !context.mounted) {
+      return null;
+    }
+    return _editAndSaveNewImage(
+      context,
+      File(xFile.path),
+      dataPath,
+      isCancelled: isCancelled,
+    );
   }
 
   final xFile = await picker.pickVideo(source: ImageSource.gallery);
-  if (xFile == null || !context.mounted) return null;
+  if (xFile == null || isCancelled?.call() == true || !context.mounted) {
+    return null;
+  }
+  String? savePath;
   try {
-    final fileName =
-        '${DateTime.now().millisecondsSinceEpoch}${p.extension(xFile.path)}';
-    final savePath = p.join(dataPath, fileName);
+    savePath = buildUniqueDetailMediaPath(
+      dataPath,
+      extension: p.extension(xFile.path),
+    );
     await File(xFile.path).copy(savePath);
+    if (isCancelled?.call() == true || !context.mounted) {
+      await DataService.deleteMediaFile(savePath);
+      return null;
+    }
     return savePath;
   } catch (e) {
+    if (savePath != null) {
+      await DataService.deleteMediaFile(savePath);
+    }
     debugPrint('Video copy error: $e');
     return null;
   }
@@ -470,10 +711,27 @@ Future<bool> editDetailStepImage(
   required Grenade grenade,
   required StepMedia media,
   required Future<void> Function() onCommitted,
+  bool Function()? isCancelled,
+  bool Function()? isCommitCancelled,
 }) async {
+  bool isPrePushAborted() => !isar.isOpen || (isCancelled?.call() ?? false);
+  bool isSaveAborted() =>
+      !isar.isOpen || ((isCommitCancelled ?? isCancelled)?.call() ?? false);
   if (media.type != MediaType.image) return false;
+  if (!_canOpenDetailImageEditor(context, isCancelled: isPrePushAborted)) {
+    return false;
+  }
   final file = File(media.localPath);
-  if (!file.existsSync() || !context.mounted) return false;
+  final isValid = await _validateEditableImageFile(
+    context,
+    file,
+    isCancelled: isPrePushAborted,
+  );
+  if (!isValid ||
+      !context.mounted ||
+      !_canOpenDetailImageEditor(context, isCancelled: isPrePushAborted)) {
+    return false;
+  }
 
   final dataService = DataService(isar);
   final dataPath = isar.directory ?? '';
@@ -482,17 +740,21 @@ Future<bool> editDetailStepImage(
   await openDetailImageEditor(
     context,
     file: file,
+    isCancelled: isPrePushAborted,
     onSave: (bytes) async {
+      if (isSaveAborted()) return;
       final previousPath = media.localPath;
-      final fileName = '${DateTime.now().millisecondsSinceEpoch}.jpg';
-      final savePath = p.join(dataPath, fileName);
-      await File(savePath).writeAsBytes(bytes);
-
-      media.localPath = savePath;
-      final now = DateTime.now();
-      var saved = false;
+      final savePath = buildUniqueDetailMediaPath(dataPath, extension: '.jpg');
+      var committedToDb = false;
       try {
+        await File(savePath).writeAsBytes(bytes);
+        if (isSaveAborted()) return;
+
+        media.localPath = savePath;
+        final now = DateTime.now();
+        var saved = false;
         await isar.writeTxn(() async {
+          if (isSaveAborted()) return;
           final freshMedia = await isar.stepMedias.get(media.id);
           final latest = await isar.grenades.get(grenade.id);
           if (freshMedia == null || latest == null) return;
@@ -503,25 +765,28 @@ Future<bool> editDetailStepImage(
           await isar.grenades.put(latest);
           saved = true;
         });
-        if (!saved) {
-          media.localPath = previousPath;
-          await DataService.deleteMediaFile(savePath);
-          return;
-        }
+        if (!saved) return;
+        committedToDb = true;
         grenade.updatedAt = now;
         grenade.hasLocalEdits = true;
       } catch (_) {
-        media.localPath = previousPath;
-        await DataService.deleteMediaFile(savePath);
+        if (!isar.isOpen) return;
         rethrow;
+      } finally {
+        if (!committedToDb) {
+          media.localPath = previousPath;
+          await DataService.deleteMediaFile(savePath);
+        }
       }
 
+      if (isSaveAborted()) return;
       if (previousPath != savePath) {
         await dataService.deleteMediaFileIfUnused(
           previousPath,
           excludingMediaId: media.id,
         );
       }
+      if (isSaveAborted()) return;
       await onCommitted();
       updated = true;
     },
@@ -545,7 +810,9 @@ Widget _buildFullscreenImagePlaceholder() {
 
 /// 打开全屏可缩放图片查看页。
 void showFullscreenDetailImage(BuildContext context, String imagePath) {
+  if (!context.mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
   final imageProvider = imageProviderFromPath(imagePath);
+  var isClosing = false;
   Navigator.push(
     context,
     MaterialPageRoute(
@@ -556,7 +823,15 @@ void showFullscreenDetailImage(BuildContext context, String imagePath) {
           elevation: 0,
           leading: IconButton(
             icon: const Icon(Icons.close, color: Colors.white),
-            onPressed: () => Navigator.pop(pageContext),
+            onPressed: () {
+              if (isClosing || !pageContext.mounted) return;
+              final route = ModalRoute.of(pageContext);
+              if (route != null && (!route.isActive || !route.isCurrent)) {
+                return;
+              }
+              isClosing = true;
+              Navigator.pop(pageContext);
+            },
           ),
         ),
         extendBodyBehindAppBar: true,

@@ -90,9 +90,13 @@ class ExportBottomActionBar extends StatelessWidget {
             child: CircularProgressIndicator(strokeWidth: 2),
           ),
           const SizedBox(width: 8),
-          Text(
-            '正在估算导出包体...',
-            style: TextStyle(color: Colors.grey[600], fontSize: 12),
+          Expanded(
+            child: Text(
+              '正在估算导出包体...',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: Colors.grey[600], fontSize: 12),
+            ),
           ),
         ],
       );

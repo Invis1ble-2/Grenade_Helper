@@ -110,21 +110,30 @@ class DefaultAreaExportService {
         if (bundles.length == 1) {
           final bundle = bundles.first;
           final compactStrokes = _compactStrokesJson(bundle.area.strokes);
-          sb.writeln(
-              "        floorKey: '${_escapeDartString(bundle.floorKey)}',");
+          if (bundle.floorKey.isNotEmpty) {
+            sb.writeln(
+                "        floorKey: '${_escapeDartString(bundle.floorKey)}',");
+          }
           sb.writeln("        strokesJson: r'''$compactStrokes''',");
         } else {
           final floorStrokesMap = <String, dynamic>{};
+          String? fallbackStrokes;
           for (final bundle in bundles) {
             final compactStrokes = _compactStrokesJson(bundle.area.strokes);
+            fallbackStrokes ??= compactStrokes;
+            if (bundle.floorKey.trim().isEmpty) continue;
             try {
               floorStrokesMap[bundle.floorKey] = jsonDecode(compactStrokes);
             } catch (_) {
               floorStrokesMap[bundle.floorKey] = compactStrokes;
             }
           }
-          sb.writeln(
-              "        floorStrokesJson: r'''${jsonEncode(floorStrokesMap)}''',");
+          if (floorStrokesMap.isNotEmpty) {
+            sb.writeln(
+                "        floorStrokesJson: r'''${jsonEncode(floorStrokesMap)}''',");
+          } else if (fallbackStrokes != null) {
+            sb.writeln("        strokesJson: r'''$fallbackStrokes''',");
+          }
         }
         sb.writeln('      ),');
       }
@@ -155,7 +164,7 @@ class DefaultAreaExportService {
     sb.writeln();
     sb.writeln(
         'const Map<String, Map<String, List<BuiltinAreaPreset>>> builtinAreaRegionPresets = {');
-    sb.writeln("  '$mapKey': {");
+    sb.writeln("  '${_escapeDartString(mapKey)}': {");
   }
 
   String _buildEmptyTemplate(String mapKey) {
@@ -191,38 +200,43 @@ class DefaultAreaExportService {
 
       final compact = <Map<String, dynamic>>[];
       for (final stroke in strokes) {
-        if (stroke.isShape && stroke.points.length < 3) continue;
-        final simplified = stroke.isShape
-            ? stroke.points
-            : _simplifyStrokePoints(stroke.points, stroke.widthRatio);
-        if (simplified.isEmpty) continue;
+        try {
+          if (stroke.isShape && stroke.points.length < 3) continue;
+          final simplified = stroke.isShape
+              ? stroke.points
+              : _simplifyStrokePoints(stroke.points, stroke.widthRatio);
+          if (simplified.isEmpty) continue;
 
-        final points = <List<double>>[];
-        List<double>? lastPoint;
-        for (final p in simplified) {
-          final current = [_roundTo(p.x, 3), _roundTo(p.y, 3)];
-          if (lastPoint != null &&
-              lastPoint[0] == current[0] &&
-              lastPoint[1] == current[1]) {
-            continue;
+          final points = <List<double>>[];
+          List<double>? lastPoint;
+          for (final p in simplified) {
+            if (!p.x.isFinite || !p.y.isFinite) continue;
+            final current = [_roundTo(p.x, 3), _roundTo(p.y, 3)];
+            if (lastPoint != null &&
+                lastPoint[0] == current[0] &&
+                lastPoint[1] == current[1]) {
+              continue;
+            }
+            points.add(current);
+            lastPoint = current;
           }
-          points.add(current);
-          lastPoint = current;
-        }
-        if (points.isEmpty) continue;
-        if (stroke.isShape && points.length < 3) continue;
+          if (points.isEmpty) continue;
+          if (stroke.isShape && points.length < 3) continue;
 
-        final packed = _packQuantizedDelta(points);
-        if (packed.isEmpty) continue;
+          final packed = _packQuantizedDelta(points);
+          if (packed.isEmpty) continue;
 
-        final entry = <String, dynamic>{'q': packed};
-        if ((stroke.widthRatio - _defaultBrushRatio).abs() > 1e-4) {
-          entry['w'] = (stroke.widthRatio * _quantizeScale).round();
+          final entry = <String, dynamic>{'q': packed};
+          if ((stroke.widthRatio - _defaultBrushRatio).abs() > 1e-4) {
+            entry['w'] = (stroke.widthRatio * _quantizeScale).round();
+          }
+          if (stroke.isEraser) entry['e'] = 1;
+          if (stroke.isShape) entry['s'] = 1;
+          if (stroke.isSquare) entry['b'] = 1;
+          compact.add(entry);
+        } catch (_) {
+          continue;
         }
-        if (stroke.isEraser) entry['e'] = 1;
-        if (stroke.isShape) entry['s'] = 1;
-        if (stroke.isSquare) entry['b'] = 1;
-        compact.add(entry);
       }
 
       if (compact.isEmpty) return '[]';
@@ -283,12 +297,18 @@ class DefaultAreaExportService {
 
   double _parseWidthRatio(Map stroke) {
     final raw = (stroke['widthRatio'] as num?) ?? (stroke['w'] as num?);
-    if (raw == null) return _defaultBrushRatio;
-    var value = raw.toDouble();
-    if (value > 1.0) {
-      value /= _quantizeScale;
+    if (raw != null) {
+      final value = raw.toDouble();
+      if (value.isFinite) {
+        final normalized = value > 1.0 ? value / _quantizeScale : value;
+        return normalized.clamp(_minBrushRatio, _maxBrushRatio);
+      }
     }
-    return value.clamp(_minBrushRatio, _maxBrushRatio);
+    final rawStrokeWidth = (stroke['strokeWidth'] as num?)?.toDouble();
+    if (rawStrokeWidth != null && rawStrokeWidth.isFinite) {
+      return (rawStrokeWidth / 800.0).clamp(_minBrushRatio, _maxBrushRatio);
+    }
+    return _defaultBrushRatio;
   }
 
   bool _parseBoolFlag(dynamic raw) {
@@ -306,11 +326,14 @@ class DefaultAreaExportService {
         if (xRaw is! num || yRaw is! num) continue;
         var x = xRaw.toDouble();
         var y = yRaw.toDouble();
+        if (!x.isFinite || !y.isFinite) continue;
         if (x > 1.0 || y > 1.0) {
           x /= _quantizeScale;
           y /= _quantizeScale;
         }
-        points.add(_Pt(x, y));
+        if (x.isFinite && y.isFinite) {
+          points.add(_Pt(x, y));
+        }
       }
       return points;
     }
@@ -318,11 +341,19 @@ class DefaultAreaExportService {
     final points = <_Pt>[];
     for (final p in pointsRaw) {
       if (p is Map && p['x'] is num && p['y'] is num) {
-        points.add(_Pt((p['x'] as num).toDouble(), (p['y'] as num).toDouble()));
+        final x = (p['x'] as num).toDouble();
+        final y = (p['y'] as num).toDouble();
+        if (x.isFinite && y.isFinite) {
+          points.add(_Pt(x, y));
+        }
         continue;
       }
       if (p is List && p.length >= 2 && p[0] is num && p[1] is num) {
-        points.add(_Pt((p[0] as num).toDouble(), (p[1] as num).toDouble()));
+        final x = (p[0] as num).toDouble();
+        final y = (p[1] as num).toDouble();
+        if (x.isFinite && y.isFinite) {
+          points.add(_Pt(x, y));
+        }
       }
     }
     return points;
@@ -335,8 +366,13 @@ class DefaultAreaExportService {
     int? lastX;
     int? lastY;
     for (final p in points) {
-      final qx = (p[0] * _quantizeScale).round().clamp(0, _quantizeScale);
-      final qy = (p[1] * _quantizeScale).round().clamp(0, _quantizeScale);
+      if (!p[0].isFinite || !p[1].isFinite) continue;
+      final qx = (p[0].clamp(0.0, 1.0) * _quantizeScale)
+          .round()
+          .clamp(0, _quantizeScale);
+      final qy = (p[1].clamp(0.0, 1.0) * _quantizeScale)
+          .round()
+          .clamp(0, _quantizeScale);
       if (lastX == null || lastY == null) {
         packed.add(qx);
         packed.add(qy);
@@ -360,8 +396,16 @@ class DefaultAreaExportService {
       final dxRaw = raw[i];
       final dyRaw = raw[i + 1];
       if (dxRaw is! num || dyRaw is! num) continue;
-      final dx = dxRaw.round();
-      final dy = dyRaw.round();
+      final dxDouble = dxRaw.toDouble();
+      final dyDouble = dyRaw.toDouble();
+      if (!dxDouble.isFinite ||
+          !dyDouble.isFinite ||
+          dxDouble.abs() > 1e12 ||
+          dyDouble.abs() > 1e12) {
+        continue;
+      }
+      final dx = dxDouble.round();
+      final dy = dyDouble.round();
       if (x == null || y == null) {
         x = dx;
         y = dy;
@@ -369,7 +413,11 @@ class DefaultAreaExportService {
         x += dx;
         y += dy;
       }
-      points.add(_Pt(x / _quantizeScale, y / _quantizeScale));
+      final ptX = x / _quantizeScale;
+      final ptY = y / _quantizeScale;
+      if (ptX.isFinite && ptY.isFinite) {
+        points.add(_Pt(ptX, ptY));
+      }
     }
     return points;
   }
@@ -407,31 +455,37 @@ class DefaultAreaExportService {
     final dx = b.x - a.x;
     final dy = b.y - a.y;
     final len2 = dx * dx + dy * dy;
+    if (!len2.isFinite) return 0.0;
     if (len2 <= 1e-12) {
       final px = p.x - a.x;
       final py = p.y - a.y;
-      return math.sqrt(px * px + py * py);
+      final dist = math.sqrt(px * px + py * py);
+      return dist.isFinite ? dist : 0.0;
     }
 
     final t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0);
     final ddx = p.x - (a.x + dx * t);
     final ddy = p.y - (a.y + dy * t);
-    return math.sqrt(ddx * ddx + ddy * ddy);
+    final dist = math.sqrt(ddx * ddx + ddy * ddy);
+    return dist.isFinite ? dist : 0.0;
   }
 
   double _roundTo(double value, int precision) {
+    if (!value.isFinite) return 0.0;
     final f = math.pow(10, precision).toDouble();
-    return (value * f).round() / f;
+    final scaled = value * f;
+    if (!scaled.isFinite || scaled.abs() > 1e15) return value;
+    return scaled.round() / f;
   }
 
   String _resolveMapKey(GameMap map) {
     final iconMatch = RegExp(
       r'assets[\\/]+icons[\\/]+(.+?)_icon\.svg$',
       caseSensitive: false,
-    ).firstMatch(map.iconPath);
+    ).firstMatch(map.iconPath.trim());
 
     if (iconMatch != null && iconMatch.groupCount >= 1) {
-      final key = iconMatch.group(1);
+      final key = iconMatch.group(1)?.trim();
       if (key != null && key.isNotEmpty) {
         return key.toLowerCase();
       }
@@ -443,9 +497,12 @@ class DefaultAreaExportService {
   }
 
   String _extractFileName(String path) {
-    final normalized = path.replaceAll('\\', '/');
+    final normalized = path.trim().replaceAll('\\', '/');
+    if (normalized.isEmpty || normalized.endsWith('/')) {
+      return '';
+    }
     final parts = normalized.split('/');
-    return parts.isEmpty ? path : parts.last;
+    return parts.last.trim();
   }
 
   String _toHexColor(int value) {

@@ -117,7 +117,7 @@ const List<BuiltinMapConfig> builtinMapsConfig = [
 ];
 
 String _normalizeAssetPath(String path) =>
-    path.replaceAll('\\', '/').toLowerCase();
+    path.trim().replaceAll('\\', '/').toLowerCase();
 
 final Map<String, String> _legacyBuiltinAssetPathMap = Map.unmodifiable({
   for (final config in builtinMapsConfig)

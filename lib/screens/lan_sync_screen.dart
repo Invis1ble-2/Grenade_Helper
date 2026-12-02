@@ -16,6 +16,7 @@ import '../services/lan_sync/lan_sync_discovery_service.dart';
 import '../services/lan_sync/lan_sync_local_store.dart';
 import '../services/lan_sync/lan_sync_receive_controller.dart';
 import '../services/lan_sync/lan_sync_transfer_client.dart';
+import '../services/map_management_service.dart';
 import 'import_preview_screen.dart';
 import 'lan_sync/lan_sync_conflict_dialogs.dart';
 import 'lan_sync/lan_sync_grenade_picker_screen.dart';
@@ -36,9 +37,125 @@ typedef _IncrementalSyncPayload = ({
   List<PackageEntityTombstoneData> entityTombstones,
 });
 
+typedef _MapLayerMetaSnapshot = ({
+  String name,
+  int sortOrder,
+  String assetDigest,
+});
+
+String? _readSafeTrimmedString(Object? raw) {
+  if (raw == null) return '';
+  if (raw is String) return raw.trim();
+  return null;
+}
+
+int? _readSafeLayerSortOrder(Object? raw) {
+  if (raw == null) return 0;
+  if (raw is int) return raw;
+  if (raw is num && raw.isFinite) return raw.toInt();
+  return null;
+}
+
+Map<String, dynamic>? _toSafeStringKeyMap(Object? raw) {
+  if (raw is! Map) return null;
+  final result = <String, dynamic>{};
+  for (final entry in raw.entries) {
+    final key = entry.key;
+    if (key is! String) return null;
+    result[key] = entry.value;
+  }
+  return result;
+}
+
+_MapLayerMetaSnapshot? _parseMapLayerMeta(Object? raw) {
+  final layerMap = _toSafeStringKeyMap(raw);
+  if (layerMap == null) return null;
+  final rawName = layerMap['name'];
+  if (rawName is! String) return null;
+  final name = rawName.trim();
+  if (name.isEmpty) return null;
+  final sortOrder = _readSafeLayerSortOrder(layerMap['sortOrder']);
+  final assetDigest = _readSafeTrimmedString(layerMap['assetDigest']);
+  if (sortOrder == null || assetDigest == null) return null;
+  return (name: name, sortOrder: sortOrder, assetDigest: assetDigest);
+}
+
+bool _shouldSendIncrementalItemImpl(
+  LanSyncManifestItem local,
+  LanSyncRemoteManifestItem? remote,
+) {
+  if (remote == null) return true;
+  if (local.digest == remote.digest) return false;
+  return local.updatedAtMs >= remote.updatedAtMs;
+}
+
+bool _shouldSendIncrementalMapImpl(
+  LanSyncManifestItem local,
+  LanSyncRemoteManifestItem? remote,
+) {
+  if (remote == null) return true;
+  if (local.digest == remote.digest) return false;
+  final localMeta = local.meta;
+  final remoteMeta = remote.meta;
+  if (localMeta == null || remoteMeta == null) {
+    return _shouldSendIncrementalItemImpl(local, remote);
+  }
+  final localBg = _readSafeTrimmedString(localMeta['backgroundDigest']);
+  final remoteBg = _readSafeTrimmedString(remoteMeta['backgroundDigest']);
+  if (localBg == null || remoteBg == null || localBg != remoteBg) {
+    return true;
+  }
+  final localIcon = _readSafeTrimmedString(localMeta['iconDigest']);
+  final remoteIcon = _readSafeTrimmedString(remoteMeta['iconDigest']);
+  if (localIcon == null || remoteIcon == null || localIcon != remoteIcon) {
+    return true;
+  }
+
+  final rawRemoteLayers = remoteMeta['layers'];
+  if (rawRemoteLayers is! List) return true;
+  final remoteLayerByName = <String, _MapLayerMetaSnapshot>{};
+  final remoteLayerByLowerName = <String, _MapLayerMetaSnapshot>{};
+  for (final raw in rawRemoteLayers) {
+    final layer = _parseMapLayerMeta(raw);
+    if (layer == null) return true;
+    remoteLayerByName[layer.name] = layer;
+    remoteLayerByLowerName[layer.name.toLowerCase()] = layer;
+  }
+
+  final rawLocalLayers = localMeta['layers'];
+  if (rawLocalLayers == null) return false;
+  if (rawLocalLayers is! List) return true;
+  for (final raw in rawLocalLayers) {
+    final localLayer = _parseMapLayerMeta(raw);
+    if (localLayer == null) return true;
+    final remoteLayer = remoteLayerByName[localLayer.name] ??
+        remoteLayerByLowerName[localLayer.name.toLowerCase()];
+    if (remoteLayer == null) return true;
+    if (localLayer.sortOrder != remoteLayer.sortOrder) return true;
+    if (localLayer.assetDigest != remoteLayer.assetDigest) return true;
+  }
+  return false;
+}
+
 /// 局域网点位同步与设备互传主页面
 class LanSyncScreen extends ConsumerStatefulWidget {
-  const LanSyncScreen({super.key});
+  @visibleForTesting
+  final Duration? incomingRequestTimeout;
+  @visibleForTesting
+  final Future<List<NetworkInterface>> Function()? interfaceLister;
+
+  @visibleForTesting
+  static bool shouldSendIncrementalMapForTest(
+    LanSyncManifestItem local,
+    LanSyncRemoteManifestItem? remote,
+  ) =>
+      _shouldSendIncrementalMapImpl(local, remote);
+
+  const LanSyncScreen({
+    super.key,
+    this.incomingRequestTimeout,
+    this.interfaceLister,
+  });
 
   @override
   ConsumerState<LanSyncScreen> createState() => _LanSyncScreenState();
@@ -61,7 +178,9 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   GameMap? _selectedMapForSend;
   List<Grenade> _selectedGrenadesForSend = const [];
   List<LanDiscoveryDevice> _discoveredDevices = const [];
-  static const Duration _incomingRequestTimeout = Duration(minutes: 2);
+  static const Duration _defaultIncomingRequestTimeout = Duration(minutes: 2);
+  Duration get _incomingRequestTimeout =>
+      widget.incomingRequestTimeout ?? _defaultIncomingRequestTimeout;
   final Set<String> _seenReceivedTaskIds = <String>{};
   final Set<String> _handledIncomingRequestDialogs = <String>{};
   final Set<String> _expiringIncomingRequestIds = <String>{};
@@ -69,8 +188,13 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   Timer? _incomingExpireTimer;
   bool _isShowingApprovalDialog = false;
   String? _activeApprovalDialogRequestId;
+  DialogRoute<bool>? _activeApprovalDialogRoute;
+  NavigatorState? _activeApprovalDialogNavigator;
+  LanSyncCancelToken? _activeUploadCancelToken;
+  void Function()? _activeDiscoveryAbort;
   String? _activeImportTransferRequestId;
   bool _isAutoOpeningImportPreview = false;
+  bool _isOpeningSendDialogOrRoute = false;
   bool _isLoadingSyncDebug = false;
   bool _silentImportEnabled = false;
   bool _disposed = false;
@@ -78,7 +202,10 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   @override
   void initState() {
     super.initState();
-    _receiveController = LanSyncReceiveController(isar: ref.read(isarProvider));
+    _receiveController = LanSyncReceiveController(
+      isar: ref.read(isarProvider),
+      interfaceLister: widget.interfaceLister,
+    );
     _receiveController.setLocalDeviceName(_buildEphemeralDeviceName());
     _receiveController.addListener(_onReceiveControllerChanged);
     _discoveryService = LanSyncDiscoveryService();
@@ -96,8 +223,12 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   @override
   void dispose() {
     _disposed = true;
+    _activeDiscoveryAbort?.call();
+    _activeDiscoveryAbort = null;
+    _activeUploadCancelToken?.cancel();
+    _activeUploadCancelToken = null;
     final activeApprovalId = _activeApprovalDialogRequestId;
-    _activeApprovalDialogRequestId = null;
+    _dismissActiveApprovalDialog(useRemoveRouteOnly: true);
     if (activeApprovalId != null && activeApprovalId.isNotEmpty) {
       unawaited(
         _receiveController.rejectIncomingRequest(
@@ -134,7 +265,9 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     final now = DateTime.now();
     Duration? nextCheckDelay;
     for (final req in _receiveController.incomingRequests) {
-      if (req.status != LanIncomingTransferRequestStatus.pending) {
+      final isPending = req.status == LanIncomingTransferRequestStatus.pending;
+      final isApproved = req.status == LanIncomingTransferRequestStatus.approved;
+      if (!isPending && !isApproved) {
         _expiringIncomingRequestIds.remove(req.id);
         continue;
       }
@@ -145,7 +278,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
             _receiveController.markIncomingRequestStatus(
               req.id,
               LanIncomingTransferRequestStatus.expired,
-              message: '请求已超时未处理',
+              message: isApproved ? '已同意但超时未开始上传' : '请求已超时未处理',
             ),
           );
         }
@@ -167,6 +300,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
 
   void _maybeShowPendingApprovalDialog() {
     if (!mounted || _disposed || _isShowingApprovalDialog) return;
+    if (!_receiveController.isRunning) return;
     if (ModalRoute.of(context)?.isCurrent != true ||
         _isAutoOpeningImportPreview) {
       return;
@@ -176,6 +310,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     for (final req in _receiveController.incomingRequests) {
       if (req.status != LanIncomingTransferRequestStatus.pending) continue;
       if (now.difference(req.requestedAt) >= _incomingRequestTimeout) continue;
+      if (!_receiveController.isRunning) return;
       if (_handledIncomingRequestDialogs.add(req.id)) {
         unawaited(_showIncomingTransferApprovalDialog(req.id));
         break;
@@ -199,10 +334,57 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       }
     }
     _expireTimedOutIncomingRequests();
+    _dismissActiveApprovalDialogIfStale();
     if (!mounted || _disposed) return;
     setState(() {});
     _maybeShowPendingApprovalDialog();
     _maybeOpenImportPreviewDirectly();
+  }
+
+  void _dismissActiveApprovalDialogIfStale() {
+    final route = _activeApprovalDialogRoute;
+    final requestId = _activeApprovalDialogRequestId;
+    if (route == null || requestId == null) return;
+    LanIncomingTransferRequest? currentReq;
+    for (final item in _receiveController.incomingRequests) {
+      if (item.id == requestId) {
+        currentReq = item;
+        break;
+      }
+    }
+    if (!_receiveController.isRunning ||
+        currentReq == null ||
+        currentReq.status != LanIncomingTransferRequestStatus.pending) {
+      _dismissActiveApprovalDialog();
+    }
+  }
+
+  void _dismissActiveApprovalDialog({bool useRemoveRouteOnly = false}) {
+    final route = _activeApprovalDialogRoute;
+    final navigator = _activeApprovalDialogNavigator;
+    _activeApprovalDialogRoute = null;
+    _activeApprovalDialogNavigator = null;
+    _activeApprovalDialogRequestId = null;
+    _isShowingApprovalDialog = false;
+    if (route == null ||
+        navigator == null ||
+        !navigator.mounted ||
+        !route.isActive) {
+      return;
+    }
+    if (useRemoveRouteOnly) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (navigator.mounted && route.isActive) {
+          navigator.removeRoute(route);
+        }
+      });
+      return;
+    }
+    if (route.isCurrent) {
+      navigator.pop();
+    } else {
+      navigator.removeRoute(route);
+    }
   }
 
   void _maybeOpenImportPreviewDirectly() {
@@ -253,21 +435,37 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   }
 
   Future<void> _showIncomingTransferApprovalDialog(String requestId) async {
-    if (!mounted || _disposed || _isShowingApprovalDialog) return;
+    if (!mounted ||
+        _disposed ||
+        _isShowingApprovalDialog ||
+        !_receiveController.isRunning) {
+      return;
+    }
     final req = _receiveController.incomingRequests
         .where((e) => e.id == requestId)
         .cast<LanIncomingTransferRequest?>()
         .firstWhere((e) => e != null, orElse: () => null);
-    if (req == null || req.status != LanIncomingTransferRequestStatus.pending) {
+    if (req == null ||
+        req.status != LanIncomingTransferRequestStatus.pending ||
+        !_receiveController.isRunning) {
       return;
     }
 
+    final navigator = Navigator.of(context, rootNavigator: true);
+    final route = DialogRoute<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => buildLanIncomingTransferApprovalDialog(ctx, req),
+    );
     _isShowingApprovalDialog = true;
     _activeApprovalDialogRequestId = requestId;
+    _activeApprovalDialogRoute = route;
+    _activeApprovalDialogNavigator = navigator;
     try {
-      final accepted =
-          await showLanIncomingTransferApprovalDialog(context, req);
-      if (_activeApprovalDialogRequestId == requestId) {
+      final accepted = await navigator.push<bool>(route);
+      if (identical(_activeApprovalDialogRoute, route)) {
+        _activeApprovalDialogRoute = null;
+        _activeApprovalDialogNavigator = null;
         _activeApprovalDialogRequestId = null;
       }
       final latest = _receiveController.incomingRequests
@@ -313,10 +511,14 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         );
       }
     } finally {
-      if (_activeApprovalDialogRequestId == requestId) {
+      if (identical(_activeApprovalDialogRoute, route)) {
+        _activeApprovalDialogRoute = null;
+        _activeApprovalDialogNavigator = null;
         _activeApprovalDialogRequestId = null;
+        _isShowingApprovalDialog = false;
+      } else if (_activeApprovalDialogRoute == null) {
+        _isShowingApprovalDialog = false;
       }
-      _isShowingApprovalDialog = false;
       if (mounted && !_disposed) {
         _maybeShowPendingApprovalDialog();
         _maybeOpenImportPreviewDirectly();
@@ -390,15 +592,24 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   }
 
   Future<void> _scanDevicesBySubnet() async {
-    if (_isScanningDevices) return;
+    if (_isScanningDevices || _disposed) return;
+    var scanAborted = false;
+    void Function()? abortScanClient;
+    _activeDiscoveryAbort = () {
+      scanAborted = true;
+      abortScanClient?.call();
+    };
     setState(() => _isScanningDevices = true);
     try {
-      if (_receiveController.localIps.isEmpty) {
-        await _receiveController.refreshLocalIps();
-      }
+      await _receiveController.refreshLocalIps();
+      if (!mounted || _disposed || scanAborted) return;
       final localIps = _receiveController.localIps;
       if (localIps.isEmpty) {
-        if (!mounted) return;
+        if (_discoveredDevices.isNotEmpty) {
+          setState(() {
+            _discoveredDevices = const [];
+          });
+        }
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('未获取到本机局域网 IP，无法进行网段探测'),
@@ -408,17 +619,24 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         return;
       }
 
-      final results =
-          (await _discoveryService.scan(localIps: localIps, port: 39527))
-              .where(
-                (d) => !_isSelfDiscoveredDevice(
-                  host: d.host,
-                  deviceId: d.deviceId,
-                  localIps: localIps,
-                ),
-              )
-              .toList(growable: false);
-      if (!mounted) return;
+      final results = (await _discoveryService.scan(
+        localIps: localIps,
+        port: 39527,
+        isCancelled: () => scanAborted || _disposed || !mounted,
+        onRegisterAbort: (abort) {
+          abortScanClient = abort;
+          if (scanAborted || _disposed) abort();
+        },
+      ))
+          .where(
+            (d) => !_isSelfDiscoveredDevice(
+              host: d.host,
+              deviceId: d.deviceId,
+              localIps: localIps,
+            ),
+          )
+          .toList(growable: false);
+      if (!mounted || _disposed || scanAborted) return;
       setState(() {
         _discoveredDevices = results;
       });
@@ -428,7 +646,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         detail: '发现 ${results.length} 台设备（默认端口 39527）',
         success: true,
       );
-      if (!mounted) return;
+      if (!mounted || _disposed || scanAborted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('发现 ${results.length} 台设备'),
@@ -436,6 +654,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         ),
       );
     } catch (e) {
+      if (_disposed || scanAborted) return;
       await _appendHistory(
         category: 'system',
         title: '网段探测失败',
@@ -451,6 +670,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         ),
       );
     } finally {
+      _activeDiscoveryAbort = null;
       if (mounted) {
         setState(() => _isScanningDevices = false);
       }
@@ -504,6 +724,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   int? get _parsedTargetPort => int.tryParse(_targetPortController.text.trim());
 
   Future<void> _sendToHostPort(String host, int port) async {
+    if (!mounted || _disposed) return;
     _targetHostController.text = host;
     _targetPortController.text = port.toString();
     if (mounted) setState(() {});
@@ -517,18 +738,39 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   }
 
   Future<void> _showSendModeHelpDialog() async {
-    await showLanSendModeHelpDialog(context);
-    _resumePendingReceiveFlowsIfCurrent();
+    if (!mounted ||
+        _isOpeningSendDialogOrRoute ||
+        !(ModalRoute.of(context)?.isCurrent ?? true)) {
+      return;
+    }
+    try {
+      _isOpeningSendDialogOrRoute = true;
+      await showLanSendModeHelpDialog(context);
+    } finally {
+      _isOpeningSendDialogOrRoute = false;
+      _resumePendingReceiveFlowsIfCurrent();
+    }
   }
 
   Future<void> _showManualSendDialog() async {
+    if (!mounted ||
+        _isOpeningSendDialogOrRoute ||
+        !(ModalRoute.of(context)?.isCurrent ?? true)) {
+      return;
+    }
     try {
-      final result = await showLanManualSendDialog(
-        context,
-        initialHost: _targetHostController.text,
-        initialPort: _targetPortController.text,
-      );
-      if (result == null) return;
+      (String, int)? result;
+      try {
+        _isOpeningSendDialogOrRoute = true;
+        result = await showLanManualSendDialog(
+          context,
+          initialHost: _targetHostController.text,
+          initialPort: _targetPortController.text,
+        );
+      } finally {
+        _isOpeningSendDialogOrRoute = false;
+      }
+      if (!mounted || _disposed || result == null) return;
       await _sendToHostPort(result.$1, result.$2);
     } finally {
       _resumePendingReceiveFlowsIfCurrent();
@@ -536,8 +778,22 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   }
 
   Future<void> _pickMapForSend() async {
+    if (!mounted ||
+        _isOpeningSendDialogOrRoute ||
+        !(ModalRoute.of(context)?.isCurrent ?? true)) {
+      return;
+    }
+    final isar = ref.read(isarProvider);
+    if (!isar.isOpen) return;
     try {
-      final isar = ref.read(isarProvider);
+      _isOpeningSendDialogOrRoute = true;
+      await MapManagementService.flushRegisteredPendingDeletes(isar);
+      if (!mounted ||
+          _disposed ||
+          !isar.isOpen ||
+          !(ModalRoute.of(context)?.isCurrent ?? true)) {
+        return;
+      }
       final maps = isar.gameMaps.where().findAllSync();
       if (maps.isEmpty) {
         if (!mounted) return;
@@ -546,22 +802,70 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         return;
       }
       final selected = await showLanMapPickerDialog(context, maps);
-      if (selected == null || !mounted) return;
+      if (selected == null || !mounted || !isar.isOpen) return;
       setState(() {
         _selectedMapForSend = selected;
         _sendScope = LanSendScope.map;
       });
     } finally {
+      _isOpeningSendDialogOrRoute = false;
       _resumePendingReceiveFlowsIfCurrent();
     }
   }
 
+  void _refreshSelectedSendTargets([Isar? isarOverride]) {
+    if (!mounted) return;
+    final Isar isar = isarOverride ?? ref.read(isarProvider);
+    if (!isar.isOpen) return;
+    final prevMap = _selectedMapForSend;
+    final liveMap = prevMap == null ? null : isar.gameMaps.getSync(prevMap.id);
+    final mapChanged = !identical(liveMap, prevMap);
+
+    final prevGrenades = _selectedGrenadesForSend;
+    final liveGrenades = prevGrenades.isEmpty
+        ? const <Grenade>[]
+        : isar.grenades
+            .getAllSync(prevGrenades.map((g) => g.id).toList(growable: false))
+            .whereType<Grenade>()
+            .toList(growable: false);
+    var grenadesChanged = liveGrenades.length != prevGrenades.length;
+    if (!grenadesChanged) {
+      for (var i = 0; i < liveGrenades.length; i++) {
+        if (!identical(liveGrenades[i], prevGrenades[i])) {
+          grenadesChanged = true;
+          break;
+        }
+      }
+    }
+
+    if (!mapChanged && !grenadesChanged) return;
+    setState(() {
+      _selectedMapForSend = liveMap;
+      _selectedGrenadesForSend = liveGrenades;
+    });
+  }
+
   Future<void> _pickGrenadesForSend() async {
+    if (!mounted ||
+        _isOpeningSendDialogOrRoute ||
+        !(ModalRoute.of(context)?.isCurrent ?? true)) {
+      return;
+    }
+    final isar = ref.read(isarProvider);
+    if (!isar.isOpen) return;
     try {
-      final isar = ref.read(isarProvider);
+      _isOpeningSendDialogOrRoute = true;
+      await MapManagementService.flushRegisteredPendingDeletes(isar);
+      if (!mounted ||
+          _disposed ||
+          !isar.isOpen ||
+          !(ModalRoute.of(context)?.isCurrent ?? true)) {
+        return;
+      }
       final allGrenades = isar.grenades.where().findAllSync()
         ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
       if (allGrenades.isEmpty) {
+        _refreshSelectedSendTargets(isar);
         if (!mounted) return;
         ScaffoldMessenger.of(context)
             .showSnackBar(const SnackBar(content: Text('当前没有道具数据')));
@@ -578,15 +882,24 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         ),
       );
 
-      if (result == null || !mounted) return;
-      final idSet = result.toSet();
+      if (!mounted || !isar.isOpen) return;
+      if (result == null) {
+        _refreshSelectedSendTargets(isar);
+        return;
+      }
+      final selectedIds = result.toSet().toList(growable: false);
+      final liveGrenades = selectedIds.isEmpty
+          ? const <Grenade>[]
+          : isar.grenades
+              .getAllSync(selectedIds)
+              .whereType<Grenade>()
+              .toList(growable: false);
       setState(() {
-        _selectedGrenadesForSend = allGrenades
-            .where((e) => idSet.contains(e.id))
-            .toList(growable: false);
+        _selectedGrenadesForSend = liveGrenades;
         _sendScope = LanSendScope.grenades;
       });
     } finally {
+      _isOpeningSendDialogOrRoute = false;
       _resumePendingReceiveFlowsIfCurrent();
     }
   }
@@ -618,6 +931,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     required GameMap? selectedMap,
     required List<Grenade> selectedGrenades,
   }) {
+    if (!isar.isOpen) return <String>{};
     switch (sendScope) {
       case LanSendScope.all:
         return isar.gameMaps
@@ -662,90 +976,43 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     if (trimmedHost.isEmpty) {
       throw const SocketException('目标地址为空');
     }
-    if (InternetAddress.tryParse(trimmedHost) != null) {
-      return trimmedHost;
+    if (trimmedHost.contains('%')) {
+      throw SocketException('暂不支持带作用域的 IPv6 地址：$trimmedHost');
+    }
+    final parsed = InternetAddress.tryParse(trimmedHost);
+    if (parsed != null) {
+      if (parsed.type == InternetAddressType.IPv4) {
+        return parsed.address;
+      }
+      throw SocketException('暂不支持 IPv6 地址，请使用 IPv4 地址：$trimmedHost');
     }
 
     try {
-      final resolved = await InternetAddress.lookup(trimmedHost);
+      final resolved = await InternetAddress.lookup(
+        trimmedHost,
+        type: InternetAddressType.IPv4,
+      );
       for (final address in resolved) {
         if (address.type == InternetAddressType.IPv4) {
           return address.address;
         }
       }
-      if (resolved.isNotEmpty) {
-        return resolved.first.address;
-      }
     } catch (_) {}
 
-    if (_receiveController.localIps.isEmpty) {
-      await _receiveController.refreshLocalIps();
-    }
-    throw SocketException('无法解析设备地址：$trimmedHost');
+    throw SocketException('无法解析为 IPv4 设备地址：$trimmedHost');
   }
 
   bool _shouldSendIncrementalItem(
     LanSyncManifestItem local,
     LanSyncRemoteManifestItem? remote,
-  ) {
-    if (remote == null) return true;
-    if (local.digest == remote.digest) return false;
-    return local.updatedAtMs >= remote.updatedAtMs;
-  }
+  ) =>
+      _shouldSendIncrementalItemImpl(local, remote);
 
   bool _shouldSendIncrementalMap(
     LanSyncManifestItem local,
     LanSyncRemoteManifestItem? remote,
-  ) {
-    if (remote == null) return true;
-    if (local.digest == remote.digest) return false;
-    final localMeta = local.meta;
-    final remoteMeta = remote.meta;
-    if (localMeta == null || remoteMeta == null) {
-      return _shouldSendIncrementalItem(local, remote);
-    }
-    final localBg = (localMeta['backgroundDigest'] as String? ?? '').trim();
-    final remoteBg = (remoteMeta['backgroundDigest'] as String? ?? '').trim();
-    if (localBg != remoteBg) return true;
-    final localIcon = (localMeta['iconDigest'] as String? ?? '').trim();
-    final remoteIcon = (remoteMeta['iconDigest'] as String? ?? '').trim();
-    if (localIcon != remoteIcon) return true;
-
-    final remoteLayerByName = <String, Map<String, dynamic>>{};
-    final remoteLayerByLowerName = <String, Map<String, dynamic>>{};
-    final rawRemoteLayers = remoteMeta['layers'];
-    if (rawRemoteLayers is List) {
-      for (final raw in rawRemoteLayers) {
-        if (raw is! Map) continue;
-        final layerMap = Map<String, dynamic>.from(raw);
-        final layerName = (layerMap['name'] as String? ?? '').trim();
-        if (layerName.isEmpty) continue;
-        remoteLayerByName[layerName] = layerMap;
-        remoteLayerByLowerName[layerName.toLowerCase()] = layerMap;
-      }
-    }
-
-    final rawLocalLayers = localMeta['layers'];
-    if (rawLocalLayers is List) {
-      for (final raw in rawLocalLayers) {
-        if (raw is! Map) continue;
-        final localLayer = Map<String, dynamic>.from(raw);
-        final layerName = (localLayer['name'] as String? ?? '').trim();
-        if (layerName.isEmpty) continue;
-        final remoteLayer = remoteLayerByName[layerName] ??
-            remoteLayerByLowerName[layerName.toLowerCase()];
-        if (remoteLayer == null) return true;
-        final localSort = (localLayer['sortOrder'] as num?)?.toInt() ?? 0;
-        final remoteSort = (remoteLayer['sortOrder'] as num?)?.toInt() ?? 0;
-        if (localSort != remoteSort) return true;
-        final localAsset = (localLayer['assetDigest'] as String? ?? '').trim();
-        final remoteAsset =
-            (remoteLayer['assetDigest'] as String? ?? '').trim();
-        if (localAsset != remoteAsset) return true;
-      }
-    }
-    return false;
-  }
+  ) =>
+      _shouldSendIncrementalMapImpl(local, remote);
 
   String _stripMapPrefix(String key, String normMap) {
     final trimmed = key.trim();
@@ -1078,16 +1345,16 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
 
     String nextFavoriteTargetKey(LanSyncEntityTombstoneEntry entry) {
       final currentNameKey = normalizeFolderNameKey(
-        entry.payload['nameKey'] as String? ?? '',
+        readJsonString(entry.payload['nameKey']),
       );
       final renamedTo = normalizeFolderNameKey(
-        entry.payload['renamedToNameKey'] as String? ?? '',
+        readJsonString(entry.payload['renamedToNameKey']),
       );
       if (renamedTo.isNotEmpty) {
         return renamedTo;
       }
       final deleteStrategy =
-          (entry.payload['deleteStrategy'] as String? ?? '').trim();
+          readTrimmedJsonString(entry.payload['deleteStrategy']);
       final defaultNameKey =
           normalizeFolderNameKey(FavoriteFolderService.defaultFolderName);
       if (deleteStrategy == FavoriteFolderDeleteStrategy.moveToDefault.name &&
@@ -1106,7 +1373,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       if (candidate.deletedAt < minDeletedAt) return false;
       final normMap = normalizeMapNameKey(candidate.mapName);
       final nameKey = normalizeFolderNameKey(
-        candidate.payload['nameKey'] as String? ?? '',
+        readJsonString(candidate.payload['nameKey']),
       );
       if (normMap.isEmpty || nameKey.isEmpty) return false;
       final manifestKey = buildFavoriteFolderTombstoneKey(
@@ -1119,7 +1386,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         return false;
       }
       final renamedTo = normalizeFolderNameKey(
-        candidate.payload['renamedToNameKey'] as String? ?? '',
+        readJsonString(candidate.payload['renamedToNameKey']),
       );
       final nextTargetKey = nextFavoriteTargetKey(candidate);
       if (nextTargetKey.isEmpty) {
@@ -1163,7 +1430,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       if (candidate.deletedAt < minDeletedAt) return false;
       final normMap = normalizeMapNameKey(candidate.mapName);
       final nameKey = normalizeFolderNameKey(
-        candidate.payload['nameKey'] as String? ?? '',
+        readJsonString(candidate.payload['nameKey']),
       );
       if (normMap.isEmpty || nameKey.isEmpty) return false;
       final manifestKey = buildFavoriteFolderTombstoneKey(
@@ -1181,7 +1448,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         return false;
       }
       final renamedTo = normalizeFolderNameKey(
-        candidate.payload['renamedToNameKey'] as String? ?? '',
+        readJsonString(candidate.payload['renamedToNameKey']),
       );
       final nextTargetKey = nextFavoriteTargetKey(candidate);
       if (nextTargetKey.isEmpty) {
@@ -1243,10 +1510,10 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       final visited = <String>{};
       if (tombstone.entityType == LanSyncEntityTombstoneType.favoriteFolder) {
         final startNameKey = normalizeFolderNameKey(
-          tombstone.payload['nameKey'] as String? ?? '',
+          readJsonString(tombstone.payload['nameKey']),
         );
         final startRenamedTo = normalizeFolderNameKey(
-          tombstone.payload['renamedToNameKey'] as String? ?? '',
+          readJsonString(tombstone.payload['renamedToNameKey']),
         );
         if (startNameKey.isNotEmpty) {
           visited.add(startNameKey);
@@ -1270,7 +1537,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       var current = tombstone;
       while (true) {
         final currentNameKey = normalizeFolderNameKey(
-          current.payload['nameKey'] as String? ?? '',
+          readJsonString(current.payload['nameKey']),
         );
         final nextTargetNameKey = nextFavoriteTargetKey(current);
         if (nextTargetNameKey.isEmpty ||
@@ -1293,7 +1560,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
           break;
         }
         final nextRenamedTo = normalizeFolderNameKey(
-          next.payload['renamedToNameKey'] as String? ?? '',
+          readJsonString(next.payload['renamedToNameKey']),
         );
         final localCurrentTarget = localManifest.favoriteFolders[nextEntityKey];
         // 仅当下一跳为改名墓碑且本地已落地同名存活夹时停止追踪，纯删除墓碑须继续下发
@@ -1343,7 +1610,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
           break;
         case LanSyncEntityTombstoneType.favoriteFolder:
           final nameKey = normalizeFolderNameKey(
-            entry.payload['nameKey'] as String? ?? '',
+            readJsonString(entry.payload['nameKey']),
           );
           final manifestKey =
               localManifest.favoriteFolders.containsKey(rawKey) ||
@@ -1381,9 +1648,9 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         return false;
       }
       final nameKey =
-          normalizeFolderNameKey(item.payload['nameKey'] as String? ?? '');
+          normalizeFolderNameKey(readJsonString(item.payload['nameKey']));
       final renamedTo = normalizeFolderNameKey(
-        item.payload['renamedToNameKey'] as String? ?? '',
+        readJsonString(item.payload['renamedToNameKey']),
       );
       return renamedTo.isNotEmpty && renamedTo != nameKey;
     }
@@ -1510,7 +1777,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   }
 
   Future<void> _sendAllToTarget() async {
-    if (_isSendingAll) return;
+    if (_isSendingAll || !mounted || _disposed) return;
     final originalHost = _targetHostController.text.trim();
     final port = _parsedTargetPort;
     if (originalHost.isEmpty || port == null || port <= 0 || port > 65535) {
@@ -1524,52 +1791,34 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     }
 
     final isar = ref.read(isarProvider);
+    if (!isar.isOpen) return;
+    await MapManagementService.flushRegisteredPendingDeletes(isar);
+    if (!mounted || _disposed || !isar.isOpen || _isSendingAll) return;
     final sendMode = _sendMode;
     final sendScope = _sendScope;
-    GameMap? selectedMap = _selectedMapForSend;
-    List<Grenade> selectedGrenades = _selectedGrenadesForSend;
+    _refreshSelectedSendTargets(isar);
+    final selectedMap = _selectedMapForSend;
+    final selectedGrenades = _selectedGrenadesForSend;
 
-    if (sendScope == LanSendScope.map) {
-      if (selectedMap != null) {
-        selectedMap = isar.gameMaps.getSync(selectedMap.id);
-        if (selectedMap == null && mounted) {
-          setState(() => _selectedMapForSend = null);
-        }
-      }
-      if (selectedMap == null) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('请先选择地图'),
-            backgroundColor: Colors.orange,
-            duration: Duration(seconds: 1),
-          ),
-        );
-        return;
-      }
+    if (sendScope == LanSendScope.map && selectedMap == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('请先选择地图'),
+          backgroundColor: Colors.orange,
+          duration: Duration(seconds: 1),
+        ),
+      );
+      return;
     }
-    if (sendScope == LanSendScope.grenades) {
-      final selectedIds =
-          selectedGrenades.map((g) => g.id).toList(growable: false);
-      final liveGrenades = selectedIds.isEmpty
-          ? const <Grenade>[]
-          : isar.grenades
-              .getAllSync(selectedIds)
-              .whereType<Grenade>()
-              .toList(growable: false);
-      if (liveGrenades.length != selectedGrenades.length && mounted) {
-        setState(() => _selectedGrenadesForSend = liveGrenades);
-      }
-      selectedGrenades = liveGrenades;
-      if (selectedGrenades.isEmpty) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('请先选择道具'),
-            backgroundColor: Colors.orange,
-            duration: Duration(seconds: 1),
-          ),
-        );
-        return;
-      }
+    if (sendScope == LanSendScope.grenades && selectedGrenades.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('请先选择道具'),
+          backgroundColor: Colors.orange,
+          duration: Duration(seconds: 1),
+        ),
+      );
+      return;
     }
     if (sendMode == LanSyncMode.incremental &&
         sendScope == LanSendScope.grenades) {
@@ -1595,6 +1844,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       _sendProgressLabel = '';
     });
     String? packagePath;
+    LanSyncCancelToken? uploadCancelToken;
     try {
       final dataService = DataService(isar);
       final scopeMapKeys = _resolveScopeMapKeysFor(
@@ -1608,7 +1858,9 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         final seenScopeNorms = scopeMapKeys.map(normalizeMapNameKey).toSet();
         final localGrenadeTombstones =
             await _localStore.loadGrenadeTombstones();
+        if (!mounted || _disposed || !isar.isOpen) return;
         final localEntityTombstones = await _localStore.loadEntityTombstones();
+        if (!mounted || _disposed || !isar.isOpen) return;
         for (final entry in localGrenadeTombstones.values) {
           final mapName = entry.mapName.trim();
           final norm = normalizeMapNameKey(mapName);
@@ -1627,11 +1879,12 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       final scopeMapList = scopeMapKeys.toList(growable: false);
       final peerNodeId = _resolvePeerNodeId(originalHost, port);
       final host = await _resolveConnectableHost(originalHost, port);
+      if (!mounted || _disposed || !isar.isOpen) return;
 
       _IncrementalSyncPayload? incremental;
       if (sendMode == LanSyncMode.incremental) {
         if (scopeMapList.isEmpty) {
-          if (!mounted || _disposed) return;
+          if (!mounted || _disposed || !isar.isOpen) return;
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
               content: Text('无法识别当前范围对应的地图，请先检查范围选择'),
@@ -1649,7 +1902,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
           scopeMapList: scopeMapList,
           peerNodeId: peerNodeId,
         );
-        if (!mounted || _disposed) return;
+        if (!mounted || _disposed || !isar.isOpen) return;
         if (incremental.grenadePayloads.isEmpty &&
             incremental.tagPayloads.isEmpty &&
             incremental.areaPayloads.isEmpty &&
@@ -1674,12 +1927,14 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         scopeMapKeys: scopeMapKeys,
         incremental: incremental,
       );
+      if (!mounted || _disposed || !isar.isOpen) return;
 
       final pkgFile = File(packagePath);
       final fileName = pkgFile.uri.pathSegments.isEmpty
           ? 'lan_sync_data.cs2pkg'
           : pkgFile.uri.pathSegments.last;
       final fileSize = await pkgFile.length();
+      if (!mounted || _disposed || !isar.isOpen) return;
       final syncEnvelopeId = 'env_${DateTime.now().microsecondsSinceEpoch}';
       if (mounted) {
         setState(() {
@@ -1708,7 +1963,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         receiverNodeId: peerNodeId.contains(':') ? '' : peerNodeId,
         packageSchemaVersion: 7,
       );
-      if (!mounted || _disposed) return;
+      if (!mounted || _disposed || !isar.isOpen) return;
       if (!reqResp.ok || reqResp.requestId.trim().isEmpty) {
         throw StateError(
           '发送请求失败（HTTP ${reqResp.statusCode}）: ${_friendlySendErrorBody(reqResp.body)}',
@@ -1720,9 +1975,9 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       var rejectedMessage = '';
       var approvalPollErrors = 0;
       final deadline = DateTime.now().add(const Duration(minutes: 2));
-      while (!_disposed && mounted && DateTime.now().isBefore(deadline)) {
+      while (!_disposed && mounted && isar.isOpen && DateTime.now().isBefore(deadline)) {
         await Future<void>.delayed(const Duration(milliseconds: 700));
-        if (!mounted || _disposed) break;
+        if (!mounted || _disposed || !isar.isOpen) break;
         final LanSyncTransferRequestResponse statusResp;
         try {
           statusResp = await LanSyncTransferClient.getTransferRequestStatus(
@@ -1736,7 +1991,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
           if (approvalPollErrors >= 5) rethrow;
           continue;
         }
-        if (!mounted || _disposed) break;
+        if (!mounted || _disposed || !isar.isOpen) break;
         if (statusResp.statusCode == HttpStatus.notFound) {
           final msg = (statusResp.message ?? '').trim();
           rejectedMessage = msg.isNotEmpty ? msg : '传输请求已失效或不存在';
@@ -1764,7 +2019,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
           break;
         }
       }
-      if (!mounted || _disposed) return;
+      if (!mounted || _disposed || !isar.isOpen) return;
       if (!approved) {
         throw StateError(
           rejectedMessage.isNotEmpty ? rejectedMessage : '接收方未同意传输',
@@ -1779,11 +2034,14 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         });
       }
 
+      uploadCancelToken = LanSyncCancelToken();
+      _activeUploadCancelToken = uploadCancelToken;
       final response = await LanSyncTransferClient.sendPackage(
         host: host,
         port: port,
         filePath: packagePath,
         transferRequestId: requestId,
+        cancelToken: uploadCancelToken,
         onSendProgress: (sent, total) {
           if (!mounted || _disposed) return;
           setState(() {
@@ -1793,7 +2051,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
           });
         },
       );
-      if (!mounted || _disposed) return;
+      if (!mounted || _disposed || !isar.isOpen) return;
 
       if (!response.isSuccess) {
         throw StateError(
@@ -1812,9 +2070,12 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       var importSucceeded = false;
       String? importFailedMessage;
       var importPollErrors = 0;
-      while (!_disposed && mounted && DateTime.now().isBefore(importDeadline)) {
+      while (!_disposed &&
+          mounted &&
+          isar.isOpen &&
+          DateTime.now().isBefore(importDeadline)) {
         await Future<void>.delayed(const Duration(milliseconds: 700));
-        if (!mounted || _disposed) break;
+        if (!mounted || _disposed || !isar.isOpen) break;
         final LanSyncTransferRequestResponse statusResp;
         try {
           statusResp = await LanSyncTransferClient.getTransferRequestStatus(
@@ -1828,7 +2089,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
           if (importPollErrors >= 5) rethrow;
           continue;
         }
-        if (!mounted || _disposed) break;
+        if (!mounted || _disposed || !isar.isOpen) break;
         if (statusResp.statusCode == HttpStatus.notFound) {
           final msg = (statusResp.message ?? '').trim();
           importFailedMessage = msg.isNotEmpty ? msg : '传输请求已失效或不存在';
@@ -1852,7 +2113,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
           break;
         }
       }
-      if (!mounted || _disposed) return;
+      if (!mounted || _disposed || !isar.isOpen) return;
       if (!importSucceeded) {
         throw StateError(
           importFailedMessage?.isNotEmpty == true
@@ -1862,6 +2123,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       }
 
       await _refreshSyncDebugInfo();
+      if (!mounted || _disposed || !isar.isOpen) return;
 
       await _appendHistory(
         category: 'send',
@@ -1884,6 +2146,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         ),
       );
     } catch (e) {
+      if (!isar.isOpen) return;
       await _appendHistory(
         category: 'send',
         title: '发送失败',
@@ -1899,6 +2162,10 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         ),
       );
     } finally {
+      if (uploadCancelToken != null &&
+          identical(_activeUploadCancelToken, uploadCancelToken)) {
+        _activeUploadCancelToken = null;
+      }
       if (packagePath != null) {
         try {
           final file = File(packagePath);
@@ -1994,6 +2261,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   }
 
   Future<bool> _ensureImportFileExists(
+    Isar isar,
     LanReceivedPackageTask task,
     String transferRequestId, {
     required String missingHistoryTitle,
@@ -2001,6 +2269,13 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   }) async {
     final file = File(task.filePath);
     if (await file.exists()) return true;
+    if (await _abortImportIfInactiveOrIsarClosed(
+      isar,
+      task,
+      transferRequestId,
+    )) {
+      return false;
+    }
 
     await _receiveController.markTaskStatus(
       task.id,
@@ -2049,6 +2324,33 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     await _appendHistory(
       category: 'import',
       title: '取消导入',
+      detail: historyDetail,
+      success: true,
+    );
+  }
+
+  Future<void> _deferSilentImportToManualPreview(
+    LanReceivedPackageTask task,
+    String transferRequestId, {
+    required String taskMessage,
+    required String historyDetail,
+  }) async {
+    _handledImportTaskIds.add(task.id);
+    await _receiveController.markTaskStatus(
+      task.id,
+      LanReceiveTaskStatus.pending,
+      message: taskMessage,
+    );
+    if (transferRequestId.isNotEmpty) {
+      await _receiveController.markIncomingRequestStatus(
+        transferRequestId,
+        LanIncomingTransferRequestStatus.uploadedWaitImport,
+        message: taskMessage,
+      );
+    }
+    await _appendHistory(
+      category: 'import',
+      title: '取消自动导入',
       detail: historyDetail,
       success: true,
     );
@@ -2104,6 +2406,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       deleteFile: !hasImportedGrenades,
     );
     if (!mounted) return;
+    _refreshSelectedSendTargets();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(silent ? '静默导入完成：$importResult' : importResult),
@@ -2145,8 +2448,77 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     );
   }
 
+  Future<void> _restoreTaskToPendingPreview(
+    LanReceivedPackageTask task,
+    String transferRequestId,
+  ) async {
+    _handledImportTaskIds.add(task.id);
+    await _receiveController.markTaskStatus(
+      task.id,
+      LanReceiveTaskStatus.pending,
+      clearMessage: true,
+    );
+    if (transferRequestId.isNotEmpty) {
+      await _receiveController.markIncomingRequestStatus(
+        transferRequestId,
+        LanIncomingTransferRequestStatus.uploadedWaitImport,
+        clearMessage: true,
+      );
+    }
+  }
+
+  Future<bool> _abortSilentImportIfIsarClosed(
+    Isar isar,
+    LanReceivedPackageTask task,
+    String transferRequestId,
+  ) async {
+    if (isar.isOpen) return false;
+    await _restoreTaskToPendingPreview(task, transferRequestId);
+    return true;
+  }
+
+  Future<bool> _abortImportIfInactiveOrIsarClosed(
+    Isar isar,
+    LanReceivedPackageTask task,
+    String transferRequestId,
+  ) async {
+    // 失活或销毁时优先清理取消，防止并发关库把已退出页面回写为待导入
+    if (_isImportScreenInactive) {
+      await _cancelImportTask(task, transferRequestId, task.fileName);
+      return true;
+    }
+    return _abortSilentImportIfIsarClosed(isar, task, transferRequestId);
+  }
+
+  Future<bool> _abortImportPreviewIfUnavailable(
+    Isar isar,
+    LanReceivedPackageTask task,
+    String transferRequestId,
+  ) async {
+    if (await _abortImportIfInactiveOrIsarClosed(
+      isar,
+      task,
+      transferRequestId,
+    )) {
+      return true;
+    }
+    if (!mounted) return true;
+    if (!(ModalRoute.of(context)?.isCurrent ?? true)) {
+      await _restoreTaskToPendingPreview(task, transferRequestId);
+      return true;
+    }
+    return false;
+  }
+
+  bool get _isImportScreenInactive {
+    if (!mounted || _disposed) return true;
+    final route = ModalRoute.of(context);
+    return route != null && !route.isActive;
+  }
+
   Future<Map<String, TResolution>?>
       _resolveSilentImportConflicts<TConflict, TResolution>({
+    required Isar isar,
     required List<TConflict> conflicts,
     required List<String> Function(TConflict conflict) keysOf,
     required Future<LanImportConflictDialogResult<TResolution>?> Function(
@@ -2161,19 +2533,37 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     final resolutions = <String, TResolution>{};
     TResolution? resolutionForRemaining;
     for (var i = 0; i < conflicts.length; i++) {
-      if (!mounted || _disposed) {
-        await _cancelImportTask(task, transferRequestId, cancelDetail);
+      if (_isImportScreenInactive || !isar.isOpen) {
         return null;
       }
       final conflict = conflicts[i];
+      if (!mounted) return null;
+      if (resolutionForRemaining == null &&
+          !(ModalRoute.of(context)?.isCurrent ?? true)) {
+        await _deferSilentImportToManualPreview(
+          task,
+          transferRequestId,
+          taskMessage: '待手动预览导入',
+          historyDetail: cancelDetail,
+        );
+        return null;
+      }
       final dialogResult = resolutionForRemaining != null
           ? LanImportConflictDialogResult<TResolution>(
               resolution: resolutionForRemaining,
               applyToRemaining: true,
             )
           : await showDialogFn(conflict, i + 1, conflicts.length);
-      if (!mounted || _disposed || dialogResult == null) {
-        await _cancelImportTask(task, transferRequestId, cancelDetail);
+      if (_isImportScreenInactive || !isar.isOpen) {
+        return null;
+      }
+      if (dialogResult == null) {
+        await _deferSilentImportToManualPreview(
+          task,
+          transferRequestId,
+          taskMessage: '待手动预览导入',
+          historyDetail: cancelDetail,
+        );
         return null;
       }
       for (final key in keysOf(conflict)) {
@@ -2190,6 +2580,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
 
   Future<void> _importTaskSilently(LanReceivedPackageTask task) async {
     final isar = ref.read(isarProvider);
+    if (!isar.isOpen) return;
     final transferRequestId = (task.transferRequestId ?? '').trim();
     await _beginImportTask(task, transferRequestId);
     if (transferRequestId.isNotEmpty) {
@@ -2197,7 +2588,23 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
     }
 
     try {
+      if (await _abortImportIfInactiveOrIsarClosed(
+        isar,
+        task,
+        transferRequestId,
+      )) {
+        return;
+      }
+      await MapManagementService.flushRegisteredPendingDeletes(isar);
+      if (await _abortImportIfInactiveOrIsarClosed(
+        isar,
+        task,
+        transferRequestId,
+      )) {
+        return;
+      }
       if (!await _ensureImportFileExists(
+        isar,
         task,
         transferRequestId,
         missingHistoryTitle: '静默导入失败',
@@ -2205,12 +2612,11 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
       )) {
         return;
       }
-      if (!mounted || _disposed) {
-        await _cancelImportTask(
-          task,
-          transferRequestId,
-          '${task.fileName} · 已退出同步页面，导入取消',
-        );
+      if (await _abortImportIfInactiveOrIsarClosed(
+        isar,
+        task,
+        transferRequestId,
+      )) {
         return;
       }
       final dataService = DataService(isar);
@@ -2219,12 +2625,11 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         mode: ImportPackageMode.lanSync,
         requireTrustedPackage: true,
       );
-      if (!mounted || _disposed) {
-        await _cancelImportTask(
-          task,
-          transferRequestId,
-          '${task.fileName} · 已退出同步页面，导入取消',
-        );
+      if (await _abortImportIfInactiveOrIsarClosed(
+        isar,
+        task,
+        transferRequestId,
+      )) {
         return;
       }
       if (preview == null) {
@@ -2237,12 +2642,21 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         selectedIds,
         mode: ImportPackageMode.lanSync,
       );
+      if (await _abortImportIfInactiveOrIsarClosed(
+        isar,
+        task,
+        transferRequestId,
+      )) {
+        return;
+      }
       if (conflictNotice.hasConflicts) {
-        if (!mounted || _disposed) {
-          await _cancelImportTask(
+        if (!mounted) return;
+        if (!(ModalRoute.of(context)?.isCurrent ?? true)) {
+          await _deferSilentImportToManualPreview(
             task,
             transferRequestId,
-            '${task.fileName} · 冲突处理已取消',
+            taskMessage: '待手动预览导入',
+            historyDetail: '${task.fileName} · 冲突处理待手动预览',
           );
           return;
         }
@@ -2250,11 +2664,19 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
           context,
           conflictNotice,
         );
-        if (!mounted || _disposed || continueImport != true) {
-          await _cancelImportTask(
+        if (await _abortImportIfInactiveOrIsarClosed(
+          isar,
+          task,
+          transferRequestId,
+        )) {
+          return;
+        }
+        if (continueImport != true) {
+          await _deferSilentImportToManualPreview(
             task,
             transferRequestId,
-            '${task.fileName} · 冲突处理已取消',
+            taskMessage: '待手动预览导入',
+            historyDetail: '${task.fileName} · 冲突处理已取消',
           );
           return;
         }
@@ -2265,8 +2687,16 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         selectedIds,
         mode: ImportPackageMode.lanSync,
       );
+      if (await _abortImportIfInactiveOrIsarClosed(
+        isar,
+        task,
+        transferRequestId,
+      )) {
+        return;
+      }
       final tagResolutions = await _resolveSilentImportConflicts<
           TagConflictItem, ImportTagConflictResolution>(
+        isar: isar,
         conflicts: tagConflictBundle.tagConflicts,
         keysOf: (conflict) => [
           scopedTagUuidKey(
@@ -2284,6 +2714,13 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         transferRequestId: transferRequestId,
         cancelDetail: '${task.fileName} · 标签冲突处理已取消',
       );
+      if (await _abortImportIfInactiveOrIsarClosed(
+        isar,
+        task,
+        transferRequestId,
+      )) {
+        return;
+      }
       if (tagResolutions == null) return;
 
       final areaConflicts = await dataService.collectAreaConflicts(
@@ -2292,8 +2729,16 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         tagResolutions: tagResolutions,
         mode: ImportPackageMode.lanSync,
       );
+      if (await _abortImportIfInactiveOrIsarClosed(
+        isar,
+        task,
+        transferRequestId,
+      )) {
+        return;
+      }
       final areaResolutions = await _resolveSilentImportConflicts<
           AreaConflictGroup, ImportAreaConflictResolution>(
+        isar: isar,
         conflicts: areaConflicts,
         keysOf: (conflict) => [
           scopedTagUuidKey(conflict.mapName, conflict.tagUuid),
@@ -2308,16 +2753,14 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         transferRequestId: transferRequestId,
         cancelDetail: '${task.fileName} · 区域冲突处理已取消',
       );
-      if (areaResolutions == null) return;
-
-      if (!mounted || _disposed) {
-        await _cancelImportTask(
-          task,
-          transferRequestId,
-          '${task.fileName} · 已退出同步页面，导入取消',
-        );
+      if (await _abortImportIfInactiveOrIsarClosed(
+        isar,
+        task,
+        transferRequestId,
+      )) {
         return;
       }
+      if (areaResolutions == null) return;
 
       final importResult = await dataService.importFromPreview(
         preview,
@@ -2326,6 +2769,13 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         areaResolutions: areaResolutions,
         mode: ImportPackageMode.lanSync,
       );
+      if (await _abortImportIfInactiveOrIsarClosed(
+        isar,
+        task,
+        transferRequestId,
+      )) {
+        return;
+      }
 
       await _completeImportTask(
         task,
@@ -2334,6 +2784,13 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         silent: true,
       );
     } catch (e) {
+      if (await _abortImportIfInactiveOrIsarClosed(
+        isar,
+        task,
+        transferRequestId,
+      )) {
+        return;
+      }
       await _failImportTask(
         task,
         transferRequestId,
@@ -2350,24 +2807,52 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   }
 
   Future<void> _openImportPreview(LanReceivedPackageTask task) async {
+    final isar = ref.read(isarProvider);
     final transferRequestId = (task.transferRequestId ?? '').trim();
-    await _beginImportTask(task, transferRequestId);
-    if (transferRequestId.isNotEmpty) {
-      _activeImportTransferRequestId = transferRequestId;
-    }
-
     try {
+      if (await _abortImportPreviewIfUnavailable(
+        isar,
+        task,
+        transferRequestId,
+      )) {
+        return;
+      }
+      await MapManagementService.flushRegisteredPendingDeletes(isar);
+      if (await _abortImportPreviewIfUnavailable(
+        isar,
+        task,
+        transferRequestId,
+      )) {
+        return;
+      }
+      await _beginImportTask(task, transferRequestId);
+      if (transferRequestId.isNotEmpty) {
+        _activeImportTransferRequestId = transferRequestId;
+      }
+      if (await _abortImportPreviewIfUnavailable(
+        isar,
+        task,
+        transferRequestId,
+      )) {
+        return;
+      }
       if (!await _ensureImportFileExists(
+        isar,
         task,
         transferRequestId,
         missingHistoryTitle: '导入失败',
       )) {
         return;
       }
-      if (!mounted || _disposed) {
-        await _cancelImportTask(task, transferRequestId, task.fileName);
+      if (await _abortImportPreviewIfUnavailable(
+        isar,
+        task,
+        transferRequestId,
+      )) {
         return;
       }
+      if (!mounted) return;
+      String? previewError;
       final importResult = await Navigator.push<String>(
         context,
         MaterialPageRoute(
@@ -2375,9 +2860,29 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
             filePath: task.filePath,
             importMode: ImportPackageMode.lanSync,
             requireTrustedPackage: true,
+            onPreviewFailed: (error) => previewError = error,
           ),
         ),
       );
+
+      if (await _abortImportIfInactiveOrIsarClosed(
+        isar,
+        task,
+        transferRequestId,
+      )) {
+        return;
+      }
+      if (previewError != null) {
+        await _failImportTask(
+          task,
+          transferRequestId,
+          statusMessage: previewError!,
+          historyTitle: '导入失败',
+          detail: '${task.fileName} · $previewError',
+          snackBarText: previewError!,
+        );
+        return;
+      }
 
       if (importResult == null) {
         await _cancelImportTask(task, transferRequestId, task.fileName);
@@ -2391,6 +2896,13 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         silent: false,
       );
     } catch (e) {
+      if (await _abortImportIfInactiveOrIsarClosed(
+        isar,
+        task,
+        transferRequestId,
+      )) {
+        return;
+      }
       await _failImportTask(
         task,
         transferRequestId,
@@ -2400,6 +2912,7 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
         snackBarText: '打开导入预览失败: $e',
       );
     } finally {
+      _isAutoOpeningImportPreview = false;
       if (_activeImportTransferRequestId == transferRequestId) {
         _activeImportTransferRequestId = null;
       }
@@ -2429,11 +2942,9 @@ class _LanSyncScreenState extends ConsumerState<LanSyncScreen> {
   }
 
   Future<void> _removePendingTask(String taskId) async {
+    if (_isAutoOpeningImportPreview) return;
     final task = _receiveController.tasks
-        .where((e) =>
-            e.id == taskId &&
-            e.status == LanReceiveTaskStatus.pending &&
-            !_handledImportTaskIds.contains(taskId))
+        .where((e) => e.id == taskId && e.status == LanReceiveTaskStatus.pending)
         .cast<LanReceivedPackageTask?>()
         .firstWhere((e) => e != null, orElse: () => null);
     if (task == null) return;

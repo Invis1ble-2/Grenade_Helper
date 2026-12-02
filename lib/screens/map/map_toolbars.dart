@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -64,6 +65,10 @@ class MapAppBarTitle extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final textScale =
+        math.max(1.0, MediaQuery.textScalerOf(context).scale(1.0));
+    final desiredHeight =
+        textScale <= 1.0 ? 36.0 : 36.0 + (textScale - 1.0) * 16.0;
     return Row(
       children: [
         Hero(
@@ -72,137 +77,188 @@ class MapAppBarTitle extends StatelessWidget {
         ),
         const SizedBox(width: 10),
         Expanded(
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                maxWidth: isMobile ? double.infinity : 380,
-              ),
-              child: Container(
-                height: 36,
-                padding: const EdgeInsets.symmetric(horizontal: 11),
-                decoration: BoxDecoration(
-                  color: Theme.of(context)
-                      .colorScheme
-                      .surfaceContainerHighest
-                      .withValues(alpha: 0.55),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Row(
-                  children: [
-                    Text(
-                      gameMap.name,
-                      style: TextStyle(
-                        fontWeight: FontWeight.w700,
-                        fontSize: 13.5,
-                        color: Theme.of(context).colorScheme.primary,
-                      ),
-                    ),
-                    Container(
-                      margin: const EdgeInsets.symmetric(horizontal: 8),
-                      width: 1,
-                      height: 14,
+          child: LayoutBuilder(
+            builder: (context, outerConstraints) {
+              final capsuleHeight = outerConstraints.hasBoundedHeight
+                  ? math.min(
+                      desiredHeight,
+                      math.max(36.0, outerConstraints.maxHeight),
+                    )
+                  : desiredHeight;
+              final heightScaleRatio = textScale <= 1.0 || desiredHeight <= 0
+                  ? 1.0
+                  : (capsuleHeight / desiredHeight).clamp(0.55, 1.0);
+              return Align(
+                alignment: Alignment.centerLeft,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: isMobile ? double.infinity : 380,
+                  ),
+                  child: Container(
+                    height: capsuleHeight,
+                    padding: const EdgeInsets.symmetric(horizontal: 11),
+                    decoration: BoxDecoration(
                       color: Theme.of(context)
-                          .dividerColor
-                          .withValues(alpha: 0.28),
+                          .colorScheme
+                          .surfaceContainerHighest
+                          .withValues(alpha: 0.55),
+                      borderRadius: BorderRadius.circular(12),
                     ),
-                    Icon(Icons.search_rounded,
-                        color: Theme.of(context).hintColor, size: 16),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Autocomplete<Grenade>(
-                        optionsBuilder: (textEditingValue) {
-                          if (textEditingValue.text.isEmpty) {
-                            return const Iterable<Grenade>.empty();
-                          }
-                          final query = textEditingValue.text.toLowerCase();
-                          return allMapGrenades.where((g) {
-                            if (g.title.toLowerCase().contains(query)) {
-                              return true;
-                            }
-                            final grenadeTags = isar.grenadeTags
-                                .filter()
-                                .grenadeIdEqualTo(g.id)
-                                .findAllSync();
-                            for (final gt in grenadeTags) {
-                              final tag = isar.tags.getSync(gt.tagId);
-                              if (tag != null &&
-                                  tag.name.toLowerCase().contains(query)) {
-                                return true;
-                              }
-                            }
-                            return false;
-                          });
-                        },
-                        displayStringForOption: (g) => g.title,
-                        onSelected: onSearchResultSelected,
-                        optionsViewBuilder: (context, onSelected, options) {
-                          return Align(
-                            alignment: Alignment.topLeft,
-                            child: Material(
-                              elevation: 8.0,
-                              color: const Color(0xFF2A2D33),
-                              borderRadius: BorderRadius.circular(8),
-                              child: Container(
-                                width: MediaQuery.of(context).size.width * 0.6,
-                                constraints:
-                                    const BoxConstraints(maxHeight: 250),
-                                child: ListView.builder(
-                                  padding: EdgeInsets.zero,
-                                  shrinkWrap: true,
-                                  itemCount: options.length,
-                                  itemBuilder: (context, index) {
-                                    final option = options.elementAt(index);
-                                    option.layer.loadSync();
-                                    return ListTile(
-                                      title: Text(option.title,
-                                          style: const TextStyle(
-                                              color: Colors.white)),
-                                      subtitle: Text(
-                                          "${option.layer.value?.name ?? ''} • ${mapTypeName(option.type)}",
-                                          style: const TextStyle(
-                                              color: Colors.grey,
-                                              fontSize: 12)),
-                                      onTap: () => onSelected(option),
-                                    );
-                                  },
+                    child: LayoutBuilder(
+                      builder: (context, innerConstraints) {
+                        final capMaxWidth = isMobile ? 110.0 : 160.0;
+                        // 扣除分割线(17)与搜索图标及间距(22)共39px后，为右侧搜索框预留可点击宽度
+                        final double nameMaxWidth;
+                        if (innerConstraints.hasBoundedWidth) {
+                          final available =
+                              math.max(0.0, innerConstraints.maxWidth - 39.0);
+                          nameMaxWidth = math.min(
+                            capMaxWidth,
+                            math.max(
+                                0.0,
+                                available - math.min(56.0, available * 0.45)),
+                          );
+                        } else {
+                          nameMaxWidth = capMaxWidth;
+                        }
+                        return Row(
+                          children: [
+                            ConstrainedBox(
+                              constraints:
+                                  BoxConstraints(maxWidth: nameMaxWidth),
+                              child: Text(
+                                gameMap.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 13.5 * heightScaleRatio,
+                                  color: Theme.of(context).colorScheme.primary,
                                 ),
                               ),
                             ),
-                          );
-                        },
-                        fieldViewBuilder: (context, controller, focusNode,
-                                onFieldSubmitted) =>
-                            TextField(
-                          controller: controller,
-                          focusNode: focusNode,
-                          style: TextStyle(
-                              fontSize: 13,
+                            Container(
+                              margin: const EdgeInsets.symmetric(horizontal: 8),
+                              width: 1,
+                              height: 14,
                               color: Theme.of(context)
-                                  .textTheme
-                                  .bodyMedium
-                                  ?.color),
-                          decoration: const InputDecoration(
-                            filled: false,
-                            hintText: "搜索道具...",
-                            hintStyle:
-                                TextStyle(color: Colors.grey, fontSize: 13),
-                            border: InputBorder.none,
-                            enabledBorder: InputBorder.none,
-                            focusedBorder: InputBorder.none,
-                            disabledBorder: InputBorder.none,
-                            errorBorder: InputBorder.none,
-                            focusedErrorBorder: InputBorder.none,
-                            isDense: true,
-                            contentPadding: EdgeInsets.zero,
-                          ),
-                        ),
-                      ),
+                                  .dividerColor
+                                  .withValues(alpha: 0.28),
+                            ),
+                            Icon(Icons.search_rounded,
+                                color: Theme.of(context).hintColor, size: 16),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Autocomplete<Grenade>(
+                                optionsBuilder: (textEditingValue) {
+                                  if (textEditingValue.text.isEmpty) {
+                                    return const Iterable<Grenade>.empty();
+                                  }
+                                  final query =
+                                      textEditingValue.text.toLowerCase();
+                                  return allMapGrenades.where((g) {
+                                    if (g.title.toLowerCase().contains(query)) {
+                                      return true;
+                                    }
+                                    if (!isar.isOpen) return false;
+                                    final grenadeTags = isar.grenadeTags
+                                        .filter()
+                                        .grenadeIdEqualTo(g.id)
+                                        .findAllSync();
+                                    for (final gt in grenadeTags) {
+                                      if (!isar.isOpen) return false;
+                                      final tag = isar.tags.getSync(gt.tagId);
+                                      if (tag != null &&
+                                          tag.name
+                                              .toLowerCase()
+                                              .contains(query)) {
+                                        return true;
+                                      }
+                                    }
+                                    return false;
+                                  }).toList(growable: false);
+                                },
+                                displayStringForOption: (g) => g.title,
+                                onSelected: onSearchResultSelected,
+                                optionsViewBuilder:
+                                    (context, onSelected, options) {
+                                  final optionList =
+                                      options.toList(growable: false);
+                                  return Align(
+                                    alignment: Alignment.topLeft,
+                                    child: Material(
+                                      elevation: 8.0,
+                                      color: const Color(0xFF2A2D33),
+                                      borderRadius: BorderRadius.circular(8),
+                                      child: Container(
+                                        width:
+                                            MediaQuery.of(context).size.width *
+                                                0.6,
+                                        constraints: const BoxConstraints(
+                                            maxHeight: 250),
+                                        child: ListView.builder(
+                                          padding: EdgeInsets.zero,
+                                          shrinkWrap: true,
+                                          itemCount: optionList.length,
+                                          itemBuilder: (context, index) {
+                                            final option = optionList[index];
+                                            if (isar.isOpen) {
+                                              option.layer.loadSync();
+                                            }
+                                            return ListTile(
+                                              title: Text(option.title,
+                                                  style: const TextStyle(
+                                                      color: Colors.white)),
+                                              subtitle: Text(
+                                                  "${option.layer.value?.name ?? ''} • ${mapTypeName(option.type)}",
+                                                  style: const TextStyle(
+                                                      color: Colors.grey,
+                                                      fontSize: 12)),
+                                              onTap: () => onSelected(option),
+                                            );
+                                          },
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                },
+                                fieldViewBuilder: (context, controller,
+                                        focusNode, onFieldSubmitted) =>
+                                    TextField(
+                                  controller: controller,
+                                  focusNode: focusNode,
+                                  style: TextStyle(
+                                      fontSize: 13 * heightScaleRatio,
+                                      color: Theme.of(context)
+                                          .textTheme
+                                          .bodyMedium
+                                          ?.color),
+                                  decoration: InputDecoration(
+                                    filled: false,
+                                    hintText: "搜索道具...",
+                                    hintStyle: TextStyle(
+                                        color: Colors.grey,
+                                        fontSize: 13 * heightScaleRatio),
+                                    border: InputBorder.none,
+                                    enabledBorder: InputBorder.none,
+                                    focusedBorder: InputBorder.none,
+                                    disabledBorder: InputBorder.none,
+                                    errorBorder: InputBorder.none,
+                                    focusedErrorBorder: InputBorder.none,
+                                    isDense: true,
+                                    contentPadding: EdgeInsets.zero,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        );
+                      },
                     ),
-                  ],
+                  ),
                 ),
-              ),
-            ),
+              );
+            },
           ),
         ),
       ],
@@ -477,6 +533,16 @@ class MapCornerToolCapsules extends ConsumerWidget {
     required this.onOpenTagFilter,
   });
 
+  void _stepLayer(WidgetRef ref, int delta) {
+    if (layerCount <= 1) return;
+    final notifier = ref.read(selectedLayerIndexProvider.notifier);
+    final current = ref.read(selectedLayerIndexProvider);
+    final next = (current + delta).clamp(0, layerCount - 1);
+    if (next != current) {
+      notifier.state = next;
+    }
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     return Column(
@@ -508,9 +574,7 @@ class MapCornerToolCapsules extends ConsumerWidget {
                     constraints:
                         const BoxConstraints(minWidth: 32, minHeight: 32),
                     onPressed: layerIndex < layerCount - 1
-                        ? () => ref
-                            .read(selectedLayerIndexProvider.notifier)
-                            .state++
+                        ? () => _stepLayer(ref, 1)
                         : null,
                     icon: Icon(
                       Icons.keyboard_arrow_up_rounded,
@@ -538,11 +602,8 @@ class MapCornerToolCapsules extends ConsumerWidget {
                     padding: const EdgeInsets.all(6),
                     constraints:
                         const BoxConstraints(minWidth: 32, minHeight: 32),
-                    onPressed: layerIndex > 0
-                        ? () => ref
-                            .read(selectedLayerIndexProvider.notifier)
-                            .state--
-                        : null,
+                    onPressed:
+                        layerIndex > 0 ? () => _stepLayer(ref, -1) : null,
                     icon: Icon(
                       Icons.keyboard_arrow_down_rounded,
                       size: 20,

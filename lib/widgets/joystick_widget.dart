@@ -37,97 +37,106 @@ class JoystickBottomSheet extends StatelessWidget {
         ],
       ),
       child: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Row(
-                    children: [
-                      Icon(Icons.gamepad, color: primary, size: 20),
-                      const SizedBox(width: 8),
-                      Text(
-                        clusterName != null ? '移动: $clusterName' : '摇杆移动',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 16,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ],
-                  ),
-                  Text(
-                    '速度: $speedLevel档',
-                    style: TextStyle(
-                      color: Colors.grey[400],
-                      fontSize: 12,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 24),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  JoystickPad(onMove: onMove),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Text(
-                '按住拖动持续移动',
-                style: TextStyle(color: Colors.grey[500], fontSize: 12),
-              ),
-              const SizedBox(height: 20),
-              Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton(
-                      onPressed: onCancel,
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: Colors.grey.withValues(alpha: opacity),
-                        side: BorderSide(
-                          color: Colors.grey[600]!.withValues(alpha: opacity),
-                        ),
-                        padding: const EdgeInsets.symmetric(vertical: 14),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                      ),
-                      child: Text(
-                        '取消',
-                        style: TextStyle(
-                          color: Colors.grey.withValues(alpha: opacity),
-                        ),
+        child: SingleChildScrollView(
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Expanded(
+                      child: Row(
+                        children: [
+                          Icon(Icons.gamepad, color: primary, size: 20),
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Text(
+                              clusterName != null ? '移动: $clusterName' : '摇杆移动',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 16,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 16),
-                  Expanded(
-                    child: ElevatedButton(
-                      onPressed: onConfirm,
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: primary.withValues(alpha: opacity),
-                        foregroundColor:
-                            Colors.white.withValues(alpha: opacity),
-                        padding: const EdgeInsets.symmetric(vertical: 14),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(10),
-                        ),
+                    const SizedBox(width: 8),
+                    Text(
+                      '速度: $speedLevel档',
+                      style: TextStyle(
+                        color: Colors.grey[400],
+                        fontSize: 12,
                       ),
-                      child: Text(
-                        '确认',
-                        style: TextStyle(
-                          color: Colors.white.withValues(alpha: opacity),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 24),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    JoystickPad(onMove: onMove),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  '按住拖动持续移动',
+                  style: TextStyle(color: Colors.grey[500], fontSize: 12),
+                ),
+                const SizedBox(height: 20),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: onCancel,
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: Colors.grey.withValues(alpha: opacity),
+                          side: BorderSide(
+                            color: Colors.grey[600]!.withValues(alpha: opacity),
+                          ),
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                        ),
+                        child: Text(
+                          '取消',
+                          style: TextStyle(
+                            color: Colors.grey.withValues(alpha: opacity),
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                ],
-              ),
-            ],
+                    const SizedBox(width: 16),
+                    Expanded(
+                      child: ElevatedButton(
+                        onPressed: onConfirm,
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: primary.withValues(alpha: opacity),
+                          foregroundColor:
+                              Colors.white.withValues(alpha: opacity),
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                        ),
+                        child: Text(
+                          '确认',
+                          style: TextStyle(
+                            color: Colors.white.withValues(alpha: opacity),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -147,12 +156,14 @@ Future<void> showJoystickBottomSheet({
   Color barrierColor = Colors.black54,
   void Function(VoidCallback dismiss)? onDismissReady,
 }) {
+  var isClosing = false;
   return showModalBottomSheet(
     context: context,
     backgroundColor: Colors.transparent,
     barrierColor: barrierColor,
     isDismissible: false,
     enableDrag: false,
+    isScrollControlled: true,
     builder: (ctx) {
       final route = ModalRoute.of(ctx);
       void dismissRoute() {
@@ -170,10 +181,14 @@ Future<void> showJoystickBottomSheet({
         speedLevel: speedLevel,
         onMove: onMove,
         onConfirm: () {
+          if (isClosing) return;
+          isClosing = true;
           dismissRoute();
           onConfirm();
         },
         onCancel: () {
+          if (isClosing) return;
+          isClosing = true;
           dismissRoute();
           onCancel();
         },

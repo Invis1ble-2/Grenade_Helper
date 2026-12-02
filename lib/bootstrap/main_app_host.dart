@@ -8,12 +8,27 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../providers.dart';
 import '../screens/app_shell.dart';
+import '../screens/settings/settings_data_dialogs.dart' show DialogCloseGuard;
 import '../services/media_handle_service.dart';
 import '../services/settings_service.dart';
 import '../services/update_service.dart';
 import '../theme/app_design_system.dart';
 import '../widgets/grenade_type_icon.dart';
 import 'app_globals.dart';
+
+// 解析更新弹窗官方下载地址（优先使用合法的 http/https 更新链接）
+String resolveUpdateDownloadUrl(String downloadUrl, String platform) {
+  final trimmed = downloadUrl.trim();
+  if (trimmed.isNotEmpty) {
+    final uri = Uri.tryParse(trimmed);
+    if (uri != null &&
+        (uri.scheme == 'http' || uri.scheme == 'https') &&
+        uri.host.isNotEmpty) {
+      return trimmed;
+    }
+  }
+  return DownloadLinks.getOfficialUrl(platform);
+}
 
 // 主窗口根组件
 class MainApp extends ConsumerStatefulWidget {
@@ -102,14 +117,16 @@ class _MainAppState extends ConsumerState<MainApp> {
     final navContext = _navigatorKey.currentContext;
     if (navContext == null) return;
 
+    final closeGuard = DialogCloseGuard();
     showDialog(
       context: navContext,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: Row(
           children: [
             Icon(Icons.favorite, color: Colors.pink[400]),
             const SizedBox(width: 8),
-            const Text('支持我们'),
+            const Flexible(child: Text('支持我们')),
           ],
         ),
         content: Column(
@@ -149,9 +166,11 @@ class _MainAppState extends ConsumerState<MainApp> {
                   Icon(Icons.volunteer_activism,
                       color: Colors.pink[400], size: 24),
                   const SizedBox(width: 8),
-                  const Text(
-                    '爱发电 · 支持作者',
-                    style: TextStyle(fontWeight: FontWeight.w600),
+                  const Flexible(
+                    child: Text(
+                      '爱发电 · 支持作者',
+                      style: TextStyle(fontWeight: FontWeight.w600),
+                    ),
                   ),
                 ],
               ),
@@ -160,12 +179,12 @@ class _MainAppState extends ConsumerState<MainApp> {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.of(context).pop(),
+            onPressed: () => closeGuard.pop(context),
             child: const Text('下次再说'),
           ),
           ElevatedButton.icon(
             onPressed: () {
-              Navigator.of(context).pop();
+              if (!closeGuard.pop(context)) return;
               _launchUrl('https://afdian.com/a/Invis1ble');
             },
             icon: const Icon(Icons.favorite, size: 18),
@@ -257,18 +276,20 @@ class _MainAppState extends ConsumerState<MainApp> {
     final navContext = _navigatorKey.currentContext;
     if (navContext == null) return;
 
+    final closeGuard = DialogCloseGuard();
     showDialog(
       context: navContext,
       barrierDismissible: !updateInfo.forceUpdate,
       builder: (context) => PopScope(
         canPop: !updateInfo.forceUpdate,
         child: AlertDialog(
+          scrollable: true,
           title: Row(
             children: [
               Icon(Icons.system_update,
                   color: Theme.of(context).colorScheme.primary),
               const SizedBox(width: 8),
-              const Text('发现新版本'),
+              const Flexible(child: Text('发现新版本')),
             ],
           ),
           content: Column(
@@ -303,7 +324,7 @@ class _MainAppState extends ConsumerState<MainApp> {
           actions: [
             if (!updateInfo.forceUpdate)
               TextButton(
-                onPressed: () => Navigator.of(context).pop(),
+                onPressed: () => closeGuard.pop(context),
                 child: const Text('稍后提醒'),
               ),
             PopupMenuButton<String>(
@@ -326,7 +347,12 @@ class _MainAppState extends ConsumerState<MainApp> {
                   children: [
                     Icon(Icons.cloud_download, size: 18),
                     SizedBox(width: 4),
-                    Text('网盘下载'),
+                    Flexible(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text('网盘下载'),
+                      ),
+                    ),
                     Icon(Icons.arrow_drop_down, size: 18),
                   ],
                 ),
@@ -335,7 +361,9 @@ class _MainAppState extends ConsumerState<MainApp> {
             const SizedBox(width: 4),
             ElevatedButton.icon(
               onPressed: () {
-                _launchUrl(DownloadLinks.getOfficialUrl(platform));
+                _launchUrl(
+                  resolveUpdateDownloadUrl(updateInfo.downloadUrl, platform),
+                );
               },
               icon: const Icon(Icons.download, size: 18),
               label: const Text('官方下载'),

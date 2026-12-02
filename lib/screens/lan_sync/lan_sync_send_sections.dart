@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../models.dart';
 import '../../services/lan_sync/lan_sync_discovery_service.dart';
+import 'lan_sync_conflict_dialogs.dart';
 import 'lan_sync_shared.dart';
 
 /// 局域网手动输入发送目标弹窗
@@ -35,6 +36,7 @@ class _LanManualSendDialog extends StatefulWidget {
 class _LanManualSendDialogState extends State<_LanManualSendDialog> {
   late final TextEditingController _hostController;
   late final TextEditingController _portController;
+  final _closeGuard = LanDialogCloseGuard();
 
   @override
   void initState() {
@@ -53,6 +55,7 @@ class _LanManualSendDialogState extends State<_LanManualSendDialog> {
   }
 
   void _submit() {
+    if (!_closeGuard.canClose(context)) return;
     final host = _hostController.text.trim();
     final port = int.tryParse(_portController.text.trim());
     if (host.isEmpty || port == null || port <= 0 || port > 65535) {
@@ -61,32 +64,34 @@ class _LanManualSendDialogState extends State<_LanManualSendDialog> {
       );
       return;
     }
-    Navigator.pop(context, (host, port));
+    _closeGuard.pop(context, (host, port));
   }
 
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
       title: const Text('手动输入IP地址和端口'),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          TextField(
-            controller: _hostController,
-            decoration: const InputDecoration(labelText: 'IP / 主机'),
-          ),
-          const SizedBox(height: 8),
-          TextField(
-            controller: _portController,
-            keyboardType: TextInputType.number,
-            decoration: const InputDecoration(labelText: '端口'),
-            onSubmitted: (_) => _submit(),
-          ),
-        ],
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: _hostController,
+              decoration: const InputDecoration(labelText: 'IP / 主机'),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _portController,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(labelText: '端口'),
+              onSubmitted: (_) => _submit(),
+            ),
+          ],
+        ),
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(context),
+          onPressed: () => _closeGuard.pop(context),
           child: const Text('取消'),
         ),
         FilledButton(
@@ -103,49 +108,57 @@ Future<GameMap?> showLanMapPickerDialog(
   BuildContext context,
   List<GameMap> maps,
 ) {
+  final closeGuard = LanDialogCloseGuard();
   return showDialog<GameMap>(
     context: context,
-    builder: (ctx) => SimpleDialog(
-      title: const Text('选择地图'),
-      children: maps
-          .map(
-            (m) => SimpleDialogOption(
-              onPressed: () => Navigator.pop(ctx, m),
-              child: Text(m.name),
-            ),
-          )
-          .toList(),
+    builder: (ctx) => StatefulBuilder(
+      builder: (dialogCtx, _) => SimpleDialog(
+        title: const Text('选择地图'),
+        children: maps
+            .map(
+              (m) => SimpleDialogOption(
+                onPressed: () => closeGuard.pop(dialogCtx, m),
+                child: Text(m.name),
+              ),
+            )
+            .toList(),
+      ),
     ),
   );
 }
 
 /// 展示全量与增量同步模式说明弹窗
 Future<void> showLanSendModeHelpDialog(BuildContext context) {
+  final closeGuard = LanDialogCloseGuard();
   return showDialog<void>(
     context: context,
-    builder: (ctx) => AlertDialog(
-      title: const Text('同步模式说明'),
-      content: const Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('全量模式', style: TextStyle(fontWeight: FontWeight.bold)),
-          SizedBox(height: 4),
-          Text('发送当前范围内的完整数据，适合首次同步或大范围更新。'),
-          SizedBox(height: 12),
-          Text('增量模式', style: TextStyle(fontWeight: FontWeight.bold)),
-          SizedBox(height: 4),
-          Text('发送前会先获取接收端当前状态，再只传输本次真正缺失或较新的内容。'),
-          SizedBox(height: 12),
-          Text('注意：增量模式暂不支持按道具发送，且要求接收端支持新的 manifest 协议。'),
+    builder: (ctx) => StatefulBuilder(
+      builder: (dialogCtx, _) => AlertDialog(
+        title: const Text('同步模式说明'),
+        content: const SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('全量模式', style: TextStyle(fontWeight: FontWeight.bold)),
+              SizedBox(height: 4),
+              Text('发送当前范围内的完整数据，适合首次同步或大范围更新。'),
+              SizedBox(height: 12),
+              Text('增量模式', style: TextStyle(fontWeight: FontWeight.bold)),
+              SizedBox(height: 4),
+              Text('发送前会先获取接收端当前状态，再只传输本次真正缺失或较新的内容。'),
+              SizedBox(height: 12),
+              Text('注意：增量模式暂不支持按道具发送，且要求接收端支持新的 manifest 协议。'),
+            ],
+          ),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => closeGuard.pop(dialogCtx),
+            child: const Text('我知道了'),
+          ),
         ],
       ),
-      actions: [
-        FilledButton(
-          onPressed: () => Navigator.pop(ctx),
-          child: const Text('我知道了'),
-        ),
-      ],
     ),
   );
 }

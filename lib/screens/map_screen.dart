@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
@@ -46,6 +47,8 @@ export 'map/map_clustering.dart'
     show GrenadeCluster, clusterGrenades, clusterGrenadesByImpact;
 export 'map/map_providers.dart'
     show isEditModeProvider, selectedLayerIndexProvider, selectedTagIdsProvider;
+
+enum _CoordPersistOutcome { saved, rejectedByOverlap, skippedClosed }
 
 class MapScreen extends ConsumerStatefulWidget {
   final GameMap gameMap;
@@ -117,10 +120,15 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   bool _isLoadingGrenadeTypePictures = false;
   late final Isar _isar = ref.read(isarProvider);
   int _clusterSelectionEpoch = 0;
+  Future<void> _deleteQueueTail = Future<void>.value();
   bool _isOpeningJoystickSheet = false;
-  bool _isCreatingGrenade = false;
+  bool _isPushingRoute = false;
+  bool _isPersistingCoords = false;
   VoidCallback? _dismissActiveJoystickSheet;
   int _joystickSessionToken = 0;
+
+  bool get _isMapRouteCurrent =>
+      mounted && (ModalRoute.of(context)?.isCurrent ?? true);
 
   bool get _useLegacyMapMarkers => GrenadeTypeIcon.useLegacy;
   bool get _isPickingWallbangLine =>
@@ -150,23 +158,61 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     _favoriteFolderService = FavoriteFolderService(isar);
     _refreshAllMapGrenadeCache(notify: false);
     _refreshImpactGroupCache(notify: false);
-    _grenadeWatchSubscription = isar.grenades.watchLazy().listen((_) {
-      if (!mounted) return;
-      _refreshAllMapGrenadeCache();
-    });
-    _impactGroupWatchSubscription = isar.impactGroups.watchLazy().listen((_) {
-      if (!mounted) return;
-      _refreshImpactGroupCache();
-    });
+    _subscribeWatchChanges();
     final layers = _loadSortedLayers();
     final defaultIndex = layers.length > 1 ? 1 : 0;
     Future.microtask(() {
-      if (!mounted) return;
+      if (!mounted || !_isar.isOpen) return;
       ref.read(selectedLayerIndexProvider.notifier).state = defaultIndex;
       _updateOverlayState(defaultIndex);
     });
     Future.microtask(_initializeSystemTagsForCurrentMap);
     Future.microtask(_pruneDeletedSelectedTagIds);
+  }
+
+  void _onGrenadesChanged(Zone callerZone) {
+    callerZone.run(() {
+      if (!mounted || !_isar.isOpen) return;
+      _refreshAllMapGrenadeCache();
+    });
+  }
+
+  void _onImpactGroupsChanged(Zone callerZone) {
+    callerZone.run(() {
+      if (!mounted || !_isar.isOpen) return;
+      _refreshImpactGroupCache();
+    });
+  }
+
+  void _subscribeWatchChanges() {
+    _cancelWatchSubscriptions();
+    if (!_isar.isOpen) return;
+    final callerZone = Zone.current;
+    Zone.root.run(() {
+      _grenadeWatchSubscription = _isar.grenades
+          .watchLazy()
+          .listen((_) => _onGrenadesChanged(callerZone));
+      _impactGroupWatchSubscription = _isar.impactGroups
+          .watchLazy()
+          .listen((_) => _onImpactGroupsChanged(callerZone));
+    });
+  }
+
+  void _cancelWatchSubscriptions() {
+    final grenadeSub = _grenadeWatchSubscription;
+    final impactGroupSub = _impactGroupWatchSubscription;
+    _grenadeWatchSubscription = null;
+    _impactGroupWatchSubscription = null;
+    if (grenadeSub == null && impactGroupSub == null) return;
+    // 在根 Zone 取消监听，避免 FakeAsync 下阻塞 isar.close()
+    Zone.root.run(() {
+      if (grenadeSub != null) {
+        unawaited(grenadeSub.cancel().catchError((_) {}));
+      }
+      if (impactGroupSub != null) {
+        unawaited(impactGroupSub.cancel().catchError((_) {}));
+      }
+    });
   }
 
   @override
@@ -216,15 +262,18 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   }
 
   Future<void> _initializeSystemTagsForCurrentMap() async {
-    if (!mounted) return;
-    await TagService(_isar)
-        .initializeSystemTags(widget.gameMap.id, widget.gameMap.name);
+    if (!mounted || !_isar.isOpen) return;
+    try {
+      await TagService(_isar)
+          .initializeSystemTags(widget.gameMap.id, widget.gameMap.name);
+    } on IsarError {
+      if (_isar.isOpen) rethrow;
+    }
   }
 
   @override
   void dispose() {
-    _grenadeWatchSubscription?.cancel();
-    _impactGroupWatchSubscription?.cancel();
+    _cancelWatchSubscriptions();
     _allMapListPanelHeightNotifier.dispose();
     _allMapListSearchController.dispose();
     _batchedDragVisualTick.dispose();
@@ -254,6 +303,15 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     ));
   }
 
+  void _showSaveFailedSnackBar(Object error) {
+    if (!mounted) return;
+    _showStatusSnackBar(
+      '保存失败: $error',
+      Colors.red,
+      duration: const Duration(seconds: 2),
+    );
+  }
+
   double _getAdaptiveClusterThreshold({
     required double scale,
     required int grenadeCount,
@@ -268,6 +326,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   }
 
   List<MapLayer> _loadSortedLayers() {
+    if (!_isar.isOpen) return const <MapLayer>[];
     widget.gameMap.layers.loadSync();
     final layers = widget.gameMap.layers.toList();
     layers.sort((a, b) {
@@ -278,8 +337,9 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   }
 
   void _refreshAllMapGrenadeCache({bool notify = true}) {
-    final layers = _loadSortedLayers();
     final isar = _isar;
+    if (!isar.isOpen) return;
+    final layers = _loadSortedLayers();
 
     final grenades = <Grenade>[];
     final entries = <({Grenade grenade, MapLayer layer})>[];
@@ -309,7 +369,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   }
 
   void _refreshImpactGroupCache({bool notify = true}) {
-    if (!mounted) return;
+    if (!mounted || !_isar.isOpen) return;
     final isar = _isar;
     final layerIds = _loadSortedLayers().map((l) => l.id).toSet();
     final nextByLayer = <int, Set<int>>{
@@ -332,21 +392,21 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   }
 
   Future<void> _pruneDeletedSelectedTagIds() async {
-    if (!mounted) return;
+    if (!mounted || !_isar.isOpen) return;
     final targetIds = ref.read(selectedTagIdsProvider);
     if (targetIds.isEmpty) return;
-    final tags = await _isar.tags.getAll(targetIds.toList());
-    if (!mounted) return;
-    final existingIds = <int>{
-      for (final tag in tags)
-        if (tag != null) tag.id,
-    };
-    final deletedIds = targetIds.difference(existingIds);
-    if (deletedIds.isEmpty) return;
-    final currentSelected = ref.read(selectedTagIdsProvider);
-    final pruned = currentSelected.difference(deletedIds);
-    if (pruned.length != currentSelected.length) {
-      ref.read(selectedTagIdsProvider.notifier).state = pruned;
+    try {
+      final existingIds = await loadValidTagIds(_isar, targetIds);
+      if (!mounted || !_isar.isOpen) return;
+      final deletedIds = targetIds.difference(existingIds);
+      if (deletedIds.isEmpty) return;
+      final currentSelected = ref.read(selectedTagIdsProvider);
+      final pruned = currentSelected.difference(deletedIds);
+      if (pruned.length != currentSelected.length) {
+        ref.read(selectedTagIdsProvider.notifier).state = pruned;
+      }
+    } on IsarError {
+      if (_isar.isOpen) rethrow;
     }
   }
 
@@ -391,9 +451,65 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     _isBatchedClusterLongPressDragActive = false;
     _frozenThrowBatchClusters = null;
     _frozenImpactBatchClusters = null;
+    final dismissJoystick = _dismissActiveJoystickSheet;
+    _dismissActiveJoystickSheet = null;
+    dismissJoystick?.call();
     if (hideSnackBar && mounted) {
       ScaffoldMessenger.of(context).hideCurrentSnackBar();
     }
+  }
+
+  bool _hasMissingMoveTarget(Set<int> visibleIds) {
+    if (_movingSingleGrenade != null &&
+        !visibleIds.contains(_movingSingleGrenade!.id)) {
+      return true;
+    }
+    if (_movingSingleImpactGrenade != null &&
+        !visibleIds.contains(_movingSingleImpactGrenade!.id)) {
+      return true;
+    }
+    bool isClusterMissing(GrenadeCluster? cluster) =>
+        cluster != null &&
+        !cluster.grenades.any((g) => visibleIds.contains(g.id));
+    return isClusterMissing(_draggingCluster) ||
+        isClusterMissing(_joystickCluster) ||
+        isClusterMissing(_draggingImpactCluster) ||
+        isClusterMissing(_joystickImpactCluster);
+  }
+
+  bool _isMovingSelfSingleCluster(
+    GrenadeCluster cluster, {
+    required bool isImpactCluster,
+  }) {
+    if (cluster.grenades.length != 1) return false;
+    final id = cluster.grenades.first.id;
+    if (!isImpactCluster && _movingSingleGrenade != null) {
+      return _movingSingleGrenade!.id == id;
+    }
+    if (isImpactCluster &&
+        _movingSingleImpactGrenade != null &&
+        !_isPickingWallbangLine) {
+      return _movingSingleImpactGrenade!.id == id;
+    }
+    return false;
+  }
+
+  bool _hasZeroLengthCollision(
+    Grenade g,
+    double targetX,
+    double targetY, {
+    required bool isImpact,
+  }) {
+    if (g.type == GrenadeType.wallbang) return false;
+    final ix = g.impactXRatio;
+    final iy = g.impactYRatio;
+    if (ix == null || iy == null) return false;
+    final wasUnsetThrow = isZeroLengthPointPair(g.xRatio, g.yRatio, ix, iy);
+    if (wasUnsetThrow) return false;
+    if (isImpact) {
+      return isZeroLengthPointPair(g.xRatio, g.yRatio, targetX, targetY);
+    }
+    return isZeroLengthPointPair(targetX, targetY, ix, iy);
   }
 
   void _cancelActiveLongPressDrag() {
@@ -470,10 +586,14 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     var nearestDistSq = double.infinity;
 
     for (final cluster in clusters) {
-      final cx = imageBounds.offsetX + cluster.xRatio * imageBounds.width;
-      final cy = imageBounds.offsetY + cluster.yRatio * imageBounds.height;
-      final dx = local.dx - cx;
-      final dy = local.dy - cy;
+      final center = resolveFiniteMapCanvasPoint(
+        cluster.xRatio,
+        cluster.yRatio,
+        imageBounds,
+      );
+      if (center == null) continue;
+      final dx = local.dx - center.dx;
+      final dy = local.dy - center.dy;
       final distSq = dx * dx + dy * dy;
       if (distSq <= hitRadiusSq && distSq < nearestDistSq) {
         nearestDistSq = distSq;
@@ -506,6 +626,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       return;
     }
 
+    if (!cluster.xRatio.isFinite || !cluster.yRatio.isFinite) return;
     final touchRatio = _getLocalPosition(globalPosition);
     if (touchRatio == null) return;
 
@@ -540,6 +661,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       return;
     }
 
+    if (!cluster.xRatio.isFinite || !cluster.yRatio.isFinite) return;
     final touchRatio = _getLocalPosition(globalPosition);
     if (touchRatio == null) return;
 
@@ -614,7 +736,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   }
 
   void _updateOverlayState(int layerIndex) {
-    if (!_supportsOverlayWindow) return;
+    if (!_supportsOverlayWindow || !_isar.isOpen) return;
     final layers = _loadSortedLayers();
     if (layerIndex >= 0 && layerIndex < layers.length) {
       setOverlayActiveMap(widget.gameMap, layers[layerIndex]);
@@ -665,24 +787,26 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   }
 
   void _resizeAllMapListPanel(double deltaDy, double maxHeight) {
-    final next = (_allMapListPanelHeightNotifier.value - deltaDy)
-        .clamp(MapAllGrenadesPanel.collapsedHeight, maxHeight);
+    final minHeight =
+        math.min(MapAllGrenadesPanel.collapsedHeight, maxHeight);
+    final next =
+        (_allMapListPanelHeightNotifier.value - deltaDy).clamp(minHeight, maxHeight);
     _allMapListPanelHeightNotifier.value = (next as num).toDouble();
   }
 
   void _snapAllMapListPanelHeight(double maxHeight) {
+    final minHeight =
+        math.min(MapAllGrenadesPanel.collapsedHeight, maxHeight);
+    final expandedThreshold = maxHeight < 136.0
+        ? maxHeight
+        : math.min(MapAllGrenadesPanel.minExpandedHeight, maxHeight);
     final current = _allMapListPanelHeightNotifier.value;
-    if (current <
-        (MapAllGrenadesPanel.collapsedHeight +
-                MapAllGrenadesPanel.minExpandedHeight) /
-            2) {
-      _allMapListPanelHeightNotifier.value =
-          MapAllGrenadesPanel.collapsedHeight;
+    if (current < (minHeight + expandedThreshold) / 2) {
+      _allMapListPanelHeightNotifier.value = minHeight;
       return;
     }
-    if (current < MapAllGrenadesPanel.minExpandedHeight) {
-      _allMapListPanelHeightNotifier.value =
-          MapAllGrenadesPanel.minExpandedHeight;
+    if (current < expandedThreshold) {
+      _allMapListPanelHeightNotifier.value = expandedThreshold;
       return;
     }
     if (current > maxHeight) {
@@ -691,7 +815,11 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   }
 
   void _tryCreateGrenadeAtGlobalPosition(Offset globalPosition, int layerId) {
-    if (_isInteractiveMoveOrPickActive || _isCreatingGrenade) return;
+    if (_isInteractiveMoveOrPickActive ||
+        _isOpeningJoystickSheet ||
+        _isPushingRoute) {
+      return;
+    }
 
     final isEditMode = ref.read(isEditModeProvider);
     if (!isEditMode || _selectedClusterForImpact != null) return;
@@ -1047,6 +1175,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
 
     final deletedAtMs = deletedAt.millisecondsSinceEpoch;
     final entries = <LanSyncEntityTombstoneEntry>[];
+    final revivedTargets =
+        <({ImpactGroup group, String layerName, String newKey})>[];
     for (final moved in movedGroups) {
       final group = moved.group;
       final layerName = layerNamesById[group.layerId];
@@ -1059,6 +1189,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         impactXRatio: moved.oldX,
         impactYRatio: moved.oldY,
       );
+      var skipOldKey = false;
       if (!moved.deleted) {
         final newKey = buildImpactGroupTombstoneKey(
           mapName: mapName,
@@ -1068,9 +1199,14 @@ class _MapScreenState extends ConsumerState<MapScreen> {
           impactXRatio: group.impactXRatio,
           impactYRatio: group.impactYRatio,
         );
-        if (oldKey == newKey) continue;
+        revivedTargets.add((
+          group: group,
+          layerName: layerName,
+          newKey: newKey,
+        ));
+        skipOldKey = oldKey == newKey;
       }
-      if (occupiedKeys.contains(oldKey)) continue;
+      if (skipOldKey || occupiedKeys.contains(oldKey)) continue;
       entries.add(
         buildImpactGroupTombstoneEntry(
           mapName: mapName,
@@ -1084,11 +1220,90 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       );
     }
     if (entries.isNotEmpty) {
-      await LanSyncLocalStore().upsertEntityTombstones(entries);
+      try {
+        await LanSyncLocalStore().upsertEntityTombstones(entries);
+      } catch (e, st) {
+        debugPrint('记录爆点分组墓碑失败: $e\n$st');
+      }
     }
+    if (revivedTargets.isEmpty) return;
+
+    final existingTombstones = await loadExistingImpactGroupTombstoneDeletedAtMs(
+      mapName: mapName,
+      entityKeys: revivedTargets.map((t) => t.newKey),
+    );
+    final needsBump = <({
+      ImpactGroup group,
+      String layerName,
+      String newKey,
+      int nextUpdatedAtMs,
+    })>[];
+    final cleanupMaxMsByKey = <String, int>{};
+    for (final target in revivedTargets) {
+      final currentMs = target.group.updatedAt.millisecondsSinceEpoch;
+      final staleMs = existingTombstones[target.newKey];
+      final prevCleanup = cleanupMaxMsByKey[target.newKey];
+      if (prevCleanup == null || currentMs > prevCleanup) {
+        cleanupMaxMsByKey[target.newKey] = currentMs;
+      }
+      if (staleMs != null && staleMs >= currentMs) {
+        needsBump.add((
+          group: target.group,
+          layerName: target.layerName,
+          newKey: target.newKey,
+          nextUpdatedAtMs: staleMs + 1,
+        ));
+      }
+    }
+    if (needsBump.isNotEmpty && _isar.isOpen) {
+      try {
+        await _isar.writeTxn(() async {
+          if (!_isar.isOpen) return;
+          for (final item in needsBump) {
+            final fresh = await _isar.impactGroups.get(item.group.id);
+            if (fresh == null) continue;
+            final freshKey = buildImpactGroupTombstoneKey(
+              mapName: mapName,
+              layerName: item.layerName,
+              type: fresh.type,
+              name: fresh.name,
+              impactXRatio: fresh.impactXRatio,
+              impactYRatio: fresh.impactYRatio,
+            );
+            if (freshKey != item.newKey) continue;
+            var persistedMs = fresh.updatedAt.millisecondsSinceEpoch;
+            if (persistedMs < item.nextUpdatedAtMs) {
+              final bumpedAt = DateTime.fromMillisecondsSinceEpoch(
+                item.nextUpdatedAtMs,
+                isUtc: fresh.updatedAt.isUtc,
+              );
+              fresh.updatedAt = bumpedAt;
+              await _isar.impactGroups.put(fresh);
+              item.group.updatedAt = bumpedAt;
+              persistedMs = item.nextUpdatedAtMs;
+            }
+            final prevCleanup = cleanupMaxMsByKey[item.newKey];
+            if (prevCleanup == null || persistedMs > prevCleanup) {
+              cleanupMaxMsByKey[item.newKey] = persistedMs;
+            }
+          }
+        });
+      } on IsarError catch (e, st) {
+        debugPrint('补推移动爆点分组时间戳失败: $e\n$st');
+      } catch (e, st) {
+        debugPrint('补推移动爆点分组时间戳异常: $e\n$st');
+      }
+    }
+    await clearStaleImpactGroupTombstones(
+      mapName: mapName,
+      targets: [
+        for (final entry in cleanupMaxMsByKey.entries)
+          (entityKey: entry.key, maxDeletedAtMs: entry.value),
+      ],
+    );
   }
 
-  void _persistGrenadesCoordsSync(
+  _CoordPersistOutcome _persistGrenadesCoordsSync(
     Iterable<Grenade> grenades,
     double x,
     double y, {
@@ -1099,6 +1314,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     double? oldY,
   }) {
     final isar = _isar;
+    if (!isar.isOpen) return _CoordPersistOutcome.skippedClosed;
     final now = DateTime.now();
     final updatedPairs = <({Grenade memory, Grenade persisted})>[];
     var movedGroupSnapshots =
@@ -1106,13 +1322,29 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     var unmovedLayerGroups = const <ImpactGroup>[];
     final layerNamesById = <int, String>{};
     String? movedMapName;
+    var rejectedByOverlap = false;
     isar.writeTxnSync(() {
+      if (!isar.isOpen) throw StateError('数据库已关闭');
+      final targets = <({Grenade memory, Grenade persisted})>[];
       for (final g in grenades) {
         final target = isar.grenades.getSync(g.id);
         if (target == null) continue;
-        _applyCoordsToGrenade(target, x, y, isImpact: isImpact, now: now);
-        isar.grenades.putSync(target);
-        updatedPairs.add((memory: g, persisted: target));
+        if (_hasZeroLengthCollision(target, x, y, isImpact: isImpact)) {
+          rejectedByOverlap = true;
+          return;
+        }
+        targets.add((memory: g, persisted: target));
+      }
+      for (final pair in targets) {
+        _applyCoordsToGrenade(
+          pair.persisted,
+          x,
+          y,
+          isImpact: isImpact,
+          now: now,
+        );
+        isar.grenades.putSync(pair.persisted);
+        updatedPairs.add(pair);
       }
       if (isImpact && updatedPairs.isNotEmpty) {
         var resolvedLayerId = layerId;
@@ -1202,6 +1434,16 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         }
       }
     });
+    if (rejectedByOverlap) {
+      if (mounted) {
+        _showStatusSnackBar(
+          isImpact ? '爆点不能与投掷点重合，请选择其他位置' : '投掷点不能与爆点重合，请选择其他位置',
+          Colors.orange,
+          duration: const Duration(seconds: 2),
+        );
+      }
+      return _CoordPersistOutcome.rejectedByOverlap;
+    }
     for (final pair in updatedPairs) {
       _syncGrenadeCoordsInMemory(
         pair.memory,
@@ -1224,9 +1466,10 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         ),
       );
     }
+    return _CoordPersistOutcome.saved;
   }
 
-  Future<void> _persistGrenadesCoordsAsync(
+  Future<_CoordPersistOutcome> _persistGrenadesCoordsAsync(
     Iterable<Grenade> grenades,
     double x,
     double y, {
@@ -1236,6 +1479,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     double? oldY,
   }) async {
     final isar = _isar;
+    if (!isar.isOpen) return _CoordPersistOutcome.skippedClosed;
     final now = DateTime.now();
     final updatedPairs = <({Grenade memory, Grenade persisted})>[];
     var movedGroupSnapshots =
@@ -1243,13 +1487,30 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     var unmovedLayerGroups = const <ImpactGroup>[];
     final layerNamesById = <int, String>{};
     String? movedMapName;
+    var rejectedByOverlap = false;
     await isar.writeTxn(() async {
+      if (!isar.isOpen) throw StateError('数据库已关闭');
+      final targets = <({Grenade memory, Grenade persisted})>[];
       for (final g in grenades) {
         final freshG = await isar.grenades.get(g.id);
         if (freshG == null) continue;
-        _applyCoordsToGrenade(freshG, x, y, isImpact: isImpact, now: now);
-        await isar.grenades.put(freshG);
-        updatedPairs.add((memory: g, persisted: freshG));
+        if (_hasZeroLengthCollision(freshG, x, y, isImpact: isImpact)) {
+          rejectedByOverlap = true;
+          return;
+        }
+        targets.add((memory: g, persisted: freshG));
+      }
+      if (!isar.isOpen) throw StateError('数据库已关闭');
+      for (final pair in targets) {
+        _applyCoordsToGrenade(
+          pair.persisted,
+          x,
+          y,
+          isImpact: isImpact,
+          now: now,
+        );
+        await isar.grenades.put(pair.persisted);
+        updatedPairs.add(pair);
       }
       if (isImpact && updatedPairs.isNotEmpty) {
         var resolvedLayerId = layerId;
@@ -1263,6 +1524,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
             }
           }
         }
+        if (!isar.isOpen) throw StateError('数据库已关闭');
         final targetLayerId = resolvedLayerId;
         final referencedGroupIds = <int>{
           for (final pair in updatedPairs)
@@ -1293,6 +1555,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
           oldX: oldX,
           oldY: oldY,
         );
+        if (!isar.isOpen) throw StateError('数据库已关闭');
         if (resolved.updatedGrenades.isNotEmpty) {
           await isar.grenades.putAll(resolved.updatedGrenades);
         }
@@ -1341,6 +1604,16 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         }
       }
     });
+    if (rejectedByOverlap) {
+      if (mounted) {
+        _showStatusSnackBar(
+          isImpact ? '爆点不能与投掷点重合，请选择其他位置' : '投掷点不能与爆点重合，请选择其他位置',
+          Colors.orange,
+          duration: const Duration(seconds: 2),
+        );
+      }
+      return _CoordPersistOutcome.rejectedByOverlap;
+    }
     for (final pair in updatedPairs) {
       _syncGrenadeCoordsInMemory(
         pair.memory,
@@ -1361,9 +1634,47 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         deletedAt: now,
       );
     }
+    return _CoordPersistOutcome.saved;
+  }
+
+  bool _shouldKeepMoveStateAfterOutcome(
+    _CoordPersistOutcome outcome, {
+    required String successMessage,
+    required Color successColor,
+    VoidCallback? onSaved,
+  }) {
+    if (outcome == _CoordPersistOutcome.rejectedByOverlap) {
+      return true;
+    }
+    if (outcome == _CoordPersistOutcome.skippedClosed) {
+      _showSaveFailedSnackBar('数据库已关闭');
+      return false;
+    }
+    if (mounted) {
+      _showStatusSnackBar(successMessage, successColor);
+      onSaved?.call();
+    }
+    return false;
+  }
+
+  Future<void> _runPersistingCoords(Future<bool> Function() action) async {
+    if (_isPersistingCoords) return;
+    _isPersistingCoords = true;
+    var keepMoveState = false;
+    try {
+      keepMoveState = await action();
+    } catch (e) {
+      _showSaveFailedSnackBar(e);
+    } finally {
+      _isPersistingCoords = false;
+      if (!keepMoveState) {
+        _clearInteractiveMoveState();
+      }
+    }
   }
 
   void _handleTap(TapUpDetails details, int layerId) async {
+    if (_isPersistingCoords) return;
     if (_isInteractiveMoveOrPickActive) {
       if (!ref.read(isEditModeProvider)) {
         setState(() => _cancelInteractiveMoveOrPick());
@@ -1379,68 +1690,78 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       }
 
       if (_movingSingleGrenade != null) {
-        final targetId = _movingSingleGrenade!.id;
-        await _persistGrenadesCoordsAsync(
-          [_movingSingleGrenade!],
-          targetX,
-          targetY,
-          isImpact: false,
-        );
-        if (!mounted) return;
-        _showStatusSnackBar("✓ 道具位置已更新", Colors.cyan);
-        _reselectClusterAfterMove(targetId, layerId);
-        setState(() {
-          _movingSingleGrenade = null;
+        await _runPersistingCoords(() async {
+          final movingGrenade = _movingSingleGrenade;
+          if (movingGrenade == null) return false;
+          final targetId = movingGrenade.id;
+          final outcome = await _persistGrenadesCoordsAsync(
+            [movingGrenade],
+            targetX,
+            targetY,
+            isImpact: false,
+          );
+          return _shouldKeepMoveStateAfterOutcome(
+            outcome,
+            successMessage: "✓ 道具位置已更新",
+            successColor: Colors.cyan,
+            onSaved: () => _reselectClusterAfterMove(targetId, layerId),
+          );
         });
         return;
       }
 
       if (_movingSingleImpactGrenade != null) {
-        await _saveSingleImpactPosition(
-          _movingSingleImpactGrenade!,
-          targetX,
-          targetY,
-          layerId: layerId,
-        );
+        await _runPersistingCoords(() async {
+          final movingImpact = _movingSingleImpactGrenade;
+          if (movingImpact == null) return false;
+          return _saveSingleImpactPosition(
+            movingImpact,
+            targetX,
+            targetY,
+            layerId: layerId,
+          );
+        });
         return;
       }
 
       if (_isMovingImpactCluster && _draggingImpactCluster != null) {
-        await _persistGrenadesCoordsAsync(
-          _draggingImpactCluster!.grenades,
-          targetX,
-          targetY,
-          isImpact: true,
-          layerId: layerId,
-          oldX: _draggingImpactCluster!.xRatio,
-          oldY: _draggingImpactCluster!.yRatio,
-        );
-        if (!mounted) return;
-        _showStatusSnackBar("✓ 爆点已移动", Colors.purpleAccent);
-        setState(() {
-          _isMovingImpactCluster = false;
-          _draggingImpactCluster = null;
-          _impactDragOffset = null;
-          _impactDragAnchorOffset = null;
+        await _runPersistingCoords(() async {
+          final draggingCluster = _draggingImpactCluster;
+          if (draggingCluster == null) return false;
+          final outcome = await _persistGrenadesCoordsAsync(
+            draggingCluster.grenades,
+            targetX,
+            targetY,
+            isImpact: true,
+            layerId: layerId,
+            oldX: draggingCluster.xRatio,
+            oldY: draggingCluster.yRatio,
+          );
+          return _shouldKeepMoveStateAfterOutcome(
+            outcome,
+            successMessage: "✓ 爆点已移动",
+            successColor: Colors.purpleAccent,
+          );
         });
         return;
       }
 
       if (_isMovingCluster && _draggingCluster != null) {
-        _persistGrenadesCoordsSync(
-          _draggingCluster!.grenades,
-          targetX,
-          targetY,
-          isImpact: false,
-          reloadFromDb: true,
-        );
-        if (!mounted) return;
-        _showStatusSnackBar("✓ 点位已移动", Colors.green);
-        setState(() {
-          _isMovingCluster = false;
-          _draggingCluster = null;
-          _dragOffset = null;
-          _dragAnchorOffset = null;
+        await _runPersistingCoords(() async {
+          final draggingCluster = _draggingCluster;
+          if (draggingCluster == null) return false;
+          final outcome = _persistGrenadesCoordsSync(
+            draggingCluster.grenades,
+            targetX,
+            targetY,
+            isImpact: false,
+            reloadFromDb: true,
+          );
+          return _shouldKeepMoveStateAfterOutcome(
+            outcome,
+            successMessage: "✓ 点位已移动",
+            successColor: Colors.green,
+          );
         });
         return;
       }
@@ -1490,16 +1811,16 @@ class _MapScreenState extends ConsumerState<MapScreen> {
 
   Future<void> _createGrenade(int layerId,
       {bool forceThrowMode = false}) async {
-    if (_isCreatingGrenade) return;
+    if (_isPushingRoute || !_isMapRouteCurrent) return;
     final tapPos = _tempTapPosition;
     if (tapPos == null) return;
-    _isCreatingGrenade = true;
-    Future<dynamic>? pushFuture;
+    final isar = _isar;
+    if (!isar.isOpen) return;
+    _isPushingRoute = true;
     try {
       final impactMode = !forceThrowMode && _isImpactMode;
-      final isar = _isar;
       final layer = await isar.mapLayers.get(layerId);
-      if (layer == null) return;
+      if (layer == null || !_isMapRouteCurrent || !isar.isOpen) return;
       final grenade = Grenade(
         title: "新道具",
         type: GrenadeType.smoke,
@@ -1521,11 +1842,11 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         await _bindDefaultRoleTagInTxn(isar, id, widget.gameMap.id);
       });
       sendOverlayCommand('reload_data');
-      if (!mounted) return;
+      if (!mounted || !_isMapRouteCurrent) return;
       setState(() {
         _tempTapPosition = null;
       });
-      pushFuture = Navigator.push(
+      await Navigator.push(
         context,
         MaterialPageRoute(
           builder: (_) => GrenadeDetailScreen(
@@ -1545,15 +1866,12 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         );
       }
     } finally {
-      _isCreatingGrenade = false;
+      _isPushingRoute = false;
       if (mounted && _tempTapPosition != null) {
         setState(() {
           _tempTapPosition = null;
         });
       }
-    }
-    if (pushFuture != null) {
-      await pushFuture;
     }
   }
 
@@ -1572,47 +1890,86 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     }
   }
 
+  bool _ensureGrenadeLayerLoaded(Grenade grenade) {
+    if (!_isar.isOpen) return false;
+    if (!grenade.layer.isLoaded) {
+      try {
+        grenade.layer.loadSync();
+      } on IsarError {
+        if (_isar.isOpen) rethrow;
+        return false;
+      }
+    }
+    return _isar.isOpen;
+  }
+
   void _onSearchResultSelected(Grenade g) {
-    g.layer.loadSync();
+    if (!_ensureGrenadeLayerLoaded(g)) return;
+    _closeClusterPanel();
     _switchToLayerById(g.layer.value?.id, layerName: g.layer.value?.name);
-    _handleGrenadeTap(g, isEditing: false);
+    _handleGrenadeTap(g, isEditing: ref.read(isEditModeProvider));
   }
 
-  void _handleGrenadeTap(Grenade g, {required bool isEditing}) async {
-    if (_isInteractiveMoveOrPickActive) {
-      setState(() => _cancelInteractiveMoveOrPick());
-    }
+  Future<void> _handleGrenadeTap(Grenade g, {required bool isEditing}) async {
+    if (_isPushingRoute || !_isMapRouteCurrent) return;
     final isar = _isar;
-    if (g.isNewImport) {
-      g.isNewImport = false;
-      await isar.writeTxn(() async {
-        final fresh = await isar.grenades.get(g.id);
-        if (fresh != null && fresh.isNewImport) {
-          fresh.isNewImport = false;
-          await isar.grenades.put(fresh);
+    if (!isar.isOpen) return;
+    _isPushingRoute = true;
+    try {
+      if (_isInteractiveMoveOrPickActive ||
+          _isOpeningJoystickSheet ||
+          _dismissActiveJoystickSheet != null) {
+        setState(() => _cancelInteractiveMoveOrPick());
+      }
+      if (g.isNewImport) {
+        try {
+          if (!isar.isOpen) return;
+          await isar.writeTxn(() async {
+            if (!isar.isOpen) throw StateError('数据库已关闭');
+            final fresh = await isar.grenades.get(g.id);
+            if (fresh != null && fresh.isNewImport) {
+              fresh.isNewImport = false;
+              await isar.grenades.put(fresh);
+            }
+          });
+          g.isNewImport = false;
+        } catch (e, st) {
+          debugPrint('清除新导入标记失败: $e\n$st');
         }
-      });
-    }
-    if (!mounted) return;
-    await Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => GrenadeDetailScreen(
-          grenadeId: g.id,
-          isEditing: isEditing,
-          pickThrowPoint: _isImpactMode,
+      }
+      if (!mounted || !_isMapRouteCurrent || !isar.isOpen) return;
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => GrenadeDetailScreen(
+            grenadeId: g.id,
+            isEditing: isEditing,
+            pickThrowPoint: _isImpactMode,
+          ),
         ),
-      ),
-    );
+      );
+    } finally {
+      _isPushingRoute = false;
+    }
   }
 
-  void _handleClusterTap(GrenadeCluster cluster, int layerId) async {
+  void _handleClusterTap(
+    GrenadeCluster cluster,
+    int layerId, {
+    TapUpDetails? tapDetails,
+  }) async {
+    if (_isPersistingCoords) return;
     if (_isInteractiveMoveOrPickActive && !ref.read(isEditModeProvider)) {
       setState(() => _cancelInteractiveMoveOrPick());
       return;
     }
 
     if (_movingSingleGrenade != null) {
+      if (tapDetails != null &&
+          _isMovingSelfSingleCluster(cluster, isImpactCluster: false)) {
+        _handleTap(tapDetails, layerId);
+        return;
+      }
       if (cluster.grenades.any((g) => g.id == _movingSingleGrenade!.id)) {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
           content: Text("不能合并到自己所在的点位"),
@@ -1622,28 +1979,41 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         return;
       }
 
-      await _persistGrenadesCoordsAsync(
-        [_movingSingleGrenade!],
-        cluster.grenades.first.xRatio,
-        cluster.grenades.first.yRatio,
-        isImpact: false,
-      );
-      if (!mounted) return;
-      _showStatusSnackBar("✓ 已合并到既有点位", Colors.blue);
-      setState(() {
-        _movingSingleGrenade = null;
+      await _runPersistingCoords(() async {
+        final movingGrenade = _movingSingleGrenade;
+        if (movingGrenade == null) return false;
+        final outcome = await _persistGrenadesCoordsAsync(
+          [movingGrenade],
+          cluster.grenades.first.xRatio,
+          cluster.grenades.first.yRatio,
+          isImpact: false,
+        );
+        return _shouldKeepMoveStateAfterOutcome(
+          outcome,
+          successMessage: "✓ 已合并到既有点位",
+          successColor: Colors.blue,
+        );
       });
       return;
     }
 
     // 处理单个爆点移动
     if (_movingSingleImpactGrenade != null && !_isPickingWallbangLine) {
-      await _saveSingleImpactPosition(
-        _movingSingleImpactGrenade!,
-        cluster.xRatio,
-        cluster.yRatio,
-        layerId: layerId,
-      );
+      if (tapDetails != null &&
+          _isMovingSelfSingleCluster(cluster, isImpactCluster: true)) {
+        _handleTap(tapDetails, layerId);
+        return;
+      }
+      await _runPersistingCoords(() async {
+        final movingImpact = _movingSingleImpactGrenade;
+        if (movingImpact == null) return false;
+        return _saveSingleImpactPosition(
+          movingImpact,
+          cluster.xRatio,
+          cluster.yRatio,
+          layerId: layerId,
+        );
+      });
       return;
     }
 
@@ -1660,22 +2030,23 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         return;
       }
 
-      await _persistGrenadesCoordsAsync(
-        _draggingImpactCluster!.grenades,
-        cluster.xRatio,
-        cluster.yRatio,
-        isImpact: true,
-        layerId: layerId,
-        oldX: _draggingImpactCluster!.xRatio,
-        oldY: _draggingImpactCluster!.yRatio,
-      );
-      if (!mounted) return;
-      _showStatusSnackBar("✓ 爆点已合并", Colors.purpleAccent);
-      setState(() {
-        _isMovingImpactCluster = false;
-        _draggingImpactCluster = null;
-        _impactDragOffset = null;
-        _impactDragAnchorOffset = null;
+      await _runPersistingCoords(() async {
+        final draggingCluster = _draggingImpactCluster;
+        if (draggingCluster == null) return false;
+        final outcome = await _persistGrenadesCoordsAsync(
+          draggingCluster.grenades,
+          cluster.xRatio,
+          cluster.yRatio,
+          isImpact: true,
+          layerId: layerId,
+          oldX: draggingCluster.xRatio,
+          oldY: draggingCluster.yRatio,
+        );
+        return _shouldKeepMoveStateAfterOutcome(
+          outcome,
+          successMessage: "✓ 爆点已合并",
+          successColor: Colors.purpleAccent,
+        );
       });
       return;
     }
@@ -1692,19 +2063,20 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         return;
       }
 
-      await _persistGrenadesCoordsAsync(
-        _draggingCluster!.grenades,
-        cluster.grenades.first.xRatio,
-        cluster.grenades.first.yRatio,
-        isImpact: false,
-      );
-      if (!mounted) return;
-      _showStatusSnackBar("✓ 点位已合并", Colors.blue);
-      setState(() {
-        _isMovingCluster = false;
-        _draggingCluster = null;
-        _dragOffset = null;
-        _dragAnchorOffset = null;
+      await _runPersistingCoords(() async {
+        final draggingCluster = _draggingCluster;
+        if (draggingCluster == null) return false;
+        final outcome = await _persistGrenadesCoordsAsync(
+          draggingCluster.grenades,
+          cluster.grenades.first.xRatio,
+          cluster.grenades.first.yRatio,
+          isImpact: false,
+        );
+        return _shouldKeepMoveStateAfterOutcome(
+          outcome,
+          successMessage: "✓ 点位已合并",
+          successColor: Colors.blue,
+        );
       });
       return;
     }
@@ -1728,7 +2100,9 @@ class _MapScreenState extends ConsumerState<MapScreen> {
 
   void _showClusterBottomSheet(GrenadeCluster cluster, int layerId) async {
     setState(() {
-      if (_isInteractiveMoveOrPickActive) {
+      if (_isInteractiveMoveOrPickActive ||
+          _isOpeningJoystickSheet ||
+          _dismissActiveJoystickSheet != null) {
         _cancelInteractiveMoveOrPick();
       }
       if (!isSameCluster(_selectedClusterForImpact, cluster)) {
@@ -1743,16 +2117,31 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         cluster.grenades.where((g) => g.isNewImport).toList();
     if (newImportGrenades.isNotEmpty) {
       final isar = _isar;
-      await isar.writeTxn(() async {
-        for (final g in newImportGrenades) {
-          final fresh = await isar.grenades.get(g.id);
-          if (fresh != null && fresh.isNewImport) {
-            fresh.isNewImport = false;
-            await isar.grenades.put(fresh);
+      if (!isar.isOpen) return;
+      try {
+        final clearedIds = <int>{};
+        await isar.writeTxn(() async {
+          if (!isar.isOpen) throw StateError('数据库已关闭');
+          for (final g in newImportGrenades) {
+            final fresh = await isar.grenades.get(g.id);
+            if (fresh != null && fresh.isNewImport) {
+              fresh.isNewImport = false;
+              await isar.grenades.put(fresh);
+            }
+            clearedIds.add(g.id);
           }
-          g.isNewImport = false;
+        });
+        for (final g in newImportGrenades) {
+          if (clearedIds.contains(g.id)) {
+            g.isNewImport = false;
+          }
         }
-      });
+        if (mounted) {
+          setState(() {});
+        }
+      } catch (e, st) {
+        debugPrint('清除新导入标记失败: $e\n$st');
+      }
     }
   }
 
@@ -1765,22 +2154,59 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     });
   }
 
+  void _closeEmptyClusterPanel(
+    GrenadeCluster cluster,
+    int layerId,
+    int? selectionEpoch,
+  ) {
+    if (!mounted || _selectedClusterForImpact == null) return;
+    if (selectionEpoch != null && selectionEpoch != _clusterSelectionEpoch) {
+      return;
+    }
+    if (_resolveCurrentLayerId() != layerId ||
+        !isSameCluster(_selectedClusterForImpact, cluster)) {
+      return;
+    }
+    _closeClusterPanel();
+  }
+
+  void _selectClusterImpactFilter(
+    int? groupId,
+    int? typeFilter,
+    GrenadeCluster cluster,
+    int layerId,
+    int? selectionEpoch,
+  ) {
+    if (!mounted || _selectedClusterForImpact == null) return;
+    if (selectionEpoch != null && selectionEpoch != _clusterSelectionEpoch) {
+      return;
+    }
+    if (_resolveCurrentLayerId() != layerId ||
+        !isSameCluster(_selectedClusterForImpact, cluster)) {
+      return;
+    }
+    setState(() {
+      _selectedImpactGroupId = groupId;
+      _selectedImpactTypeFilter = typeFilter;
+    });
+  }
+
   Future<void> _createGrenadeAtCluster(
     GrenadeCluster cluster,
     int layerId, {
     int? impactGroupId,
     int? impactTypeFilter,
   }) async {
-    if (_isCreatingGrenade) return;
-    _isCreatingGrenade = true;
-    Future<dynamic>? pushFuture;
+    if (_isPushingRoute || !_isMapRouteCurrent) return;
+    final isar = _isar;
+    if (!isar.isOpen) return;
+    _isPushingRoute = true;
     try {
       final impactMode = _isImpactMode;
       final selectedGroupId = impactGroupId ?? _selectedImpactGroupId;
       final selectedTypeFilter = impactTypeFilter ?? _selectedImpactTypeFilter;
-      final isar = _isar;
       final layer = await isar.mapLayers.get(layerId);
-      if (layer == null) return;
+      if (layer == null || !_isMapRouteCurrent || !isar.isOpen) return;
       int? inheritedGroupId;
       int inheritedType = GrenadeType.smoke;
       var impactX = cluster.xRatio;
@@ -1788,6 +2214,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       if (impactMode) {
         if (selectedGroupId != null && selectedGroupId > 0) {
           final group = await isar.impactGroups.get(selectedGroupId);
+          if (!_isMapRouteCurrent || !isar.isOpen) return;
           if (group != null && group.layerId == layerId) {
             inheritedGroupId = group.id;
             inheritedType = group.type;
@@ -1823,8 +2250,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         await _bindDefaultRoleTagInTxn(isar, id, widget.gameMap.id);
       });
       sendOverlayCommand('reload_data');
-      if (!mounted) return;
-      pushFuture = Navigator.push(
+      if (!mounted || !_isMapRouteCurrent) return;
+      await Navigator.push(
         context,
         MaterialPageRoute(
           builder: (_) => GrenadeDetailScreen(
@@ -1844,10 +2271,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         );
       }
     } finally {
-      _isCreatingGrenade = false;
-    }
-    if (pushFuture != null) {
-      await pushFuture;
+      _isPushingRoute = false;
     }
   }
 
@@ -1877,79 +2301,118 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     return best;
   }
 
-  Future<void> _deleteGrenadesInBatch(List<Grenade> grenades) async {
-    if (grenades.isEmpty) return;
+  Future<void> _deleteGrenadesInBatch(List<Grenade> grenades) {
+    if (grenades.isEmpty) return Future<void>.value();
+    final entrySelectionEpoch = _clusterSelectionEpoch;
+    final entryLayerId = _resolveCurrentLayerId();
+    // 串行化删除操作，防止并发删库交错覆盖选簇状态
+    final previous = _deleteQueueTail.catchError((_) {});
+    final current = previous.then(
+      (_) => _performDeleteGrenadesInBatch(
+        grenades,
+        entrySelectionEpoch: entrySelectionEpoch,
+        entryLayerId: entryLayerId,
+      ),
+    );
+    _deleteQueueTail = current.catchError((_) {});
+    return current;
+  }
+
+  Future<void> _performDeleteGrenadesInBatch(
+    List<Grenade> grenades, {
+    required int entrySelectionEpoch,
+    required int? entryLayerId,
+  }) async {
     final deletedIds = grenades.map((g) => g.id).toSet();
     final isar = _isar;
+    final selected = _selectedClusterForImpact;
+    final canRefreshSelected = selected != null &&
+        _clusterSelectionEpoch == entrySelectionEpoch &&
+        _resolveCurrentLayerId() == entryLayerId;
+
     await DataService(isar).deleteGrenades(grenades);
     sendOverlayCommand('reload_data');
     if (!mounted) return;
 
-    final selected = _selectedClusterForImpact;
-    final sampledSelectionEpoch = _clusterSelectionEpoch;
-    final sampledLayerId = _resolveCurrentLayerId();
     GrenadeCluster? updatedSelected;
     var clearTypeFilter = false;
     var clearGroupFilter = false;
-    if (selected != null) {
-      final remaining =
-          selected.grenades.where((g) => !deletedIds.contains(g.id)).toList();
-      if (remaining.isEmpty) {
-        clearTypeFilter = true;
-        clearGroupFilter = true;
-      } else if (remaining.length != selected.grenades.length) {
-        final filteredLayerGrenades = sampledLayerId == null
-            ? null
-            : ref
-                .read(mapFilteredGrenadesProvider(sampledLayerId))
-                .asData
-                ?.value;
-        final threshold = _getAdaptiveClusterThreshold(
-          scale: _photoViewController.scale ?? 1.0,
-          grenadeCount: filteredLayerGrenades?.length ?? remaining.length,
-        );
-        final reclustered = _isImpactMode
-            ? clusterGrenadesByImpact(remaining, threshold: threshold)
-            : clusterGrenades(remaining, threshold: threshold);
-        updatedSelected = _pickNearestCluster(
-          reclustered,
-          selected.xRatio,
-          selected.yRatio,
-          maxDistance: threshold * 2.0,
-        );
-        if (updatedSelected == null) {
+    final shouldComputeSelection = canRefreshSelected &&
+        _selectedClusterForImpact != null &&
+        _clusterSelectionEpoch == entrySelectionEpoch &&
+        _resolveCurrentLayerId() == entryLayerId;
+
+    if (shouldComputeSelection) {
+      final candidateIds = selected.grenades
+          .map((g) => g.id)
+          .where((id) => !deletedIds.contains(id))
+          .toList();
+      final aliveGrenades = candidateIds.isEmpty || !isar.isOpen
+          ? <Grenade>[]
+          : (await isar.grenades.getAll(candidateIds))
+              .whereType<Grenade>()
+              .toList();
+      if (!mounted) return;
+      if (_clusterSelectionEpoch == entrySelectionEpoch &&
+          _resolveCurrentLayerId() == entryLayerId) {
+        if (aliveGrenades.isEmpty) {
           clearTypeFilter = true;
           clearGroupFilter = true;
-        } else {
-          final nextGrenades = updatedSelected.grenades;
-          if (_selectedImpactTypeFilter != null &&
-              !nextGrenades.any((g) => g.type == _selectedImpactTypeFilter)) {
+        } else if (aliveGrenades.length != selected.grenades.length) {
+          final filteredLayerGrenades = entryLayerId == null
+              ? null
+              : ref
+                  .read(mapFilteredGrenadesProvider(entryLayerId))
+                  .asData
+                  ?.value;
+          final threshold = _getAdaptiveClusterThreshold(
+            scale: _photoViewController.scale ?? 1.0,
+            grenadeCount: filteredLayerGrenades?.length ?? aliveGrenades.length,
+          );
+          final reclustered = _isImpactMode
+              ? clusterGrenadesByImpact(aliveGrenades, threshold: threshold)
+              : clusterGrenades(aliveGrenades, threshold: threshold);
+          updatedSelected = _pickNearestCluster(
+            reclustered,
+            selected.xRatio,
+            selected.yRatio,
+            maxDistance: threshold * 2.0,
+          );
+          if (updatedSelected == null) {
             clearTypeFilter = true;
-          }
-          if (_selectedImpactGroupId != null) {
-            if (_selectedImpactGroupId == -1) {
-              final groups = await loadImpactGroups(
-                isar,
-                updatedSelected,
-                sampledLayerId,
-                threshold: _isImpactMode ? threshold : 0.02,
-              );
-              if (!mounted) return;
-              final validGroupIds = groups.map((g) => g.id).toSet();
-              if (!nextGrenades
-                  .any((g) => isGrenadeUnassignedToGroup(g, validGroupIds))) {
+            clearGroupFilter = true;
+          } else {
+            final nextGrenades = updatedSelected.grenades;
+            if (_selectedImpactTypeFilter != null &&
+                !nextGrenades
+                    .any((g) => g.type == _selectedImpactTypeFilter)) {
+              clearTypeFilter = true;
+            }
+            if (_selectedImpactGroupId != null) {
+              if (_selectedImpactGroupId == -1) {
+                final groups = await loadImpactGroups(
+                  isar,
+                  updatedSelected,
+                  entryLayerId,
+                  threshold: _isImpactMode ? threshold : 0.02,
+                );
+                if (!mounted) return;
+                final validGroupIds = groups.map((g) => g.id).toSet();
+                if (!nextGrenades.any(
+                    (g) => isGrenadeUnassignedToGroup(g, validGroupIds))) {
+                  clearGroupFilter = true;
+                  clearTypeFilter = true;
+                }
+              } else if (!nextGrenades
+                  .any((g) => g.impactGroupId == _selectedImpactGroupId)) {
                 clearGroupFilter = true;
                 clearTypeFilter = true;
               }
-            } else if (!nextGrenades
-                .any((g) => g.impactGroupId == _selectedImpactGroupId)) {
-              clearGroupFilter = true;
-              clearTypeFilter = true;
             }
           }
+        } else {
+          updatedSelected = selected;
         }
-      } else {
-        updatedSelected = selected;
       }
     }
 
@@ -1967,10 +2430,14 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       if (hasConflictingMove) {
         _cancelInteractiveMoveOrPick();
       }
-      if (_selectedClusterForImpact != null &&
-          _clusterSelectionEpoch == sampledSelectionEpoch &&
-          _resolveCurrentLayerId() == sampledLayerId) {
+      if (shouldComputeSelection &&
+          _selectedClusterForImpact != null &&
+          _clusterSelectionEpoch == entrySelectionEpoch &&
+          _resolveCurrentLayerId() == entryLayerId) {
         _selectedClusterForImpact = updatedSelected;
+        if (updatedSelected == null) {
+          _clusterSelectionEpoch++;
+        }
         if (clearTypeFilter) {
           _selectedImpactTypeFilter = null;
         }
@@ -2002,12 +2469,58 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     setState(() => _cancelInteractiveMoveOrPick());
   }
 
-  void _startMoveImpactCluster(GrenadeCluster cluster) {
+  GrenadeCluster _expandClusterWithImpactGroupMembers(
+    GrenadeCluster cluster, {
+    int? impactGroupId,
+    int? layerId,
+  }) {
+    final targetGroupId = impactGroupId ?? _selectedImpactGroupId;
+    final targetLayerId = layerId ?? _resolveCurrentLayerId();
+    if (targetGroupId == null || targetGroupId <= 0 || targetLayerId == null) {
+      return cluster;
+    }
+    final isar = _isar;
+    if (!isar.isOpen) return cluster;
+    final groupMembers = isar.grenades
+        .filter()
+        .layer((q) => q.idEqualTo(targetLayerId))
+        .impactGroupIdEqualTo(targetGroupId)
+        .findAllSync();
+    if (groupMembers.isEmpty) return cluster;
+    final merged = <Grenade>[...cluster.grenades];
+    final seenIds = <int>{
+      for (final g in merged)
+        if (g.id != 0 && g.id != Isar.autoIncrement) g.id,
+    };
+    for (final member in groupMembers) {
+      if (seenIds.add(member.id)) {
+        merged.add(member);
+      }
+    }
+    if (merged.length == cluster.grenades.length) return cluster;
+    return GrenadeCluster(
+      xRatio: cluster.xRatio,
+      yRatio: cluster.yRatio,
+      grenades: merged,
+    );
+  }
+
+  void _startMoveImpactCluster(
+    GrenadeCluster cluster, {
+    int? impactGroupId,
+    int? layerId,
+  }) {
+    final effectiveCluster = _expandClusterWithImpactGroupMembers(
+      cluster,
+      impactGroupId: impactGroupId,
+      layerId: layerId,
+    );
     setState(() {
       _clusterSelectionEpoch++;
       _isMovingImpactCluster = true;
-      _draggingImpactCluster = cluster;
-      _impactDragOffset = Offset(cluster.xRatio, cluster.yRatio);
+      _draggingImpactCluster = effectiveCluster;
+      _impactDragOffset =
+          Offset(effectiveCluster.xRatio, effectiveCluster.yRatio);
     });
     _showStatusSnackBar(
       "点击地图新位置以移动爆点，或点击取消",
@@ -2069,27 +2582,42 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     setState(() => _cancelInteractiveMoveOrPick());
   }
 
-  Future<void> _updateGrenadeImpactPoint(
+  Future<bool> _updateGrenadeImpactPoint(
     Grenade grenade, {
     double? x,
     double? y,
     bool clearImpactAreaStrokes = false,
   }) async {
-    final now = DateTime.now();
     final isar = _isar;
+    if (!isar.isOpen) return false;
+    final now = DateTime.now();
     final shouldClearStrokes =
         clearImpactAreaStrokes || grenade.type == GrenadeType.wallbang;
     var clearedImpactGroup = false;
-    DeletedImpactGroupSnapshot? deletedGroupSnapshot;
+    final deletedGroupSnapshots = <DeletedImpactGroupSnapshot>[];
     var updatedAreaStrokes = grenade.impactAreaStrokes;
     var updatedXRatio = grenade.xRatio;
     var updatedYRatio = grenade.yRatio;
+    var updatedDescription = grenade.description;
     await isar.writeTxn(() async {
+      if (!isar.isOpen) throw StateError('数据库已关闭');
       final g = await isar.grenades.get(grenade.id);
       if (g != null) {
         final prevGroupId = g.impactGroupId;
         final oldX = g.impactXRatio;
         final oldY = g.impactYRatio;
+        final movedAway = x != null &&
+            y != null &&
+            oldX != null &&
+            oldY != null &&
+            (oldX - x) * (oldX - x) + (oldY - y) * (oldY - y) >= 0.02 * 0.02;
+        if (x == null || y == null || movedAway) {
+          g.description = null;
+        }
+        updatedDescription = g.description;
+        await g.layer.load();
+        if (!isar.isOpen) throw StateError('数据库已关闭');
+        final layerId = g.layer.value?.id;
         if (shouldClearStrokes || g.type == GrenadeType.wallbang) {
           g.impactAreaStrokes = null;
         } else if (x != null && y != null && oldX != null && oldY != null) {
@@ -2131,23 +2659,37 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         g.hasLocalEdits = true;
         g.updatedAt = now;
         await isar.grenades.put(g);
+        final candidateGroupIds = <int>{};
         if (prevGroupId != null && g.impactGroupId == null) {
-          deletedGroupSnapshot =
-              await detachAndDeleteEmptyImpactGroupInTxn(isar, prevGroupId);
+          candidateGroupIds.add(prevGroupId);
+        }
+        if (layerId != null && oldX != null && oldY != null) {
+          final layerGroups = await isar.impactGroups
+              .filter()
+              .layerIdEqualTo(layerId)
+              .findAll();
+          for (final group in layerGroups) {
+            if (_isWithinClusterRadius(
+                group.impactXRatio, group.impactYRatio, oldX, oldY)) {
+              candidateGroupIds.add(group.id);
+            }
+          }
+        }
+        for (final gid in candidateGroupIds) {
+          final snapshot =
+              await detachAndDeleteEmptyImpactGroupInTxn(isar, gid);
+          if (snapshot != null) {
+            deletedGroupSnapshots.add(snapshot);
+          }
         }
       }
     });
-    if (deletedGroupSnapshot != null) {
-      await recordDeletedImpactGroupTombstone(
-        deletedGroupSnapshot!,
-        deletedAt: now,
-      );
-    }
     grenade.xRatio = updatedXRatio;
     grenade.yRatio = updatedYRatio;
     grenade.impactXRatio = x;
     grenade.impactYRatio = y;
     grenade.impactAreaStrokes = shouldClearStrokes ? null : updatedAreaStrokes;
+    grenade.description = updatedDescription;
     if (clearedImpactGroup ||
         x == null ||
         y == null ||
@@ -2158,125 +2700,196 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     grenade.updatedAt = now;
     _invalidateClusterCaches();
     sendOverlayCommand('reload_data');
+    if (deletedGroupSnapshots.isNotEmpty) {
+      try {
+        final deletedAtMs = now.millisecondsSinceEpoch;
+        await LanSyncLocalStore().upsertEntityTombstones([
+          for (final s in deletedGroupSnapshots)
+            buildImpactGroupTombstoneEntry(
+              mapName: s.mapName,
+              layerName: s.layerName,
+              type: s.type,
+              name: s.name,
+              impactXRatio: s.impactXRatio,
+              impactYRatio: s.impactYRatio,
+              deletedAtMs: deletedAtMs,
+            ),
+        ]);
+      } catch (e, st) {
+        debugPrint('记录爆点分组墓碑失败: $e\n$st');
+      }
+    }
+    return true;
   }
 
-  Future<void> _saveSingleImpactPosition(
+  Future<bool> _saveSingleImpactPosition(
     Grenade grenade,
     double targetX,
     double targetY, {
     required int layerId,
   }) async {
-    final isWallbang = grenade.type == GrenadeType.wallbang;
-    if (isWallbang &&
-        isZeroLengthPointPair(
-            grenade.xRatio, grenade.yRatio, targetX, targetY)) {
-      if (!mounted) return;
-      _showStatusSnackBar(
-        '穿线终点不能与穿点重合，请选择其他方位',
-        Colors.orange,
-        duration: const Duration(seconds: 2),
+    var keepMoveState = false;
+    try {
+      final isWallbang = grenade.type == GrenadeType.wallbang;
+      if (isWallbang &&
+          isZeroLengthPointPair(
+              grenade.xRatio, grenade.yRatio, targetX, targetY)) {
+        if (mounted) {
+          _showStatusSnackBar(
+            '穿线终点不能与穿点重合，请选择其他方位',
+            Colors.orange,
+            duration: const Duration(seconds: 2),
+          );
+        }
+        keepMoveState = true;
+        return true;
+      }
+      final wasUnsetThrow = !isWallbang &&
+          grenade.impactXRatio != null &&
+          grenade.impactYRatio != null &&
+          isZeroLengthPointPair(
+            grenade.xRatio,
+            grenade.yRatio,
+            grenade.impactXRatio!,
+            grenade.impactYRatio!,
+          );
+      if (!isWallbang &&
+          !wasUnsetThrow &&
+          isZeroLengthPointPair(
+              grenade.xRatio, grenade.yRatio, targetX, targetY)) {
+        if (mounted) {
+          _showStatusSnackBar(
+            '爆点不能与投掷点重合，请选择其他位置',
+            Colors.orange,
+            duration: const Duration(seconds: 2),
+          );
+        }
+        keepMoveState = true;
+        return true;
+      }
+      final saved = await _updateGrenadeImpactPoint(
+        grenade,
+        x: targetX,
+        y: targetY,
+        clearImpactAreaStrokes: isWallbang,
       );
-      return;
-    }
-    final wasUnsetThrow = !isWallbang &&
-        grenade.impactXRatio != null &&
-        grenade.impactYRatio != null &&
-        isZeroLengthPointPair(
-          grenade.xRatio,
-          grenade.yRatio,
-          grenade.impactXRatio!,
-          grenade.impactYRatio!,
-        );
-    if (!isWallbang &&
-        !wasUnsetThrow &&
-        isZeroLengthPointPair(
-            grenade.xRatio, grenade.yRatio, targetX, targetY)) {
-      if (!mounted) return;
+      if (!saved) {
+        _showSaveFailedSnackBar('数据库已关闭');
+        return false;
+      }
+      if (!mounted) return false;
       _showStatusSnackBar(
-        '爆点不能与投掷点重合，请选择其他位置',
-        Colors.orange,
-        duration: const Duration(seconds: 2),
+        isWallbang ? '✓ 穿线方位已更新' : '✓ 爆点位置已更新',
+        isWallbang ? Colors.cyan : Colors.purpleAccent,
       );
-      return;
+      _reselectClusterAfterMove(grenade.id, layerId);
+      return false;
+    } catch (e) {
+      _showSaveFailedSnackBar(e);
+      return false;
+    } finally {
+      if (!keepMoveState) {
+        _clearInteractiveMoveState();
+      }
     }
-    await _updateGrenadeImpactPoint(
-      grenade,
-      x: targetX,
-      y: targetY,
-      clearImpactAreaStrokes: isWallbang,
-    );
-    if (!mounted) return;
-    _showStatusSnackBar(
-      isWallbang ? '✓ 穿线方位已更新' : '✓ 爆点位置已更新',
-      isWallbang ? Colors.cyan : Colors.purpleAccent,
-    );
-    _reselectClusterAfterMove(grenade.id, layerId);
-    setState(() {
-      _movingSingleImpactGrenade = null;
-    });
   }
 
   Future<void> _clearWallbangLine(
     Grenade grenade,
     void Function(void Function()) setPanelState,
   ) async {
-    await _updateGrenadeImpactPoint(
-      grenade,
-      x: null,
-      y: null,
-      clearImpactAreaStrokes: true,
-    );
-    if (!mounted) return;
-    setPanelState(() {});
-    setState(() {});
-    _showStatusSnackBar('穿线已清除', Colors.cyan);
+    try {
+      final saved = await _updateGrenadeImpactPoint(
+        grenade,
+        x: null,
+        y: null,
+        clearImpactAreaStrokes: true,
+      );
+      if (!saved) {
+        _showSaveFailedSnackBar('数据库已关闭');
+        return;
+      }
+      if (!mounted) return;
+      _showStatusSnackBar('穿线已清除', Colors.cyan);
+    } catch (e) {
+      _showSaveFailedSnackBar(e);
+    } finally {
+      _clearInteractiveMoveState();
+      if (mounted) {
+        setPanelState(() {});
+      }
+    }
   }
 
   Future<void> _openImpactAreaDrawing(Grenade grenade, int layerId) async {
-    if (!hasValidImpactPoint(grenade)) {
-      _showStatusSnackBar(
-        '请先设置爆点位置',
-        Colors.orange,
-        duration: const Duration(seconds: 2),
-        hideCurrent: false,
-      );
-      return;
-    }
+    if (_isPushingRoute || !_isMapRouteCurrent) return;
+    final isar = _isar;
+    if (!isar.isOpen) return;
+    _isPushingRoute = true;
+    var shouldRefreshOnFinally = false;
+    try {
+      if (!hasValidImpactPoint(grenade)) {
+        _showStatusSnackBar(
+          '请先设置爆点位置',
+          Colors.orange,
+          duration: const Duration(seconds: 2),
+          hideCurrent: false,
+        );
+        return;
+      }
+      if (!_isMapRouteCurrent) return;
 
-    final result = await Navigator.push<Map<String, dynamic>>(
-      context,
-      MaterialPageRoute(
-        builder: (_) => AreaDrawScreen.impactArea(
-          layerId: layerId,
-          impactX: grenade.impactXRatio,
-          impactY: grenade.impactYRatio,
-          existingStrokes: grenade.impactAreaStrokes,
-          grenadeType: grenade.type,
+      final result = await Navigator.push<Map<String, dynamic>>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => AreaDrawScreen.impactArea(
+            layerId: layerId,
+            impactX: grenade.impactXRatio,
+            impactY: grenade.impactYRatio,
+            existingStrokes: grenade.impactAreaStrokes,
+            grenadeType: grenade.type,
+          ),
         ),
-      ),
-    );
-    if (!mounted) return;
-
-    if (result != null && result.containsKey('strokes')) {
-      final isar = _isar;
-      final newStrokes = result['strokes'] as String?;
-      final now = DateTime.now();
-      await isar.writeTxn(() async {
-        final g = await isar.grenades.get(grenade.id);
-        if (g != null) {
-          g.impactAreaStrokes = newStrokes;
-          g.hasLocalEdits = true;
-          g.updatedAt = now;
-          await isar.grenades.put(g);
-        }
-      });
-      grenade.impactAreaStrokes = newStrokes;
-      grenade.hasLocalEdits = true;
-      grenade.updatedAt = now;
-      sendOverlayCommand('reload_data');
+      );
       if (!mounted) return;
-      setState(() {});
-      _showStatusSnackBar('✓ 爆点区域已保存', Colors.green, hideCurrent: false);
+
+      if (result != null && result.containsKey('strokes')) {
+        shouldRefreshOnFinally = true;
+        if (!isar.isOpen) {
+          _showSaveFailedSnackBar('数据库已关闭');
+          return;
+        }
+        final newStrokes = result['strokes'] as String?;
+        final now = DateTime.now();
+        var updated = false;
+        await isar.writeTxn(() async {
+          if (!isar.isOpen) throw StateError('数据库已关闭');
+          final g = await isar.grenades.get(grenade.id);
+          if (g != null) {
+            g.impactAreaStrokes = newStrokes;
+            g.hasLocalEdits = true;
+            g.updatedAt = now;
+            await isar.grenades.put(g);
+            updated = true;
+          }
+        });
+        if (!updated) return;
+        grenade.impactAreaStrokes = newStrokes;
+        grenade.hasLocalEdits = true;
+        grenade.updatedAt = now;
+        sendOverlayCommand('reload_data');
+        if (!mounted) return;
+        setState(() {});
+        _showStatusSnackBar('✓ 爆点区域已保存', Colors.green, hideCurrent: false);
+      }
+    } catch (e) {
+      shouldRefreshOnFinally = true;
+      _showSaveFailedSnackBar(e);
+    } finally {
+      _isPushingRoute = false;
+      if (shouldRefreshOnFinally || _isInteractiveMoveOrPickActive) {
+        _clearInteractiveMoveState();
+      }
     }
   }
 
@@ -2286,99 +2899,123 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     int layerId,
     void Function(void Function())? setPanelState,
   ) async {
+    if (_isPushingRoute || !_isMapRouteCurrent) return;
     final isar = _isar;
-    final dbGroupGrenades =
-        await isar.grenades.filter().impactGroupIdEqualTo(group.id).findAll();
-    if (!mounted) return;
-    final allGroupGrenades =
-        dbGroupGrenades.isNotEmpty ? dbGroupGrenades : grenades;
-    if (allGroupGrenades.isEmpty) return;
+    if (!isar.isOpen) return;
+    _isPushingRoute = true;
+    var shouldRefreshOnFinally = false;
+    try {
+      final dbGroupGrenades =
+          await isar.grenades.filter().impactGroupIdEqualTo(group.id).findAll();
+      if (!_isMapRouteCurrent || !isar.isOpen) return;
+      final allGroupGrenades =
+          dbGroupGrenades.isNotEmpty ? dbGroupGrenades : grenades;
+      if (allGroupGrenades.isEmpty) return;
 
-    final referenceGrenade = allGroupGrenades.firstWhere(
-      hasValidImpactPoint,
-      orElse: () => allGroupGrenades.first,
-    );
-    String? existingStrokes;
-    for (final g in allGroupGrenades) {
-      if (g.impactAreaStrokes != null && g.impactAreaStrokes!.isNotEmpty) {
-        existingStrokes = g.impactAreaStrokes;
-        break;
-      }
-    }
-
-    if (!hasValidImpactPoint(referenceGrenade)) {
-      _showStatusSnackBar(
-        '分组内道具未设置爆点位置',
-        Colors.orange,
-        duration: const Duration(seconds: 2),
-        hideCurrent: false,
+      final referenceGrenade = allGroupGrenades.firstWhere(
+        hasValidImpactPoint,
+        orElse: () => allGroupGrenades.first,
       );
-      return;
-    }
-
-    final result = await Navigator.push<Map<String, dynamic>>(
-      context,
-      MaterialPageRoute(
-        builder: (_) => AreaDrawScreen.impactArea(
-          layerId: layerId,
-          impactX: referenceGrenade.impactXRatio,
-          impactY: referenceGrenade.impactYRatio,
-          existingStrokes: existingStrokes,
-          grenadeType: group.type == GrenadeType.molotov
-              ? GrenadeType.molotov
-              : GrenadeType.smoke,
-        ),
-      ),
-    );
-    if (!mounted) return;
-
-    if (result != null && result.containsKey('strokes')) {
-      final newStrokes = result['strokes'] as String?;
-      final now = DateTime.now();
-      final updatedIds = <int>{};
-
-      await isar.writeTxn(() async {
-        final latestMembers = await isar.grenades
-            .filter()
-            .impactGroupIdEqualTo(group.id)
-            .findAll();
-        final targets =
-            latestMembers.isNotEmpty ? latestMembers : allGroupGrenades;
-        for (final g in targets) {
-          final freshGrenade = await isar.grenades.get(g.id);
-          if (freshGrenade != null) {
-            freshGrenade.impactAreaStrokes = newStrokes;
-            freshGrenade.hasLocalEdits = true;
-            freshGrenade.updatedAt = now;
-            await isar.grenades.put(freshGrenade);
-            updatedIds.add(freshGrenade.id);
-          }
-        }
-      });
-
+      String? existingStrokes;
       for (final g in allGroupGrenades) {
-        if (!updatedIds.contains(g.id)) continue;
-        g.impactAreaStrokes = newStrokes;
-        g.hasLocalEdits = true;
-        g.updatedAt = now;
-      }
-      for (final g in grenades) {
-        if (!updatedIds.contains(g.id)) continue;
-        g.impactAreaStrokes = newStrokes;
-        g.hasLocalEdits = true;
-        g.updatedAt = now;
+        if (g.impactAreaStrokes != null && g.impactAreaStrokes!.isNotEmpty) {
+          existingStrokes = g.impactAreaStrokes;
+          break;
+        }
       }
 
-      sendOverlayCommand('reload_data');
-      if (!mounted) return;
-      setState(() {});
-      setPanelState?.call(() {});
+      if (!hasValidImpactPoint(referenceGrenade)) {
+        _showStatusSnackBar(
+          '分组内道具未设置爆点位置',
+          Colors.orange,
+          duration: const Duration(seconds: 2),
+          hideCurrent: false,
+        );
+        return;
+      }
+      if (!mounted || !_isMapRouteCurrent) return;
 
-      _showStatusSnackBar(
-        '✓ 已同步更新分组内 ${updatedIds.length} 个道具的爆点区域',
-        Colors.green,
-        hideCurrent: false,
+      final result = await Navigator.push<Map<String, dynamic>>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => AreaDrawScreen.impactArea(
+            layerId: layerId,
+            impactX: referenceGrenade.impactXRatio,
+            impactY: referenceGrenade.impactYRatio,
+            existingStrokes: existingStrokes,
+            grenadeType: group.type == GrenadeType.molotov
+                ? GrenadeType.molotov
+                : GrenadeType.smoke,
+          ),
+        ),
       );
+      if (!mounted) return;
+
+      if (result != null && result.containsKey('strokes')) {
+        shouldRefreshOnFinally = true;
+        if (!isar.isOpen) {
+          _showSaveFailedSnackBar('数据库已关闭');
+          return;
+        }
+        final newStrokes = result['strokes'] as String?;
+        final now = DateTime.now();
+        final updatedIds = <int>{};
+
+        await isar.writeTxn(() async {
+          if (!isar.isOpen) throw StateError('数据库已关闭');
+          final latestMembers = await isar.grenades
+              .filter()
+              .impactGroupIdEqualTo(group.id)
+              .findAll();
+          final targets =
+              latestMembers.isNotEmpty ? latestMembers : allGroupGrenades;
+          for (final g in targets) {
+            final freshGrenade = await isar.grenades.get(g.id);
+            if (freshGrenade != null) {
+              freshGrenade.impactAreaStrokes = newStrokes;
+              freshGrenade.hasLocalEdits = true;
+              freshGrenade.updatedAt = now;
+              await isar.grenades.put(freshGrenade);
+              updatedIds.add(freshGrenade.id);
+            }
+          }
+        });
+
+        for (final g in allGroupGrenades) {
+          if (!updatedIds.contains(g.id)) continue;
+          g.impactAreaStrokes = newStrokes;
+          g.hasLocalEdits = true;
+          g.updatedAt = now;
+        }
+        for (final g in grenades) {
+          if (!updatedIds.contains(g.id)) continue;
+          g.impactAreaStrokes = newStrokes;
+          g.hasLocalEdits = true;
+          g.updatedAt = now;
+        }
+
+        sendOverlayCommand('reload_data');
+        if (!mounted) return;
+        setState(() {});
+        setPanelState?.call(() {});
+
+        _showStatusSnackBar(
+          '✓ 已同步更新分组内 ${updatedIds.length} 个道具的爆点区域',
+          Colors.green,
+          hideCurrent: false,
+        );
+      }
+    } catch (e) {
+      shouldRefreshOnFinally = true;
+      _showSaveFailedSnackBar(e);
+    } finally {
+      _isPushingRoute = false;
+      if (shouldRefreshOnFinally || _isInteractiveMoveOrPickActive) {
+        _clearInteractiveMoveState();
+        if (mounted) {
+          setPanelState?.call(() {});
+        }
+      }
     }
   }
 
@@ -2425,74 +3062,132 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     }
   }
 
+  void _resetInteractiveState(VoidCallback clearState) {
+    if (mounted) {
+      setState(clearState);
+    } else {
+      clearState();
+    }
+  }
+
+  void _clearInteractiveMoveState() {
+    _resetInteractiveState(() {
+      _isMovingCluster = false;
+      _draggingCluster = null;
+      _dragOffset = null;
+      _dragAnchorOffset = null;
+      _isMovingImpactCluster = false;
+      _draggingImpactCluster = null;
+      _impactDragOffset = null;
+      _impactDragAnchorOffset = null;
+      _movingSingleGrenade = null;
+      _movingSingleImpactGrenade = null;
+      _isBatchedClusterLongPressDragActive = false;
+      _frozenThrowBatchClusters = null;
+      _frozenImpactBatchClusters = null;
+    });
+  }
+
   void _onClusterDragEnd() {
     if (_draggingCluster == null || _dragOffset == null) {
-      setState(() {
-        _isMovingCluster = false;
-        _draggingCluster = null;
-        _dragOffset = null;
-        _dragAnchorOffset = null;
-      });
+      _clearInteractiveMoveState();
       return;
     }
     final movedCluster = _draggingCluster!;
     final targetX = _dragOffset!.dx.clamp(0.0, 1.0);
     final targetY = _dragOffset!.dy.clamp(0.0, 1.0);
-    _persistGrenadesCoordsSync(
-      movedCluster.grenades,
-      targetX,
-      targetY,
-      isImpact: false,
-      reloadFromDb: true,
-    );
-    setState(() {
-      _isMovingCluster = false;
-      _draggingCluster = null;
-      _dragOffset = null;
-      _dragAnchorOffset = null;
-    });
-    _refreshSelectedClusterIfMoved(
-      movedCluster,
-      targetX: targetX,
-      targetY: targetY,
-      isImpact: false,
-    );
+    var outcome = _CoordPersistOutcome.skippedClosed;
+    try {
+      outcome = _persistGrenadesCoordsSync(
+        movedCluster.grenades,
+        targetX,
+        targetY,
+        isImpact: false,
+        reloadFromDb: true,
+      );
+      if (outcome == _CoordPersistOutcome.skippedClosed) {
+        _showSaveFailedSnackBar('数据库已关闭');
+      }
+    } catch (e) {
+      _showSaveFailedSnackBar(e);
+    } finally {
+      _clearInteractiveMoveState();
+    }
+    if (outcome == _CoordPersistOutcome.saved) {
+      _refreshSelectedClusterIfMoved(
+        movedCluster,
+        targetX: targetX,
+        targetY: targetY,
+        isImpact: false,
+      );
+    }
   }
 
   void _onImpactClusterDragEnd() {
     if (_draggingImpactCluster == null || _impactDragOffset == null) {
-      setState(() {
-        _isMovingImpactCluster = false;
-        _draggingImpactCluster = null;
-        _impactDragOffset = null;
-        _impactDragAnchorOffset = null;
-      });
+      _clearInteractiveMoveState();
       return;
     }
     final movedCluster = _draggingImpactCluster!;
     final targetX = _impactDragOffset!.dx.clamp(0.0, 1.0);
     final targetY = _impactDragOffset!.dy.clamp(0.0, 1.0);
-    _persistGrenadesCoordsSync(
-      movedCluster.grenades,
-      targetX,
-      targetY,
-      isImpact: true,
-      layerId: _resolveCurrentLayerId(),
-      oldX: movedCluster.xRatio,
-      oldY: movedCluster.yRatio,
-    );
-    setState(() {
-      _isMovingImpactCluster = false;
-      _draggingImpactCluster = null;
-      _impactDragOffset = null;
-      _impactDragAnchorOffset = null;
-    });
-    _refreshSelectedClusterIfMoved(
-      movedCluster,
-      targetX: targetX,
-      targetY: targetY,
-      isImpact: true,
-    );
+    var outcome = _CoordPersistOutcome.skippedClosed;
+    try {
+      outcome = _persistGrenadesCoordsSync(
+        movedCluster.grenades,
+        targetX,
+        targetY,
+        isImpact: true,
+        layerId: _resolveCurrentLayerId(),
+        oldX: movedCluster.xRatio,
+        oldY: movedCluster.yRatio,
+      );
+      if (outcome == _CoordPersistOutcome.skippedClosed) {
+        _showSaveFailedSnackBar('数据库已关闭');
+      }
+    } catch (e) {
+      _showSaveFailedSnackBar(e);
+    } finally {
+      _clearInteractiveMoveState();
+    }
+    if (outcome == _CoordPersistOutcome.saved) {
+      _refreshSelectedClusterIfMoved(
+        movedCluster,
+        targetX: targetX,
+        targetY: targetY,
+        isImpact: true,
+      );
+    }
+  }
+
+  bool _canOpenJoystickSheet({
+    required int initialToken,
+    required int expectedSelectionEpoch,
+    required GrenadeCluster? initialSelectedCluster,
+    required int? sourceLayerId,
+    required bool expectedImpactMode,
+    required GrenadeCluster cluster,
+  }) {
+    final latestVisible = sourceLayerId == null
+        ? null
+        : ref.read(mapFilteredGrenadesProvider(sourceLayerId)).asData?.value;
+    final isTargetStillVisible = latestVisible == null ||
+        cluster.grenades.any((g) => latestVisible.any((v) => v.id == g.id));
+    final hasConsistentPanelState = initialSelectedCluster == null
+        ? _selectedClusterForImpact == null
+        : isSameCluster(_selectedClusterForImpact, initialSelectedCluster) &&
+            _clusterSelectionEpoch == expectedSelectionEpoch;
+    return mounted &&
+        _joystickSessionToken == initialToken &&
+        ref.read(isEditModeProvider) &&
+        _isImpactMode == expectedImpactMode &&
+        _resolveCurrentLayerId() == sourceLayerId &&
+        isTargetStillVisible &&
+        !_isInteractiveMoveOrPickActive &&
+        _draggingCluster == null &&
+        hasConsistentPanelState &&
+        !_isPushingRoute &&
+        ModalRoute.of(context)?.isCurrent == true;
   }
 
   Future<void> _showJoystickSheet(GrenadeCluster cluster) async {
@@ -2502,7 +3197,9 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       return;
     }
     _isOpeningJoystickSheet = true;
-    _clusterSelectionEpoch++;
+    final expectedSelectionEpoch = ++_clusterSelectionEpoch;
+    final initialSelectedCluster = _selectedClusterForImpact;
+    final initialToken = _joystickSessionToken;
     final sourceLayerId = _resolveCurrentLayerId();
     final expectedImpactMode = _isImpactMode;
     late final double opacity;
@@ -2510,14 +3207,17 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     late final int sessionToken;
     try {
       final prefs = await SharedPreferences.getInstance();
+      if (!mounted) return;
       opacity = prefs.getDouble('joystick_opacity') ?? 0.8;
       speed = prefs.getInt('joystick_speed') ?? 3;
-      if (!mounted ||
-          !ref.read(isEditModeProvider) ||
-          _isImpactMode != expectedImpactMode ||
-          _resolveCurrentLayerId() != sourceLayerId ||
-          _isInteractiveMoveOrPickActive ||
-          _draggingCluster != null) {
+      if (!_canOpenJoystickSheet(
+        initialToken: initialToken,
+        expectedSelectionEpoch: expectedSelectionEpoch,
+        initialSelectedCluster: initialSelectedCluster,
+        sourceLayerId: sourceLayerId,
+        expectedImpactMode: expectedImpactMode,
+        cluster: cluster,
+      )) {
         return;
       }
 
@@ -2530,6 +3230,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     } finally {
       _isOpeningJoystickSheet = false;
     }
+    if (!mounted) return;
 
     try {
       await showJoystickBottomSheet(
@@ -2548,7 +3249,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
               ref.read(isEditModeProvider) &&
               _isImpactMode == expectedImpactMode &&
               _resolveCurrentLayerId() == sourceLayerId &&
-              _joystickCluster != null) {
+              _joystickCluster != null &&
+              !_isPushingRoute) {
             _dismissActiveJoystickSheet = dismiss;
           } else {
             Timer.run(dismiss);
@@ -2584,20 +3286,32 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   }
 
   void _centerMapOnPoint(double xRatio, double yRatio) {
+    if (!xRatio.isFinite || !yRatio.isFinite) return;
+    final safeX = xRatio.clamp(0.0, 1.0);
+    final safeY = yRatio.clamp(0.0, 1.0);
     final RenderBox? renderBox =
         _stackKey.currentContext?.findRenderObject() as RenderBox?;
     if (renderBox == null) return;
 
     final size = renderBox.size;
-    final scale = _photoViewController.scale ?? 1.0;
+    if (!size.width.isFinite ||
+        !size.height.isFinite ||
+        size.width <= 0 ||
+        size.height <= 0) {
+      return;
+    }
+    final rawScale = _photoViewController.scale ?? 1.0;
+    final scale = (rawScale.isFinite && rawScale > 0) ? rawScale : 1.0;
     final bounds = computeMapImageBounds(size.width, size.height);
-    final pointX = bounds.offsetX + xRatio * bounds.width;
-    final pointY = bounds.offsetY + yRatio * bounds.height;
+    if (!isValidMapImageBounds(bounds)) return;
+    final pointX = bounds.offsetX + safeX * bounds.width;
+    final pointY = bounds.offsetY + safeY * bounds.height;
     final viewportCenterX = size.width / 2;
     final viewportCenterY = size.height / 2;
 
     final targetPositionX = (viewportCenterX - pointX) * scale;
     final targetPositionY = (viewportCenterY - pointY) * scale;
+    if (!targetPositionX.isFinite || !targetPositionY.isFinite) return;
 
     _photoViewController.position = Offset(targetPositionX, targetPositionY);
   }
@@ -2611,25 +3325,36 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     final movedCluster = _joystickCluster!;
     final targetX = _joystickDragOffset!.dx;
     final targetY = _joystickDragOffset!.dy;
-    _persistGrenadesCoordsSync(
-      movedCluster.grenades,
-      targetX,
-      targetY,
-      isImpact: false,
-      reloadFromDb: true,
-    );
-    _showStatusSnackBar("✓ 点位已移动", Colors.green, hideCurrent: false);
-    setState(() {
-      _joystickCluster = null;
-      _joystickOriginalOffset = null;
-      _joystickDragOffset = null;
-    });
-    _refreshSelectedClusterIfMoved(
-      movedCluster,
-      targetX: targetX,
-      targetY: targetY,
-      isImpact: false,
-    );
+    var outcome = _CoordPersistOutcome.skippedClosed;
+    try {
+      outcome = _persistGrenadesCoordsSync(
+        movedCluster.grenades,
+        targetX,
+        targetY,
+        isImpact: false,
+        reloadFromDb: true,
+      );
+      if (outcome == _CoordPersistOutcome.skippedClosed) {
+        _showSaveFailedSnackBar('数据库已关闭');
+      }
+    } catch (e) {
+      _showSaveFailedSnackBar(e);
+    } finally {
+      _resetInteractiveState(() {
+        _joystickCluster = null;
+        _joystickOriginalOffset = null;
+        _joystickDragOffset = null;
+      });
+    }
+    if (outcome == _CoordPersistOutcome.saved) {
+      _showStatusSnackBar("✓ 点位已移动", Colors.green, hideCurrent: false);
+      _refreshSelectedClusterIfMoved(
+        movedCluster,
+        targetX: targetX,
+        targetY: targetY,
+        isImpact: false,
+      );
+    }
   }
 
   void _cancelJoystickMove() {
@@ -2649,7 +3374,9 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       return;
     }
     _isOpeningJoystickSheet = true;
-    _clusterSelectionEpoch++;
+    final expectedSelectionEpoch = ++_clusterSelectionEpoch;
+    final initialSelectedCluster = _selectedClusterForImpact;
+    final initialToken = _joystickSessionToken;
     final sourceLayerId = _resolveCurrentLayerId();
     final expectedImpactMode = _isImpactMode;
     late final double opacity;
@@ -2657,14 +3384,17 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     late final int sessionToken;
     try {
       final prefs = await SharedPreferences.getInstance();
+      if (!mounted) return;
       opacity = prefs.getDouble('joystick_opacity') ?? 0.8;
       speed = prefs.getInt('joystick_speed') ?? 3;
-      if (!mounted ||
-          !ref.read(isEditModeProvider) ||
-          _isImpactMode != expectedImpactMode ||
-          _resolveCurrentLayerId() != sourceLayerId ||
-          _isInteractiveMoveOrPickActive ||
-          _draggingCluster != null) {
+      if (!_canOpenJoystickSheet(
+        initialToken: initialToken,
+        expectedSelectionEpoch: expectedSelectionEpoch,
+        initialSelectedCluster: initialSelectedCluster,
+        sourceLayerId: sourceLayerId,
+        expectedImpactMode: expectedImpactMode,
+        cluster: cluster,
+      )) {
         return;
       }
 
@@ -2677,6 +3407,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     } finally {
       _isOpeningJoystickSheet = false;
     }
+    if (!mounted) return;
 
     try {
       await showJoystickBottomSheet(
@@ -2697,7 +3428,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
               ref.read(isEditModeProvider) &&
               _isImpactMode == expectedImpactMode &&
               _resolveCurrentLayerId() == sourceLayerId &&
-              _joystickImpactCluster != null) {
+              _joystickImpactCluster != null &&
+              !_isPushingRoute) {
             _dismissActiveJoystickSheet = dismiss;
           } else {
             Timer.run(dismiss);
@@ -2742,27 +3474,38 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     final movedCluster = _joystickImpactCluster!;
     final targetX = _impactJoystickDragOffset!.dx.clamp(0.0, 1.0);
     final targetY = _impactJoystickDragOffset!.dy.clamp(0.0, 1.0);
-    _persistGrenadesCoordsSync(
-      movedCluster.grenades,
-      targetX,
-      targetY,
-      isImpact: true,
-      layerId: sourceLayerId ?? _resolveCurrentLayerId(),
-      oldX: movedCluster.xRatio,
-      oldY: movedCluster.yRatio,
-    );
-    _showStatusSnackBar("✓ 爆点已移动", Colors.purpleAccent, hideCurrent: false);
-    setState(() {
-      _joystickImpactCluster = null;
-      _joystickImpactOriginalOffset = null;
-      _impactJoystickDragOffset = null;
-    });
-    _refreshSelectedClusterIfMoved(
-      movedCluster,
-      targetX: targetX,
-      targetY: targetY,
-      isImpact: true,
-    );
+    var outcome = _CoordPersistOutcome.skippedClosed;
+    try {
+      outcome = _persistGrenadesCoordsSync(
+        movedCluster.grenades,
+        targetX,
+        targetY,
+        isImpact: true,
+        layerId: sourceLayerId ?? _resolveCurrentLayerId(),
+        oldX: movedCluster.xRatio,
+        oldY: movedCluster.yRatio,
+      );
+      if (outcome == _CoordPersistOutcome.skippedClosed) {
+        _showSaveFailedSnackBar('数据库已关闭');
+      }
+    } catch (e) {
+      _showSaveFailedSnackBar(e);
+    } finally {
+      _resetInteractiveState(() {
+        _joystickImpactCluster = null;
+        _joystickImpactOriginalOffset = null;
+        _impactJoystickDragOffset = null;
+      });
+    }
+    if (outcome == _CoordPersistOutcome.saved) {
+      _showStatusSnackBar("✓ 爆点已移动", Colors.purpleAccent, hideCurrent: false);
+      _refreshSelectedClusterIfMoved(
+        movedCluster,
+        targetX: targetX,
+        targetY: targetY,
+        isImpact: true,
+      );
+    }
   }
 
   void _cancelJoystickMoveForImpact() {
@@ -2824,6 +3567,9 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       overrideY = _impactJoystickDragOffset!.dy;
     }
 
+    final isMovingSelf = (_isMovingImpactCluster && isDragging) ||
+        _isMovingSelfSingleCluster(cluster, isImpactCluster: true);
+
     return MapImpactClusterMarker(
       cluster: cluster,
       markerScale: markerScale,
@@ -2835,9 +3581,11 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       isSelected: isSameCluster(_selectedClusterForImpact, cluster),
       isDragging: isDragging,
       isJoystickMoving: isJoystickMoving,
-      ignorePointer: _isPickingWallbangLine,
+      ignorePointer: _isPickingWallbangLine || isMovingSelf,
       onTap: () => _handleClusterTap(cluster, layerId),
-      onLongPressStart: (isEditMode && !_isInteractiveMoveOrPickActive)
+      onLongPressStart: (isEditMode &&
+              !_isInteractiveMoveOrPickActive &&
+              !_isOpeningJoystickSheet)
           ? (details) =>
               _startImpactClusterLongPress(cluster, details.globalPosition)
           : null,
@@ -2884,6 +3632,10 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       overrideY = _joystickDragOffset!.dy;
     }
 
+    final isMovingSelf =
+        (_isMovingCluster && isSameCluster(_draggingCluster, cluster)) ||
+            _isMovingSelfSingleCluster(cluster, isImpactCluster: false);
+
     return MapThrowClusterMarker(
       cluster: cluster,
       markerScale: markerScale,
@@ -2892,9 +3644,11 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       useLegacyMarkers: _useLegacyMapMarkers,
       overrideX: overrideX,
       overrideY: overrideY,
-      ignorePointer: _shouldIgnoreThrowClusterPointers,
+      ignorePointer: _shouldIgnoreThrowClusterPointers || isMovingSelf,
       onTap: () => _handleClusterTap(cluster, layerId),
-      onLongPressStart: (isEditMode && !_isInteractiveMoveOrPickActive)
+      onLongPressStart: (isEditMode &&
+              !_isInteractiveMoveOrPickActive &&
+              !_isOpeningJoystickSheet)
           ? (details) =>
               _startThrowClusterLongPress(cluster, details.globalPosition)
           : null,
@@ -2929,8 +3683,6 @@ class _MapScreenState extends ConsumerState<MapScreen> {
               _isOpeningJoystickSheet ||
               _dismissActiveJoystickSheet != null)) {
         setState(() => _cancelInteractiveMoveOrPick(hideSnackBar: false));
-        _dismissActiveJoystickSheet?.call();
-        _dismissActiveJoystickSheet = null;
       }
     });
     ref.listen<int>(selectedLayerIndexProvider, (prev, next) {
@@ -2943,8 +3695,6 @@ class _MapScreenState extends ConsumerState<MapScreen> {
           _selectedImpactTypeFilter = null;
           _selectedImpactGroupId = null;
         });
-        _dismissActiveJoystickSheet?.call();
-        _dismissActiveJoystickSheet = null;
         _updateOverlayState(next);
       }
     });
@@ -2984,6 +3734,20 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       _photoViewDetached = true;
       return const Scaffold(body: Center(child: Text("数据错误：无楼层信息")));
     }
+    ref.listen<AsyncValue<List<Grenade>>>(
+      mapFilteredGrenadesProvider(currentLayer.id),
+      (prev, next) {
+        if (next is! AsyncData<List<Grenade>>) return;
+        if (!_isInteractiveMoveOrPickActive &&
+            !_isOpeningJoystickSheet &&
+            _dismissActiveJoystickSheet == null) {
+          return;
+        }
+        final visibleIds = next.value.map((g) => g.id).toSet();
+        if (!_hasMissingMoveTarget(visibleIds)) return;
+        setState(() => _cancelInteractiveMoveOrPick());
+      },
+    );
     final layerImageProvider = imageProviderFromPath(currentLayer.assetPath);
 
     final grenadesAsync =
@@ -3031,9 +3795,14 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     final isar = _isar;
     final activeImpactGroupId = _selectedImpactGroupId;
     final activeImpactTypeFilter = _selectedImpactTypeFilter;
+    final panelCluster = _selectedClusterForImpact;
+    final panelLayerId = currentLayer.id;
+    final panelEpoch = _clusterSelectionEpoch;
 
     void onSpawnPointTap(SpawnPoint spawn, bool isCT, bool isCasual) {
-      if (_isInteractiveMoveOrPickActive) {
+      if (_isInteractiveMoveOrPickActive ||
+          _isOpeningJoystickSheet ||
+          _dismissActiveJoystickSheet != null) {
         setState(() => _cancelInteractiveMoveOrPick());
       }
       showSpawnPointBottomSheet(
@@ -3044,7 +3813,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         layerId: currentLayer.id,
         isCasual: isCasual,
         onCreateAtSpawn: (ratioPosition, targetLayerId) {
-          if (_isCreatingGrenade) return;
+          if (_isPushingRoute) return;
           setState(() {
             _tempTapPosition = ratioPosition;
           });
@@ -3053,10 +3822,20 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       );
     }
 
+    final textScale =
+        math.max(1.0, MediaQuery.textScalerOf(context).scale(1.0));
+    final mobileToolbarHeight =
+        textScale <= 1.0 ? 54.0 : 54.0 + (textScale - 1.0) * 16.0;
+    final desktopToolbarHeight = textScale <= 1.0
+        ? kToolbarHeight
+        : kToolbarHeight + (textScale - 1.0) * 16.0;
+    final editModeBadgeHeight =
+        textScale <= 1.0 ? 34.0 : 34.0 + (textScale - 1.0) * 14.0;
+
     return Scaffold(
       resizeToAvoidBottomInset: false,
       appBar: AppBar(
-        toolbarHeight: isMobile ? 54 : kToolbarHeight,
+        toolbarHeight: isMobile ? mobileToolbarHeight : desktopToolbarHeight,
         backgroundColor: Theme.of(context).colorScheme.surface,
         surfaceTintColor: Colors.transparent,
         titleSpacing: 0,
@@ -3077,7 +3856,10 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         actions: [
           if (isMobile)
             Padding(
-              padding: const EdgeInsets.only(left: 8, right: 12),
+              padding: EdgeInsets.only(
+                left: textScale <= 1.0 ? 8 : 6,
+                right: textScale <= 1.0 ? 12 : 10,
+              ),
               child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 onTap: () {
@@ -3087,8 +3869,10 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                 },
                 child: AnimatedContainer(
                   duration: AppMotion.quick,
-                  height: 34,
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  height: editModeBadgeHeight,
+                  padding: EdgeInsets.symmetric(
+                    horizontal: textScale <= 1.0 ? 10 : 8,
+                  ),
                   decoration: BoxDecoration(
                     color: isEditMode
                         ? Theme.of(context)
@@ -3114,14 +3898,27 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                             : Theme.of(context).iconTheme.color,
                       ),
                       const SizedBox(width: 4),
-                      Text(
-                        isEditMode ? '编辑' : '浏览',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: isEditMode
-                              ? Theme.of(context).colorScheme.primary
-                              : Theme.of(context).textTheme.bodyMedium?.color,
+                      ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: textScale <= 1.0 ? double.infinity : 52,
+                        ),
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text(
+                            isEditMode ? '编辑' : '浏览',
+                            maxLines: 1,
+                            softWrap: false,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: isEditMode
+                                  ? Theme.of(context).colorScheme.primary
+                                  : Theme.of(context)
+                                      .textTheme
+                                      .bodyMedium
+                                      ?.color,
+                            ),
+                          ),
                         ),
                       ),
                     ],
@@ -3154,10 +3951,11 @@ class _MapScreenState extends ConsumerState<MapScreen> {
             ),
         ],
       ),
-      body: Column(
-        children: [
-          Expanded(
-            child: LayoutBuilder(builder: (context, constraints) {
+      body: LayoutBuilder(
+        builder: (context, bodyConstraints) => Column(
+          children: [
+            Expanded(
+              child: LayoutBuilder(builder: (context, constraints) {
               if (constraints.maxWidth <= 0 || constraints.maxHeight <= 0) {
                 _photoViewDetached = true;
                 return const ColoredBox(color: Colors.black);
@@ -3173,6 +3971,10 @@ class _MapScreenState extends ConsumerState<MapScreen> {
               _activePhotoViewLayerId = currentLayer.id;
               final viewportSize =
                   Size(constraints.maxWidth, constraints.maxHeight);
+              final spawnBottomInset = layers.length > 1 ? 184.0 : 68.0;
+              final desktopSpawnMaxHeight =
+                  (constraints.maxHeight - 62.0 - spawnBottomInset)
+                      .clamp(0.0, 340.0);
               return Stack(
                 children: [
                   Positioned.fill(
@@ -3199,7 +4001,11 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                           initialData: _photoViewController.value,
                           builder: (context, snapshot) {
                             final controllerValue = snapshot.data;
-                            final double scale = controllerValue?.scale ?? 1.0;
+                            final rawScale = controllerValue?.scale ?? 1.0;
+                            final double scale =
+                                (rawScale.isFinite && rawScale > 0)
+                                    ? rawScale
+                                    : 1.0;
                             final Offset position = controllerValue?.position ??
                                 _photoViewController.position;
                             final double markerScale = 1.0 / scale;
@@ -3215,10 +4021,18 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                               position: position,
                               imageBounds: imageBounds,
                             );
-                            final pointCullMarginX = 28 / imageBounds.width;
-                            final pointCullMarginY = 28 / imageBounds.height;
-                            final lineCullMarginX = 40 / imageBounds.width;
-                            final lineCullMarginY = 40 / imageBounds.height;
+                            final pointCullMarginX = imageBounds.width > 0
+                                ? 28 / imageBounds.width
+                                : 0.0;
+                            final pointCullMarginY = imageBounds.height > 0
+                                ? 28 / imageBounds.height
+                                : 0.0;
+                            final lineCullMarginX = imageBounds.width > 0
+                                ? 40 / imageBounds.width
+                                : 0.0;
+                            final lineCullMarginY = imageBounds.height > 0
+                                ? 40 / imageBounds.height
+                                : 0.0;
                             List<GrenadeCluster> batchedTapClusters = const [];
                             List<GrenadeCluster> batchedPaintClusters =
                                 const [];
@@ -3226,6 +4040,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                             var batchedClustersAreImpact = false;
 
                             final markerOverlayWidgets = grenadesAsync.when(
+                              skipLoadingOnReload: true,
                               data: (list) => buildMapMarkerOverlayWidgets(
                                 context: context,
                                 list: list,
@@ -3307,6 +4122,12 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                               loading: () => const <Widget>[],
                             );
 
+                            final fallback = Container(
+                              width: constraints.maxWidth,
+                              height: constraints.maxHeight,
+                              color: const Color(0xFF616161),
+                            );
+
                             return GestureDetector(
                               onTapUp: (d) {
                                 if (enableBatchedClusterHitTest &&
@@ -3320,15 +4141,24 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                                     photoScale: scale,
                                     imageBounds: imageBounds,
                                   );
-                                  if (hitCluster != null) {
+                                  if (hitCluster != null &&
+                                      !_isMovingSelfSingleCluster(
+                                        hitCluster,
+                                        isImpactCluster:
+                                            batchedClustersAreImpact,
+                                      )) {
                                     _handleClusterTap(
-                                        hitCluster, currentLayer.id);
+                                      hitCluster,
+                                      currentLayer.id,
+                                      tapDetails: d,
+                                    );
                                     return;
                                   }
                                 }
                                 _handleTap(d, currentLayer.id);
                               },
                               onLongPressStart: (d) {
+                                if (_isOpeningJoystickSheet) return;
                                 if (isEditMode &&
                                     enableBatchedClusterHitTest &&
                                     !_isInteractiveMoveOrPickActive) {
@@ -3385,16 +4215,14 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                                 key: _stackKey,
                                 children: [
                                   layerImageProvider == null
-                                      ? Container(
-                                          width: constraints.maxWidth,
-                                          height: constraints.maxHeight,
-                                          color: const Color(0xFF616161),
-                                        )
+                                      ? fallback
                                       : Image(
                                           image: layerImageProvider,
                                           width: constraints.maxWidth,
                                           height: constraints.maxHeight,
                                           fit: BoxFit.contain,
+                                          errorBuilder: (_, __, ___) =>
+                                              fallback,
                                         ),
                                   if (showAnyPresetPoints &&
                                       spawnConfig != null)
@@ -3470,15 +4298,18 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                                         if (activeDragOffset == null) {
                                           return const SizedBox.shrink();
                                         }
+                                        final dragPoint =
+                                            resolveFiniteMapCanvasPoint(
+                                          activeDragOffset.dx,
+                                          activeDragOffset.dy,
+                                          imageBounds,
+                                        );
+                                        if (dragPoint == null) {
+                                          return const SizedBox.shrink();
+                                        }
                                         return Positioned(
-                                          left: imageBounds.offsetX +
-                                              activeDragOffset.dx *
-                                                  imageBounds.width -
-                                              14.0,
-                                          top: imageBounds.offsetY +
-                                              activeDragOffset.dy *
-                                                  imageBounds.height -
-                                              14.0,
+                                          left: dragPoint.dx - 14.0,
+                                          top: dragPoint.dy - 14.0,
                                           child: IgnorePointer(
                                             child: Transform.scale(
                                               scale: markerScale,
@@ -3507,25 +4338,32 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                                       },
                                     ),
                                   if (_tempTapPosition != null)
-                                    Positioned(
-                                      left: imageBounds.offsetX +
-                                          _tempTapPosition!.dx *
-                                              imageBounds.width -
-                                          12.0,
-                                      top: imageBounds.offsetY +
-                                          _tempTapPosition!.dy *
-                                              imageBounds.height -
-                                          12.0,
-                                      child: IgnorePointer(
-                                        child: Transform.scale(
-                                          scale: markerScale,
-                                          child: const Icon(
-                                            Icons.add_circle,
-                                            color: Colors.greenAccent,
-                                            size: 24,
+                                    Builder(
+                                      builder: (_) {
+                                        final tapPoint =
+                                            resolveFiniteMapCanvasPoint(
+                                          _tempTapPosition!.dx,
+                                          _tempTapPosition!.dy,
+                                          imageBounds,
+                                        );
+                                        if (tapPoint == null) {
+                                          return const SizedBox.shrink();
+                                        }
+                                        return Positioned(
+                                          left: tapPoint.dx - 12.0,
+                                          top: tapPoint.dy - 12.0,
+                                          child: IgnorePointer(
+                                            child: Transform.scale(
+                                              scale: markerScale,
+                                              child: const Icon(
+                                                Icons.add_circle,
+                                                color: Colors.greenAccent,
+                                                size: 24,
+                                              ),
+                                            ),
                                           ),
-                                        ),
-                                      ),
+                                        );
+                                      },
                                     ),
                                 ],
                               ),
@@ -3567,8 +4405,6 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                           _selectedImpactGroupId = null;
                           _cancelInteractiveMoveOrPick(hideSnackBar: false);
                         });
-                        _dismissActiveJoystickSheet?.call();
-                        _dismissActiveJoystickSheet = null;
                         ScaffoldMessenger.of(context).hideCurrentSnackBar();
                         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
                           content:
@@ -3588,23 +4424,27 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                   if (showSpawnPoints &&
                       spawnConfig != null &&
                       _selectedClusterForImpact == null)
-                    if (isMobile)
-                      Positioned(
-                        right: 12,
-                        top: 62,
-                        bottom: 68,
-                        child: MobileSpawnPointSidebar(
-                          config: spawnConfig,
-                          layerId: currentLayer.id,
-                          isEditMode: isEditMode,
-                          showCasual: showCasualSpawnPoints,
-                          isExpanded: _isSpawnSidebarExpanded,
-                          onExpandedChanged: (expanded) => setState(
-                              () => _isSpawnSidebarExpanded = expanded),
-                          onSelectSpawn: onSpawnPointTap,
+                    if (isMobile) ...[
+                      if (constraints.maxHeight > 62)
+                        Positioned(
+                          right: 12,
+                          top: 62,
+                          bottom: math.min(
+                            spawnBottomInset,
+                            constraints.maxHeight - 62.0,
+                          ),
+                          child: MobileSpawnPointSidebar(
+                            config: spawnConfig,
+                            layerId: currentLayer.id,
+                            isEditMode: isEditMode,
+                            showCasual: showCasualSpawnPoints,
+                            isExpanded: _isSpawnSidebarExpanded,
+                            onExpandedChanged: (expanded) => setState(
+                                () => _isSpawnSidebarExpanded = expanded),
+                            onSelectSpawn: onSpawnPointTap,
+                          ),
                         ),
-                      )
-                    else
+                    ] else if (desktopSpawnMaxHeight >= 70.0)
                       Positioned(
                         right: 12,
                         top: 62,
@@ -3612,8 +4452,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                           config: spawnConfig,
                           layerId: currentLayer.id,
                           showCasual: showCasualSpawnPoints,
-                          maxHeight:
-                              (constraints.maxHeight - 170).clamp(160.0, 340.0),
+                          maxHeight: desktopSpawnMaxHeight,
                           isExpanded: _isSpawnSidebarExpanded,
                           selectedTab: _selectedSpawnSidebarTab,
                           hoveredSpawnKey: _hoveredSpawnKey,
@@ -3635,7 +4474,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                           gameMap: widget.gameMap,
                           folderService: folderService,
                           onGrenadeTap: (g) {
-                            g.layer.loadSync();
+                            if (!_ensureGrenadeLayerLoaded(g)) return;
                             _switchToLayerById(
                               g.layer.value?.id,
                               layerName: g.layer.value?.name,
@@ -3658,7 +4497,20 @@ class _MapScreenState extends ConsumerState<MapScreen> {
               switchOutCurve: Curves.easeInCubic,
               layoutBuilder: (current, previous) => Stack(
                 alignment: Alignment.bottomCenter,
-                children: [...previous, if (current != null) current],
+                children: [
+                  for (final child in previous)
+                    IgnorePointer(
+                      key: child.key,
+                      ignoring: true,
+                      child: child,
+                    ),
+                  if (current != null)
+                    IgnorePointer(
+                      key: current.key,
+                      ignoring: false,
+                      child: current,
+                    ),
+                ],
               ),
               transitionBuilder: (child, animation) => ClipRect(
                 child: SizeTransition(
@@ -3667,12 +4519,12 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                   child: child,
                 ),
               ),
-              child: _selectedClusterForImpact != null
+              child: panelCluster != null
                   ? KeyedSubtree(
                       key: const ValueKey('clusterPanel'),
                       child: MapClusterListPanel(
-                        cluster: _selectedClusterForImpact!,
-                        layerId: currentLayer.id,
+                        cluster: panelCluster,
+                        layerId: panelLayerId,
                         isEditMode: isEditMode,
                         isImpactMode: _isImpactMode,
                         useLegacyMarkers: _useLegacyMapMarkers,
@@ -3684,15 +4536,25 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                             : 0.02,
                         selectedImpactTypeFilter: activeImpactTypeFilter,
                         selectedImpactGroupId: activeImpactGroupId,
+                        selectionEpoch: panelEpoch,
                         onClosePanel: _closeClusterPanel,
-                        onSelectImpactFilter: (groupId, typeFilter) {
-                          setState(() {
-                            _selectedImpactGroupId = groupId;
-                            _selectedImpactTypeFilter = typeFilter;
-                          });
-                        },
+                        onCloseEmptyClusterPanel: _closeEmptyClusterPanel,
+                        onScopedSelectImpactFilter: _selectClusterImpactFilter,
+                        onSelectImpactFilter: (groupId, typeFilter) =>
+                            _selectClusterImpactFilter(
+                          groupId,
+                          typeFilter,
+                          panelCluster,
+                          panelLayerId,
+                          panelEpoch,
+                        ),
                         onStartMoveCluster: _startMoveCluster,
-                        onStartMoveImpactCluster: _startMoveImpactCluster,
+                        onStartMoveImpactCluster: (targetCluster) =>
+                            _startMoveImpactCluster(
+                          targetCluster,
+                          impactGroupId: activeImpactGroupId,
+                          layerId: panelLayerId,
+                        ),
                         onCreateGrenadeAtCluster: (targetCluster) =>
                             _createGrenadeAtCluster(
                           targetCluster,
@@ -3718,6 +4580,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                         ),
                         onDeleteGrenadesInBatch: _deleteGrenadesInBatch,
                         onParentRefresh: _refreshImpactGroupCache,
+                        maxAvailableHeight: bodyConstraints.maxHeight,
                       ),
                     )
                   : showMapGrenadeListPanel
@@ -3751,6 +4614,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                               _handleGrenadeTap(g, isEditing: isEditMode);
                             },
                             onDeleteGrenade: _deleteGrenadeFromMapList,
+                            maxAvailableHeight: bodyConstraints.maxHeight,
                             onTapImpactCluster: (cluster, layer) {
                               final isSameLayer = currentLayer.id == layer.id;
                               _switchToLayerById(layer.id,
@@ -3774,6 +4638,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
             ),
           ),
         ],
+      ),
       ),
     );
   }

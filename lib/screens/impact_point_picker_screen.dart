@@ -1,6 +1,7 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:isar_community/isar.dart';
 import 'package:photo_view/photo_view.dart';
 
 import '../models.dart';
@@ -47,6 +48,9 @@ class ImpactPointPickerScreen extends ConsumerStatefulWidget {
 
 class _ImpactPointPickerScreenState
     extends ConsumerState<ImpactPointPickerScreen> {
+  static const double _minZoomScale = 0.8;
+  static const double _maxZoomScale = 5.0;
+
   late final PhotoViewController _photoViewController;
   bool _photoViewDetached = false;
   final GlobalKey _stackKey = GlobalKey();
@@ -56,6 +60,7 @@ class _ImpactPointPickerScreenState
   late final Offset _fixedPoint;
   MapLayer? _layer;
   bool _isLoadingLayer = true;
+  bool _isClosing = false;
   List<DrawStroke> _drawingStrokes = const [];
 
   bool get _throwMode =>
@@ -114,9 +119,14 @@ class _ImpactPointPickerScreenState
   }
 
   Future<void> _loadLayer() async {
+    Isar? activeIsar;
     try {
       final isar = ref.read(isarProvider);
+      activeIsar = isar;
+      if (!isar.isOpen) return;
       _layer = await isar.mapLayers.get(widget.layerId);
+    } on IsarError {
+      if (activeIsar?.isOpen ?? false) rethrow;
     } finally {
       if (mounted) {
         setState(() => _isLoadingLayer = false);
@@ -192,8 +202,13 @@ class _ImpactPointPickerScreenState
     });
   }
 
+  bool _canClose() =>
+      mounted && !_isClosing && (ModalRoute.of(context)?.isCurrent ?? true);
+
   void _confirmSelection() {
+    if (!_canClose()) return;
     if (_selectedX != null && _selectedY != null) {
+      _isClosing = true;
       Navigator.pop(context, Offset(_selectedX!, _selectedY!));
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -214,10 +229,8 @@ class _ImpactPointPickerScreenState
     final double currentScale = _photoViewController.scale ?? 1.0;
     final Offset currentPosition = _photoViewController.position;
 
-    const minScale = 0.8;
-    const maxScale = 5.0;
     final double newScale =
-        (currentScale * zoomFactor).clamp(minScale, maxScale);
+        (currentScale * zoomFactor).clamp(_minZoomScale, _maxZoomScale);
 
     if ((newScale - currentScale).abs() < 0.0001) return;
 
@@ -263,7 +276,14 @@ class _ImpactPointPickerScreenState
       return Scaffold(
         appBar: AppBar(
           leading: BackButton(
-            onPressed: () => Navigator.maybePop(context),
+            onPressed: () async {
+              if (!_canClose()) return;
+              _isClosing = true;
+              final popped = await Navigator.maybePop(context);
+              if (!popped && mounted) {
+                _isClosing = false;
+              }
+            },
           ),
           title: Text(_resolveAppBarTitle()),
           centerTitle: true,
@@ -280,7 +300,11 @@ class _ImpactPointPickerScreenState
       appBar: AppBar(
         leading: IconButton(
           icon: const Icon(Icons.close),
-          onPressed: () => Navigator.pop(context),
+          onPressed: () {
+            if (!_canClose()) return;
+            _isClosing = true;
+            Navigator.pop(context);
+          },
         ),
         title: Text(_resolveAppBarTitle()),
         centerTitle: true,
@@ -329,8 +353,8 @@ class _ImpactPointPickerScreenState
                       controller: _photoViewController,
                       backgroundDecoration:
                           const BoxDecoration(color: Colors.black),
-                      minScale: PhotoViewComputedScale.contained * 0.8,
-                      maxScale: PhotoViewComputedScale.covered * 3,
+                      minScale: PhotoViewComputedScale.contained * _minZoomScale,
+                      maxScale: PhotoViewComputedScale.covered * _maxZoomScale,
                       initialScale: PhotoViewComputedScale.contained,
                       child: StreamBuilder<PhotoViewControllerValue>(
                         stream: _photoViewController.outputStateStream,
@@ -370,18 +394,20 @@ class _ImpactPointPickerScreenState
 
   Widget _buildLayerImage(BoxConstraints constraints) {
     final provider = imageProviderFromPath(_layer!.assetPath);
+    final fallback = Container(
+      width: constraints.maxWidth,
+      height: constraints.maxHeight,
+      color: Colors.black,
+    );
     if (provider == null) {
-      return Container(
-        width: constraints.maxWidth,
-        height: constraints.maxHeight,
-        color: Colors.black,
-      );
+      return fallback;
     }
     return Image(
       image: provider,
       width: constraints.maxWidth,
       height: constraints.maxHeight,
       fit: BoxFit.contain,
+      errorBuilder: (_, __, ___) => fallback,
     );
   }
 
@@ -445,18 +471,28 @@ class _ImpactPointPickerScreenState
     Offset from,
     Offset to,
   ) {
-    final startX = imageBounds.offsetX + from.dx * imageBounds.width;
-    final startY = imageBounds.offsetY + from.dy * imageBounds.height;
-    final endX = imageBounds.offsetX + to.dx * imageBounds.width;
-    final endY = imageBounds.offsetY + to.dy * imageBounds.height;
+    if (!markerScale.isFinite || markerScale <= 0) {
+      return const SizedBox.shrink();
+    }
+    final start = resolveFinitePickerCanvasPoint(
+      from.dx,
+      from.dy,
+      imageBounds,
+    );
+    final end = resolveFinitePickerCanvasPoint(
+      to.dx,
+      to.dy,
+      imageBounds,
+    );
+    if (start == null || end == null) return const SizedBox.shrink();
     final isWallbang = widget.wallbangLineMode;
 
     return Positioned.fill(
       child: IgnorePointer(
         child: CustomPaint(
           painter: DashedLinePainter(
-            start: Offset(startX, startY),
-            end: Offset(endX, endY),
+            start: start,
+            end: end,
             color: isWallbang
                 ? Colors.cyanAccent.withValues(alpha: 0.9)
                 : Colors.purpleAccent.withValues(alpha: 0.7),

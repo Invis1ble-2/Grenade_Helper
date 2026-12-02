@@ -6,7 +6,7 @@ import 'lan_sync_screen.dart';
 import 'share_screen.dart';
 
 /// 数据传输中心页面
-class DataTransferHubScreen extends StatelessWidget {
+class DataTransferHubScreen extends StatefulWidget {
   const DataTransferHubScreen({super.key});
 
   static const List<_TransferItem> _items = [
@@ -34,6 +34,25 @@ class DataTransferHubScreen extends StatelessWidget {
   ];
 
   @override
+  State<DataTransferHubScreen> createState() => _DataTransferHubScreenState();
+}
+
+class _DataTransferHubScreenState extends State<DataTransferHubScreen> {
+  bool _isNavigating = false;
+
+  Future<void> _openDestination(Widget destination) async {
+    if (_isNavigating || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
+    _isNavigating = true;
+    try {
+      await Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => destination),
+      );
+    } finally {
+      _isNavigating = false;
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: Colors.transparent,
@@ -46,6 +65,8 @@ class DataTransferHubScreen extends StatelessWidget {
           final columns = constraints.maxWidth >= 1100
               ? 3
               : (constraints.maxWidth >= 720 ? 2 : 1);
+          final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+          final mainAxisExtent = textScale <= 1.0 ? 180.0 : 180.0 * textScale;
           return GridView.builder(
             padding: AppBreakpoints.isMobile(context)
                 ? AppBreakpoints.withMobileBottomBarClearance(
@@ -55,12 +76,18 @@ class DataTransferHubScreen extends StatelessWidget {
                 : const EdgeInsets.all(24),
             gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
               crossAxisCount: columns,
-              mainAxisExtent: 180,
+              mainAxisExtent: mainAxisExtent,
               crossAxisSpacing: 16,
               mainAxisSpacing: 16,
             ),
-            itemCount: _items.length,
-            itemBuilder: (context, index) => _TransferTile(item: _items[index]),
+            itemCount: DataTransferHubScreen._items.length,
+            itemBuilder: (context, index) {
+              final item = DataTransferHubScreen._items[index];
+              return _TransferTile(
+                item: item,
+                onTap: () => _openDestination(item.destination),
+              );
+            },
           );
         },
       ),
@@ -86,8 +113,12 @@ class _TransferItem {
 
 class _TransferTile extends StatefulWidget {
   final _TransferItem item;
+  final VoidCallback onTap;
 
-  const _TransferTile({required this.item});
+  const _TransferTile({
+    required this.item,
+    required this.onTap,
+  });
 
   @override
   State<_TransferTile> createState() => _TransferTileState();
@@ -109,9 +140,7 @@ class _TransferTileState extends State<_TransferTile> {
           color: Colors.transparent,
           child: InkWell(
             borderRadius: BorderRadius.circular(8),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute(builder: (_) => widget.item.destination),
-            ),
+            onTap: widget.onTap,
             child: Padding(
               padding: const EdgeInsets.all(20),
               child: Column(
@@ -126,21 +155,50 @@ class _TransferTileState extends State<_TransferTile> {
                     ),
                     child: Icon(widget.item.icon, color: widget.item.color),
                   ),
-                  const Spacer(),
-                  Text(
-                    widget.item.title,
-                    style: Theme.of(context)
-                        .textTheme
-                        .titleMedium
-                        ?.copyWith(fontWeight: FontWeight.w700),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    widget.item.description,
-                    style: Theme.of(context)
-                        .textTheme
-                        .bodySmall
-                        ?.copyWith(color: context.appTheme.mutedText),
+                  const SizedBox(height: 12),
+                  Expanded(
+                    child: LayoutBuilder(
+                      builder: (context, textBox) => Align(
+                        alignment: Alignment.bottomLeft,
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          alignment: Alignment.bottomLeft,
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxWidth: textBox.hasBoundedWidth
+                                  ? textBox.maxWidth
+                                  : double.infinity,
+                            ),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  widget.item.title,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .titleMedium
+                                      ?.copyWith(fontWeight: FontWeight.w700),
+                                ),
+                                const SizedBox(height: 6),
+                                Text(
+                                  widget.item.description,
+                                  maxLines: 3,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .bodySmall
+                                      ?.copyWith(
+                                          color: context.appTheme.mutedText),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
                 ],
               ),

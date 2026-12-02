@@ -17,6 +17,15 @@ class QuickCreateTagDialog extends StatefulWidget {
 class _QuickCreateTagDialogState extends State<QuickCreateTagDialog> {
   final _nameController = TextEditingController();
   int _selectedColor = presetColors.first;
+  bool _isClosing = false;
+
+  void _closeDialog([QuickTagDraft? draft]) {
+    if (!mounted || _isClosing || !(ModalRoute.of(context)?.isCurrent ?? true)) {
+      return;
+    }
+    _isClosing = true;
+    Navigator.pop<QuickTagDraft>(context, draft);
+  }
 
   @override
   void dispose() {
@@ -27,6 +36,7 @@ class _QuickCreateTagDialogState extends State<QuickCreateTagDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
+      scrollable: true,
       title: const Text('快速创建标签'),
       content: Column(
         mainAxisSize: MainAxisSize.min,
@@ -76,17 +86,15 @@ class _QuickCreateTagDialogState extends State<QuickCreateTagDialog> {
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(context),
+          onPressed: _closeDialog,
           child: const Text('取消'),
         ),
         ElevatedButton(
           onPressed: () {
+            if (_isClosing) return;
             final name = _nameController.text.trim();
             if (name.isEmpty) return;
-            Navigator.pop<QuickTagDraft>(
-              context,
-              (name: name, color: _selectedColor),
-            );
+            _closeDialog((name: name, color: _selectedColor));
           },
           child: const Text('创建'),
         ),
@@ -164,11 +172,15 @@ class SelectableTagChip extends StatelessWidget {
                 padding: EdgeInsets.only(right: 4),
                 child: Icon(Icons.check, size: 12, color: Colors.white),
               ),
-            Text(
-              tag.name,
-              style: TextStyle(
-                fontSize: 12,
-                color: selected ? Colors.white : color,
+            Flexible(
+              child: Text(
+                tag.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: selected ? Colors.white : color,
+                ),
               ),
             ),
           ],

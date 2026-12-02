@@ -163,18 +163,24 @@ class MapImpactClusterMarker extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (cluster.grenades.isEmpty) return const SizedBox.shrink();
+    if (cluster.grenades.isEmpty || !markerScale.isFinite || markerScale <= 0) {
+      return const SizedBox.shrink();
+    }
 
     const double size = 20.0;
     const double baseHalfSize = size / 2;
 
     final effectiveX = overrideX ?? cluster.xRatio;
     final effectiveY = overrideY ?? cluster.yRatio;
+    final center = resolveFiniteMapCanvasPoint(
+      effectiveX,
+      effectiveY,
+      imageBounds,
+    );
+    if (center == null) return const SizedBox.shrink();
 
-    final left =
-        imageBounds.offsetX + effectiveX * imageBounds.width - baseHalfSize;
-    final top =
-        imageBounds.offsetY + effectiveY * imageBounds.height - baseHalfSize;
+    final left = center.dx - baseHalfSize;
+    final top = center.dy - baseHalfSize;
 
     final useGlowEffects =
         !denseStyle || isDragging || isJoystickMoving || isSelected;
@@ -296,6 +302,9 @@ class MapThrowClusterMarker extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (!markerScale.isFinite || markerScale <= 0) {
+      return const SizedBox.shrink();
+    }
     final color = mapTeamColor(cluster.primaryTeam);
     final count = cluster.grenades.length;
     final showCountText = count > 1;
@@ -303,11 +312,15 @@ class MapThrowClusterMarker extends StatelessWidget {
 
     final effectiveX = overrideX ?? cluster.xRatio;
     final effectiveY = overrideY ?? cluster.yRatio;
+    final center = resolveFiniteMapCanvasPoint(
+      effectiveX,
+      effectiveY,
+      imageBounds,
+    );
+    if (center == null) return const SizedBox.shrink();
 
-    final left =
-        imageBounds.offsetX + effectiveX * imageBounds.width - baseHalfSize;
-    final top =
-        imageBounds.offsetY + effectiveY * imageBounds.height - baseHalfSize;
+    final left = center.dx - baseHalfSize;
+    final top = center.dy - baseHalfSize;
 
     return Positioned(
       left: left,
@@ -417,12 +430,18 @@ class MapThrowPointMarker extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (!markerScale.isFinite || markerScale <= 0) {
+      return const SizedBox.shrink();
+    }
     const double baseHalfSize = 10.0;
-    final left =
-        imageBounds.offsetX + grenade.xRatio * imageBounds.width - baseHalfSize;
-    final top = imageBounds.offsetY +
-        grenade.yRatio * imageBounds.height -
-        baseHalfSize;
+    final center = resolveFiniteMapCanvasPoint(
+      grenade.xRatio,
+      grenade.yRatio,
+      imageBounds,
+    );
+    if (center == null) return const SizedBox.shrink();
+    final left = center.dx - baseHalfSize;
+    final top = center.dy - baseHalfSize;
 
     return Positioned(
       left: left,
@@ -478,13 +497,19 @@ class MapSelectedThrowPointMarker extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (!markerScale.isFinite || markerScale <= 0) {
+      return const SizedBox.shrink();
+    }
     final typeColor = mapTypeColor(grenade.type);
     const double baseHalfSize = 12.0;
-    final left =
-        imageBounds.offsetX + grenade.xRatio * imageBounds.width - baseHalfSize;
-    final top = imageBounds.offsetY +
-        grenade.yRatio * imageBounds.height -
-        baseHalfSize;
+    final center = resolveFiniteMapCanvasPoint(
+      grenade.xRatio,
+      grenade.yRatio,
+      imageBounds,
+    );
+    if (center == null) return const SizedBox.shrink();
+    final left = center.dx - baseHalfSize;
+    final top = center.dy - baseHalfSize;
 
     return Positioned(
       left: left,
@@ -545,6 +570,9 @@ class MapSelectedClusterMarker extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (!markerScale.isFinite || markerScale <= 0) {
+      return const SizedBox.shrink();
+    }
     final color = mapTeamColor(cluster.primaryTeam);
     final count = cluster.grenades.length;
     final typeColor = cluster.hasMultipleTypes
@@ -552,11 +580,14 @@ class MapSelectedClusterMarker extends StatelessWidget {
         : mapTypeColor(cluster.primaryType);
     const double baseHalfSize = 14.0;
 
-    final left =
-        imageBounds.offsetX + cluster.xRatio * imageBounds.width - baseHalfSize;
-    final top = imageBounds.offsetY +
-        cluster.yRatio * imageBounds.height -
-        baseHalfSize;
+    final center = resolveFiniteMapCanvasPoint(
+      cluster.xRatio,
+      cluster.yRatio,
+      imageBounds,
+    );
+    if (center == null) return const SizedBox.shrink();
+    final left = center.dx - baseHalfSize;
+    final top = center.dy - baseHalfSize;
 
     return Positioned(
       left: left,
@@ -655,17 +686,22 @@ class MapImpactMarker extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (grenade.impactXRatio == null || grenade.impactYRatio == null) {
+    if (!markerScale.isFinite ||
+        markerScale <= 0 ||
+        grenade.impactXRatio == null ||
+        grenade.impactYRatio == null) {
       return const SizedBox.shrink();
     }
 
     const double baseHalfSize = 8.0;
-    final left = imageBounds.offsetX +
-        grenade.impactXRatio! * imageBounds.width -
-        baseHalfSize;
-    final top = imageBounds.offsetY +
-        grenade.impactYRatio! * imageBounds.height -
-        baseHalfSize;
+    final center = resolveFiniteMapCanvasPoint(
+      grenade.impactXRatio!,
+      grenade.impactYRatio!,
+      imageBounds,
+    );
+    if (center == null) return const SizedBox.shrink();
+    final left = center.dx - baseHalfSize;
+    final top = center.dy - baseHalfSize;
 
     return Positioned(
       left: left,
@@ -725,18 +761,23 @@ class MapDashedSegmentLine extends StatelessWidget {
     if (grenade.impactXRatio == null || grenade.impactYRatio == null) {
       return const SizedBox.shrink();
     }
-    final startX = imageBounds.offsetX + grenade.xRatio * imageBounds.width;
-    final startY = imageBounds.offsetY + grenade.yRatio * imageBounds.height;
-    final endX =
-        imageBounds.offsetX + grenade.impactXRatio! * imageBounds.width;
-    final endY =
-        imageBounds.offsetY + grenade.impactYRatio! * imageBounds.height;
+    final start = resolveFiniteMapCanvasPoint(
+      grenade.xRatio,
+      grenade.yRatio,
+      imageBounds,
+    );
+    final end = resolveFiniteMapCanvasPoint(
+      grenade.impactXRatio!,
+      grenade.impactYRatio!,
+      imageBounds,
+    );
+    if (start == null || end == null) return const SizedBox.shrink();
     return Positioned.fill(
       child: IgnorePointer(
         child: CustomPaint(
           painter: DashedLinePainter(
-            start: Offset(startX, startY),
-            end: Offset(endX, endY),
+            start: start,
+            end: end,
             color: color,
             strokeWidth: strokeWidth,
             dashLength: dashLength,

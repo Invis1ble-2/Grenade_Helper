@@ -20,11 +20,13 @@ import '../../widgets/instant_hide_desktop_video_controls.dart';
 class VideoPlayerWidget extends StatefulWidget {
   final File file;
   final bool allowFullScreen;
+  final bool enableKeyboardShortcuts;
 
   const VideoPlayerWidget({
     super.key,
     required this.file,
     this.allowFullScreen = true,
+    this.enableKeyboardShortcuts = true,
   });
 
   @override
@@ -38,6 +40,11 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
   ChewieController? _chewieController;
   NavigatorState? _rootNavigator;
   ModalRoute<dynamic>? _fullScreenRoute;
+  final Set<ModalRoute<dynamic>> _activeFullScreenRoutes =
+      <ModalRoute<dynamic>>{};
+  final Map<ModalRoute<dynamic>, AnimationStatusListener>
+      _fullScreenAnimListeners = {};
+  bool _isFullScreenTransitioning = false;
   final Map<ModalRoute<dynamic>, ValueNotifier<bool>>
       _fullScreenClosingNotifiers = {};
   final Map<ValueNotifier<bool>, int> _closingNotifierRefCounts = {};
@@ -52,6 +59,7 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
   String? _disposingControllerPath;
   bool _wasControllerFullScreen = false;
   Future<void>? _activeDisposeFuture;
+  Future<void>? _activeRetryFuture;
   String? _errorMessage;
   int _initGeneration = 0;
   Future<void>? _initFuture;
@@ -85,13 +93,71 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
     }
   }
 
+  bool get _isFullScreenTransitionLocked {
+    if (_isFullScreenTransitioning) return true;
+    if (_activeFullScreenRoutes.length > 1) return true;
+    final route = _fullScreenRoute;
+    if (route == null) return _activeFullScreenRoutes.isNotEmpty;
+    if (_chewieController?.isFullScreen != true) return true;
+    final status = route.animation?.status;
+    if (status == AnimationStatus.forward ||
+        status == AnimationStatus.reverse ||
+        status == AnimationStatus.dismissed) {
+      return true;
+    }
+    return route.isActive && !route.isCurrent;
+  }
+
   void _trackFullScreenRoute(ModalRoute<dynamic> route) {
-    if (identical(_fullScreenRoute, route)) return;
-    _fullScreenRoute = route;
-    route.completed.whenComplete(() {
-      if (identical(_fullScreenRoute, route)) {
-        _fullScreenRoute = null;
+    final isNewRoute = _activeFullScreenRoutes.add(route);
+    _fullScreenRoute ??= route;
+    if (!isNewRoute) return;
+
+    final anim = route.animation;
+    if (anim != null) {
+      void onStatusChanged(AnimationStatus status) {
+        if (!_activeFullScreenRoutes.contains(route)) return;
+        if (status == AnimationStatus.forward ||
+            status == AnimationStatus.reverse ||
+            status == AnimationStatus.dismissed) {
+          _isFullScreenTransitioning = true;
+        } else if (status == AnimationStatus.completed) {
+          _isFullScreenTransitioning = _activeFullScreenRoutes.any(
+            (r) =>
+                !identical(r, route) &&
+                r.animation?.status != AnimationStatus.completed,
+          );
+        }
       }
+
+      _fullScreenAnimListeners[route] = onStatusChanged;
+      anim.addStatusListener(onStatusChanged);
+      onStatusChanged(anim.status);
+    }
+
+    route.completed.whenComplete(() {
+      final listener = _fullScreenAnimListeners.remove(route);
+      if (listener != null) {
+        route.animation?.removeStatusListener(listener);
+      }
+      _activeFullScreenRoutes.remove(route);
+      if (identical(_fullScreenRoute, route)) {
+        _fullScreenRoute = _activeFullScreenRoutes.isEmpty
+            ? null
+            : _activeFullScreenRoutes.first;
+      }
+      if (_activeFullScreenRoutes.isEmpty) {
+        _isFullScreenTransitioning = false;
+      }
+      scheduleMicrotask(() {
+        if (_disposed || _activeDisposeFuture != null) return;
+        final chewie = _chewieController;
+        if (chewie != null &&
+            _activeFullScreenRoutes.isEmpty &&
+            chewie.isFullScreen) {
+          chewie.exitFullScreen();
+        }
+      });
     });
   }
 
@@ -141,6 +207,16 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
     }
   }
 
+  Widget _wrapWithNonZeroMediaQuery(BuildContext context, Widget child) {
+    final mq = MediaQuery.of(context);
+    if (mq.size.width > 0 && mq.size.height > 0) return child;
+    // 窗口最小化时视口尺寸归零，回退 1x1 避免 Chewie 比例计算 NaN
+    return MediaQuery(
+      data: mq.copyWith(size: const Size(1, 1)),
+      child: child,
+    );
+  }
+
   Widget _buildFullScreenRoutePage(
     BuildContext context,
     Animation<double> animation,
@@ -148,20 +224,30 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
     ChewieControllerProvider controllerProvider,
   ) {
     final route = ModalRoute.of(context);
+    final hasAnotherActiveFullScreenRoute = route != null &&
+        _fullScreenRoute != null &&
+        !identical(_fullScreenRoute, route);
     if (_disposed ||
         _chewieController == null ||
         _videoController == null ||
-        _activeDisposeFuture != null) {
+        _activeDisposeFuture != null ||
+        hasAnotherActiveFullScreenRoute) {
       if (route != null) {
-        _trackFullScreenRoute(route);
+        if (!hasAnotherActiveFullScreenRoute) {
+          _trackFullScreenRoute(route);
+        }
         if (route.isActive && _pendingAutoPopRoutes.add(route)) {
           Timer.run(() {
             try {
               final navigator = route.navigator ?? _rootNavigator;
               if (navigator != null && navigator.mounted && route.isActive) {
-                navigator.popUntil((r) => identical(r, route));
-                if (route.isActive) {
-                  navigator.pop();
+                if (hasAnotherActiveFullScreenRoute) {
+                  navigator.removeRoute(route);
+                } else {
+                  navigator.popUntil((r) => identical(r, route));
+                  if (route.isActive) {
+                    navigator.pop();
+                  }
                 }
               }
             } finally {
@@ -190,20 +276,23 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
       onRelease: () => _releaseClosingNotifier(route, closingNotifier),
       child: AnimatedBuilder(
         animation: animation,
-        builder: (ctx, _) => Scaffold(
-          resizeToAvoidBottomInset: false,
-          body: ValueListenableBuilder<bool>(
-            valueListenable: closingNotifier,
-            builder: (_, closing, child) =>
-                closing ? const ColoredBox(color: Colors.black) : child!,
-            child: Container(
-              alignment: Alignment.center,
-              color: Colors.black,
-              child: ChewieControllerProvider(
-                controller: controllerProvider.controller,
-                child: ChangeNotifierProvider<PlayerNotifier>(
-                  create: (_) => PlayerNotifier.init(),
-                  child: const PlayerWithControls(),
+        builder: (ctx, _) => _wrapWithNonZeroMediaQuery(
+          ctx,
+          Scaffold(
+            resizeToAvoidBottomInset: false,
+            body: ValueListenableBuilder<bool>(
+              valueListenable: closingNotifier,
+              builder: (_, closing, child) =>
+                  closing ? const ColoredBox(color: Colors.black) : child!,
+              child: Container(
+                alignment: Alignment.center,
+                color: Colors.black,
+                child: ChewieControllerProvider(
+                  controller: controllerProvider.controller,
+                  child: ChangeNotifierProvider<PlayerNotifier>(
+                    create: (_) => PlayerNotifier.init(),
+                    child: const PlayerWithControls(),
+                  ),
                 ),
               ),
             ),
@@ -249,10 +338,53 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
     if (oldWidget.file.path != widget.file.path) {
       _released = false;
       _errorMessage = null;
+      _activeRetryFuture = null;
       _registerMediaHandle(widget.file.path, token: _pendingMediaHandleToken);
       final targetGen = ++_initGeneration;
       final previousInit = _initFuture;
       _initFuture = _switchVideo(previousInit, targetGen);
+    }
+  }
+
+  void _retryVideo() {
+    if (!mounted || _disposed || _released || _activeRetryFuture != null) {
+      return;
+    }
+    _errorMessage = null;
+    final targetGen = ++_initGeneration;
+    final previousInit = _initFuture;
+    setState(() {});
+    late final Future<void> retryFuture;
+    retryFuture = _performRetryVideo(previousInit, targetGen, () {
+      if (identical(_activeRetryFuture, retryFuture)) {
+        _activeRetryFuture = null;
+      }
+    });
+    _activeRetryFuture = retryFuture;
+    _initFuture = retryFuture;
+  }
+
+  Future<void> _performRetryVideo(
+    Future<void>? previousInit,
+    int targetGen,
+    VoidCallback onClearRetry,
+  ) async {
+    try {
+      if (previousInit != null) {
+        try {
+          await previousInit;
+        } catch (_) {}
+      }
+      if (!mounted || _disposed || _released || targetGen != _initGeneration) {
+        return;
+      }
+      await _disposeControllersAsync();
+      if (!mounted || _disposed || _released || targetGen != _initGeneration) {
+        return;
+      }
+      await _initVideo(generation: targetGen);
+    } finally {
+      onClearRetry();
     }
   }
 
@@ -580,11 +712,14 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
       createdActiveNotifier = activeNotifier;
       _disposeActiveNotifier(_controllerActiveNotifier);
       _controllerActiveNotifier = activeNotifier;
+      final duration = videoController.value.duration;
+      final isLive = duration <= Duration.zero || duration.inHours > 87600;
       late final ChewieController chewie;
       chewie = ChewieController(
         videoPlayerController: videoController,
         autoPlay: false,
         looping: true,
+        isLive: isLive,
         allowMuting: true,
         allowFullScreen: widget.allowFullScreen,
         allowPlaybackSpeedChanging: SettingsService.isDesktop,
@@ -592,11 +727,13 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
         customControls: SettingsService.isDesktop
             ? InstantHideDesktopVideoControls(
                 hostActiveListenable: activeNotifier,
+                enableKeyboardShortcuts: widget.enableKeyboardShortcuts,
                 isHostActive: () =>
                     mounted &&
                     !_disposed &&
                     _activeDisposeFuture == null &&
                     identical(_chewieController, chewie),
+                isFullScreenTransitioning: () => _isFullScreenTransitionLocked,
               )
             // iOS 与 Android 统一使用受生命周期保护的 MaterialControls
             : const MaterialControls(),
@@ -605,14 +742,8 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
             : (ctx, extraOptions) =>
                 _showMobileOptionsSheet(ctx, chewie, videoController),
         routePageBuilder: _buildFullScreenRoutePage,
-        errorBuilder: (context, errorMessage) {
-          return Center(
-            child: Text(
-              errorMessage,
-              style: const TextStyle(color: Colors.white),
-            ),
-          );
-        },
+        errorBuilder: (context, errorMessage) =>
+            _buildErrorPlaceholder(errorMessage),
       );
       _videoController = videoController;
       _activeControllerPath = normalizedPath;
@@ -744,35 +875,67 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
     super.dispose();
   }
 
+  Widget _buildErrorPlaceholder(
+    String message, {
+    Color textColor = Colors.white,
+  }) {
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              message,
+              style: TextStyle(color: textColor),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 8),
+            TextButton.icon(
+              onPressed: _retryVideo,
+              icon: const Icon(Icons.refresh, size: 18),
+              label: const Text('重试'),
+              style: TextButton.styleFrom(foregroundColor: Colors.white),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     super.build(context);
+    late final Widget content;
     if (_released) {
-      return Container(color: Colors.black, height: 200);
-    }
-    if (_errorMessage != null) {
-      return Container(
+      content = Container(color: Colors.black, height: 200);
+    } else if (_errorMessage != null) {
+      content = Container(
         color: Colors.black,
         height: 200,
-        child: Center(
-          child: Text(
-            _errorMessage!,
-            style: const TextStyle(color: Colors.red),
-          ),
+        child: _buildErrorPlaceholder(
+          _errorMessage!,
+          textColor: Colors.red,
         ),
       );
-    }
-    if (_chewieController == null || _videoController == null) {
-      return Container(
+    } else if (_chewieController == null || _videoController == null) {
+      content = Container(
         color: Colors.black,
         height: 200,
         child: const Center(child: CircularProgressIndicator()),
       );
+    } else {
+      content = _wrapWithNonZeroMediaQuery(
+        context,
+        AspectRatio(
+          aspectRatio: _videoController!.value.aspectRatio,
+          child: Chewie(controller: _chewieController!),
+        ),
+      );
     }
-    return AspectRatio(
-      aspectRatio: _videoController!.value.aspectRatio,
-      child: Chewie(controller: _chewieController!),
-    );
+    return widget.enableKeyboardShortcuts
+        ? content
+        : ExcludeFocus(child: content);
   }
 }
 

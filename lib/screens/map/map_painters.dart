@@ -146,13 +146,20 @@ class ImpactClusterBatchPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (clusters.isEmpty) return;
+    if (clusters.isEmpty ||
+        !markerScale.isFinite ||
+        markerScale <= 0 ||
+        !isValidMapImageBounds(imageBounds)) {
+      return;
+    }
 
     for (final cluster in clusters) {
-      final center = Offset(
-        imageBounds.offsetX + cluster.xRatio * imageBounds.width,
-        imageBounds.offsetY + cluster.yRatio * imageBounds.height,
+      final center = resolveFiniteMapCanvasPoint(
+        cluster.xRatio,
+        cluster.yRatio,
+        imageBounds,
       );
+      if (center == null) continue;
 
       canvas.save();
       canvas.translate(center.dx, center.dy);
@@ -260,13 +267,20 @@ class ClusterBatchPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (clusters.isEmpty) return;
+    if (clusters.isEmpty ||
+        !markerScale.isFinite ||
+        markerScale <= 0 ||
+        !isValidMapImageBounds(imageBounds)) {
+      return;
+    }
 
     for (final cluster in clusters) {
-      final center = Offset(
-        imageBounds.offsetX + cluster.xRatio * imageBounds.width,
-        imageBounds.offsetY + cluster.yRatio * imageBounds.height,
+      final center = resolveFiniteMapCanvasPoint(
+        cluster.xRatio,
+        cluster.yRatio,
+        imageBounds,
       );
+      if (center == null) continue;
 
       canvas.save();
       canvas.translate(center.dx, center.dy);
@@ -414,14 +428,29 @@ class ImpactAreaPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    if (!size.width.isFinite ||
+        !size.height.isFinite ||
+        size.width <= 0 ||
+        size.height <= 0 ||
+        !opacity.isFinite ||
+        !isValidMapImageBounds(imageBounds)) {
+      return;
+    }
+
     // 使用 saveLayer 创建整体透明度图层，避免笔画叠加导致透明度累积
     canvas.saveLayer(
       Rect.fromLTWH(0, 0, size.width, size.height),
-      Paint()..color = Colors.white.withValues(alpha: opacity),
+      Paint()..color = Colors.white.withValues(alpha: opacity.clamp(0.0, 1.0)),
     );
 
     for (final stroke in strokes) {
-      if (stroke.points.isEmpty) continue;
+      if (stroke.points.isEmpty ||
+          !stroke.widthRatio.isFinite ||
+          stroke.widthRatio <= 0) {
+        continue;
+      }
+      final canvasPoints = _toCanvasPoints(stroke.points);
+      if (canvasPoints.isEmpty) continue;
       final width = (stroke.widthRatio * imageBounds.width).clamp(3.0, 120.0);
       if (!stroke.isShape && stroke.isSquare) {
         final paint = Paint()
@@ -429,39 +458,53 @@ class ImpactAreaPainter extends CustomPainter {
               ? Colors.transparent
               : color.withValues(alpha: 1.0)
           ..blendMode = stroke.isEraser ? BlendMode.clear : BlendMode.srcOver;
-        paintSquareBrush(
-          canvas,
-          stroke.points.map(_limitPoint).toList(growable: false),
-          width,
-          paint,
-        );
+        paintSquareBrush(canvas, canvasPoints, width, paint);
         continue;
       }
       _drawStroke(
         canvas,
-        stroke.points,
+        canvasPoints,
         width,
         stroke.isEraser,
         isShape: stroke.isShape,
       );
     }
 
-    if (currentStroke.isNotEmpty) {
-      _drawStroke(canvas, currentStroke, currentStrokeWidth, isCurrentEraser);
+    if (currentStroke.isNotEmpty &&
+        currentStrokeWidth.isFinite &&
+        currentStrokeWidth > 0) {
+      final canvasPoints = _toCanvasPoints(currentStroke);
+      if (canvasPoints.isNotEmpty) {
+        _drawStroke(
+          canvas,
+          canvasPoints,
+          currentStrokeWidth,
+          isCurrentEraser,
+        );
+      }
     }
 
     canvas.restore();
   }
 
+  List<Offset> _toCanvasPoints(List<Offset> points) {
+    final result = <Offset>[];
+    for (final pt in points) {
+      final mapped = _limitPoint(pt);
+      if (mapped != null) result.add(mapped);
+    }
+    return result;
+  }
+
   void _drawStroke(
     Canvas canvas,
-    List<Offset> points,
+    List<Offset> canvasPoints,
     double width,
     bool isEraser, {
     bool isShape = false,
   }) {
-    if (points.isEmpty) return;
-    if (isShape && points.length < 3) return;
+    if (canvasPoints.isEmpty) return;
+    if (isShape && canvasPoints.length < 3) return;
 
     final paint = Paint()
       ..color = isEraser ? Colors.transparent : color.withValues(alpha: 1.0)
@@ -475,15 +518,15 @@ class ImpactAreaPainter extends CustomPainter {
     }
 
     final path = Path();
-    final start = _limitPoint(points[0]);
+    final start = canvasPoints[0];
     path.moveTo(start.dx, start.dy);
 
-    if (points.length == 1) {
+    if (canvasPoints.length == 1) {
       path.lineTo(start.dx, start.dy);
     }
 
-    for (int i = 1; i < points.length; i++) {
-      final p = _limitPoint(points[i]);
+    for (int i = 1; i < canvasPoints.length; i++) {
+      final p = canvasPoints[i];
       path.lineTo(p.dx, p.dy);
     }
 
@@ -495,10 +538,13 @@ class ImpactAreaPainter extends CustomPainter {
   }
 
   // 将相对坐标转换为画布坐标，并限制在图片区域内
-  Offset _limitPoint(Offset ratio) {
-    return Offset(
-      imageBounds.offsetX + ratio.dx * imageBounds.width,
-      imageBounds.offsetY + ratio.dy * imageBounds.height,
+  Offset? _limitPoint(Offset ratio) {
+    return resolveFiniteMapCanvasPoint(
+      ratio.dx,
+      ratio.dy,
+      imageBounds,
+      minRatio: 0.0,
+      maxRatio: 1.0,
     );
   }
 
@@ -552,12 +598,18 @@ class SpawnPointOverlayPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final safeScale = photoScale <= 0 ? 1.0 : photoScale;
+    if (!isValidMapImageBounds(imageBounds) ||
+        !markerScale.isFinite ||
+        markerScale <= 0) {
+      return;
+    }
+    final safeScale = (!photoScale.isFinite || photoScale <= 0) ? 1.0 : photoScale;
     final mapSpan = math.min(imageBounds.width, imageBounds.height);
     final minSpacingPx =
         config.minSpacingRatio(includeCasual: showSpawns && showCasual) *
             mapSpan *
             safeScale;
+    if (!minSpacingPx.isFinite) return;
     final showNum = minSpacingPx >= 13.5;
     final showCasualNum = minSpacingPx >= 16.5;
     final spawnSide = showNum
@@ -629,11 +681,11 @@ class SpawnPointOverlayPainter extends CustomPainter {
       final shapeAlpha = hasGrenade ? 1.0 : 0.36;
       final labelAlpha = hasGrenade ? 1.0 : 0.50;
 
-      final cx = imageBounds.offsetX + p.x * imageBounds.width;
-      final cy = imageBounds.offsetY + p.y * imageBounds.height;
+      final center = resolveFiniteMapCanvasPoint(p.x, p.y, imageBounds);
+      if (center == null) return;
 
       canvas.save();
-      canvas.translate(cx, cy);
+      canvas.translate(center.dx, center.dy);
       canvas.scale(markerScale, markerScale);
 
       if (isHostage) {
@@ -772,11 +824,15 @@ class SpawnPointOverlayPainter extends CustomPainter {
 
     final hovered = hoveredItem;
     if (hovered != null) {
-      final cx = imageBounds.offsetX + hovered.point.x * imageBounds.width;
-      final cy = imageBounds.offsetY + hovered.point.y * imageBounds.height;
+      final center = resolveFiniteMapCanvasPoint(
+        hovered.point.x,
+        hovered.point.y,
+        imageBounds,
+      );
+      if (center == null) return;
 
       canvas.save();
-      canvas.translate(cx, cy);
+      canvas.translate(center.dx, center.dy);
       canvas.scale(markerScale, markerScale);
       drawSquare(
         28.0,

@@ -150,42 +150,51 @@ class GrenadeDetailHeader extends StatelessWidget {
                   DropdownButton<int>(
                     value: grenadeType,
                     underline: const SizedBox.shrink(),
-                    items: const [
-                      DropdownMenuItem(
+                    items: [
+                      const DropdownMenuItem(
                         value: GrenadeType.smoke,
                         child: GrenadeTypeMenuLabel(
                           type: GrenadeType.smoke,
                           label: '烟雾',
                         ),
                       ),
-                      DropdownMenuItem(
+                      const DropdownMenuItem(
                         value: GrenadeType.flash,
                         child: GrenadeTypeMenuLabel(
                           type: GrenadeType.flash,
                           label: '闪光',
                         ),
                       ),
-                      DropdownMenuItem(
+                      const DropdownMenuItem(
                         value: GrenadeType.molotov,
                         child: GrenadeTypeMenuLabel(
                           type: GrenadeType.molotov,
                           label: '燃烧',
                         ),
                       ),
-                      DropdownMenuItem(
+                      const DropdownMenuItem(
                         value: GrenadeType.he,
                         child: GrenadeTypeMenuLabel(
                           type: GrenadeType.he,
                           label: '手雷',
                         ),
                       ),
-                      DropdownMenuItem(
+                      const DropdownMenuItem(
                         value: GrenadeType.wallbang,
                         child: GrenadeTypeMenuLabel(
                           type: GrenadeType.wallbang,
                           label: '穿点',
                         ),
                       ),
+                      if (grenadeType < GrenadeType.smoke ||
+                          grenadeType > GrenadeType.wallbang)
+                        DropdownMenuItem(
+                          value: grenadeType,
+                          child: GrenadeTypeMenuLabel(
+                            type: grenadeType,
+                            label: grenadeTypeLabel(grenadeType),
+                          ),
+                        ),
                     ],
                     onChanged: onTypeChanged,
                   ),

@@ -2,12 +2,16 @@ import 'package:flutter/material.dart';
 
 import '../../models.dart';
 import '../../models/tag.dart';
+import '../../services/data/package_sync_helpers.dart';
 import '../../services/data_service.dart';
 import '../../services/lan_sync/lan_sync_local_store.dart';
 import '../../widgets/grenade_type_icon.dart';
 
-String _formatDeletedAt(int millis) {
-  final deletedAt = DateTime.fromMillisecondsSinceEpoch(millis);
+String _formatDeletedAt(int? millis) {
+  if (millis == null) return '-';
+  final fallback = DateTime.fromMillisecondsSinceEpoch(0);
+  final deletedAt = readSafeDateTimeFromMs(millis, fallback: fallback);
+  if (millis != 0 && deletedAt == fallback) return '-';
   return '${deletedAt.year}-${deletedAt.month.toString().padLeft(2, '0')}-${deletedAt.day.toString().padLeft(2, '0')} '
       '${deletedAt.hour.toString().padLeft(2, '0')}:${deletedAt.minute.toString().padLeft(2, '0')}';
 }
@@ -55,11 +59,13 @@ class LegacyPackageNoticeBanner extends StatelessWidget {
 /// 道具类型筛选栏
 class ImportPreviewTypeFilterBar extends StatelessWidget {
   final int? selectedType;
+  final bool enabled;
   final ValueChanged<int?> onTypeChanged;
 
   const ImportPreviewTypeFilterBar({
     super.key,
     required this.selectedType,
+    this.enabled = true,
     required this.onTypeChanged,
   });
 
@@ -97,7 +103,7 @@ class ImportPreviewTypeFilterBar extends StatelessWidget {
                   ],
                 ),
                 selected: isSelected,
-                onSelected: (_) => onTypeChanged(t.$1),
+                onSelected: enabled ? (_) => onTypeChanged(t.$1) : null,
                 selectedColor: Colors.orange,
                 checkmarkColor: Colors.white,
               ),
@@ -114,6 +120,7 @@ class ImportPreviewSelectAllBar extends StatelessWidget {
   final int selectedInCurrent;
   final int currentTotal;
   final int totalSelectedCount;
+  final bool enabled;
   final VoidCallback onToggleSelectAll;
 
   const ImportPreviewSelectAllBar({
@@ -121,11 +128,14 @@ class ImportPreviewSelectAllBar extends StatelessWidget {
     required this.selectedInCurrent,
     required this.currentTotal,
     required this.totalSelectedCount,
+    this.enabled = true,
     required this.onToggleSelectAll,
   });
 
   @override
   Widget build(BuildContext context) {
+    final allSelected = currentTotal > 0 && selectedInCurrent == currentTotal;
+    final isPartial = selectedInCurrent > 0 && selectedInCurrent < currentTotal;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       decoration: BoxDecoration(
@@ -134,19 +144,27 @@ class ImportPreviewSelectAllBar extends StatelessWidget {
       child: Row(
         children: [
           Checkbox(
-            value: currentTotal > 0 && selectedInCurrent == currentTotal,
-            tristate: selectedInCurrent > 0 && selectedInCurrent < currentTotal,
-            onChanged: (_) => onToggleSelectAll(),
+            value: isPartial ? null : allSelected,
+            tristate: isPartial,
+            onChanged: enabled ? (_) => onToggleSelectAll() : null,
             activeColor: Colors.orange,
           ),
-          Text(
-            '全选 ($selectedInCurrent/$currentTotal)',
-            style: const TextStyle(fontWeight: FontWeight.bold),
+          Expanded(
+            child: Text(
+              '全选 ($selectedInCurrent/$currentTotal)',
+              style: const TextStyle(fontWeight: FontWeight.bold),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
-          const Spacer(),
-          Text(
-            '已选 $totalSelectedCount 个',
-            style: TextStyle(color: Colors.grey[600], fontSize: 12),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              '已选 $totalSelectedCount 个',
+              style: TextStyle(color: Colors.grey[600], fontSize: 12),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
         ],
       ),
@@ -158,6 +176,7 @@ class ImportPreviewSelectAllBar extends StatelessWidget {
 class ImportPreviewGrenadeTile extends StatelessWidget {
   final GrenadePreviewItem grenade;
   final bool isSelected;
+  final bool enabled;
   final ValueChanged<bool> onChanged;
   final VoidCallback onPreview;
 
@@ -165,6 +184,7 @@ class ImportPreviewGrenadeTile extends StatelessWidget {
     super.key,
     required this.grenade,
     required this.isSelected,
+    this.enabled = true,
     required this.onChanged,
     required this.onPreview,
   });
@@ -174,9 +194,10 @@ class ImportPreviewGrenadeTile extends StatelessWidget {
     return Card(
       margin: const EdgeInsets.only(bottom: 8),
       child: ListTile(
+        enabled: enabled,
         leading: Checkbox(
           value: isSelected,
-          onChanged: (val) => onChanged(val == true),
+          onChanged: enabled ? (val) => onChanged(val == true) : null,
           activeColor: Colors.orange,
         ),
         title: Row(
@@ -202,10 +223,10 @@ class ImportPreviewGrenadeTile extends StatelessWidget {
         trailing: IconButton(
           icon: const Icon(Icons.visibility, color: Colors.blueAccent),
           tooltip: '预览道具',
-          onPressed: onPreview,
+          onPressed: enabled ? onPreview : null,
         ),
         dense: true,
-        onTap: () => onChanged(!isSelected),
+        onTap: enabled ? () => onChanged(!isSelected) : null,
       ),
     );
   }
@@ -290,26 +311,37 @@ class ImportPreviewEntityTombstoneTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final deletedAtText = _formatDeletedAt(item.deletedAt);
+    final payload = item.payload;
+    final tagName =
+        readJsonString(payload['tagName'], fallback: item.entityKey).trim();
+    final entityName =
+        readJsonString(payload['name'], fallback: item.entityKey).trim();
+    final areaLayerName =
+        readJsonString(payload['layerName'], fallback: 'Default').trim();
+    final groupLayerName =
+        readJsonString(payload['layerName'], fallback: '-').trim();
+    final dimension =
+        readOptionalJsonInt(payload['dimension']) ?? TagDimension.custom;
     final (icon, title, subtitle) = switch (item.entityType) {
       LanSyncEntityTombstoneType.tag => (
           Icons.sell_outlined,
-          '标签：${(item.payload['tagName'] as String? ?? item.entityKey).trim()}',
-          '${item.mapName} · ${TagDimension.getName((item.payload['dimension'] as num?)?.toInt() ?? TagDimension.custom)} · $deletedAtText',
+          '标签：$tagName',
+          '${item.mapName} · ${TagDimension.getName(dimension)} · $deletedAtText',
         ),
       LanSyncEntityTombstoneType.area => (
           Icons.polyline_outlined,
-          '区域：${(item.payload['tagName'] as String? ?? item.entityKey).trim()}',
-          '${item.mapName} / ${(item.payload['layerName'] as String? ?? 'Default').trim()} · $deletedAtText',
+          '区域：$tagName',
+          '${item.mapName} / $areaLayerName · $deletedAtText',
         ),
       LanSyncEntityTombstoneType.favoriteFolder => (
           Icons.folder_delete_outlined,
-          '收藏夹：${(item.payload['name'] as String? ?? item.entityKey).trim()}',
+          '收藏夹：$entityName',
           '${item.mapName} · $deletedAtText',
         ),
       LanSyncEntityTombstoneType.impactGroup => (
           Icons.scatter_plot_outlined,
-          '爆点分组：${(item.payload['name'] as String? ?? item.entityKey).trim()}',
-          '${item.mapName} / ${(item.payload['layerName'] as String? ?? '-').trim()} · $deletedAtText',
+          '爆点分组：$entityName',
+          '${item.mapName} / $groupLayerName · $deletedAtText',
         ),
       _ => (
           Icons.delete_outline,

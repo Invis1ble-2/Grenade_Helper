@@ -39,6 +39,10 @@ class RadarMiniMap extends StatefulWidget {
 class _RadarMiniMapState extends State<RadarMiniMap>
     with SingleTickerProviderStateMixin {
   static const double _smoothFactor = 0.35;
+  static const double _defaultWidth = 400.0;
+  static const double _defaultHeight = 150.0;
+  static const double _defaultZoom = 1.3;
+  static const double _maxDimension = 16384.0;
 
   late final Ticker _ticker;
   late List<GrenadeCluster> _cachedClusters;
@@ -47,11 +51,26 @@ class _RadarMiniMapState extends State<RadarMiniMap>
   double _animatedX = 0.5;
   double _animatedY = 0.5;
 
+  double _sanitizeRatio(double value, {double fallback = 0.5}) {
+    if (!value.isFinite) return fallback;
+    return value.clamp(0.0, 1.0);
+  }
+
+  double _sanitizeDimension(double value, double fallback) {
+    if (!value.isFinite) return fallback;
+    return value.clamp(0.0, _maxDimension);
+  }
+
+  double _sanitizeZoom(double value) {
+    if (!value.isFinite || value <= 0) return _defaultZoom;
+    return value.clamp(0.1, 20.0);
+  }
+
   @override
   void initState() {
     super.initState();
-    _animatedX = widget.crosshairX;
-    _animatedY = widget.crosshairY;
+    _animatedX = _sanitizeRatio(widget.crosshairX);
+    _animatedY = _sanitizeRatio(widget.crosshairY);
     _cachedClusters = GrenadeClusterService.buildClusters(widget.allGrenades);
     _cachedMapImageProvider = imageProviderFromPath(widget.mapAssetPath);
     _ticker = createTicker(_onTick);
@@ -72,32 +91,62 @@ class _RadarMiniMapState extends State<RadarMiniMap>
             widget.mapAssetPath.trim().isNotEmpty)) {
       _cachedMapImageProvider = imageProviderFromPath(widget.mapAssetPath);
     }
-    if ((widget.crosshairX - _animatedX).abs() >= 0.001 ||
-        (widget.crosshairY - _animatedY).abs() >= 0.001) {
+    final targetX = _sanitizeRatio(widget.crosshairX);
+    final targetY = _sanitizeRatio(widget.crosshairY);
+    if (!_animatedX.isFinite) {
+      _animatedX = targetX;
+    }
+    if (!_animatedY.isFinite) {
+      _animatedY = targetY;
+    }
+    if ((targetX - _animatedX).abs() >= 0.001 ||
+        (targetY - _animatedY).abs() >= 0.001) {
       if (!_ticker.isActive) {
         _ticker.start();
       }
     }
   }
 
+  void _stopAndResetToTarget(double targetX, double targetY) {
+    _ticker.stop();
+    if (_animatedX != targetX || _animatedY != targetY) {
+      setState(() {
+        _animatedX = targetX;
+        _animatedY = targetY;
+      });
+    }
+  }
+
   void _onTick(Duration elapsed) {
-    final dx = widget.crosshairX - _animatedX;
-    final dy = widget.crosshairY - _animatedY;
+    final targetX = _sanitizeRatio(widget.crosshairX);
+    final targetY = _sanitizeRatio(widget.crosshairY);
+    if (!_animatedX.isFinite || !_animatedY.isFinite) {
+      _stopAndResetToTarget(targetX, targetY);
+      return;
+    }
+
+    final dx = targetX - _animatedX;
+    final dy = targetY - _animatedY;
+    if (!dx.isFinite || !dy.isFinite) {
+      _stopAndResetToTarget(targetX, targetY);
+      return;
+    }
 
     if (dx.abs() < 0.001 && dy.abs() < 0.001) {
-      _ticker.stop();
-      if (_animatedX != widget.crosshairX || _animatedY != widget.crosshairY) {
-        setState(() {
-          _animatedX = widget.crosshairX;
-          _animatedY = widget.crosshairY;
-        });
-      }
+      _stopAndResetToTarget(targetX, targetY);
+      return;
+    }
+
+    final nextX = _animatedX + dx * _smoothFactor;
+    final nextY = _animatedY + dy * _smoothFactor;
+    if (!nextX.isFinite || !nextY.isFinite) {
+      _stopAndResetToTarget(targetX, targetY);
       return;
     }
 
     setState(() {
-      _animatedX += dx * _smoothFactor;
-      _animatedY += dy * _smoothFactor;
+      _animatedX = _sanitizeRatio(nextX, fallback: targetX);
+      _animatedY = _sanitizeRatio(nextY, fallback: targetY);
     });
   }
 
@@ -109,18 +158,25 @@ class _RadarMiniMapState extends State<RadarMiniMap>
 
   @override
   Widget build(BuildContext context) {
-    final dx = (widget.crosshairX - _animatedX).abs();
-    final dy = (widget.crosshairY - _animatedY).abs();
+    final safeWidth = _sanitizeDimension(widget.width, _defaultWidth);
+    final safeHeight = _sanitizeDimension(widget.height, _defaultHeight);
+    final safeZoom = _sanitizeZoom(widget.zoomLevel);
+    final targetX = _sanitizeRatio(widget.crosshairX);
+    final targetY = _sanitizeRatio(widget.crosshairY);
+    final safeAnimX = _sanitizeRatio(_animatedX, fallback: targetX);
+    final safeAnimY = _sanitizeRatio(_animatedY, fallback: targetY);
+    final dx = (targetX - safeAnimX).abs();
+    final dy = (targetY - safeAnimY).abs();
     final showPulsingDot = widget.isSnapped && dx < 0.005 && dy < 0.005;
     const double outerBorderWidth = 2.0;
     final innerWidth =
-        (widget.width - outerBorderWidth * 2).clamp(0.0, double.infinity);
+        (safeWidth - outerBorderWidth * 2).clamp(0.0, _maxDimension);
     final innerHeight =
-        (widget.height - outerBorderWidth * 2).clamp(0.0, double.infinity);
+        (safeHeight - outerBorderWidth * 2).clamp(0.0, _maxDimension);
 
     return Container(
-      width: widget.width,
-      height: widget.height,
+      width: safeWidth,
+      height: safeHeight,
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(12),
         border: Border.all(
@@ -139,16 +195,22 @@ class _RadarMiniMapState extends State<RadarMiniMap>
         borderRadius: BorderRadius.circular(10),
         child: Stack(
           children: [
-            _buildZoomedMap(_animatedX, _animatedY, innerWidth, innerHeight),
+            _buildZoomedMap(
+              safeAnimX,
+              safeAnimY,
+              innerWidth,
+              innerHeight,
+              safeZoom,
+            ),
             ...buildRadarPointWidgets(
               clusters: _cachedClusters,
               currentGrenade: widget.currentGrenade,
               isSnapped: widget.isSnapped,
-              centerX: _animatedX,
-              centerY: _animatedY,
+              centerX: safeAnimX,
+              centerY: safeAnimY,
               width: innerWidth,
               height: innerHeight,
-              zoomLevel: widget.zoomLevel,
+              zoomLevel: safeZoom,
             ),
             if (showPulsingDot)
               const Center(
@@ -180,11 +242,16 @@ class _RadarMiniMapState extends State<RadarMiniMap>
     double centerY,
     double innerWidth,
     double innerHeight,
+    double zoomLevel,
   ) {
     final mapSize = innerWidth > innerHeight ? innerWidth : innerHeight;
-    final zoomedSize = mapSize * widget.zoomLevel;
-    final offsetX = (0.5 - centerX) * zoomedSize;
-    final offsetY = (0.5 - centerY) * zoomedSize;
+    final rawZoomedSize = mapSize * zoomLevel;
+    final zoomedSize =
+        rawZoomedSize.isFinite && rawZoomedSize >= 0 ? rawZoomedSize : mapSize;
+    final rawOffsetX = (0.5 - centerX) * zoomedSize;
+    final rawOffsetY = (0.5 - centerY) * zoomedSize;
+    final offsetX = rawOffsetX.isFinite ? rawOffsetX : 0.0;
+    final offsetY = rawOffsetY.isFinite ? rawOffsetY : 0.0;
     final mapImageProvider = _cachedMapImageProvider;
 
     return SizedBox(

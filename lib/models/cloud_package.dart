@@ -30,26 +30,69 @@ class CloudPackage {
   });
 
   factory CloudPackage.fromJson(Map<String, dynamic> json) {
+    final parsed = tryFromJson(json);
+    if (parsed == null) {
+      throw const FormatException('Invalid CloudPackage payload');
+    }
+    return parsed;
+  }
+
+  static CloudPackage? tryFromJson(dynamic raw) {
+    if (raw is! Map) return null;
+    final json = Map<String, dynamic>.from(raw);
+    final id = _readNonEmptyString(json['id']);
+    final name = _readNonEmptyString(json['name']);
+    final url = _readValidHttpUrl(json['url']);
+    if (id == null || name == null || url == null) return null;
+
     return CloudPackage(
-      id: json['id'] as String,
-      name: json['name'] as String,
-      description: json['description'] as String? ?? '',
-      author: json['author'] as String? ?? '未知',
-      map: json['map'] as String?,
-      version: json['version'] as String? ?? '1.0.0',
-      updated: json['updated'] as String? ?? '',
-      url: json['url'] as String,
-      cdnUrl: json['cdnUrl'] as String?,
+      id: id,
+      name: name,
+      description: _readStringOrDefault(json['description'], ''),
+      author: _readStringOrDefault(json['author'], '未知'),
+      map: _readTrimmedNullableString(json['map']),
+      version: _readStringOrDefault(json['version'], '1.0.0'),
+      updated: _readStringOrDefault(json['updated'], ''),
+      url: url,
+      cdnUrl: _readValidHttpUrl(json['cdnUrl']),
     );
+  }
+
+  static String? _readNonEmptyString(dynamic value) {
+    if (value is! String) return null;
+    return value.trim().isEmpty ? null : value;
+  }
+
+  static String _readStringOrDefault(dynamic value, String defaultValue) {
+    return value is String ? value : defaultValue;
+  }
+
+  static String? _readTrimmedNullableString(dynamic value) {
+    if (value is! String) return null;
+    final trimmed = value.trim();
+    return trimmed.isEmpty ? null : trimmed;
+  }
+
+  static String? _readValidHttpUrl(dynamic value) {
+    if (value is! String) return null;
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) return null;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || uri.host.isEmpty) return null;
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') return null;
+    return trimmed;
   }
 
   /// 启用加速且存在有效 CDN 链接时优先返回加速地址
   String getDownloadUrl(bool useCDN) {
-    final candidate = cdnUrl;
-    if (useCDN && candidate != null && candidate.isNotEmpty) {
-      return candidate;
+    if (useCDN) {
+      final candidate = _readValidHttpUrl(cdnUrl);
+      if (candidate != null) {
+        return candidate;
+      }
     }
-    return url;
+    return _readValidHttpUrl(url) ?? url.trim();
   }
 
   Map<String, dynamic> toJson() => {
@@ -83,22 +126,28 @@ class CloudPackageIndex {
   });
 
   factory CloudPackageIndex.fromJson(Map<String, dynamic> json) {
-    final rawSources = json['sources'] as List<dynamic>?;
-    final rawPackages = json['packages'] as List<dynamic>?;
+    final rawSources = json['sources'];
+    final rawPackages = json['packages'];
+    final sources = <String>[];
+    if (rawSources is List) {
+      for (final item in rawSources) {
+        if (item is String) sources.add(item);
+      }
+    }
+    final packages = <CloudPackage>[];
+    if (rawPackages is List) {
+      for (final item in rawPackages) {
+        final pkg = CloudPackage.tryFromJson(item);
+        if (pkg != null) packages.add(pkg);
+      }
+    }
+    final rawVersion = json['version'];
+    final rawUpdated = json['updated'];
     return CloudPackageIndex(
-      version: json['version'] as int? ?? 1,
-      updated: json['updated'] as String?,
-      sources: rawSources == null
-          ? const <String>[]
-          : List<String>.unmodifiable(rawSources.map((e) => e as String)),
-      packages: rawPackages == null
-          ? const <CloudPackage>[]
-          : List<CloudPackage>.unmodifiable(
-              rawPackages.map(
-                (e) =>
-                    CloudPackage.fromJson(Map<String, dynamic>.from(e as Map)),
-              ),
-            ),
+      version: rawVersion is num ? rawVersion.toInt() : 1,
+      updated: rawUpdated is String ? rawUpdated : null,
+      sources: List<String>.unmodifiable(sources),
+      packages: List<CloudPackage>.unmodifiable(packages),
     );
   }
 }

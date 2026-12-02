@@ -277,6 +277,7 @@ class _OverlaySingleMediaItemState extends State<OverlaySingleMediaItem> {
             : ValueKey(widget.media.localPath),
         file: file,
         allowFullScreen: false,
+        enableKeyboardShortcuts: !Platform.isWindows,
       ),
     );
   }

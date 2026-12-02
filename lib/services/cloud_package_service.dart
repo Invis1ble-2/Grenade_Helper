@@ -25,7 +25,14 @@ class CloudPackageService {
   static bool _useCDN = false;
   static int _downloadSeq = 0;
   static final Map<String, http.Client> _activeClients = {};
-  static final Map<String, Set<String>> _taskKeysByUrl = {};
+  static final Map<String, Map<String, http.Client>> _taskKeysByUrl = {};
+
+  @visibleForTesting
+  static int get debugTrackedUrlCount => _taskKeysByUrl.length;
+
+  @visibleForTesting
+  static Set<String> debugTrackedTaskKeysForUrl(String url) =>
+      Set<String>.unmodifiable(_taskKeysByUrl[url]?.keys ?? const <String>[]);
 
   static bool get isUsingCDN => _useCDN;
 
@@ -50,12 +57,45 @@ class CloudPackageService {
     kIndexBaseUrl = useCDN ? kCDNIndexUrl : kGitHubIndexUrl;
   }
 
+  static void _removeUrlTaskClient(
+    String url,
+    String activeKey,
+    http.Client client,
+  ) {
+    final urlClients = _taskKeysByUrl[url];
+    if (urlClients == null || !identical(urlClients[activeKey], client)) {
+      return;
+    }
+    urlClients.remove(activeKey);
+    if (urlClients.isEmpty) {
+      _taskKeysByUrl.remove(url);
+    }
+  }
+
+  static void _removeTaskClientReferences(
+    String activeKey,
+    http.Client client,
+  ) {
+    for (final url in _taskKeysByUrl.keys.toList()) {
+      _removeUrlTaskClient(url, activeKey, client);
+    }
+  }
+
   static void cancelDownload(String urlOrTaskKey) {
-    _activeClients.remove(urlOrTaskKey)?.close();
-    final linkedKeys = _taskKeysByUrl.remove(urlOrTaskKey);
-    if (linkedKeys != null) {
-      for (final key in linkedKeys) {
-        _activeClients.remove(key)?.close();
+    final removedByKey = _activeClients.remove(urlOrTaskKey);
+    if (removedByKey != null) {
+      _removeTaskClientReferences(urlOrTaskKey, removedByKey);
+      removedByKey.close();
+    }
+    final linkedClients = _taskKeysByUrl.remove(urlOrTaskKey);
+    if (linkedClients != null) {
+      for (final entry in linkedClients.entries) {
+        final key = entry.key;
+        final expectedClient = entry.value;
+        if (identical(_activeClients[key], expectedClient)) {
+          _activeClients.remove(key);
+        }
+        expectedClient.close();
       }
     }
   }
@@ -85,6 +125,7 @@ class CloudPackageService {
   }) async {
     final activeKey =
         (taskKey != null && taskKey.trim().isNotEmpty) ? taskKey.trim() : url;
+    final hasDistinctTaskKey = activeKey != url;
     http.Client? client;
     IOSink? sink;
     Directory? workDir;
@@ -98,13 +139,19 @@ class CloudPackageService {
       client = http.Client();
       final previousClient = _activeClients[activeKey];
       _activeClients[activeKey] = client;
-      previousClient?.close();
-      if (activeKey != url) {
-        _taskKeysByUrl.putIfAbsent(url, () => <String>{}).add(activeKey);
+      if (previousClient != null) {
+        _removeTaskClientReferences(activeKey, previousClient);
+        previousClient.close();
       }
+      if (hasDistinctTaskKey) {
+        _taskKeysByUrl.putIfAbsent(
+            url, () => <String, http.Client>{})[activeKey] = client;
+      }
+      bool isCancelled() => !identical(_activeClients[activeKey], client);
 
       final response =
           await client.send(request).timeout(const Duration(seconds: 10));
+      if (isCancelled()) return null;
       debugPrint('响应状态码: ${response.statusCode}');
       if (response.statusCode != 200) {
         debugPrint('下载失败，状态码: ${response.statusCode}');
@@ -118,6 +165,7 @@ class CloudPackageService {
       }
 
       final tempDir = await getTemporaryDirectory();
+      if (isCancelled()) return null;
       final parsedUri = Uri.tryParse(url);
       final rawSegment = parsedUri != null && parsedUri.pathSegments.isNotEmpty
           ? parsedUri.pathSegments.last
@@ -129,8 +177,11 @@ class CloudPackageService {
       final uniqueDirName =
           '.dl_${DateTime.now().microsecondsSinceEpoch}_${++_downloadSeq}';
       workDir = Directory(p.join(tempDir.path, uniqueDirName));
-      if (!await workDir.exists()) {
+      final workDirExists = await workDir.exists();
+      if (isCancelled()) return null;
+      if (!workDirExists) {
         await workDir.create(recursive: true);
+        if (isCancelled()) return null;
       }
       tempPartFile = File(p.join(workDir.path, '$fileName.part'));
       sink = tempPartFile.openWrite();
@@ -138,6 +189,7 @@ class CloudPackageService {
 
       await for (final chunk
           in response.stream.timeout(const Duration(seconds: 30))) {
+        if (isCancelled()) return null;
         if (received + chunk.length > _maxRemotePackageSizeBytes) {
           debugPrint('下载失败，文件超过上限');
           return null;
@@ -145,21 +197,29 @@ class CloudPackageService {
         sink.add(chunk);
         received += chunk.length;
         onProgress?.call(received, contentLength);
+        if (isCancelled()) return null;
       }
+      if (isCancelled()) return null;
 
       await sink.flush();
+      if (isCancelled()) return null;
       await sink.close();
       sink = null;
+      if (isCancelled()) return null;
       if (contentLength > 0 && received < contentLength) {
         debugPrint('下载失败，文件大小不完整: $received / $contentLength');
         return null;
       }
 
       final targetFile = File(p.join(workDir.path, fileName));
-      if (await targetFile.exists()) {
+      final targetExists = await targetFile.exists();
+      if (isCancelled()) return null;
+      if (targetExists) {
         await targetFile.delete();
+        if (isCancelled()) return null;
       }
       await tempPartFile.rename(targetFile.path);
+      if (isCancelled()) return null;
       succeeded = true;
       return targetFile.path;
     } catch (e) {
@@ -191,14 +251,8 @@ class CloudPackageService {
         if (identical(_activeClients[activeKey], client)) {
           _activeClients.remove(activeKey);
         }
-        if (activeKey != url) {
-          final urlKeys = _taskKeysByUrl[url];
-          if (urlKeys != null) {
-            urlKeys.remove(activeKey);
-            if (urlKeys.isEmpty) {
-              _taskKeysByUrl.remove(url);
-            }
-          }
+        if (hasDistinctTaskKey) {
+          _removeUrlTaskClient(url, activeKey, client);
         }
         client.close();
       }
@@ -234,19 +288,86 @@ class CloudPackageService {
     return compareVersion(lastImportedVersion, version) >= 0;
   }
 
+  static final RegExp _digitsOnlyRegex = RegExp(r'^\d+$');
+
   static int compareVersion(String v1, String v2) {
-    final parts1 =
-        v1.split('.').map((e) => int.tryParse(e) ?? 0).toList(growable: false);
-    final parts2 =
-        v2.split('.').map((e) => int.tryParse(e) ?? 0).toList(growable: false);
-    final maxLen =
-        parts1.length > parts2.length ? parts1.length : parts2.length;
-    for (var i = 0; i < maxLen; i++) {
-      final p1 = i < parts1.length ? parts1[i] : 0;
-      final p2 = i < parts2.length ? parts2[i] : 0;
+    final parsed1 = _parseVersion(v1);
+    final parsed2 = _parseVersion(v2);
+    if (parsed1 == null && parsed2 == null) return 0;
+    if (parsed1 == null) return -1;
+    if (parsed2 == null) return 1;
+
+    final maxCoreLen = parsed1.coreParts.length > parsed2.coreParts.length
+        ? parsed1.coreParts.length
+        : parsed2.coreParts.length;
+    for (var i = 0; i < maxCoreLen; i++) {
+      final p1 = i < parsed1.coreParts.length ? parsed1.coreParts[i] : 0;
+      final p2 = i < parsed2.coreParts.length ? parsed2.coreParts[i] : 0;
       if (p1 != p2) return p1 > p2 ? 1 : -1;
     }
-    return 0;
+
+    final pre1 = parsed1.prereleaseParts;
+    final pre2 = parsed2.prereleaseParts;
+    if (pre1.isEmpty && pre2.isEmpty) return 0;
+    if (pre1.isEmpty) return 1;
+    if (pre2.isEmpty) return -1;
+
+    final minPreLen = pre1.length < pre2.length ? pre1.length : pre2.length;
+    for (var i = 0; i < minPreLen; i++) {
+      final seg1 = pre1[i];
+      final seg2 = pre2[i];
+      final isNum1 = _digitsOnlyRegex.hasMatch(seg1);
+      final isNum2 = _digitsOnlyRegex.hasMatch(seg2);
+      if (isNum1 && isNum2) {
+        final cmp = BigInt.parse(seg1).compareTo(BigInt.parse(seg2));
+        if (cmp != 0) return cmp > 0 ? 1 : -1;
+      } else if (isNum1 != isNum2) {
+        return isNum1 ? -1 : 1;
+      } else {
+        final cmp = seg1.compareTo(seg2);
+        if (cmp != 0) return cmp > 0 ? 1 : -1;
+      }
+    }
+    return pre1.length.compareTo(pre2.length).sign;
+  }
+
+  static ({List<int> coreParts, List<String> prereleaseParts})? _parseVersion(
+    String version,
+  ) {
+    var normalized = version.trim();
+    if (normalized.isEmpty) return null;
+    if (normalized.startsWith('v') || normalized.startsWith('V')) {
+      normalized = normalized.substring(1).trim();
+    }
+    final buildIndex = normalized.indexOf('+');
+    if (buildIndex != -1) {
+      normalized = normalized.substring(0, buildIndex);
+    }
+    if (normalized.isEmpty) return null;
+
+    final dashIndex = normalized.indexOf('-');
+    final String coreRaw;
+    final List<String> prereleaseParts;
+    if (dashIndex != -1) {
+      coreRaw = normalized.substring(0, dashIndex);
+      final preRaw = normalized.substring(dashIndex + 1);
+      if (preRaw.isEmpty) return null;
+      prereleaseParts = preRaw.split('.');
+      if (prereleaseParts.any((part) => part.isEmpty)) return null;
+    } else {
+      coreRaw = normalized;
+      prereleaseParts = const [];
+    }
+
+    if (coreRaw.isEmpty) return null;
+    final coreParts = <int>[];
+    for (final part in coreRaw.split('.')) {
+      if (!_digitsOnlyRegex.hasMatch(part)) return null;
+      final parsed = int.tryParse(part);
+      if (parsed == null) return null;
+      coreParts.add(parsed);
+    }
+    return (coreParts: coreParts, prereleaseParts: prereleaseParts);
   }
 
   static Future<void> markPackageImported(

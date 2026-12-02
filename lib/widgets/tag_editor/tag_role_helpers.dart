@@ -1,5 +1,6 @@
 import '../../models.dart';
 import '../../models/tag.dart';
+import '../../services/tag/tag_preset_resolver.dart';
 
 const List<int> _tagDimensionDisplayOrder = <int>[
   TagDimension.role,
@@ -18,14 +19,14 @@ int _tagDimensionRank(int dimension) {
 /// 将阵营标签映射为对应的 [TeamType] 值；非阵营或未识别标签返回 null。
 int? roleTagToTeamType(Tag tag) {
   if (tag.dimension != TagDimension.role) return null;
-  switch (tag.name.trim().toUpperCase()) {
+  switch (normalizeTagName(tag.name)) {
     case '通用':
       return TeamType.all;
-    case 'CT方':
-    case 'CT':
+    case 'ct方':
+    case 'ct':
       return TeamType.ct;
-    case 'T方':
-    case 'T':
+    case 't方':
+    case 't':
       return TeamType.t;
     default:
       return null;
@@ -79,23 +80,25 @@ List<Tag> sortTagsForDisplay(List<Tag> tags) {
   return sorted;
 }
 
-/// 统一解析道具展示的标签 ID，仅归一化阵营标签而不静默写库。
+/// 统一解析道具展示的标签 ID，过滤孤儿 ID 并归一化阵营标签而不静默写库。
 Set<int> resolveDisplayedTagIds({
   required List<Tag> allTags,
   required Set<int> selectedIds,
   required int? grenadeTeam,
 }) {
+  final validTagIds = {for (final tag in allTags) tag.id};
+  final validSelectedIds = selectedIds.where(validTagIds.contains).toSet();
   final roleTags = allTags.where(isRoleTeamTag).toList();
-  if (roleTags.isEmpty) return Set<int>.from(selectedIds);
+  if (roleTags.isEmpty) return validSelectedIds;
   final roleById = {for (final tag in roleTags) tag.id: tag};
-  final selectedRoleIds = selectedIds.where(roleById.containsKey).toSet();
+  final selectedRoleIds = validSelectedIds.where(roleById.containsKey).toSet();
   final expectedTeam = normalizeRoleTeam(grenadeTeam);
   final singleRole =
       selectedRoleIds.length == 1 ? roleById[selectedRoleIds.first] : null;
   if (singleRole != null && roleTagToTeamType(singleRole) == expectedTeam) {
-    return Set<int>.from(selectedIds);
+    return validSelectedIds;
   }
-  final adjusted = Set<int>.from(selectedIds)..removeAll(roleById.keys);
+  final adjusted = validSelectedIds..removeAll(roleById.keys);
   final targetRoleTag = findRoleTagByTeam(roleTags, expectedTeam);
   if (targetRoleTag != null) {
     adjusted.add(targetRoleTag.id);

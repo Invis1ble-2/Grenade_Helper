@@ -133,8 +133,8 @@ class PackageImportEntityUpserter {
           name: shared.name.isEmpty ? normalizedNameKey : shared.name,
           nameKey: normalizedNameKey,
           sortOrder: shared.sortOrder,
-          created: DateTime.fromMillisecondsSinceEpoch(shared.createdAt),
-          updated: DateTime.fromMillisecondsSinceEpoch(shared.updatedAt),
+          created: readSafeDateTimeFromMs(shared.createdAt),
+          updated: readSafeDateTimeFromMs(shared.updatedAt),
         );
         toCreate.add(created);
         foldersByMapIdAndNameKey[localKey] = created;
@@ -154,7 +154,7 @@ class PackageImportEntityUpserter {
         local.name = nextName;
         local.nameKey = normalizedNameKey;
         local.sortOrder = shared.sortOrder;
-        local.updatedAt = DateTime.fromMillisecondsSinceEpoch(shared.updatedAt);
+        local.updatedAt = readSafeDateTimeFromMs(shared.updatedAt);
         toUpdate.add(local);
       }
     }
@@ -343,8 +343,7 @@ class PackageImportEntityUpserter {
           local.name = shared.name;
           local.impactXRatio = shared.impactXRatio;
           local.impactYRatio = shared.impactYRatio;
-          local.updatedAt =
-              DateTime.fromMillisecondsSinceEpoch(shared.updatedAt);
+          local.updatedAt = readSafeDateTimeFromMs(shared.updatedAt);
           toUpdate.add(local);
         }
         continue;
@@ -357,8 +356,8 @@ class PackageImportEntityUpserter {
         impactXRatio: shared.impactXRatio,
         impactYRatio: shared.impactYRatio,
         layerId: layer.id,
-        created: DateTime.fromMillisecondsSinceEpoch(shared.createdAt),
-        updated: DateTime.fromMillisecondsSinceEpoch(shared.updatedAt),
+        created: readSafeDateTimeFromMs(shared.createdAt),
+        updated: readSafeDateTimeFromMs(shared.updatedAt),
       );
       toCreate.add(created);
       localBySemanticKey[entry.key] = created;
@@ -416,7 +415,7 @@ class PackageImportEntityUpserter {
             !selectedUniqueIds.contains(item.uniqueId)) {
           continue;
         }
-        final rawItemMap = (item.rawData['mapName'] as String?)?.trim() ?? '';
+        final rawItemMap = readTrimmedJsonString(item.rawData['mapName']);
         final itemMap = rawItemMap.isNotEmpty
             ? rawItemMap
             : (item.mapName.trim().isNotEmpty
@@ -599,7 +598,7 @@ class PackageImportEntityUpserter {
       target.colorValue = shared.colorValue;
       target.groupName = shared.groupName;
       target.isSystem = shared.isSystem;
-      target.updatedAt = DateTime.fromMillisecondsSinceEpoch(shared.updatedAt);
+      target.updatedAt = readSafeDateTimeFromMs(shared.updatedAt);
       final newSemanticKey =
           semanticTagKey(mapId, target.dimension, target.name);
       if (oldSemanticKey != newSemanticKey) {
@@ -617,6 +616,15 @@ class PackageImportEntityUpserter {
     final tagsNeedingAreaSync = <Tag>[];
     final demotedAreaTags =
         <({Tag tag, bool wasSystemArea, String prevUuid})>[];
+    final originalTagMetaById = <int,
+        ({
+          String name,
+          int dimension,
+          int colorValue,
+          bool wasArea,
+          bool wasSystemArea,
+          String prevUuid,
+        })>{};
     final demotedSystemTags = <({int mapId, String oldUuid})>[];
     final tagIdByUuid = <String, int>{};
 
@@ -638,6 +646,19 @@ class PackageImportEntityUpserter {
       final wasSystem = target.isSystem;
       final wasArea = target.dimension == TagDimension.area;
       final wasSystemArea = wasSystem && wasArea;
+      if (!isPendingCreate && target.id != Isar.autoIncrement) {
+        originalTagMetaById.putIfAbsent(
+          target.id,
+          () => (
+            name: target.name,
+            dimension: target.dimension,
+            colorValue: target.colorValue,
+            wasArea: wasArea,
+            wasSystemArea: wasSystemArea,
+            prevUuid: prevUuid,
+          ),
+        );
+      }
       final nameOrColorChanged =
           target.name != shared.name || target.colorValue != shared.colorValue;
       applySharedFieldsAndSyncSemantic(target, shared, mapId);
@@ -696,11 +717,14 @@ class PackageImportEntityUpserter {
         claimedLocalTagIds.add(localByUuid.id);
         liveTagById[localByUuid.id] = localByUuid;
       }
-      final shouldApplyShared = resolution ==
-              ImportTagConflictResolution.shared ||
-          (resolution == null &&
-              sharedUpdatedAt > localByUuid.updatedAt.millisecondsSinceEpoch &&
-              isTagDifferent(localByUuid, shared));
+      final isTamperingProtectedRole =
+          isTamperingProtectedBuiltinRoleTag(localByUuid, shared);
+      final shouldApplyShared = !isTamperingProtectedRole &&
+          (resolution == ImportTagConflictResolution.shared ||
+              (resolution == null &&
+                  sharedUpdatedAt >
+                      localByUuid.updatedAt.millisecondsSinceEpoch &&
+                  isTagDifferent(localByUuid, shared)));
       if (shouldApplyShared &&
           shouldApplyIncomingUpdate(
             sharedUpdatedAtMs: sharedUpdatedAt,
@@ -816,7 +840,11 @@ class PackageImportEntityUpserter {
           );
           if (occKey != key) continue;
 
-          if (occupant.updatedAt.isAfter(winner.updatedAt)) {
+          final occupantProtected = isProtectedBuiltinRoleTag(occupant);
+          final winnerProtected = isProtectedBuiltinRoleTag(winner);
+          if ((occupantProtected && !winnerProtected) ||
+              (occupantProtected == winnerProtected &&
+                  occupant.updatedAt.isAfter(winner.updatedAt))) {
             mergedFromIds.add(winner.id);
             tagMerges.add((fromTag: winner, toTag: occupant));
             redirectMergedTagReferences(
@@ -859,6 +887,10 @@ class PackageImportEntityUpserter {
       final semanticTag = context.localBySemantic[semanticKey];
       if (semanticTag != null) {
         final isPendingCreate = semanticTag.id == Isar.autoIncrement;
+        if (!isPendingCreate && isProtectedBuiltinRoleTag(semanticTag)) {
+          recordTagIdMapping(mapName, tagUuid, semanticTag.id);
+          continue;
+        }
         if (!isPendingCreate && claimedLocalTagIds.contains(semanticTag.id)) {
           recordTagIdMapping(mapName, tagUuid, semanticTag.id);
           continue;
@@ -937,6 +969,17 @@ class PackageImportEntityUpserter {
         continue;
       }
 
+      final existingBuiltinRole = findProtectedBuiltinRoleTagForShared(
+        (liveTagIdsByMapId[map.id] ?? const <int>[])
+            .map((id) => liveTagById[id])
+            .whereType<Tag>(),
+        shared,
+      );
+      if (existingBuiltinRole != null) {
+        recordTagIdMapping(mapName, tagUuid, existingBuiltinRole.id);
+        continue;
+      }
+
       // UUID 被他图占用时分配新的随机 UUID，防止跨图冲突
       var assignedUuid = tagUuid;
       if (isOccupiedByOtherMap(assignedUuid, map.id) ||
@@ -956,7 +999,7 @@ class PackageImportEntityUpserter {
         isSystem: shared.isSystem,
         sortOrder: 0,
         mapId: map.id,
-        updated: DateTime.fromMillisecondsSinceEpoch(sharedUpdatedAt),
+        updated: readSafeDateTimeFromMs(sharedUpdatedAt),
       );
       toCreate.add(newTag);
       createdMappings.add((mapName: mapName, sharedUuid: tagUuid, tag: newTag));
@@ -967,11 +1010,14 @@ class PackageImportEntityUpserter {
     final demotedAreaTagIds = <int>{};
     final builtinAreaKeysToMark =
         <({int mapId, String uuid, String layerName})>[];
-    final hasMergedSystemAreaDrops = tagMerges.any((m) =>
-        m.toTag.dimension != TagDimension.area &&
-        m.fromTag.isSystem &&
-        m.fromTag.dimension == TagDimension.area &&
-        m.fromTag.tagUuid.trim().isNotEmpty);
+    final hasMergedSystemAreaDrops = tagMerges.any((m) {
+      if (m.toTag.dimension == TagDimension.area) return false;
+      final orig = originalTagMetaById[m.fromTag.id];
+      final wasSystemArea = orig?.wasSystemArea ??
+          (m.fromTag.isSystem && m.fromTag.dimension == TagDimension.area);
+      final prevUuid = (orig?.prevUuid ?? m.fromTag.tagUuid).trim();
+      return wasSystemArea && prevUuid.isNotEmpty;
+    });
     final layerNameById = <int, String>{};
     final mapByIdCache = <int, GameMap?>{};
     Future<String> resolveLayerName(int mapId, int? layerId) async {
@@ -1040,10 +1086,11 @@ class PackageImportEntityUpserter {
       for (final merge in tagMerges) {
         if (merge.toTag.dimension == TagDimension.area) continue;
         final fromTag = merge.fromTag;
-        if (!fromTag.isSystem || fromTag.dimension != TagDimension.area) {
-          continue;
-        }
-        final prevUuid = fromTag.tagUuid.trim();
+        final orig = originalTagMetaById[fromTag.id];
+        final wasSystemArea = orig?.wasSystemArea ??
+            (fromTag.isSystem && fromTag.dimension == TagDimension.area);
+        if (!wasSystemArea) continue;
+        final prevUuid = (orig?.prevUuid ?? fromTag.tagUuid).trim();
         if (prevUuid.isEmpty) continue;
         await collectBuiltinAreaKeys(fromTag.id, prevUuid);
       }
@@ -1061,20 +1108,22 @@ class PackageImportEntityUpserter {
     })>[];
     for (final merge in tagMerges) {
       final fromTag = merge.fromTag;
-      final oldUuid = fromTag.tagUuid.trim();
+      final orig = originalTagMetaById[fromTag.id];
+      final oldUuid = (orig?.prevUuid ?? fromTag.tagUuid).trim();
       final finalSurvivor = resolveFinalTagTarget(merge.toTag);
       if (oldUuid.isEmpty || oldUuid == finalSurvivor.tagUuid.trim()) continue;
-      final preAreas = fromTag.dimension == TagDimension.area
+      final wasArea = orig?.wasArea ?? (fromTag.dimension == TagDimension.area);
+      final preAreas = wasArea
           ? await loadPreMergeAreaLayers(fromTag.id)
           : const <({int? layerId, String layerName})>[];
       preMergeObsoleteRecords.add((
         survivor: finalSurvivor,
         mapId: fromTag.mapId,
         oldUuid: oldUuid,
-        oldName: fromTag.name,
-        oldDimension: fromTag.dimension,
-        oldColorValue: fromTag.colorValue,
-        wasArea: fromTag.dimension == TagDimension.area,
+        oldName: orig?.name ?? fromTag.name,
+        oldDimension: orig?.dimension ?? fromTag.dimension,
+        oldColorValue: orig?.colorValue ?? fromTag.colorValue,
+        wasArea: wasArea,
         areas: preAreas,
       ));
     }
@@ -1158,13 +1207,21 @@ class PackageImportEntityUpserter {
             final toAreas =
                 await isar.mapAreas.filter().tagIdEqualTo(toTag.id).findAll();
             if (fromAreas.isNotEmpty || toAreas.isNotEmpty) {
+              bool shouldReplaceArea(MapArea candidate, MapArea existing) {
+                if (candidate.updatedAt.isAfter(existing.updatedAt)) return true;
+                if (candidate.updatedAt.isAtSameMomentAs(existing.updatedAt)) {
+                  return candidate.id > existing.id;
+                }
+                return false;
+              }
+
               final toAreaByLayerId = <int?, MapArea>{};
               final areaIdsToDelete = <int>{};
               for (final area in toAreas) {
                 final existing = toAreaByLayerId[area.layerId];
                 if (existing == null) {
                   toAreaByLayerId[area.layerId] = area;
-                } else if (area.updatedAt.isAfter(existing.updatedAt)) {
+                } else if (shouldReplaceArea(area, existing)) {
                   areaIdsToDelete.add(existing.id);
                   toAreaByLayerId[area.layerId] = area;
                 } else {
@@ -1181,7 +1238,7 @@ class PackageImportEntityUpserter {
                   fromArea.colorValue = toTag.colorValue;
                   toAreaByLayerId[fromArea.layerId] = fromArea;
                   areasToPut.add(fromArea);
-                } else if (fromArea.updatedAt.isAfter(existing.updatedAt)) {
+                } else if (shouldReplaceArea(fromArea, existing)) {
                   areaIdsToDelete.add(existing.id);
                   areasToPut.removeWhere((a) => a.id == existing.id);
                   fromArea.tagId = toTag.id;
@@ -1376,8 +1433,11 @@ class PackageImportEntityUpserter {
       }
     }
 
-    onChangedCount
-        ?.call(toPut.map((e) => e.id).toSet().length + toCreate.length);
+    final changedTagIds = <int>{
+      ...toPut.map((e) => e.id),
+      for (final merge in tagMerges) merge.fromTag.id,
+    };
+    onChangedCount?.call(changedTagIds.length + toCreate.length);
     return tagIdByUuid;
   }
 
@@ -1528,8 +1588,8 @@ class PackageImportEntityUpserter {
               mapId: map.id,
               layerId: layerId,
               tagId: tagId,
-              createdAt: DateTime.fromMillisecondsSinceEpoch(shared.createdAt),
-              updated: DateTime.fromMillisecondsSinceEpoch(shared.updatedAt),
+              createdAt: readSafeDateTimeFromMs(shared.createdAt),
+              updated: readSafeDateTimeFromMs(shared.updatedAt),
             );
             putAreas.add(created);
             phase1Entries
@@ -1546,12 +1606,11 @@ class PackageImportEntityUpserter {
           final target = sameLayer.first;
           final resolution =
               areaResolutions[scopedKey] ?? areaResolutions[shared.tagUuid];
-          final isEquivalent = isSharedAreaEquivalent(target, shared);
+          final isEquivalent = isSharedAreaGeometryEquivalent(target, shared);
           if (isEquivalent) {
             if (resolution != ImportAreaConflictResolution.keepLocal &&
                 shared.updatedAt > target.updatedAt.millisecondsSinceEpoch) {
-              target.updatedAt =
-                  DateTime.fromMillisecondsSinceEpoch(shared.updatedAt);
+              target.updatedAt = readSafeDateTimeFromMs(shared.updatedAt);
               putAreas.add(target);
               phase1Entries.add((
                 area: target,
@@ -1583,8 +1642,7 @@ class PackageImportEntityUpserter {
           target.name = finalTag.name;
           target.colorValue = finalTag.colorValue;
           target.strokes = shared.strokes;
-          target.updatedAt =
-              DateTime.fromMillisecondsSinceEpoch(shared.updatedAt);
+          target.updatedAt = readSafeDateTimeFromMs(shared.updatedAt);
           putAreas.add(target);
           phase1Entries.add((area: target, isNew: false, countAsChange: true));
           recordRestoredBuiltinArea(map.id, finalTag, layer);

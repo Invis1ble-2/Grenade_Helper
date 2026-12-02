@@ -9,6 +9,7 @@ import '../../services/settings/hotkey_models.dart'
 import '../../services/settings_service.dart';
 import '../../services/windows_navigation_polling_service.dart';
 import '../../widgets/map_icon.dart';
+import 'settings_data_dialogs.dart' show DialogCloseGuard;
 
 /// 地图选项图标与名称标签
 class SettingsMapDropdownLabel extends StatelessWidget {
@@ -27,12 +28,14 @@ class SettingsMapDropdownLabel extends StatelessWidget {
       children: [
         MapIcon(path: iconPath, size: 20),
         const SizedBox(width: 10),
-        ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 220),
-          child: Text(
-            text,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
+        Flexible(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 220),
+            child: Text(
+              text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
         ),
       ],
@@ -68,6 +71,7 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
   LogicalKeyboardKey? _consumedKeyPendingUp;
   bool _isListening = false;
   bool _isSaving = false;
+  final DialogCloseGuard _closeGuard = DialogCloseGuard();
   String? _errorText;
 
   @override
@@ -175,6 +179,7 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
     return PopScope(
       canPop: !_isSaving,
       child: AlertDialog(
+        scrollable: true,
         title: Text('设置快捷键: ${widget.label}'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -188,7 +193,15 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
               focusNode: _focusNode,
               autofocus: true,
               onFocusChange: (hasFocus) {
-                if (!hasFocus) _consumedKeyPendingUp = null;
+                if (hasFocus) return;
+                _consumedKeyPendingUp = null;
+                if (!_isListening) return;
+                // 失焦时退出监听态，退场卸载期避免调用 setState
+                if (mounted) {
+                  setState(() => _setListening(false));
+                } else {
+                  _setListening(false);
+                }
               },
               onKeyEvent: _handleKeyEvent,
               child: GestureDetector(
@@ -257,30 +270,42 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
         ),
         actions: [
           TextButton(
-            onPressed: _isSaving ? null : () => Navigator.pop(context),
+            onPressed: _isSaving ? null : () => _closeGuard.pop(context),
             child: const Text('取消'),
           ),
           ElevatedButton(
             onPressed: _newConfig != null && !_isSaving
                 ? () async {
+                    if (_isSaving || !_closeGuard.canClose(context)) return;
                     setState(() {
                       _setListening(false);
                       _isSaving = true;
                       _errorText = null;
                     });
 
-                    final error = await widget.onSave(_newConfig!);
-                    if (!mounted || !context.mounted) return;
+                    var saveCompleted = false;
+                    try {
+                      final error = await widget.onSave(_newConfig!);
+                      saveCompleted = true;
+                      if (!mounted || !context.mounted) return;
 
-                    if (error == null) {
-                      Navigator.pop(context);
-                      return;
+                      if (error == null) {
+                        final closed = _closeGuard.dismissSelf(context);
+                        if (!closed && mounted) {
+                          setState(() => _isSaving = false);
+                        }
+                        return;
+                      }
+
+                      setState(() {
+                        _isSaving = false;
+                        _errorText = error;
+                      });
+                    } finally {
+                      if (!saveCompleted && mounted) {
+                        setState(() => _isSaving = false);
+                      }
                     }
-
-                    setState(() {
-                      _isSaving = false;
-                      _errorText = error;
-                    });
                   }
                 : null,
             child: _isSaving

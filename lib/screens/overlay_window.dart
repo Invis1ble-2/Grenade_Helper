@@ -6,6 +6,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../bootstrap/overlay_process_bootstrap.dart'
+    show
+        currentOverlayWindowDpr,
+        enumerateWindowsDisplayMonitors,
+        normalizeOverlayPositionForStorage,
+        resolveOverlayPlacement;
 import '../models.dart';
 import '../models/overlay_snapshot.dart';
 import '../services/overlay_state_service.dart';
@@ -26,6 +32,7 @@ class OverlayWindow extends StatefulWidget {
   final AsyncCallback onMinimize;
   final VoidCallback onStartDrag;
   final ValueChanged<int>? onNavSpeedChanged;
+  final bool? interceptLocalKeysOverride;
 
   const OverlayWindow({
     super.key,
@@ -36,6 +43,7 @@ class OverlayWindow extends StatefulWidget {
     required this.onMinimize,
     required this.onStartDrag,
     this.onNavSpeedChanged,
+    this.interceptLocalKeysOverride,
   });
 
   @override
@@ -50,6 +58,7 @@ class OverlayWindowState extends State<OverlayWindow> {
   bool _isMediaFullscreenPreview = false;
   Future<void>? _fullscreenTransitionFuture;
   Rect? _normalWindowBoundsBeforePreview;
+  double? _normalWindowBoundsDprBeforePreview;
   int? _sizeIndexBeforePreview;
 
   @override
@@ -65,15 +74,31 @@ class OverlayWindowState extends State<OverlayWindow> {
   void didUpdateWidget(OverlayWindow oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.overlayState != widget.overlayState) {
+      final hasActiveFullscreenLock =
+          _isMediaFullscreenPreview || _fullscreenTransitionFuture != null;
+      final shouldLockNavigation =
+          _isMediaFullscreenPreview || oldWidget.overlayState.navigationLocked;
       oldWidget.overlayState.removeListener(_onStateChanged);
       oldWidget.overlayState.setVideoTogglePlayPauseCallback(null);
+      // 切换状态实例前停止旧状态导航并迁移全屏预览锁
+      oldWidget.overlayState.stopAllNavigation();
+      if (hasActiveFullscreenLock) {
+        oldWidget.overlayState.setFullscreenPreviewActive(false);
+        oldWidget.overlayState.setNavigationLocked(false);
+        widget.overlayState.setFullscreenPreviewActive(true);
+        if (shouldLockNavigation) {
+          widget.overlayState.setNavigationLocked(true);
+        }
+      }
       widget.overlayState.addListener(_onStateChanged);
       widget.overlayState.setVideoTogglePlayPauseCallback(_handleVideoToggle);
     }
-    if (oldWidget.isVisible &&
-        !widget.isVisible &&
-        (_isMediaFullscreenPreview || _fullscreenTransitionFuture != null)) {
-      unawaited(exitFullscreenPreviewIfNeeded());
+    if (oldWidget.isVisible && !widget.isVisible) {
+      // 隐藏浮窗时立即停止方向导航，防止无焦点场景继续空跑
+      widget.overlayState.stopAllNavigation();
+      if (_isMediaFullscreenPreview || _fullscreenTransitionFuture != null) {
+        unawaited(exitFullscreenPreviewIfNeeded());
+      }
     }
   }
 
@@ -124,6 +149,14 @@ class OverlayWindowState extends State<OverlayWindow> {
     return null;
   }
 
+  double? get persistedWindowDpr {
+    if ((_isMediaFullscreenPreview || _fullscreenTransitionFuture != null) &&
+        _normalWindowBoundsBeforePreview != null) {
+      return _normalWindowBoundsDprBeforePreview;
+    }
+    return null;
+  }
+
   bool get blocksDirectionalNavigation => _isMediaFullscreenPreview;
 
   Future<void> pauseActiveVideoPlayback() async {
@@ -148,11 +181,23 @@ class OverlayWindowState extends State<OverlayWindow> {
       return const TickerMode(enabled: false, child: SizedBox.shrink());
     }
     final state = widget.overlayState;
-    return KeyboardListener(
-      focusNode: _focusNode,
-      autofocus: true,
-      onKeyEvent: _handleKeyEvent,
-      child: Material(
+    final interceptLocalKeys =
+        widget.interceptLocalKeysOverride ?? Platform.isWindows;
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      onKeyEvent: (node, event) {
+        if (interceptLocalKeys) return KeyEventResult.handled;
+        return KeyEventResult.ignored;
+      },
+      child: KeyboardListener(
+        focusNode: _focusNode,
+        autofocus: true,
+        onKeyEvent: (event) {
+          if (interceptLocalKeys) return;
+          _handleKeyEvent(event);
+        },
+        child: Material(
         color: Colors.transparent,
         child: _isMediaFullscreenPreview
             ? OverlayFullscreenPreview(
@@ -165,7 +210,8 @@ class OverlayWindowState extends State<OverlayWindow> {
                     unawaited(exitFullscreenPreviewIfNeeded()),
               )
             : Opacity(
-                opacity: state.overlayOpacity,
+                opacity:
+                    OverlayStateService.normalizeOpacity(state.overlayOpacity),
                 child: Container(
                   decoration: BoxDecoration(
                     color: const Color(0xFF1B1E23),
@@ -211,6 +257,7 @@ class OverlayWindowState extends State<OverlayWindow> {
                   ),
                 ),
               ),
+        ),
       ),
     );
   }
@@ -250,7 +297,6 @@ class OverlayWindowState extends State<OverlayWindow> {
   }
 
   void _handleKeyEvent(KeyEvent event) {
-    if (Platform.isWindows) return;
     final key = event.logicalKey;
     final keyboard = HardwareKeyboard.instance;
     final hasAlt = keyboard.isAltPressed;
@@ -287,7 +333,11 @@ class OverlayWindowState extends State<OverlayWindow> {
     );
     if (navDirection != null) {
       if (_isMediaFullscreenPreview) return;
-      widget.overlayState.startNavigation(navDirection, useHeartbeat: false);
+      widget.overlayState.startNavigation(
+        navDirection,
+        useHeartbeat: false,
+        isRepeat: event is KeyRepeatEvent,
+      );
       return;
     }
 
@@ -436,6 +486,7 @@ class OverlayWindowState extends State<OverlayWindow> {
       }
 
       final prevBounds = _normalWindowBoundsBeforePreview;
+      final prevBoundsDpr = _normalWindowBoundsDprBeforePreview;
       final prevSizeIndex = _sizeIndexBeforePreview;
       final currentSizeIndex = widget.overlayState.overlaySizeIndex;
       var restoreBounds = prevBounds;
@@ -451,15 +502,12 @@ class OverlayWindowState extends State<OverlayWindow> {
         );
       }
       if (restoreBounds != null) {
-        try {
-          await windowManager.setBounds(restoreBounds);
-        } catch (e) {
-          debugPrint('[OverlayWindow] Failed to restore window bounds: $e');
-        }
+        await _restoreWindowBoundsSafely(restoreBounds, prevBoundsDpr);
       }
       widget.overlayState.setFullscreenPreviewActive(false);
       widget.overlayState.setNavigationLocked(false);
       _normalWindowBoundsBeforePreview = null;
+      _normalWindowBoundsDprBeforePreview = null;
       _sizeIndexBeforePreview = null;
       if (mounted) {
         setState(() {
@@ -483,6 +531,7 @@ class OverlayWindowState extends State<OverlayWindow> {
     try {
       _sizeIndexBeforePreview = entrySizeIndex;
       widget.overlayState.setFullscreenPreviewActive(true);
+      _normalWindowBoundsDprBeforePreview ??= currentOverlayWindowDpr();
       _normalWindowBoundsBeforePreview ??= await windowManager.getBounds();
       if (!mounted || !widget.isVisible) {
         _resetFullscreenPreviewState();
@@ -493,8 +542,22 @@ class OverlayWindowState extends State<OverlayWindow> {
       await windowManager.setFullScreen(true);
 
       if (!mounted || !widget.isVisible) {
-        // 异步等待原生全屏期间组件已卸载或不可见，立即回退原生全屏状态
-        unawaited(windowManager.setFullScreen(false).catchError((Object _) {}));
+        // 异步等待原生全屏期间组件已卸载或不可见，回退全屏并恢复原窗口 bounds
+        final savedNormalBounds = _normalWindowBoundsBeforePreview;
+        final savedNormalBoundsDpr = _normalWindowBoundsDprBeforePreview;
+        try {
+          await windowManager.setFullScreen(false);
+        } catch (e) {
+          debugPrint(
+            '[OverlayWindow] Failed to revert media fullscreen preview: $e',
+          );
+        }
+        if (savedNormalBounds != null) {
+          await _restoreWindowBoundsSafely(
+            savedNormalBounds,
+            savedNormalBoundsDpr,
+          );
+        }
         _resetFullscreenPreviewState();
         await _compensateOverlaySizeIfNeeded(entrySizeIndex);
         return false;
@@ -518,7 +581,63 @@ class OverlayWindowState extends State<OverlayWindow> {
     }
   }
 
+  Future<void> _restoreWindowBoundsSafely(
+    Rect restoreBounds,
+    double? recordedDpr,
+  ) async {
+    try {
+      final monitors = enumerateWindowsDisplayMonitors();
+      if (monitors.isEmpty) {
+        await windowManager.setBounds(restoreBounds);
+        return;
+      }
+      final currentDpr = currentOverlayWindowDpr();
+      final sourceDpr =
+          (recordedDpr != null && recordedDpr.isFinite && recordedDpr > 0)
+              ? recordedDpr
+              : currentDpr;
+      final normalized = normalizeOverlayPositionForStorage(
+        logicalPosition: restoreBounds.topLeft,
+        currentWindowDpr: sourceDpr,
+        monitors: monitors,
+      );
+      final placement = resolveOverlayPlacement(
+        normalizedPosition: normalized,
+        logicalSize: restoreBounds.size,
+        monitors: monitors,
+        fallbackDpr: sourceDpr,
+      );
+      if (!placement.wasClamped) {
+        await windowManager.setBounds(restoreBounds);
+        return;
+      }
+      final safeBounds = Rect.fromLTWH(
+        placement.physicalPosition.dx / currentDpr,
+        placement.physicalPosition.dy / currentDpr,
+        restoreBounds.width,
+        restoreBounds.height,
+      );
+      await windowManager.setBounds(safeBounds);
+      if ((placement.targetDpr - currentDpr).abs() > 0.001) {
+        await Future<void>.delayed(Duration.zero);
+        final postMoveDpr = currentOverlayWindowDpr();
+        final scaleFactor = placement.targetDpr / postMoveDpr;
+        await windowManager.setSize(Size(
+          restoreBounds.width * scaleFactor,
+          restoreBounds.height * scaleFactor,
+        ));
+        await windowManager.setPosition(Offset(
+          placement.physicalPosition.dx / postMoveDpr,
+          placement.physicalPosition.dy / postMoveDpr,
+        ));
+      }
+    } catch (e) {
+      debugPrint('[OverlayWindow] Failed to restore window bounds: $e');
+    }
+  }
+
   Future<void> _compensateOverlaySizeIfNeeded(int? expectedSizeIndex) async {
+    if (!mounted) return;
     final latestSizeIndex = widget.overlayState.overlaySizeIndex;
     if (expectedSizeIndex != latestSizeIndex) {
       await widget.overlayState.setOverlaySize(latestSizeIndex);
@@ -529,6 +648,7 @@ class OverlayWindowState extends State<OverlayWindow> {
     widget.overlayState.setFullscreenPreviewActive(false);
     widget.overlayState.setNavigationLocked(false);
     _normalWindowBoundsBeforePreview = null;
+    _normalWindowBoundsDprBeforePreview = null;
     _sizeIndexBeforePreview = null;
     _isMediaFullscreenPreview = false;
   }

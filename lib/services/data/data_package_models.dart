@@ -38,7 +38,7 @@ class PackageManifestFileEntry {
     return PackageManifestFileEntry(
       path: (json['path'] is String ? json['path'] as String : '').trim(),
       kind: (json['kind'] is String ? json['kind'] as String : '').trim(),
-      sizeBytes: (json['sizeBytes'] as num?)?.toInt() ?? 0,
+      sizeBytes: readJsonInt(json['sizeBytes']),
       sha256: (json['sha256'] is String ? json['sha256'] as String : '')
           .trim()
           .toLowerCase(),
@@ -82,13 +82,15 @@ class PackageManifestData {
       }
     }
     return PackageManifestData(
-      manifestVersion: (json['manifestVersion'] as num?)?.toInt() ?? 0,
-      schemaVersion: (json['schemaVersion'] as num?)?.toInt() ?? 1,
+      manifestVersion: readJsonInt(json['manifestVersion']),
+      schemaVersion: readJsonInt(json['schemaVersion'], fallback: 1),
       packageType:
           (json['packageType'] is String ? json['packageType'] as String : '')
               .trim(),
-      createdAt: (json['createdAt'] as num?)?.toInt() ??
-          DateTime.now().millisecondsSinceEpoch,
+      createdAt: readJsonInt(
+        json['createdAt'],
+        fallback: DateTime.now().millisecondsSinceEpoch,
+      ),
       files: files,
       contentHmac:
           (json['contentHmac'] is String ? json['contentHmac'] as String : '')
@@ -288,8 +290,7 @@ class PackageGrenadeTombstoneData {
           (json['uniqueId'] is String ? json['uniqueId'] as String : '').trim(),
       mapName:
           (json['mapName'] is String ? json['mapName'] as String : '').trim(),
-      deletedAt: (json['deletedAt'] as num?)?.toInt() ??
-          DateTime.now().millisecondsSinceEpoch,
+      deletedAt: readJsonInt(json['deletedAt']),
     );
   }
 
@@ -326,8 +327,7 @@ class PackageEntityTombstoneData {
               .trim(),
       mapName:
           (json['mapName'] is String ? json['mapName'] as String : '').trim(),
-      deletedAt: (json['deletedAt'] as num?)?.toInt() ??
-          DateTime.now().millisecondsSinceEpoch,
+      deletedAt: readJsonInt(json['deletedAt']),
       payload: rawPayload is Map
           ? Map<String, dynamic>.from(rawPayload)
           : const <String, dynamic>{},
@@ -371,13 +371,12 @@ class PackageTagData {
       mapName:
           (json['mapName'] is String ? json['mapName'] as String : '').trim(),
       name: (json['name'] is String ? json['name'] as String : '').trim(),
-      dimension: (json['dimension'] as num?)?.toInt() ?? TagDimension.custom,
-      colorValue: (json['colorValue'] as num?)?.toInt() ?? 0xFF607D8B,
+      dimension: readJsonInt(json['dimension'], fallback: TagDimension.custom),
+      colorValue: readJsonInt(json['colorValue'], fallback: 0xFF607D8B),
       groupName:
           json['groupName'] is String ? json['groupName'] as String : null,
       isSystem: json['isSystem'] == true,
-      updatedAt: (json['updatedAt'] as num?)?.toInt() ??
-          DateTime.now().millisecondsSinceEpoch,
+      updatedAt: readJsonInt(json['updatedAt']),
     );
   }
 
@@ -415,8 +414,7 @@ class PackageAreaData {
   });
 
   factory PackageAreaData.fromJson(Map<String, dynamic> json) {
-    final createdAt = (json['createdAt'] as num?)?.toInt() ??
-        DateTime.now().millisecondsSinceEpoch;
+    final createdAt = readJsonInt(json['createdAt']);
     return PackageAreaData(
       tagUuid:
           (json['tagUuid'] is String ? json['tagUuid'] as String : '').trim(),
@@ -426,10 +424,10 @@ class PackageAreaData {
           (json['layerName'] is String ? json['layerName'] as String : '')
               .trim(),
       name: (json['name'] is String ? json['name'] as String : '').trim(),
-      colorValue: (json['colorValue'] as num?)?.toInt() ?? 0xFF4CAF50,
+      colorValue: readJsonInt(json['colorValue'], fallback: 0xFF4CAF50),
       strokes: json['strokes'] is String ? json['strokes'] as String : '[]',
       createdAt: createdAt,
-      updatedAt: (json['updatedAt'] as num?)?.toInt() ?? createdAt,
+      updatedAt: readJsonInt(json['updatedAt'], fallback: createdAt),
     );
   }
 
@@ -469,11 +467,9 @@ class PackageFavoriteFolderData {
       name: (json['name'] is String ? json['name'] as String : '').trim(),
       nameKey:
           (json['nameKey'] is String ? json['nameKey'] as String : '').trim(),
-      sortOrder: (json['sortOrder'] as num?)?.toInt() ?? 0,
-      createdAt: (json['createdAt'] as num?)?.toInt() ??
-          DateTime.now().millisecondsSinceEpoch,
-      updatedAt: (json['updatedAt'] as num?)?.toInt() ??
-          DateTime.now().millisecondsSinceEpoch,
+      sortOrder: readJsonInt(json['sortOrder']),
+      createdAt: readJsonInt(json['createdAt']),
+      updatedAt: readJsonInt(json['updatedAt']),
     );
   }
 
@@ -509,8 +505,7 @@ class PackageImpactGroupData {
   });
 
   factory PackageImpactGroupData.fromJson(Map<String, dynamic> json) {
-    final createdAt = (json['createdAt'] as num?)?.toInt() ??
-        DateTime.now().millisecondsSinceEpoch;
+    final createdAt = readJsonInt(json['createdAt']);
     return PackageImpactGroupData(
       mapName:
           (json['mapName'] is String ? json['mapName'] as String : '').trim(),
@@ -518,11 +513,11 @@ class PackageImpactGroupData {
           (json['layerName'] is String ? json['layerName'] as String : '')
               .trim(),
       name: (json['name'] is String ? json['name'] as String : '').trim(),
-      type: (json['type'] as num?)?.toInt() ?? GrenadeType.smoke,
-      impactXRatio: (json['impactXRatio'] as num?)?.toDouble() ?? 0.0,
-      impactYRatio: (json['impactYRatio'] as num?)?.toDouble() ?? 0.0,
+      type: readJsonInt(json['type'], fallback: GrenadeType.smoke),
+      impactXRatio: readJsonDouble(json['impactXRatio']),
+      impactYRatio: readJsonDouble(json['impactYRatio']),
       createdAt: createdAt,
-      updatedAt: (json['updatedAt'] as num?)?.toInt() ?? createdAt,
+      updatedAt: readJsonInt(json['updatedAt'], fallback: createdAt),
     );
   }
 
@@ -555,7 +550,7 @@ class PackageMapLayerData {
       assetPath:
           (json['assetPath'] is String ? json['assetPath'] as String : '')
               .trim(),
-      sortOrder: (json['sortOrder'] as num?)?.toInt() ?? 0,
+      sortOrder: readJsonInt(json['sortOrder']),
     );
   }
 

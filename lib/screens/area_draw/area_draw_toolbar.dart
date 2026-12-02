@@ -19,11 +19,24 @@ class ImpactReferenceMarker extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (!impactX.isFinite ||
+        !impactY.isFinite ||
+        !imageBounds.width.isFinite ||
+        !imageBounds.height.isFinite ||
+        !imageBounds.offsetX.isFinite ||
+        !imageBounds.offsetY.isFinite ||
+        imageBounds.width <= 0 ||
+        imageBounds.height <= 0 ||
+        !markerScale.isFinite ||
+        markerScale <= 0) {
+      return const SizedBox.shrink();
+    }
     const double baseHalfSize = 10.0;
-    final left =
-        imageBounds.offsetX + impactX * imageBounds.width - baseHalfSize;
-    final top =
-        imageBounds.offsetY + impactY * imageBounds.height - baseHalfSize;
+    final safeX = impactX.clamp(-1.0, 2.0);
+    final safeY = impactY.clamp(-1.0, 2.0);
+    final left = imageBounds.offsetX + safeX * imageBounds.width - baseHalfSize;
+    final top = imageBounds.offsetY + safeY * imageBounds.height - baseHalfSize;
+    if (!left.isFinite || !top.isFinite) return const SizedBox.shrink();
 
     return Positioned(
       left: left,
@@ -239,12 +252,17 @@ class AreaDrawBottomToolbar extends StatelessWidget {
                 ),
                 SizedBox(
                   width: 40,
-                  child: Text(
-                    '${(brushRatio * 100).toStringAsFixed(1)}%',
-                    textAlign: TextAlign.right,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: theme.textTheme.bodySmall?.color,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerRight,
+                    child: Text(
+                      '${(brushRatio * 100).toStringAsFixed(1)}%',
+                      maxLines: 1,
+                      textAlign: TextAlign.right,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: theme.textTheme.bodySmall?.color,
+                      ),
                     ),
                   ),
                 ),
@@ -252,84 +270,141 @@ class AreaDrawBottomToolbar extends StatelessWidget {
             ),
           ] else if (activeTool == DrawTool.pen) ...[
             const SizedBox(height: 8),
-            Row(
-              children: [
-                Icon(
-                  Icons.info_outline_rounded,
-                  size: 15,
-                  color: theme.colorScheme.primary,
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    penPointCount < 3
-                        ? '点击地图依次打点（至少3个点自动围成填充区域），可拖拽调整锚点'
-                        : '已打 $penPointCount 个锚点，点击起点或右侧按钮完成闭合',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: theme.textTheme.bodySmall?.color,
-                    ),
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+                final infoText = Text(
+                  penPointCount < 3
+                      ? '点击地图依次打点（至少3个点自动围成填充区域），可拖拽调整锚点'
+                      : '已打 $penPointCount 个锚点，点击起点或右侧按钮完成闭合',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: theme.textTheme.bodySmall?.color,
                   ),
-                ),
-                if (penPointCount > 0) ...[
-                  const SizedBox(width: 8),
-                  TextButton.icon(
-                    onPressed: penPointCount >= 3 ? onCommitPen : onClearPen,
-                    icon: Icon(
-                      penPointCount >= 3
-                          ? Icons.done_all_rounded
-                          : Icons.close_rounded,
+                );
+                final actionButton = penPointCount > 0
+                    ? TextButton.icon(
+                        onPressed:
+                            penPointCount >= 3 ? onCommitPen : onClearPen,
+                        icon: Icon(
+                          penPointCount >= 3
+                              ? Icons.done_all_rounded
+                              : Icons.close_rounded,
+                          size: 15,
+                        ),
+                        label: Text(
+                          penPointCount >= 3 ? '闭合填充' : '取消锚点',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                      )
+                    : null;
+                if (actionButton != null &&
+                    constraints.maxWidth < 250 * textScale) {
+                  return Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(
+                            Icons.info_outline_rounded,
+                            size: 15,
+                            color: theme.colorScheme.primary,
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(child: infoText),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: actionButton,
+                      ),
+                    ],
+                  );
+                }
+                return Row(
+                  children: [
+                    Icon(
+                      Icons.info_outline_rounded,
                       size: 15,
+                      color: theme.colorScheme.primary,
                     ),
-                    label: Text(
-                      penPointCount >= 3 ? '闭合填充' : '取消锚点',
-                      style: const TextStyle(fontSize: 12),
-                    ),
-                    style: TextButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    ),
-                  ),
-                ],
-              ],
+                    const SizedBox(width: 6),
+                    Expanded(child: infoText),
+                    if (actionButton != null) ...[
+                      const SizedBox(width: 8),
+                      actionButton,
+                    ],
+                  ],
+                );
+              },
             ),
           ] else if (activeTool == DrawTool.circle ||
               activeTool == DrawTool.square) ...[
             const SizedBox(height: 6),
-            Row(
-              children: [
-                Text(
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+                final labelText = Text(
                   '形状大小: ${(shapeSize * 100).round()}%',
                   style: TextStyle(
                     fontSize: 12,
                     color: theme.textTheme.bodySmall?.color,
                   ),
-                ),
-                Expanded(
-                  child: SliderTheme(
-                    data: SliderTheme.of(context).copyWith(
-                      trackHeight: 4,
-                      thumbShape:
-                          const RoundSliderThumbShape(enabledThumbRadius: 7),
-                    ),
-                    child: Slider(
-                      value: shapeSize,
-                      min: 0.02,
-                      max: 0.15,
-                      activeColor: accentColor,
-                      onChanged: onShapeSizeChanged,
-                    ),
+                );
+                final slider = SliderTheme(
+                  data: SliderTheme.of(context).copyWith(
+                    trackHeight: 4,
+                    thumbShape:
+                        const RoundSliderThumbShape(enabledThumbRadius: 7),
                   ),
-                ),
-                IconButton(
+                  child: Slider(
+                    value: shapeSize,
+                    min: 0.02,
+                    max: 0.15,
+                    activeColor: accentColor,
+                    onChanged: onShapeSizeChanged,
+                  ),
+                );
+                final newShapeButton = IconButton(
                   icon: const Icon(Icons.add_circle_outline_rounded),
                   tooltip: '新建形状',
                   iconSize: 22,
                   visualDensity: VisualDensity.compact,
                   color: accentColor,
                   onPressed: hasActiveShape ? onStartNewShape : null,
-                ),
-              ],
+                );
+                if (constraints.maxWidth < 240 * textScale) {
+                  return Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Flexible(child: labelText),
+                          const SizedBox(width: 8),
+                          newShapeButton,
+                        ],
+                      ),
+                      slider,
+                    ],
+                  );
+                }
+                return Row(
+                  children: [
+                    Flexible(flex: 0, child: labelText),
+                    Expanded(child: slider),
+                    newShapeButton,
+                  ],
+                );
+              },
             ),
           ],
         ],

@@ -2,10 +2,13 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:ui' show Offset, Size;
 
 import 'package:flutter/foundation.dart';
 import 'package:isar_community/isar.dart';
 
+import '../bootstrap/overlay_process_bootstrap.dart'
+    show enumerateWindowsDisplayMonitors, resolveOverlayPlacement;
 import '../models.dart';
 import '../models/overlay_snapshot.dart';
 import 'settings_service.dart';
@@ -393,8 +396,12 @@ class OverlayIpcServer {
             final x = rawX.toDouble();
             final y = rawY.toDouble();
             if (x.isFinite && y.isFinite) {
+              final sanitized = _sanitizeNormalizedPosition(x, y);
               _enqueuePersistence(
-                () => settingsService.setOverlayPosition(x, y),
+                () => settingsService.setOverlayPosition(
+                  sanitized.dx,
+                  sanitized.dy,
+                ),
               );
             }
           }
@@ -446,25 +453,43 @@ class OverlayIpcServer {
 
   void _rebindGrenadeWatcher() {
     _cancelGrenadeWatcher();
-    if (_disposed || !isConnected || _activeLayer == null) return;
+    if (!isar.isOpen || _disposed || !isConnected || _activeLayer == null) {
+      return;
+    }
 
     final layerId = _activeLayer!.id;
-    _grenadeWatcher = isar.grenades
-        .filter()
-        .layer((q) => q.idEqualTo(layerId))
-        .watch(fireImmediately: false)
-        .listen((_) {
-      _snapshotDebounce?.cancel();
-      _snapshotDebounce = Timer(
-        _snapshotDebounceDuration,
-        _pushCurrentMapSnapshot,
-      );
+    final callerZone = Zone.current;
+    Zone.root.run(() {
+      _grenadeWatcher = isar.grenades
+          .filter()
+          .layer((q) => q.idEqualTo(layerId))
+          .watch(fireImmediately: false)
+          .listen(
+            (_) {
+              callerZone.run(() {
+                if (_disposed || !isConnected || !isar.isOpen) return;
+                _snapshotDebounce?.cancel();
+                _snapshotDebounce = Timer(
+                  _snapshotDebounceDuration,
+                  _pushCurrentMapSnapshot,
+                );
+              });
+            },
+            onError: (Object error, StackTrace stackTrace) {
+              if (!isar.isOpen || _disposed) return;
+              debugPrint('[OverlayIpcServer] Grenade watcher error: $error');
+            },
+          );
     });
   }
 
   void _cancelGrenadeWatcher() {
-    _grenadeWatcher?.cancel();
+    final sub = _grenadeWatcher;
     _grenadeWatcher = null;
+    if (sub == null) return;
+    Zone.root.run(() {
+      unawaited(sub.cancel().catchError((_) {}));
+    });
   }
 
   void _completePendingReleaseAcks() {
@@ -494,7 +519,7 @@ class OverlayIpcServer {
   }
 
   bool _pushCurrentMapSnapshot() {
-    if (_disposed || !isConnected) return false;
+    if (_disposed || !isConnected || !isar.isOpen) return false;
     final snapshot = _buildCurrentMapSnapshot();
     if (snapshot == null) {
       return _sendRaw({'cmd': 'clear_map'});
@@ -532,9 +557,23 @@ class OverlayIpcServer {
     }
   }
 
+  Offset _sanitizeNormalizedPosition(double x, double y) {
+    final monitors = enumerateWindowsDisplayMonitors();
+    if (monitors.isEmpty) return Offset(x, y);
+    // 钳位尺寸索引以匹配子进程实际创建的窗口宽高
+    final clampedSizeIndex = settingsService.getOverlaySize().clamp(0, 2);
+    final size = SettingsService.calculateSizePixels(clampedSizeIndex);
+    final placement = resolveOverlayPlacement(
+      normalizedPosition: Offset(x, y),
+      logicalSize: Size(size.$1, size.$2),
+      monitors: monitors,
+    );
+    return placement.normalizedPosition;
+  }
+
   OverlayInitConfig _buildInitConfig() {
-    final sizeIndex = settingsService.getOverlaySize();
-    final size = SettingsService.calculateSizePixels(sizeIndex);
+    final clampedSizeIndex = settingsService.getOverlaySize().clamp(0, 2);
+    final size = SettingsService.calculateSizePixels(clampedSizeIndex);
     final savedX = settingsService.getOverlayX();
     final savedY = settingsService.getOverlayY();
     final hasValidSaved =
@@ -544,10 +583,29 @@ class OverlayIpcServer {
         (savedX - (1.0 - size.$1)).abs() < 0.5 &&
         (savedY - (1.0 - size.$2)).abs() < 0.5;
 
+    var resolvedX = (!hasValidSaved || legacyParked) ? 100.0 : savedX;
+    var resolvedY = (!hasValidSaved || legacyParked) ? 100.0 : savedY;
+
+    final monitors = enumerateWindowsDisplayMonitors();
+    if (monitors.isNotEmpty) {
+      final placement = resolveOverlayPlacement(
+        normalizedPosition: Offset(resolvedX, resolvedY),
+        logicalSize: Size(size.$1, size.$2),
+        monitors: monitors,
+      );
+      resolvedX = placement.normalizedPosition.dx;
+      resolvedY = placement.normalizedPosition.dy;
+      if (hasValidSaved && !legacyParked && placement.wasClamped) {
+        _enqueuePersistence(
+          () => settingsService.setOverlayPosition(resolvedX, resolvedY),
+        );
+      }
+    }
+
     return OverlayInitConfig(
-      x: (!hasValidSaved || legacyParked) ? 100.0 : savedX,
-      y: (!hasValidSaved || legacyParked) ? 100.0 : savedY,
-      sizeIndex: sizeIndex,
+      x: resolvedX,
+      y: resolvedY,
+      sizeIndex: clampedSizeIndex,
       opacity: settingsService.getOverlayOpacity(),
       navSpeedLevel: settingsService.getOverlayNavSpeed(),
       useLegacyIcons: settingsService.getMapMarkerUseEmoji(),
