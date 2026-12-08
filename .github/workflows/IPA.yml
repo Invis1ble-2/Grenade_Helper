@@ -21,15 +21,15 @@ jobs:
       - name: Run Code Generation
         run: dart run build_runner build --delete-conflicting-outputs
 
-      - name: Install CocoaPods
-        run: |
-          cd ios
-          pod install
-
       - name: Prepare Flutter iOS Build Config
         run: |
           flutter precache --ios
           flutter build ios --release --no-codesign --config-only
+
+      - name: Install CocoaPods
+        run: |
+          cd ios
+          pod install
 
       - name: Disable iOS Code Signing For CI
         run: |
