@@ -1,7 +1,7 @@
 name: Build Unsigned IPA
 
 on:
-  workflow_dispatch: # 允许你手动点击按钮触发构建
+  workflow_dispatch:
 
 jobs:
   build-ios:
