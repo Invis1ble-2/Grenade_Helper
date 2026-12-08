@@ -37,7 +37,6 @@ class DownloadLinks {
   static const Map<String, String> panLinks = {
     '百度网盘': 'https://pan.baidu.com/s/5QyKQdw4AIqxcrHgbiN6gTw',
     '夸克网盘': 'https://pan.quark.cn/s/2907fabc3738',
-    '蓝奏云网盘（密码4j0g）': 'https://wwanb.lanzoum.com/b016kfxakh',
   };
 
   /// 官方链接
