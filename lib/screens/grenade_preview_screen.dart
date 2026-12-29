@@ -1,45 +1,126 @@
-import 'dart:typed_data';
 import 'dart:io';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
+
 import '../models.dart';
+import '../services/data/package_archive_codec.dart';
+import '../services/data/package_sync_helpers.dart';
 import '../services/data_service.dart';
 import '../widgets/grenade_type_icon.dart';
+import 'import_preview/import_preview_items.dart' show ImportStatusBadge;
 
-/// 道具预览
-class GrenadePreviewScreen extends StatelessWidget {
+/// 道具导入预览页面。
+class GrenadePreviewScreen extends StatefulWidget {
   final GrenadePreviewItem grenade;
   final Map<String, List<int>> memoryImages;
   final String? packageFilePath;
-  final Map<String, String> packageFileHashes;
-  final Map<String, int> packageFileSizes;
+  final Map<String, String>? packageFileHashes;
+  final Map<String, int>? packageFileSizes;
 
   const GrenadePreviewScreen({
     super.key,
     required this.grenade,
     required this.memoryImages,
     this.packageFilePath,
-    this.packageFileHashes = const {},
-    this.packageFileSizes = const {},
+    this.packageFileHashes,
+    this.packageFileSizes,
   });
 
   @override
+  State<GrenadePreviewScreen> createState() => _GrenadePreviewScreenState();
+}
+
+class _GrenadePreviewScreenState extends State<GrenadePreviewScreen> {
+  final Map<String, Future<Uint8List?>> _packageImageFutures =
+      <String, Future<Uint8List?>>{};
+
+  @override
+  void didUpdateWidget(covariant GrenadePreviewScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.packageFilePath != widget.packageFilePath ||
+        oldWidget.grenade != widget.grenade ||
+        oldWidget.packageFileHashes != widget.packageFileHashes ||
+        oldWidget.packageFileSizes != widget.packageFileSizes) {
+      _packageImageFutures.clear();
+    }
+  }
+
+  Future<Uint8List?> _getPackageImageFuture(
+    String lookupKey,
+    String path, {
+    String? expectedSha256,
+    int? expectedSizeBytes,
+  }) {
+    final cacheKey =
+        '$lookupKey|$path|${expectedSha256 ?? ''}|${expectedSizeBytes ?? ''}';
+    return _packageImageFutures.putIfAbsent(cacheKey, () async {
+      final bytes = await DataService.readPackageMediaBytes(
+        packageFilePath: widget.packageFilePath!,
+        packageMediaPath: path,
+        expectedSha256: expectedSha256,
+        expectedSizeBytes: expectedSizeBytes,
+      );
+      if (bytes == null || bytes.isEmpty) return null;
+      return Uint8List.fromList(bytes);
+    });
+  }
+
+  String _readString(Object? value) => value is String ? value : '';
+
+  int? _readInt(Object? value) {
+    if (value is num) return value.isFinite ? value.toInt() : null;
+    if (value is String) {
+      final parsed = num.tryParse(value.trim());
+      return parsed != null && parsed.isFinite ? parsed.toInt() : null;
+    }
+    return null;
+  }
+
+  List<Map<String, dynamic>> _sortIndexedMaps(
+    List<dynamic> rawItems,
+    String sortField,
+  ) {
+    final maps = rawItems.whereType<Map>().toList(growable: false);
+    final indexed =
+        <({int originalIndex, int sortKey, Map<String, dynamic> item})>[
+      for (var i = 0; i < maps.length; i++)
+        () {
+          final item = Map<String, dynamic>.from(maps[i]);
+          return (
+            originalIndex: i,
+            sortKey: _readInt(item[sortField]) ?? i,
+            item: item,
+          );
+        }(),
+    ]..sort((a, b) {
+            final c = a.sortKey.compareTo(b.sortKey);
+            return c != 0 ? c : a.originalIndex.compareTo(b.originalIndex);
+          });
+    return indexed.map((e) => e.item).toList(growable: false);
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final rawData = grenade.rawData;
-    final steps = (rawData['steps'] as List?) ?? [];
+    final rawSteps = widget.grenade.rawData['steps'];
+    final steps =
+        _sortIndexedMaps(rawSteps is List ? rawSteps : const [], 'index');
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(grenade.title),
+        title: Text(widget.grenade.title),
         actions: [
-          _buildStatusBadge(grenade.status),
+          ImportStatusBadge(
+            status: widget.grenade.status,
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            fontSize: 12,
+          ),
           const SizedBox(width: 16),
         ],
       ),
       body: Column(
         children: [
-          // 顶栏
           _buildInfoBar(context),
-          // 步骤
           Expanded(
             child: steps.isEmpty
                 ? const Center(
@@ -52,7 +133,6 @@ class GrenadePreviewScreen extends StatelessWidget {
                         _buildStepCard(context, steps[index], index),
                   ),
           ),
-          // 底栏
           _buildFooter(context),
         ],
       ),
@@ -60,32 +140,50 @@ class GrenadePreviewScreen extends StatelessWidget {
   }
 
   Widget _buildInfoBar(BuildContext context) {
-    final typeName = _getTypeName(grenade.type);
-
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       color: Theme.of(context).colorScheme.surfaceContainerHighest,
       child: Row(
         children: [
-          GrenadeTypeIcon(type: grenade.type, size: 26),
+          GrenadeTypeIcon(type: widget.grenade.type, size: 26),
           const SizedBox(width: 8),
-          Text(typeName, style: const TextStyle(fontWeight: FontWeight.bold)),
-          const Spacer(),
-          Icon(Icons.map, size: 16, color: Colors.grey[600]),
-          const SizedBox(width: 4),
           Text(
-            "${grenade.mapName} - ${grenade.layerName}",
-            style: TextStyle(fontSize: 12, color: Colors.grey[600]),
+            _getTypeName(widget.grenade.type),
+            style: const TextStyle(fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.map, size: 16, color: Colors.grey[600]),
+                  const SizedBox(width: 4),
+                  Flexible(
+                    child: Text(
+                      "${widget.grenade.mapName} - ${widget.grenade.layerName}",
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, color: Colors.grey[600]),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
         ],
       ),
     );
   }
 
-  Widget _buildStepCard(BuildContext context, dynamic stepData, int index) {
-    final title = stepData['title'] as String? ?? '';
-    final description = stepData['description'] as String? ?? '';
-    final medias = (stepData['medias'] as List?) ?? [];
+  Widget _buildStepCard(
+      BuildContext context, Map<String, dynamic> stepData, int index) {
+    final title = _readString(stepData['title']);
+    final description = _readString(stepData['description']);
+    final rawMedias = stepData['medias'];
+    final medias =
+        _sortIndexedMaps(rawMedias is List ? rawMedias : const [], 'sortOrder');
 
     return Card(
       margin: const EdgeInsets.only(bottom: 16),
@@ -95,7 +193,6 @@ class GrenadePreviewScreen extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // 标题
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
             child: Row(
@@ -134,7 +231,6 @@ class GrenadePreviewScreen extends StatelessWidget {
               ],
             ),
           ),
-          // 描述
           if (description.isNotEmpty)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
@@ -143,178 +239,177 @@ class GrenadePreviewScreen extends StatelessWidget {
                 style: TextStyle(fontSize: 14, color: Colors.grey[400]),
               ),
             ),
-          // 媒体
-          ...medias.map((media) => _buildMediaItem(context, media)),
+          ...medias.map(_buildMediaItem),
           const SizedBox(height: 8),
         ],
       ),
     );
   }
 
-  Widget _buildMediaItem(BuildContext context, dynamic mediaData) {
-    final path = mediaData['path'] as String? ?? '';
-    final type = mediaData['type'] as int? ?? 0;
+  Widget _buildMediaItem(Map<String, dynamic> mediaData) {
+    final path = _readString(mediaData['path']);
+    final lookupKey = extractArchiveFileNameFromPackagePath(path);
+    final type = _readInt(mediaData['type']) ?? 0;
+    final imageBytes = path.isEmpty
+        ? null
+        : resolvePackageArchiveFileEntry(path, widget.memoryImages)?.value;
+    final isLocalPreview = widget.packageFilePath == null;
+    final hasManifestMetadata =
+        widget.packageFileHashes != null || widget.packageFileSizes != null;
+    final hashEntry = path.isEmpty || widget.packageFileHashes == null
+        ? null
+        : resolvePackageArchiveFileEntry(path, widget.packageFileHashes!);
+    final sizeEntry = path.isEmpty || widget.packageFileSizes == null
+        ? null
+        : resolvePackageArchiveFileEntry(path, widget.packageFileSizes!);
 
-    // 内存图片
-    final imageBytes = memoryImages[path];
+    if (type == MediaType.video) {
+      // 预览外部包时禁止探测宿主机本地路径
+      final hasLocalFile =
+          isLocalPreview && path.isNotEmpty && File(path).existsSync();
+      final hasPackageEntry = widget.packageFilePath != null &&
+          lookupKey.isNotEmpty &&
+          (!hasManifestMetadata || hashEntry != null || sizeEntry != null);
+      if (imageBytes != null || hasLocalFile || hasPackageEntry) {
+        return _buildMediaPlaceholder(
+          icon: Icons.videocam,
+          iconColor: Colors.orange,
+          text: "视频预览（导入后可播放）",
+        );
+      }
+      return _buildUnavailableMediaPlaceholder();
+    }
 
     if (imageBytes == null) {
-      if (type != MediaType.video && path.isNotEmpty) {
-        final file = File(path);
-        if (file.existsSync()) {
-          return Container(
-            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              child: Image.file(
+      if (path.isNotEmpty) {
+        if (isLocalPreview) {
+          final file = File(path);
+          if (file.existsSync()) {
+            return _buildImageContainer(
+              Image.file(
                 file,
                 fit: BoxFit.contain,
                 width: double.infinity,
-                errorBuilder: (context, error, stackTrace) {
-                  return Container(
-                    height: 200,
-                    color: Colors.grey[800],
-                    child: const Center(
-                      child: Icon(Icons.broken_image,
-                          size: 48, color: Colors.grey),
-                    ),
-                  );
-                },
+                errorBuilder: _buildBrokenImageError,
               ),
-            ),
-          );
-        }
-        if (packageFilePath != null) {
-          return FutureBuilder<List<int>?>(
-            future: DataService.readPackageMediaBytes(
-              packageFilePath: packageFilePath!,
-              packageMediaPath: path,
-              expectedSha256: packageFileHashes[path],
-              expectedSizeBytes: packageFileSizes[path],
+            );
+          }
+        } else if (lookupKey.isNotEmpty) {
+          if (hasManifestMetadata && hashEntry == null && sizeEntry == null) {
+            return _buildUnavailableMediaPlaceholder();
+          }
+          // 用唯一匹配到的清单键查询归档，避免大小写偏移时跳过 SHA 与尺寸校验
+          final resolvedPackagePath = hashEntry?.key ?? sizeEntry?.key ?? path;
+          return FutureBuilder<Uint8List?>(
+            future: _getPackageImageFuture(
+              lookupKey,
+              resolvedPackagePath,
+              expectedSha256: hashEntry?.value,
+              expectedSizeBytes: sizeEntry?.value,
             ),
             builder: (context, snapshot) {
               final packageImageBytes = snapshot.data;
               if (packageImageBytes != null && packageImageBytes.isNotEmpty) {
-                return Container(
-                  margin:
-                      const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(8),
-                    child: Image.memory(
-                      Uint8List.fromList(packageImageBytes),
-                      fit: BoxFit.contain,
-                      width: double.infinity,
-                      errorBuilder: (context, error, stackTrace) {
-                        return Container(
-                          height: 200,
-                          color: Colors.grey[800],
-                          child: const Center(
-                            child: Icon(Icons.broken_image,
-                                size: 48, color: Colors.grey),
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-                );
+                return _buildMemoryImage(packageImageBytes);
               }
               if (snapshot.connectionState == ConnectionState.waiting) {
-                return Container(
-                  height: 200,
-                  margin:
-                      const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                  decoration: BoxDecoration(
-                    color: Colors.grey[850],
-                    borderRadius: BorderRadius.circular(8),
-                  ),
+                return _buildMediaBox(
+                  backgroundColor: Colors.grey[850],
                   child: const Center(child: CircularProgressIndicator()),
                 );
               }
-              return Container(
-                height: 200,
-                margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                decoration: BoxDecoration(
-                  color: Colors.grey[800],
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: const Center(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(Icons.image_not_supported,
-                          size: 48, color: Colors.grey),
-                      SizedBox(height: 8),
-                      Text("无法加载媒体", style: TextStyle(color: Colors.grey)),
-                    ],
-                  ),
-                ),
-              );
+              return _buildUnavailableMediaPlaceholder();
             },
           );
         }
       }
-      return Container(
-        height: 200,
-        margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        decoration: BoxDecoration(
-          color: Colors.grey[800],
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: const Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(Icons.image_not_supported, size: 48, color: Colors.grey),
-              SizedBox(height: 8),
-              Text("无法加载媒体", style: TextStyle(color: Colors.grey)),
-            ],
-          ),
-        ),
-      );
+      return _buildUnavailableMediaPlaceholder();
     }
 
-    if (type == MediaType.video) {
-      // 视频占位
-      return Container(
-        height: 200,
-        margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        decoration: BoxDecoration(
-          color: Colors.grey[800],
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: const Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(Icons.videocam, size: 48, color: Colors.orange),
-              SizedBox(height: 8),
-              Text("视频预览（导入后可播放）", style: TextStyle(color: Colors.grey)),
-            ],
-          ),
+    return _buildMemoryImage(Uint8List.fromList(imageBytes));
+  }
+
+  Widget _buildMemoryImage(Uint8List bytes) => _buildImageContainer(
+        Image.memory(
+          bytes,
+          fit: BoxFit.contain,
+          width: double.infinity,
+          errorBuilder: _buildBrokenImageError,
         ),
       );
-    }
 
-    // 图片
+  Widget _buildImageContainer(Widget image) {
     return Container(
       margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(8),
-        child: Image.memory(
-          Uint8List.fromList(imageBytes),
-          fit: BoxFit.contain,
-          width: double.infinity,
-          errorBuilder: (context, error, stackTrace) {
-            return Container(
-              height: 200,
-              color: Colors.grey[800],
-              child: const Center(
-                child: Icon(Icons.broken_image, size: 48, color: Colors.grey),
+        child: image,
+      ),
+    );
+  }
+
+  Widget _buildBrokenImageError(
+    BuildContext context,
+    Object error,
+    StackTrace? stackTrace,
+  ) {
+    return Container(
+      height: 200,
+      color: Colors.grey[800],
+      child: const Center(
+        child: Icon(Icons.broken_image, size: 48, color: Colors.grey),
+      ),
+    );
+  }
+
+  Widget _buildUnavailableMediaPlaceholder() {
+    return _buildMediaPlaceholder(
+      icon: Icons.image_not_supported,
+      iconColor: Colors.grey,
+      text: "无法加载媒体",
+    );
+  }
+
+  Widget _buildMediaPlaceholder({
+    required IconData icon,
+    required Color iconColor,
+    required String text,
+  }) {
+    return _buildMediaBox(
+      backgroundColor: Colors.grey[800],
+      child: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(icon, size: 48, color: iconColor),
+              const SizedBox(height: 8),
+              Text(
+                text,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.grey),
               ),
-            );
-          },
+            ],
+          ),
         ),
       ),
+    );
+  }
+
+  Widget _buildMediaBox({
+    required Color? backgroundColor,
+    required Widget child,
+  }) {
+    return Container(
+      constraints: const BoxConstraints(minHeight: 200),
+      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      decoration: BoxDecoration(
+        color: backgroundColor,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: child,
     );
   }
 
@@ -336,57 +431,27 @@ class GrenadePreviewScreen extends StatelessWidget {
         children: [
           const Icon(Icons.person, size: 14, color: Colors.grey),
           const SizedBox(width: 4),
-          Text(
-            "作者: ${grenade.author ?? '匿名作者'}",
-            style: const TextStyle(color: Colors.grey, fontSize: 12),
+          Flexible(
+            child: Text(
+              "作者: ${widget.grenade.author ?? '匿名作者'}",
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Colors.grey, fontSize: 12),
+            ),
           ),
         ],
       ),
     );
   }
 
-  Widget _buildStatusBadge(ImportStatus status) {
-    Color color;
-    String text;
-    switch (status) {
-      case ImportStatus.newItem:
-        color = Colors.green;
-        text = "新增";
-        break;
-      case ImportStatus.update:
-        color = Colors.orange;
-        text = "更新";
-        break;
-      case ImportStatus.skip:
-        color = Colors.grey;
-        text = "跳过";
-        break;
-    }
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.2),
-        borderRadius: BorderRadius.circular(4),
-      ),
-      child: Text(text, style: TextStyle(fontSize: 12, color: color)),
-    );
-  }
-
   String _getTypeName(int type) {
-    switch (type) {
-      case GrenadeType.smoke:
-        return "烟雾弹";
-      case GrenadeType.flash:
-        return "闪光弹";
-      case GrenadeType.molotov:
-        return "燃烧弹";
-      case GrenadeType.he:
-        return "手雷";
-      case GrenadeType.wallbang:
-        return "穿点";
-      default:
-        return "未知";
-    }
+    return switch (type) {
+      GrenadeType.smoke => "烟雾弹",
+      GrenadeType.flash => "闪光弹",
+      GrenadeType.molotov => "燃烧弹",
+      GrenadeType.he => "手雷",
+      GrenadeType.wallbang => "穿点",
+      _ => "未知",
+    };
   }
 }

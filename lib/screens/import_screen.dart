@@ -1,17 +1,23 @@
 import 'dart:io';
-import 'package:flutter/material.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:isar_community/isar.dart';
+
 import '../models.dart';
 import '../providers.dart';
-import '../services/data_service.dart';
 import '../services/cloud_package_service.dart';
-import 'import_history_detail_screen.dart';
+import '../services/data/package_sync_helpers.dart';
+import '../services/map_management_service.dart';
+import '../utils/dialog_route_guards.dart';
+import '../utils/isar_lifecycle_guards.dart';
 import 'cloud_packages_screen.dart';
+import 'import_history_detail_screen.dart';
 import 'import_preview_screen.dart';
 
+/// 道具导入主页面
 class ImportScreen extends ConsumerStatefulWidget {
   const ImportScreen({super.key});
 
@@ -22,27 +28,35 @@ class ImportScreen extends ConsumerStatefulWidget {
 class _ImportScreenState extends ConsumerState<ImportScreen>
     with SingleTickerProviderStateMixin {
   bool _isDragging = false;
-  final bool _isImporting = false;
   bool _isUrlImporting = false;
-  DataService? _dataService;
+  bool _isOpeningPreview = false;
+  bool _isPickingFile = false;
+  bool _isNavigating = false;
+  static int _urlDownloadSeq = 0;
+  String? _activeUrlDownloadKey;
   List<ImportHistory> _histories = [];
-  late TabController _tabController;
+  late final TabController _tabController;
   final TextEditingController _urlController = TextEditingController();
 
   bool get _isDesktop =>
       Platform.isWindows || Platform.isMacOS || Platform.isLinux;
+  bool get _isBusy =>
+      _isUrlImporting || _isOpeningPreview || _isPickingFile || _isNavigating;
 
   @override
   void initState() {
     super.initState();
     _tabController = TabController(length: 2, vsync: this);
-    final isar = ref.read(isarProvider);
-    _dataService = DataService(isar);
     _loadHistories();
   }
 
   @override
   void dispose() {
+    final activeKey = _activeUrlDownloadKey;
+    _activeUrlDownloadKey = null;
+    if (activeKey != null) {
+      CloudPackageService.cancelDownload(activeKey);
+    }
     _tabController.dispose();
     _urlController.dispose();
     super.dispose();
@@ -50,183 +64,211 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
 
   Future<void> _loadHistories() async {
     final isar = ref.read(isarProvider);
-    final histories =
-        await isar.importHistorys.where().sortByImportedAtDesc().findAll();
-    setState(() => _histories = histories);
+    if (!isar.isOpen) return;
+    try {
+      final histories =
+          await isar.importHistorys.where().sortByImportedAtDesc().findAll();
+      if (!mounted || !isar.isOpen) return;
+      setState(() => _histories = histories);
+    } on IsarError catch (e) {
+      if (!isClosedIsarError(e, isar)) rethrow;
+    }
   }
 
-  Future<void> _handleImport() async {
-    if (_dataService == null) return;
-
-    // 选择文件
-    final result = await FilePicker.platform.pickFiles(
-      dialogTitle: '选择要导入的 .cs2pkg 文件',
-    );
-    if (result == null) return;
-
-    final filePath = result.files.single.path!;
-    if (!filePath.toLowerCase().endsWith('.cs2pkg')) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-            content: Text("请选择 .cs2pkg 格式的文件"), backgroundColor: Colors.orange),
-      );
-      return;
-    }
-
-    // 跳转预览
-    if (!mounted) return;
-    final importResult = await Navigator.push<String>(
-      context,
-      MaterialPageRoute(
-        builder: (_) => ImportPreviewScreen(filePath: filePath),
-      ),
-    );
-
-    if (importResult == null) return;
-    await _loadHistories();
+  void _showImportSnackBar(String message, {Color? backgroundColor}) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(importResult),
-        backgroundColor:
-            importResult.contains("成功") ? Colors.green : Colors.orange,
-      ),
+      SnackBar(content: Text(message), backgroundColor: backgroundColor),
     );
   }
 
-  Future<void> _handleFileDrop(List<String> filePaths) async {
-    if (_dataService == null) return;
-
-    for (final filePath in filePaths) {
-      if (filePath.toLowerCase().endsWith('.cs2pkg')) {
-        // 跳转预览
-        if (!mounted) return;
-        final importResult = await Navigator.push<String>(
-          context,
-          MaterialPageRoute(
-            builder: (_) => ImportPreviewScreen(filePath: filePath),
-          ),
-        );
-
-        if (importResult == null) continue;
-        await _loadHistories();
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(importResult),
-            backgroundColor:
-                importResult.contains("成功") ? Colors.green : Colors.orange,
-          ),
-        );
+  Future<T> _runWithFlag<T>(
+    void Function(bool value) setFlag,
+    Future<T> Function() action,
+  ) async {
+    setState(() {
+      setFlag(true);
+      _isDragging = false;
+    });
+    try {
+      return await action();
+    } finally {
+      if (mounted) {
+        setState(() => setFlag(false));
+      } else {
+        setFlag(false);
       }
     }
   }
 
-  Future<void> _handleUrlImport() async {
-    final url = _urlController.text.trim();
-    if (url.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-            content: Text('请输入 URL'), backgroundColor: Colors.orange),
-      );
-      return;
-    }
-    if (!url.startsWith('http://') && !url.startsWith('https://')) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-            content: Text('请输入有效的 URL'), backgroundColor: Colors.orange),
-      );
-      return;
-    }
+  Future<void> _pushGuarded(
+    Widget page, {
+    Future<void> Function()? onReturned,
+  }) async {
+    if (!mounted || _isBusy || !context.isCurrentRoute) return;
+    await _runWithFlag(
+      (v) => _isNavigating = v,
+      () => Navigator.push(context, MaterialPageRoute(builder: (_) => page)),
+    );
+    if (!mounted || onReturned == null) return;
+    await onReturned();
+  }
 
-    setState(() => _isUrlImporting = true);
-
-    try {
-      final filePath = await CloudPackageService.downloadFromUrl(url);
-      if (filePath == null) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-                content: Text('下载失败，请检查 URL'), backgroundColor: Colors.red),
-          );
-        }
-        return;
+  Future<bool> _openPreviewAndHandleResult(
+    String filePath, {
+    bool requireTrustedPackage = false,
+  }) async {
+    if (!mounted || _isOpeningPreview || !context.isCurrentRoute) {
+      return false;
+    }
+    return _runWithFlag((v) => _isOpeningPreview = v, () async {
+      await MapManagementService.flushRegisteredPendingDeletes(
+        ref.read(isarProvider),
+      );
+      if (!mounted || !context.isCurrentRoute) {
+        return false;
       }
-
-      // 跳转到预览界面
-      if (!mounted) return;
       final importResult = await Navigator.push<String>(
         context,
         MaterialPageRoute(
           builder: (_) => ImportPreviewScreen(
             filePath: filePath,
-            requireTrustedPackage: true,
+            requireTrustedPackage: requireTrustedPackage,
           ),
         ),
       );
-
-      if (importResult == null) return;
+      if (importResult == null) return false;
       await _loadHistories();
-      if (!mounted) return;
-      _urlController.clear();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(importResult),
-          backgroundColor:
-              importResult.contains('成功') ? Colors.green : Colors.orange,
-        ),
+      _showImportSnackBar(
+        importResult,
+        backgroundColor:
+            importResult.contains('成功') ? Colors.green : Colors.orange,
       );
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('导入失败: $e'), backgroundColor: Colors.red),
-        );
+      return true;
+    });
+  }
+
+  Future<void> _handleImport() async {
+    if (!mounted || _isBusy || !context.isCurrentRoute) return;
+    await _runWithFlag((v) => _isPickingFile = v, () async {
+      final result = await FilePicker.platform.pickFiles(
+        dialogTitle: '选择要导入的 .cs2pkg 文件',
+      );
+      if (result == null || result.files.isEmpty) return;
+
+      final filePath = result.files.first.path?.trim();
+      if (filePath == null || filePath.isEmpty) {
+        _showImportSnackBar('无法获取所选文件路径', backgroundColor: Colors.orange);
+        return;
       }
-    } finally {
-      if (mounted) {
-        setState(() => _isUrlImporting = false);
+      if (!filePath.toLowerCase().endsWith('.cs2pkg')) {
+        _showImportSnackBar(
+          '请选择 .cs2pkg 格式的文件',
+          backgroundColor: Colors.orange,
+        );
+        return;
+      }
+
+      await _openPreviewAndHandleResult(filePath);
+    });
+  }
+
+  Future<void> _handleFileDrop(List<String> filePaths) async {
+    for (final filePath in filePaths) {
+      if (!mounted || _isBusy || !context.isCurrentRoute) {
+        return;
+      }
+      if (filePath.toLowerCase().endsWith('.cs2pkg')) {
+        await _openPreviewAndHandleResult(filePath);
       }
     }
   }
 
-  String _formatDate(DateTime date) {
-    return '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')} '
-        '${date.hour.toString().padLeft(2, '0')}:${date.minute.toString().padLeft(2, '0')}';
+  Future<void> _handleUrlImport() async {
+    if (!mounted || _isBusy || !context.isCurrentRoute) return;
+    final url = _urlController.text.trim();
+    if (url.isEmpty) {
+      _showImportSnackBar('请输入 URL', backgroundColor: Colors.orange);
+      return;
+    }
+    if (!url.startsWith('http://') && !url.startsWith('https://')) {
+      _showImportSnackBar('请输入有效的 URL', backgroundColor: Colors.orange);
+      return;
+    }
+
+    final downloadKey = 'import_url_${++_urlDownloadSeq}';
+    _activeUrlDownloadKey = downloadKey;
+    String? downloadedFilePath;
+
+    await _runWithFlag((v) => _isUrlImporting = v, () async {
+      try {
+        final filePath = await CloudPackageService.downloadFromUrl(
+          url,
+          taskKey: downloadKey,
+        );
+        if (_activeUrlDownloadKey == downloadKey) {
+          _activeUrlDownloadKey = null;
+        }
+        if (!mounted) {
+          downloadedFilePath = filePath;
+          return;
+        }
+        if (filePath == null) {
+          _showImportSnackBar('下载失败，请检查 URL', backgroundColor: Colors.red);
+          return;
+        }
+        downloadedFilePath = filePath;
+        if (_isOpeningPreview || !context.isCurrentRoute) {
+          return;
+        }
+
+        final imported = await _openPreviewAndHandleResult(
+          filePath,
+          requireTrustedPackage: true,
+        );
+        if (imported && mounted) {
+          _urlController.clear();
+        }
+      } catch (e) {
+        _showImportSnackBar('导入失败: $e', backgroundColor: Colors.red);
+      } finally {
+        if (_activeUrlDownloadKey == downloadKey) {
+          _activeUrlDownloadKey = null;
+        }
+        await CloudPackageService.cleanupDownloadedFile(downloadedFilePath);
+      }
+    });
   }
 
   @override
   Widget build(BuildContext context) {
-    return DefaultTabController(
-      length: 2,
-      child: Scaffold(
-        appBar: AppBar(
-          title: const Text("导入"),
-          bottom: TabBar(
-            controller: _tabController,
-            indicatorColor: Colors.green,
-            labelColor: Colors.green,
-            unselectedLabelColor: Colors.grey,
-            tabs: const [
-              Tab(text: "导入文件"),
-              Tab(text: "导入历史"),
-            ],
-          ),
-        ),
-        body: TabBarView(
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('导入'),
+        bottom: TabBar(
           controller: _tabController,
-          children: [
-            _buildImportTab(),
-            _buildHistoryTab(),
+          indicatorColor: Colors.green,
+          labelColor: Colors.green,
+          unselectedLabelColor: Colors.grey,
+          tabs: const [
+            Tab(text: '导入文件'),
+            Tab(text: '导入历史'),
           ],
         ),
+      ),
+      body: TabBarView(
+        controller: _tabController,
+        children: [
+          _buildImportTab(),
+          _buildHistoryTab(),
+        ],
       ),
     );
   }
 
   Widget _buildImportTab() {
-    Widget body = Center(
-      child: Padding(
+    final content = Center(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(32),
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
@@ -238,22 +280,22 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
             ),
             const SizedBox(height: 24),
             const Text(
-              "导入道具数据",
+              '导入道具数据',
               style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
             ),
             const SizedBox(height: 16),
             Text(
               _isDesktop
-                  ? "点击下方按钮选择文件，或直接拖拽 .cs2pkg 文件到此页面"
-                  : "点击下方按钮选择 .cs2pkg 文件进行导入",
+                  ? '点击下方按钮选择文件，或直接拖拽 .cs2pkg 文件到此页面'
+                  : '点击下方按钮选择 .cs2pkg 文件进行导入',
               style: const TextStyle(color: Colors.grey, fontSize: 14),
               textAlign: TextAlign.center,
             ),
             const SizedBox(height: 40),
             ElevatedButton.icon(
-              onPressed: _isImporting ? null : _handleImport,
+              onPressed: _isBusy ? null : _handleImport,
               icon: const Icon(Icons.folder_open),
-              label: const Text("选择文件", style: TextStyle(fontSize: 16)),
+              label: const Text('选择文件', style: TextStyle(fontSize: 16)),
               style: ElevatedButton.styleFrom(
                 padding:
                     const EdgeInsets.symmetric(horizontal: 32, vertical: 16),
@@ -263,7 +305,6 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
               ),
             ),
             const SizedBox(height: 32),
-            // URL导入
             Container(
               padding: const EdgeInsets.all(16),
               decoration: BoxDecoration(
@@ -277,10 +318,14 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
                     children: [
                       Icon(Icons.link, size: 18, color: Colors.orange),
                       SizedBox(width: 8),
-                      Text(
-                        "从 URL 导入",
-                        style: TextStyle(
-                            fontWeight: FontWeight.bold, fontSize: 15),
+                      Flexible(
+                        child: Text(
+                          '从 URL 导入',
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 15,
+                          ),
+                        ),
                       ),
                     ],
                   ),
@@ -296,20 +341,25 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
                               borderRadius: BorderRadius.circular(8),
                             ),
                             contentPadding: const EdgeInsets.symmetric(
-                                horizontal: 12, vertical: 10),
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
                             isDense: true,
                           ),
-                          onSubmitted: (_) => _handleUrlImport(),
+                          onSubmitted:
+                              _isBusy ? null : (_) => _handleUrlImport(),
                         ),
                       ),
                       const SizedBox(width: 12),
                       ElevatedButton(
-                        onPressed: _isUrlImporting ? null : _handleUrlImport,
+                        onPressed: _isBusy ? null : _handleUrlImport,
                         style: ElevatedButton.styleFrom(
                           backgroundColor: Colors.orange,
                           foregroundColor: Colors.white,
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 20, vertical: 12),
+                            horizontal: 20,
+                            vertical: 12,
+                          ),
                         ),
                         child: _isUrlImporting
                             ? const SizedBox(
@@ -320,30 +370,28 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
                                   color: Colors.white,
                                 ),
                               )
-                            : const Text("导入"),
+                            : const Text('导入'),
                       ),
                     ],
                   ),
                   const SizedBox(height: 8),
                   const Text(
-                    "支持 GitHub 直链下载",
+                    '支持 GitHub 直链下载',
                     style: TextStyle(fontSize: 12, color: Colors.grey),
                   ),
                 ],
               ),
             ),
             const SizedBox(height: 24),
-            // 在线库
             OutlinedButton.icon(
-              onPressed: () {
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                      builder: (_) => const CloudPackagesScreen()),
-                );
-              },
+              onPressed: _isBusy
+                  ? null
+                  : () => _pushGuarded(
+                        const CloudPackagesScreen(),
+                        onReturned: _loadHistories,
+                      ),
               icon: const Icon(Icons.cloud_download),
-              label: const Text("浏览在线道具库", style: TextStyle(fontSize: 14)),
+              label: const Text('浏览在线道具库', style: TextStyle(fontSize: 14)),
               style: OutlinedButton.styleFrom(
                 padding:
                     const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
@@ -356,100 +404,79 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
       ),
     );
 
-    // 拖拽支持
-    if (_isDesktop) {
-      body = DropTarget(
-        onDragEntered: (_) => setState(() => _isDragging = true),
-        onDragExited: (_) => setState(() => _isDragging = false),
-        onDragDone: (details) async {
+    if (!_isDesktop) return content;
+
+    final canAcceptDrop = !_isBusy && context.isCurrentRoute;
+    if (!canAcceptDrop && _isDragging) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _isDragging) {
           setState(() => _isDragging = false);
-          await _handleFileDrop(details.files.map((f) => f.path).toList());
-        },
-        child: Stack(
-          children: [
-            body,
-            if (_isDragging)
-              Container(
-                color: Colors.black.withValues(alpha: 0.7),
-                child: Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        Icons.file_download,
-                        size: 80,
-                        color: Colors.orange.withValues(alpha: 0.8),
-                      ),
-                      const SizedBox(height: 16),
-                      const Text(
-                        '释放以导入 .cs2pkg 文件',
-                        style: TextStyle(
-                          fontSize: 20,
-                          color: Colors.white,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            if (_isImporting)
-              Container(
-                color: Colors.black.withValues(alpha: 0.7),
-                child: const Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      CircularProgressIndicator(color: Colors.orange),
-                      SizedBox(height: 16),
-                      Text(
-                        '正在导入...',
-                        style: TextStyle(color: Colors.white, fontSize: 18),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-          ],
-        ),
-      );
-    } else if (_isImporting) {
-      body = Stack(
-        children: [
-          body,
-          Container(
-            color: Colors.black.withValues(alpha: 0.7),
-            child: const Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  CircularProgressIndicator(color: Colors.orange),
-                  SizedBox(height: 16),
-                  Text(
-                    '正在导入...',
-                    style: TextStyle(color: Colors.white, fontSize: 18),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ],
-      );
+        }
+      });
     }
 
-    return body;
+    return DropTarget(
+      enable: canAcceptDrop,
+      onDragEntered: (_) {
+        if (!mounted || !canAcceptDrop) return;
+        setState(() => _isDragging = true);
+      },
+      onDragExited: (_) {
+        if (!mounted) return;
+        setState(() => _isDragging = false);
+      },
+      onDragDone: (details) async {
+        if (!mounted) return;
+        setState(() => _isDragging = false);
+        if (!canAcceptDrop) return;
+        await _handleFileDrop(details.files.map((f) => f.path).toList());
+      },
+      child: Stack(
+        children: [
+          content,
+          if (_isDragging && canAcceptDrop)
+            Container(
+              color: Colors.black.withValues(alpha: 0.7),
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.file_download,
+                      size: 80,
+                      color: Colors.orange.withValues(alpha: 0.8),
+                    ),
+                    const SizedBox(height: 16),
+                    const Text(
+                      '释放以导入 .cs2pkg 文件',
+                      style: TextStyle(
+                        fontSize: 20,
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
   }
 
   Widget _buildHistoryTab() {
     if (_histories.isEmpty) {
       return const Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(Icons.history, size: 64, color: Colors.grey),
-            SizedBox(height: 16),
-            Text("暂无导入记录", style: TextStyle(color: Colors.grey)),
-          ],
+        child: SingleChildScrollView(
+          padding: EdgeInsets.all(16),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(Icons.history, size: 64, color: Colors.grey),
+              SizedBox(height: 16),
+              Text('暂无导入记录', style: TextStyle(color: Colors.grey)),
+            ],
+          ),
         ),
       );
     }
@@ -482,36 +509,34 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  _formatDate(history.importedAt),
+                  formatDateTimeMinute(history.importedAt),
                   style: const TextStyle(fontSize: 12),
                 ),
                 const SizedBox(height: 4),
-                Row(
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
                   children: [
                     if (history.newCount > 0)
-                      _buildBadge("新增 ${history.newCount}", Colors.green),
+                      _buildBadge('新增 ${history.newCount}', Colors.green),
                     if (history.updatedCount > 0)
-                      _buildBadge("更新 ${history.updatedCount}", Colors.orange),
+                      _buildBadge('更新 ${history.updatedCount}', Colors.orange),
                   ],
                 ),
               ],
             ),
             trailing: Text(
-              "$total 个",
+              '$total 个',
               style: const TextStyle(
                 fontWeight: FontWeight.bold,
                 color: Colors.green,
               ),
             ),
-            onTap: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) =>
+            onTap: _isBusy
+                ? null
+                : () => _pushGuarded(
                       ImportHistoryDetailScreen(historyId: history.id),
-                ),
-              );
-            },
+                    ),
           ),
         );
       },
@@ -520,7 +545,6 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
 
   Widget _buildBadge(String text, Color color) {
     return Container(
-      margin: const EdgeInsets.only(right: 8),
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.1),
@@ -528,8 +552,11 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
       ),
       child: Text(
         text,
-        style:
-            TextStyle(fontSize: 10, color: color, fontWeight: FontWeight.w500),
+        style: TextStyle(
+          fontSize: 10,
+          color: color,
+          fontWeight: FontWeight.w500,
+        ),
       ),
     );
   }

@@ -1,4 +1,4 @@
-#include "win32_window.h"
+﻿#include "win32_window.h"
 
 #include <dwmapi.h>
 #include <flutter_windows.h>
@@ -7,40 +7,30 @@
 
 namespace {
 
-/// Window attribute that enables dark mode window decorations.
-///
-/// Redefined in case the developer's machine has a Windows SDK older than
-/// version 10.0.22000.0.
-/// See:
-/// https://docs.microsoft.com/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute
+// 兼容较旧 Windows SDK 的深色标题栏窗口属性常量
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
 
 constexpr const wchar_t kWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
 
-/// Registry key for app theme preference.
-///
-/// A value of 0 indicates apps should use dark mode. A non-zero or missing
-/// value indicates apps should use light mode.
+// 系统主题偏好注册表路径（0 为深色模式，非零或缺失为浅色模式）
 constexpr const wchar_t kGetPreferredBrightnessRegKey[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 constexpr const wchar_t kGetPreferredBrightnessRegValue[] =
     L"AppsUseLightTheme";
 
-// The number of Win32Window objects that currently exist.
+// 当前存活的 Win32Window 实例计数
 static int g_active_window_count = 0;
 
 using EnableNonClientDpiScaling = BOOL __stdcall(HWND hwnd);
 
-// Scale helper to convert logical scaler values to physical using passed in
-// scale factor
+// 按缩放因子将逻辑尺寸换算为物理像素
 int Scale(int source, double scale_factor) {
   return static_cast<int>(source * scale_factor);
 }
 
-// Dynamically loads the |EnableNonClientDpiScaling| from the User32 module.
-// This API is only needed for PerMonitor V1 awareness mode.
+// 动态加载 PerMonitor V1 所需的非客户区 DPI 缩放支持
 void EnableFullDpiSupportIfAvailable(HWND hwnd) {
   HMODULE user32_module = LoadLibraryA("User32.dll");
   if (!user32_module) {
@@ -57,12 +47,12 @@ void EnableFullDpiSupportIfAvailable(HWND hwnd) {
 
 } // namespace
 
-// Manages the Win32Window's window class registration.
+// 管理 Win32Window 窗口类注册的单例辅助类
 class WindowClassRegistrar {
 public:
   ~WindowClassRegistrar() = default;
 
-  // Returns the singleton registrar instance.
+  // 获取窗口类注册单例
   static WindowClassRegistrar *GetInstance() {
     if (!instance_) {
       instance_ = new WindowClassRegistrar();
@@ -70,12 +60,10 @@ public:
     return instance_;
   }
 
-  // Returns the name of the window class, registering the class if it hasn't
-  // previously been registered.
+  // 返回并在首次调用时注册窗口类名
   const wchar_t *GetWindowClass();
 
-  // Unregisters the window class. Should only be called if there are no
-  // instances of the window.
+  // 仅在无存活窗口实例时注销窗口类
   void UnregisterWindowClass();
 
 private:
@@ -150,7 +138,7 @@ bool Win32Window::Create(const std::wstring &title, const Point &origin,
 
 bool Win32Window::Show() { return ShowWindow(window_handle_, SW_SHOWNORMAL); }
 
-// static
+// 静态窗口消息转发入口
 LRESULT CALLBACK Win32Window::WndProc(HWND const window, UINT const message,
                                       WPARAM const wparam,
                                       LPARAM const lparam) noexcept {
@@ -194,7 +182,7 @@ Win32Window::MessageHandler(HWND hwnd, UINT const message, WPARAM const wparam,
   case WM_SIZE: {
     RECT rect = GetClientArea();
     if (child_content_ != nullptr) {
-      // Size and position the child window.
+      // 同步调整子视图尺寸与位置
       MoveWindow(child_content_, rect.left, rect.top, rect.right - rect.left,
                  rect.bottom - rect.top, TRUE);
     }
@@ -212,9 +200,11 @@ Win32Window::MessageHandler(HWND hwnd, UINT const message, WPARAM const wparam,
     return 0;
 
   case WM_SHOW_ME:
-    // Handle single instance: show hidden window and bring to foreground
+    // 唤醒隐藏窗口并前置，仅最小化状态才还原以避免破坏最大化窗口
     ::ShowWindow(hwnd, SW_SHOW);
-    ::ShowWindow(hwnd, SW_RESTORE);
+    if (::IsIconic(hwnd)) {
+      ::ShowWindow(hwnd, SW_RESTORE);
+    }
     ::SetForegroundWindow(hwnd);
     return 0;
   }
@@ -263,12 +253,12 @@ void Win32Window::SetQuitOnClose(bool quit_on_close) {
 }
 
 bool Win32Window::OnCreate() {
-  // No-op; provided for subclasses.
+  // 留空供子类覆写初始化逻辑
   return true;
 }
 
 void Win32Window::OnDestroy() {
-  // No-op; provided for subclasses.
+  // 留空供子类覆写销毁清理逻辑
 }
 
 void Win32Window::UpdateTheme(HWND const window) {

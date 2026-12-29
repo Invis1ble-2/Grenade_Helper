@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:isar_community/isar.dart';
+
+import '../main.dart' show sendOverlayCommand;
 import '../models.dart';
 import '../models/map_area.dart';
 import '../models/tag.dart';
@@ -9,10 +11,12 @@ import '../providers.dart';
 import '../services/area_service.dart';
 import '../services/default_area_export_service.dart';
 import '../services/tag_service.dart';
+import '../utils/dialog_route_guards.dart';
+import '../utils/isar_lifecycle_guards.dart';
 import 'area_auto_tag_preview_screen.dart';
 import 'area_draw_screen.dart';
 
-/// 默认区域标签开发者编辑器（仅 Debug 入口可见）
+/// 默认区域标签开发者编辑器（仅 Debug 入口可见）。
 class DefaultAreaTagDevEditorScreen extends ConsumerStatefulWidget {
   final GameMap gameMap;
 
@@ -26,24 +30,19 @@ class DefaultAreaTagDevEditorScreen extends ConsumerStatefulWidget {
 class _DefaultAreaTagDevEditorScreenState
     extends ConsumerState<DefaultAreaTagDevEditorScreen> {
   bool _loading = true;
+  bool _isLoadingData = false;
+  bool _isHandlingAction = false;
+  int _loadGeneration = 0;
   List<Tag> _defaultAreaTags = [];
   List<MapLayer> _layers = [];
   Map<int, List<MapArea>> _areasByTagId = {};
+
+  bool get _isActionBlocked => _loading || _isLoadingData || _isHandlingAction;
 
   @override
   void initState() {
     super.initState();
     _loadData();
-  }
-
-  String _indexKey(int tagId, int layerId) => '$tagId:$layerId';
-
-  bool _isAreaNewer(MapArea a, MapArea b) {
-    if (a.updatedAt.isAfter(b.updatedAt)) return true;
-    if (a.updatedAt.isBefore(b.updatedAt)) return false;
-    if (a.createdAt.isAfter(b.createdAt)) return true;
-    if (a.createdAt.isBefore(b.createdAt)) return false;
-    return a.id > b.id;
   }
 
   Future<List<MapArea>> _dedupeAndCleanupDefaultAreas({
@@ -55,16 +54,16 @@ class _DefaultAreaTagDevEditorScreenState
 
     for (final area in areas) {
       final layerId = area.layerId;
-      if (!defaultTagIds.contains(area.tagId) || layerId == null) continue;
+      if (!defaultTagIds.contains(area.tagId)) continue;
 
-      final key = _indexKey(area.tagId, layerId);
+      final key = '${area.tagId}:${layerId ?? 'global'}';
       final previous = deduped[key];
       if (previous == null) {
         deduped[key] = area;
         continue;
       }
 
-      if (_isAreaNewer(area, previous)) {
+      if (compareMapAreasByRecency(area, previous) < 0) {
         deduped[key] = area;
         obsolete.add(previous);
       } else {
@@ -74,8 +73,10 @@ class _DefaultAreaTagDevEditorScreenState
 
     if (obsolete.isNotEmpty) {
       final isar = ref.read(isarProvider);
+      if (!isar.isOpen) return deduped.values.toList();
       final areaService = AreaService(isar);
       for (final area in obsolete) {
+        if (!isar.isOpen) break;
         await areaService.deleteArea(area, deleteTag: false);
       }
     }
@@ -84,49 +85,89 @@ class _DefaultAreaTagDevEditorScreenState
   }
 
   Future<void> _loadData() async {
-    setState(() => _loading = true);
-    final isar = ref.read(isarProvider);
-    final tagService = TagService(isar);
-    final areaService = AreaService(isar);
+    if (!mounted || _isLoadingData) return;
+    _isLoadingData = true;
+    final generation = ++_loadGeneration;
+    try {
+      if (!_loading) {
+        setState(() => _loading = true);
+      }
+      final isar = ref.read(isarProvider);
+      if (!isar.isOpen) return;
+      final tagService = TagService(isar);
+      final areaService = AreaService(isar);
 
-    await tagService.initializeSystemTags(
-      widget.gameMap.id,
-      widget.gameMap.name,
-    );
+      await tagService.initializeSystemTags(
+        widget.gameMap.id,
+        widget.gameMap.name,
+      );
+      if (!mounted || generation != _loadGeneration || !isar.isOpen) return;
 
-    final tags = await isar.tags
-        .filter()
-        .mapIdEqualTo(widget.gameMap.id)
-        .dimensionEqualTo(TagDimension.area)
-        .isSystemEqualTo(true)
-        .sortBySortOrder()
-        .findAll();
+      final tags = await isar.tags
+          .filter()
+          .mapIdEqualTo(widget.gameMap.id)
+          .dimensionEqualTo(TagDimension.area)
+          .isSystemEqualTo(true)
+          .sortBySortOrder()
+          .findAll();
+      if (!mounted || generation != _loadGeneration || !isar.isOpen) return;
 
-    final allAreas = await areaService.getAreas(widget.gameMap.id);
-    final defaultTagIds = tags.map((t) => t.id).toSet();
-    final areas = await _dedupeAndCleanupDefaultAreas(
-      areas: allAreas,
-      defaultTagIds: defaultTagIds,
-    );
+      final allAreas = await areaService.getAreas(widget.gameMap.id);
+      if (!mounted || generation != _loadGeneration || !isar.isOpen) return;
+      final areas = await _dedupeAndCleanupDefaultAreas(
+        areas: allAreas,
+        defaultTagIds: tags.map((t) => t.id).toSet(),
+      );
+      if (!mounted || generation != _loadGeneration || !isar.isOpen) return;
 
-    widget.gameMap.layers.loadSync();
-    final layers = widget.gameMap.layers.toList()
-      ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+      await widget.gameMap.layers.load();
+      if (!mounted || generation != _loadGeneration || !isar.isOpen) return;
+      final layers = widget.gameMap.layers.toList()
+        ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
 
-    final areasByTagId = <int, List<MapArea>>{};
-    for (final area in areas) {
-      final layerId = area.layerId;
-      if (layerId == null) continue;
-      areasByTagId.putIfAbsent(area.tagId, () => []).add(area);
+      final areasByTagId = <int, List<MapArea>>{};
+      for (final area in areas) {
+        areasByTagId.putIfAbsent(area.tagId, () => []).add(area);
+      }
+
+      if (!mounted || generation != _loadGeneration) return;
+      setState(() {
+        _defaultAreaTags = tags;
+        _layers = layers;
+        _areasByTagId = areasByTagId;
+      });
+    } catch (e) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && generation == _loadGeneration) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('加载默认区域失败：$e'), backgroundColor: Colors.red),
+          );
+        }
+      });
+    } finally {
+      _isLoadingData = false;
+      if (generation == _loadGeneration) {
+        if (mounted) {
+          setState(() => _loading = false);
+        } else {
+          _loading = false;
+        }
+      }
     }
+  }
 
-    if (!mounted) return;
-    setState(() {
-      _defaultAreaTags = tags;
-      _layers = layers;
-      _areasByTagId = areasByTagId;
-      _loading = false;
-    });
+  Future<void> _runLockedAction(Future<void> Function() action) async {
+    if (_isActionBlocked || !context.isCurrentRoute) return;
+    setState(() => _isHandlingAction = true);
+    try {
+      await action();
+    } finally {
+      if (mounted) {
+        setState(() => _isHandlingAction = false);
+      } else {
+        _isHandlingAction = false;
+      }
+    }
   }
 
   List<MapArea> _getAreasForTag(int tagId) {
@@ -135,8 +176,10 @@ class _DefaultAreaTagDevEditorScreenState
     final layerOrder = {for (final l in _layers) l.id: l.sortOrder};
     final sorted = List<MapArea>.from(list);
     sorted.sort((a, b) {
-      final aLayer = layerOrder[a.layerId] ?? 1 << 30;
-      final bLayer = layerOrder[b.layerId] ?? 1 << 30;
+      final aLayer =
+          a.layerId == null ? 1 << 29 : (layerOrder[a.layerId] ?? 1 << 30);
+      final bLayer =
+          b.layerId == null ? 1 << 29 : (layerOrder[b.layerId] ?? 1 << 30);
       if (aLayer != bLayer) return aLayer.compareTo(bLayer);
       if (a.createdAt.isAfter(b.createdAt)) return -1;
       if (a.createdAt.isBefore(b.createdAt)) return 1;
@@ -145,51 +188,51 @@ class _DefaultAreaTagDevEditorScreenState
     return sorted;
   }
 
-  int _configuredLayerCount(int tagId) => _getAreasForTag(tagId).length;
+  MapLayer? _findLayerById(int? layerId) => layerId == null
+      ? null
+      : _layers.where((l) => l.id == layerId).firstOrNull;
 
-  String _layerNameById(int? layerId) {
-    if (layerId == null) return '未知楼层';
-    for (final l in _layers) {
-      if (l.id == layerId) return l.name;
-    }
-    return '未知楼层';
-  }
+  String _layerNameById(int? layerId) =>
+      layerId == null ? '全楼层' : (_findLayerById(layerId)?.name ?? '未知楼层');
 
   MapArea? _findPrimaryAreaForTag(int tagId) {
     final areas = _getAreasForTag(tagId);
-    if (areas.isEmpty) return null;
-    return areas.first;
+    return areas.isEmpty ? null : areas.first;
   }
 
   Future<MapArea?> _pickAreaForTagAction(Tag tag, String title) async {
     final areas = _getAreasForTag(tag.id);
     if (areas.isEmpty) return null;
     if (areas.length == 1) return areas.first;
+    if (!context.isCurrentRoute) return null;
 
+    final closeGuard = DialogCloseGuard();
     return showDialog<MapArea>(
       context: context,
       builder: (ctx) => AlertDialog(
+        scrollable: true,
         title: Text(title),
         content: SizedBox(
           width: 420,
-          child: ListView.separated(
-            shrinkWrap: true,
-            itemCount: areas.length,
-            separatorBuilder: (_, __) => const Divider(height: 1),
-            itemBuilder: (_, index) {
-              final area = areas[index];
-              return ListTile(
-                title: Text(_layerNameById(area.layerId)),
-                subtitle:
-                    Text('创建于 ${area.createdAt.toString().substring(0, 16)}'),
-                onTap: () => Navigator.pop(ctx, area),
-              );
-            },
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var i = 0; i < areas.length; i++) ...[
+                if (i > 0) const Divider(height: 1),
+                ListTile(
+                  title: Text(_layerNameById(areas[i].layerId)),
+                  subtitle: Text(
+                    '创建于 ${areas[i].createdAt.toString().substring(0, 16)}',
+                  ),
+                  onTap: () => closeGuard.pop(ctx, areas[i]),
+                ),
+              ],
+            ],
           ),
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx),
+            onPressed: () => closeGuard.pop(ctx),
             child: const Text('取消'),
           ),
         ],
@@ -197,68 +240,121 @@ class _DefaultAreaTagDevEditorScreenState
     );
   }
 
-  Future<void> _openDrawForTag(Tag tag) async {
-    final existingArea = _findPrimaryAreaForTag(tag.id);
-    final layer = (existingArea != null && existingArea.layerId != null)
-        ? _layers.firstWhere(
-            (l) => l.id == existingArea.layerId,
-            orElse: () => _layers.first,
-          )
-        : _layers.first;
+  Future<void> _openDrawForTag(Tag tag) => _runLockedAction(() async {
+        final isar = ref.read(isarProvider);
+        if (!isar.isOpen) return;
+        if (_layers.isEmpty) {
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('当前地图没有楼层数据，无法编辑'),
+              backgroundColor: Colors.red,
+            ),
+          );
+          return;
+        }
+        final existingArea = _findPrimaryAreaForTag(tag.id);
+        final layer = _findLayerById(existingArea?.layerId) ?? _layers.first;
 
-    if (!mounted) return;
-    final result = await Navigator.push<bool>(
-      context,
-      MaterialPageRoute(
-        builder: (_) => AreaDrawScreen(
-          gameMap: widget.gameMap,
-          layer: layer,
-          area: existingArea,
-          existingTagId: tag.id,
-          initialName: existingArea == null ? tag.name : null,
-          initialColor: existingArea == null ? tag.colorValue : null,
-        ),
-      ),
-    );
-    if (result == true) {
-      _loadData();
-    }
-  }
-
-  Future<void> _deleteAreaForTag(Tag tag) async {
-    final target = await _pickAreaForTagAction(tag, '选择要删除的楼层区域');
-    if (target == null) return;
-    if (!mounted) return;
-
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('删除区域数据'),
-        content: Text(
-            '确认删除「${tag.name}」在「${_layerNameById(target.layerId)}」的区域几何数据？'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
+        if (!context.isCurrentRoute) return;
+        final result = await Navigator.push<bool>(
+          context,
+          MaterialPageRoute(
+            builder: (_) => AreaDrawScreen(
+              gameMap: widget.gameMap,
+              layer: layer,
+              area: existingArea,
+              existingTagId: tag.id,
+              initialName: existingArea == null ? tag.name : null,
+              initialColor: existingArea == null ? tag.colorValue : null,
+              lockName: true,
+            ),
           ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.red),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
-    );
-    if (confirm != true) return;
+        );
+        if (result == true && mounted && isar.isOpen) await _loadData();
+      });
 
-    final isar = ref.read(isarProvider);
-    final areaService = AreaService(isar);
-    await areaService.deleteArea(target, deleteTag: false);
-    _loadData();
-  }
+  Future<void> _deleteAreaForTag(Tag tag) => _runLockedAction(() async {
+        final isar = ref.read(isarProvider);
+        if (!isar.isOpen) return;
+        final target = await _pickAreaForTagAction(tag, '选择要删除的楼层区域');
+        if (target == null ||
+            !mounted ||
+            !isar.isOpen ||
+            !context.isCurrentRoute) {
+          return;
+        }
+
+        final closeGuard = DialogCloseGuard();
+        final confirm = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            scrollable: true,
+            title: const Text('删除区域数据'),
+            content: Text(
+              '确认删除「${tag.name}」在「${_layerNameById(target.layerId)}」的区域几何数据？',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => closeGuard.pop(ctx, false),
+                child: const Text('取消'),
+              ),
+              TextButton(
+                onPressed: () => closeGuard.pop(ctx, true),
+                style: TextButton.styleFrom(foregroundColor: Colors.red),
+                child: const Text('删除'),
+              ),
+            ],
+          ),
+        );
+        if (confirm != true ||
+            !mounted ||
+            !isar.isOpen ||
+            !context.isCurrentRoute) {
+          return;
+        }
+
+        try {
+          await AreaService(isar).deleteArea(target, deleteTag: false);
+          if (!mounted || !isar.isOpen) return;
+          sendOverlayCommand('reload_data');
+          await _loadData();
+        } catch (e) {
+          if (isClosedIsarError(e, isar)) return;
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text('删除区域失败：$e'),
+                backgroundColor: Colors.red,
+              ),
+            );
+          }
+          if (mounted && isar.isOpen) {
+            sendOverlayCommand('reload_data');
+            await _loadData();
+          }
+        }
+      });
+
+  Future<void> _previewAreaForTag(Tag tag) => _runLockedAction(() async {
+        final isar = ref.read(isarProvider);
+        if (!isar.isOpen) return;
+        final target = await _pickAreaForTagAction(
+          tag,
+          '选择要预览标注的楼层区域',
+        );
+        if (target == null ||
+            !mounted ||
+            !isar.isOpen ||
+            !context.isCurrentRoute) {
+          return;
+        }
+        await _openAreaAutoTag(target);
+      });
 
   Future<void> _openAreaAutoTag(MapArea area) async {
-    if (area.layerId == null) return;
+    final isar = ref.read(isarProvider);
+    if (!isar.isOpen || !context.isCurrentRoute) return;
     await Navigator.push<bool>(
       context,
       MaterialPageRoute(
@@ -268,38 +364,44 @@ class _DefaultAreaTagDevEditorScreenState
         ),
       ),
     );
-    if (mounted) _loadData();
+    if (mounted && isar.isOpen) await _loadData();
   }
 
-  Future<void> _exportCurrentMap() async {
-    final isar = ref.read(isarProvider);
-    final exportService = const DefaultAreaExportService();
-    final code = await exportService.exportCurrentMapDefaultAreaPresets(
-      map: widget.gameMap,
-      isar: isar,
-    );
+  Future<void> _exportCurrentMap() => _runLockedAction(() async {
+        final isar = ref.read(isarProvider);
+        if (!isar.isOpen) return;
+        const exportService = DefaultAreaExportService();
+        final code = await exportService.exportCurrentMapDefaultAreaPresets(
+          map: widget.gameMap,
+          isar: isar,
+        );
 
-    if (!mounted) return;
-    await showDialog<void>(
+        if (!mounted || !isar.isOpen || !context.isCurrentRoute) return;
+        await _showExportCodeDialog(code);
+      });
+
+  Future<void> _showExportCodeDialog(String code) async {
+    if (!context.isCurrentRoute) return;
+    final closeGuard = DialogCloseGuard();
+    return showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
+        scrollable: true,
         title: const Text('导出当前地图默认区域常量'),
         content: SizedBox(
           width: 760,
-          child: SingleChildScrollView(
-            child: SelectableText(
-              code,
-              style: const TextStyle(
-                fontFamily: 'Consolas',
-                fontSize: 12,
-                height: 1.45,
-              ),
+          child: SelectableText(
+            code,
+            style: const TextStyle(
+              fontFamily: 'Consolas',
+              fontSize: 12,
+              height: 1.45,
             ),
           ),
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx),
+            onPressed: () => closeGuard.pop(ctx),
             child: const Text('关闭'),
           ),
           FilledButton.icon(
@@ -319,24 +421,76 @@ class _DefaultAreaTagDevEditorScreenState
     );
   }
 
+  Widget _buildStatusScaffold(Widget body) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('默认区域开发编辑器')),
+      body: Center(child: body),
+    );
+  }
+
+  Widget _buildTagAreaCard(Tag tag) {
+    final areas = _getAreasForTag(tag.id);
+    final done = areas.isNotEmpty;
+    final color = Color(tag.colorValue);
+    final layerNames = areas.map((e) => _layerNameById(e.layerId)).join('、');
+
+    return Card(
+      child: ListTile(
+        leading: Container(
+          width: 32,
+          height: 32,
+          decoration: BoxDecoration(
+            color: color.withValues(alpha: 0.2),
+            shape: BoxShape.circle,
+            border: Border.all(color: color),
+          ),
+        ),
+        title: Text(tag.name),
+        subtitle: Text(
+          done ? '已配置楼层：$layerNames' : '未配置区域数据',
+        ),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (done)
+              IconButton(
+                tooltip: '可视化自动添加该区域标签',
+                onPressed:
+                    _isActionBlocked ? null : () => _previewAreaForTag(tag),
+                icon: const Icon(Icons.auto_awesome, color: Colors.greenAccent),
+              ),
+            IconButton(
+              tooltip: done ? '编辑区域数据' : '新建区域数据',
+              onPressed: _isActionBlocked ? null : () => _openDrawForTag(tag),
+              icon: Icon(
+                done ? Icons.edit : Icons.add,
+                color: done ? Colors.blueAccent : Colors.lightGreenAccent,
+              ),
+            ),
+            if (done)
+              IconButton(
+                tooltip: '删除区域几何',
+                onPressed:
+                    _isActionBlocked ? null : () => _deleteAreaForTag(tag),
+                icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_loading) {
-      return Scaffold(
-        appBar: AppBar(title: const Text('默认区域开发编辑器')),
-        body: const Center(child: CircularProgressIndicator()),
-      );
+      return _buildStatusScaffold(const CircularProgressIndicator());
     }
-
     if (_layers.isEmpty) {
-      return Scaffold(
-        appBar: AppBar(title: const Text('默认区域开发编辑器')),
-        body: const Center(child: Text('当前地图没有楼层数据，无法编辑')),
-      );
+      return _buildStatusScaffold(const Text('当前地图没有楼层数据，无法编辑'));
     }
 
     final completedCount = _defaultAreaTags
-        .where((tag) => _configuredLayerCount(tag.id) > 0)
+        .where((tag) => _getAreasForTag(tag.id).isNotEmpty)
         .length;
 
     return Scaffold(
@@ -345,12 +499,12 @@ class _DefaultAreaTagDevEditorScreenState
         actions: [
           IconButton(
             tooltip: '刷新',
-            onPressed: _loadData,
+            onPressed: _isActionBlocked ? null : _loadData,
             icon: const Icon(Icons.refresh),
           ),
           IconButton(
             tooltip: '导出当前地图默认区域常量',
-            onPressed: _exportCurrentMap,
+            onPressed: _isActionBlocked ? null : _exportCurrentMap,
             icon: const Icon(Icons.code),
           ),
         ],
@@ -369,59 +523,8 @@ class _DefaultAreaTagDevEditorScreenState
                 : ListView.builder(
                     padding: const EdgeInsets.all(12),
                     itemCount: _defaultAreaTags.length,
-                    itemBuilder: (ctx, index) {
-                      final tag = _defaultAreaTags[index];
-                      final area = _findPrimaryAreaForTag(tag.id);
-                      final layerCount = _configuredLayerCount(tag.id);
-                      final done = layerCount > 0;
-                      final color = Color(tag.colorValue);
-                      return Card(
-                        child: ListTile(
-                          leading: Container(
-                            width: 32,
-                            height: 32,
-                            decoration: BoxDecoration(
-                              color: color.withValues(alpha: 0.2),
-                              shape: BoxShape.circle,
-                              border: Border.all(color: color),
-                            ),
-                          ),
-                          title: Text(tag.name),
-                          subtitle: Text(done
-                              ? '已配置楼层：${_layerNameById(area?.layerId)}'
-                              : '未配置区域数据'),
-                          trailing: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (area != null)
-                                IconButton(
-                                  tooltip: '可视化自动添加该区域标签',
-                                  onPressed: () => _openAreaAutoTag(area),
-                                  icon: const Icon(Icons.auto_awesome,
-                                      color: Colors.greenAccent),
-                                ),
-                              IconButton(
-                                tooltip: done ? '编辑区域数据' : '新建区域数据',
-                                onPressed: () => _openDrawForTag(tag),
-                                icon: Icon(
-                                  done ? Icons.edit : Icons.add,
-                                  color: done
-                                      ? Colors.blueAccent
-                                      : Colors.lightGreenAccent,
-                                ),
-                              ),
-                              if (done)
-                                IconButton(
-                                  tooltip: '删除区域几何',
-                                  onPressed: () => _deleteAreaForTag(tag),
-                                  icon: const Icon(Icons.delete_outline,
-                                      color: Colors.redAccent),
-                                ),
-                            ],
-                          ),
-                        ),
-                      );
-                    },
+                    itemBuilder: (_, index) =>
+                        _buildTagAreaCard(_defaultAreaTags[index]),
                   ),
           ),
         ],

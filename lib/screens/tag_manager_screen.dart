@@ -1,21 +1,30 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:isar_community/isar.dart';
+
+import '../main.dart' show sendOverlayCommand;
+import '../models.dart';
 import '../models/map_area.dart';
 import '../models/tag.dart';
-import '../models.dart';
+import '../providers.dart';
 import '../services/area_service.dart';
 import '../services/tag_service.dart';
-import '../widgets/color_picker_widget.dart';
-import '../providers.dart';
+import '../utils/dialog_route_guards.dart';
+import '../utils/isar_lifecycle_guards.dart';
 import 'area_draw_screen.dart';
+import 'tag_manager/tag_group_list.dart';
+import 'tag_manager/tag_manager_dialogs.dart';
 
+/// 地图标签管理页面。
 class TagManagerScreen extends ConsumerStatefulWidget {
   final int mapId;
   final String mapName;
 
-  const TagManagerScreen(
-      {super.key, required this.mapId, required this.mapName});
+  const TagManagerScreen({
+    super.key,
+    required this.mapId,
+    required this.mapName,
+  });
 
   @override
   ConsumerState<TagManagerScreen> createState() => _TagManagerScreenState();
@@ -25,139 +34,152 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
   late TagService _tagService;
   List<Tag> _tags = [];
   bool _isLoading = true;
+  bool _isHandlingTagDialog = false;
+  int _loadGeneration = 0;
 
   @override
   void initState() {
     super.initState();
-    _initService();
+    _tagService = TagService(ref.read(isarProvider));
+    _loadTags(initializeSystemTags: true);
   }
 
-  Future<void> _initService() async {
-    final isar = ref.read(isarProvider);
-    _tagService = TagService(isar);
-    await _tagService.initializeSystemTags(widget.mapId, widget.mapName);
-    await _loadTags();
-  }
-
-  Future<void> _loadTags() async {
-    setState(() => _isLoading = true);
-    final tags = await _tagService.getAllTags(widget.mapId);
-    setState(() {
-      _tags = tags;
-      _isLoading = false;
-    });
-  }
-
-  Future<void> _createTag() async {
-    final templateOptions = await _loadAreaTemplateOptions();
+  Future<void> _loadTags({
+    bool initializeSystemTags = false,
+    bool showError = true,
+  }) async {
     if (!mounted) return;
-    final result = await showDialog<Map<String, dynamic>>(
-      context: context,
-      builder: (ctx) => _CreateTagDialog(areaTemplateOptions: templateOptions),
-    );
-    if (result != null && result['action'] == 'save') {
-      final createdTag = await _tagService.createTag(
-          widget.mapId, result['name'], result['color'],
-          dimension: result['dimension']);
-      await _handleAreaTagPostSetup(createdTag, result);
-      await _loadTags();
+    final generation = ++_loadGeneration;
+    if (!_isLoading) {
+      setState(() => _isLoading = true);
+    }
+    try {
+      final isar = ref.read(isarProvider);
+      if (!isar.isOpen) return;
+      if (initializeSystemTags) {
+        await _tagService.initializeSystemTags(widget.mapId, widget.mapName);
+        if (!mounted || generation != _loadGeneration || !isar.isOpen) return;
+      }
+      final tags = await _tagService.getAllTags(widget.mapId);
+      if (!mounted || generation != _loadGeneration || !isar.isOpen) return;
+      setState(() => _tags = tags);
+    } catch (e) {
+      if (showError) {
+        final prefix = initializeSystemTags ? '初始化标签失败' : '加载标签失败';
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && generation == _loadGeneration) {
+            _showErrorSnackBar('$prefix：${_formatErrorMessage(e)}');
+          }
+        });
+      }
+    } finally {
+      if (generation == _loadGeneration) {
+        if (mounted) {
+          setState(() => _isLoading = false);
+        } else {
+          _isLoading = false;
+        }
+      }
     }
   }
 
-  Future<List<_AreaTemplateOption>> _loadAreaTemplateOptions() async {
+  Future<List<AreaTemplateOption>> _loadAreaTemplateOptions() async {
     final isar = ref.read(isarProvider);
+    if (!isar.isOpen) return const [];
     final areas =
         await isar.mapAreas.filter().mapIdEqualTo(widget.mapId).findAll();
-    if (areas.isEmpty) return const [];
+    if (!mounted || !isar.isOpen || areas.isEmpty) return const [];
 
     final layerNameById = <int, String>{};
     for (final area in areas) {
       final layerId = area.layerId;
       if (layerId == null || layerNameById.containsKey(layerId)) continue;
+      if (!isar.isOpen) return const [];
       final layer = await isar.mapLayers.get(layerId);
       if (layer != null) {
         layerNameById[layerId] = layer.name;
       }
     }
 
-    final sorted = List<MapArea>.from(areas)
-      ..sort((a, b) {
-        if (a.updatedAt.isAfter(b.updatedAt)) return -1;
-        if (a.updatedAt.isBefore(b.updatedAt)) return 1;
-        if (a.createdAt.isAfter(b.createdAt)) return -1;
-        if (a.createdAt.isBefore(b.createdAt)) return 1;
-        return b.id.compareTo(a.id);
-      });
-
+    final sorted = List<MapArea>.from(areas)..sort(compareMapAreasByRecency);
     return sorted
-        .map((area) => _AreaTemplateOption(
-              areaId: area.id,
-              label:
-                  '${area.name}${area.layerId != null ? " · ${layerNameById[area.layerId] ?? "未知楼层"}" : ""}',
-            ))
+        .map(
+          (area) => AreaTemplateOption(
+            areaId: area.id,
+            label:
+                '${area.name}${area.layerId != null ? " · ${layerNameById[area.layerId] ?? "未知楼层"}" : ""}',
+          ),
+        )
         .toList(growable: false);
   }
 
-  Future<MapLayer?> _selectLayer(List<MapLayer> layers) async {
-    return showDialog<MapLayer>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('选择楼层'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: layers
-              .map((l) => ListTile(
-                    title: Text(l.name),
-                    onTap: () => Navigator.pop(ctx, l),
-                  ))
-              .toList(),
-        ),
-      ),
-    );
+  Future<({GameMap gameMap, List<MapLayer> layers})?> _loadMapWithSortedLayers(
+    Isar isar, {
+    required String emptyMessage,
+  }) async {
+    final gameMap = await isar.gameMaps.get(widget.mapId);
+    if (gameMap == null ||
+        !mounted ||
+        !isar.isOpen ||
+        !context.isCurrentRoute) {
+      return null;
+    }
+    await gameMap.layers.load();
+    if (!mounted || !isar.isOpen || !context.isCurrentRoute) return null;
+    final layers = gameMap.layers.toList()
+      ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+    if (layers.isEmpty) {
+      _showErrorSnackBar(emptyMessage);
+      return null;
+    }
+    return (gameMap: gameMap, layers: layers);
   }
 
-  Future<MapArea?> _findLatestAreaForTag(int tagId) async {
+  Future<MapArea?> _findLatestAreaForTag(
+    int tagId, {
+    int? layerId,
+    bool matchLayer = false,
+  }) {
     final isar = ref.read(isarProvider);
-    final areas = await isar.mapAreas
-        .filter()
-        .mapIdEqualTo(widget.mapId)
-        .tagIdEqualTo(tagId)
-        .findAll();
-    if (areas.isEmpty) return null;
-    areas.sort((a, b) {
-      if (a.updatedAt.isAfter(b.updatedAt)) return -1;
-      if (a.updatedAt.isBefore(b.updatedAt)) return 1;
-      if (a.createdAt.isAfter(b.createdAt)) return -1;
-      if (a.createdAt.isBefore(b.createdAt)) return 1;
-      return b.id.compareTo(a.id);
-    });
-    return areas.first;
+    return runIsarGuarded<MapArea?>(
+      isar,
+      () async {
+        final areas = await isar.mapAreas
+            .filter()
+            .mapIdEqualTo(widget.mapId)
+            .tagIdEqualTo(tagId)
+            .findAll();
+        final filtered = matchLayer
+            ? areas.where((area) => area.layerId == layerId).toList()
+            : areas;
+        if (filtered.isEmpty) return null;
+        filtered.sort(compareMapAreasByRecency);
+        return filtered.first;
+      },
+      onClosed: () => null,
+    );
   }
 
   Future<void> _openAreaDrawForTag(Tag tag, {MapArea? area}) async {
     final isar = ref.read(isarProvider);
-    final gameMap = await isar.gameMaps.get(widget.mapId);
-    if (gameMap == null) return;
-
-    await gameMap.layers.load();
-    final layers = gameMap.layers.toList()
-      ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
-    if (layers.isEmpty) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text('当前地图没有楼层，无法编辑区域'),
-        backgroundColor: Colors.red,
-      ));
-      return;
-    }
+    if (!isar.isOpen || !context.isCurrentRoute) return;
+    final loaded = await _loadMapWithSortedLayers(
+      isar,
+      emptyMessage: '当前地图没有楼层，无法编辑区域',
+    );
+    if (loaded == null || !mounted) return;
+    final gameMap = loaded.gameMap;
+    final layers = loaded.layers;
 
     MapLayer? layer;
     if (area != null && area.layerId != null) {
       final matched = layers.where((l) => l.id == area.layerId);
       if (matched.isNotEmpty) layer = matched.first;
     }
-    layer ??= layers.length == 1 ? layers.first : await _selectLayer(layers);
-    if (layer == null || !mounted) return;
+    layer ??= await pickOrDefaultMapLayer(context, layers);
+    if (layer == null || !mounted || !isar.isOpen || !context.isCurrentRoute) {
+      return;
+    }
     final selectedLayer = layer;
 
     await Navigator.push<bool>(
@@ -180,7 +202,9 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
   }
 
   Future<void> _handleAreaTagPostSetup(
-      Tag tag, Map<String, dynamic> dialogResult) async {
+    Tag tag,
+    Map<String, dynamic> dialogResult,
+  ) async {
     if (tag.dimension != TagDimension.area) return;
 
     final setupMode = dialogResult['areaSetupMode'] as String? ?? 'none';
@@ -188,16 +212,16 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
     final continueEditAfterReuse =
         dialogResult['continueEditAfterReuse'] as bool? ?? false;
 
+    if (!ref.read(isarProvider).isOpen || !context.isCurrentRoute) return;
     final isar = ref.read(isarProvider);
     final areaService = AreaService(isar);
-    final latestArea = await _findLatestAreaForTag(tag.id);
 
     if (setupMode == 'reuse') {
       final sourceAreaId = dialogResult['sourceAreaId'] as int?;
       if (sourceAreaId == null) return;
       final sourceArea = await isar.mapAreas.get(sourceAreaId);
+      if (!mounted || !isar.isOpen || !context.isCurrentRoute) return;
       if (sourceArea == null) {
-        if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
           content: Text('所选区域模板不存在'),
           backgroundColor: Colors.red,
@@ -205,125 +229,260 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
         return;
       }
 
-      MapArea targetArea;
-      if (latestArea != null) {
+      int? resolvedLayerId = sourceArea.layerId;
+      if (resolvedLayerId == null) {
+        final loaded = await _loadMapWithSortedLayers(
+          isar,
+          emptyMessage: '当前地图没有楼层，无法复用区域',
+        );
+        if (loaded == null || !mounted) return;
+        final pickedLayer = await pickOrDefaultMapLayer(context, loaded.layers);
+        if (pickedLayer == null ||
+            !mounted ||
+            !isar.isOpen ||
+            !context.isCurrentRoute) {
+          return;
+        }
+        resolvedLayerId = pickedLayer.id;
+      }
+
+      final sameLayerArea = await _findLatestAreaForTag(
+        tag.id,
+        layerId: resolvedLayerId,
+        matchLayer: true,
+      );
+      if (!mounted || !isar.isOpen || !context.isCurrentRoute) return;
+      final MapArea targetArea;
+      if (sameLayerArea != null) {
         await areaService.updateArea(
-          area: latestArea,
+          area: sameLayerArea,
           name: tag.name,
           colorValue: tag.colorValue,
           strokes: sourceArea.strokes,
-          layerId: sourceArea.layerId,
+          layerId: resolvedLayerId,
         );
-        targetArea = latestArea;
+        targetArea = sameLayerArea;
       } else {
         targetArea = await areaService.createArea(
           name: tag.name,
           colorValue: tag.colorValue,
           strokes: sourceArea.strokes,
           mapId: widget.mapId,
-          layerId: sourceArea.layerId,
+          layerId: resolvedLayerId,
           existingTagId: tag.id,
         );
       }
 
-      if (!mounted) return;
+      if (!mounted || !isar.isOpen) return;
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
         content: Text('已复用区域数据'),
         duration: Duration(seconds: 1),
       ));
-      if (continueEditAfterReuse) {
+      if (continueEditAfterReuse && context.isCurrentRoute) {
         await _openAreaDrawForTag(tag, area: targetArea);
       }
       return;
     }
 
     if (setupMode == 'edit') {
+      if (!isar.isOpen || !context.isCurrentRoute) return;
+      final latestArea = await _findLatestAreaForTag(tag.id);
+      if (!mounted || !isar.isOpen || !context.isCurrentRoute) return;
       await _openAreaDrawForTag(tag, area: latestArea);
     }
   }
 
-  Future<void> _editTag(Tag tag) async {
-    // 允许编辑系统标签，但提示可能会影响默认逻辑
-    final templateOptions = await _loadAreaTemplateOptions();
+  String _formatErrorMessage(Object error) {
+    if (error is StateError) return error.message;
+    return '$error';
+  }
+
+  void _showErrorSnackBar(String message) {
     if (!mounted) return;
-    final result = await showDialog<Map<String, dynamic>>(
-      context: context,
-      builder: (ctx) => _CreateTagDialog(
-          initialName: tag.name,
-          initialColor: tag.colorValue,
-          initialDimension: tag.dimension,
-          areaTemplateOptions: templateOptions),
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), backgroundColor: Colors.red),
     );
-    if (result != null) {
-      if (result['action'] == 'delete') {
-        await _deleteTag(tag);
-        return;
+  }
+
+  Future<void> _runTagDialogAction(
+    Future<void> Function(Isar isar) action,
+  ) async {
+    final isar = ref.read(isarProvider);
+    if (_isLoading ||
+        _isHandlingTagDialog ||
+        !isar.isOpen ||
+        !context.isCurrentRoute) {
+      return;
+    }
+    setState(() => _isHandlingTagDialog = true);
+    try {
+      await action(isar);
+    } finally {
+      if (mounted) {
+        setState(() => _isHandlingTagDialog = false);
+      } else {
+        _isHandlingTagDialog = false;
       }
-      if (result['action'] == 'save') {
-        tag.name = result['name'];
-        tag.colorValue = result['color'];
-        tag.dimension = result['dimension'];
-        await _tagService.updateTag(tag);
-        await _handleAreaTagPostSetup(tag, result);
+    }
+  }
+
+  Future<void> _persistTagAndHandlePostSetup(
+    Isar isar, {
+    required Map<String, dynamic> dialogResult,
+    required Future<Tag> Function() persistTag,
+    required bool reloadOnErrorBeforePersist,
+  }) async {
+    var persisted = false;
+    try {
+      final savedTag = await persistTag();
+      persisted = true;
+      if (!mounted || !isar.isOpen) return;
+      await _handleAreaTagPostSetup(savedTag, dialogResult);
+      if (!mounted || !isar.isOpen) return;
+      sendOverlayCommand('reload_data');
+      await _loadTags();
+    } catch (e) {
+      if (!isar.isOpen) return;
+      if (persisted && mounted) {
+        sendOverlayCommand('reload_data');
+      }
+      if (persisted || reloadOnErrorBeforePersist) {
+        await _loadTags(showError: false);
+      }
+      _showErrorSnackBar(_formatErrorMessage(e));
+    }
+  }
+
+  Future<void> _createTag() => _runTagDialogAction((isar) async {
+        try {
+          final templateOptions = await _loadAreaTemplateOptions();
+          if (!mounted || !isar.isOpen || !context.isCurrentRoute) return;
+          final result = await showDialog<Map<String, dynamic>>(
+            context: context,
+            builder: (_) => TagEditDialog(areaTemplateOptions: templateOptions),
+          );
+          if (!mounted || !isar.isOpen || !context.isCurrentRoute) return;
+          if (result != null && result['action'] == 'save') {
+            await _persistTagAndHandlePostSetup(
+              isar,
+              dialogResult: result,
+              persistTag: () => _tagService.createTag(
+                widget.mapId,
+                result['name'],
+                result['color'],
+                dimension: result['dimension'],
+              ),
+              reloadOnErrorBeforePersist: false,
+            );
+          }
+        } catch (e) {
+          if (!isar.isOpen) return;
+          _showErrorSnackBar(_formatErrorMessage(e));
+        }
+      });
+
+  Future<void> _editTag(Tag tag) => _runTagDialogAction((isar) async {
+        try {
+          // 允许编辑系统标签，但提示可能会影响默认逻辑
+          final templateOptions = await _loadAreaTemplateOptions();
+          if (!mounted || !isar.isOpen || !context.isCurrentRoute) return;
+          final result = await showDialog<Map<String, dynamic>>(
+            context: context,
+            builder: (_) => TagEditDialog(
+              initialName: tag.name,
+              initialColor: tag.colorValue,
+              initialDimension: tag.dimension,
+              areaTemplateOptions: templateOptions,
+            ),
+          );
+          if (!mounted ||
+              !isar.isOpen ||
+              result == null ||
+              !context.isCurrentRoute) {
+            return;
+          }
+          if (result['action'] == 'delete') {
+            await _performDeleteTag(tag);
+            return;
+          }
+          if (result['action'] == 'save') {
+            final draftTag = Tag(
+              tagUuid: tag.tagUuid,
+              name: result['name'],
+              colorValue: result['color'],
+              dimension: result['dimension'],
+              groupName: tag.groupName,
+              isSystem: tag.isSystem,
+              sortOrder: tag.sortOrder,
+              mapId: tag.mapId,
+              updated: tag.updatedAt,
+            )..id = tag.id;
+            await _persistTagAndHandlePostSetup(
+              isar,
+              dialogResult: result,
+              persistTag: () async {
+                await _tagService.updateTag(draftTag);
+                return draftTag;
+              },
+              reloadOnErrorBeforePersist: true,
+            );
+          }
+        } catch (e) {
+          if (!isar.isOpen) return;
+          _showErrorSnackBar(_formatErrorMessage(e));
+        }
+      });
+
+  Future<void> _deleteTag(Tag tag) =>
+      _runTagDialogAction((_) => _performDeleteTag(tag));
+
+  Future<void> _performDeleteTag(Tag tag) async {
+    final isar = ref.read(isarProvider);
+    if (!isar.isOpen || !context.isCurrentRoute) return;
+    try {
+      final relatedAreaCount =
+          await isar.mapAreas.filter().tagIdEqualTo(tag.id).count();
+      if (!mounted || !isar.isOpen || !context.isCurrentRoute) return;
+
+      final result = await showDeleteTagConfirmDialog(
+        context,
+        tag,
+        relatedAreaCount,
+      );
+      if (!mounted || !isar.isOpen || !context.isCurrentRoute) return;
+      if (result?['confirm'] == true) {
+        await _tagService.deleteTag(
+          tag.id,
+          deleteRelatedAreas: result?['deleteRelatedAreas'] == true,
+        );
+        if (!mounted || !isar.isOpen) return;
+        sendOverlayCommand('reload_data');
         await _loadTags();
       }
+    } catch (e) {
+      if (!isar.isOpen) return;
+      await _loadTags(showError: false);
+      _showErrorSnackBar('删除标签失败：${_formatErrorMessage(e)}');
     }
   }
 
-  Future<void> _deleteTag(Tag tag) async {
-    final isar = ref.read(isarProvider);
-    final relatedAreaCount =
-        await isar.mapAreas.filter().tagIdEqualTo(tag.id).count();
-    bool deleteRelatedAreas = false;
-    if (!mounted) return;
-
-    final result = await showDialog<Map<String, dynamic>>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('删除标签'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                  '确定要删除标签 "${tag.name}" 吗？${tag.isSystem ? "\n(警告：这是一个系统预设标签)" : ""}\n关联的道具标签也将被移除。'),
-              if (relatedAreaCount > 0) ...[
-                const SizedBox(height: 12),
-                CheckboxListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  value: deleteRelatedAreas,
-                  onChanged: (value) =>
-                      setDialogState(() => deleteRelatedAreas = value ?? false),
-                  title: Text('同时删除区域数据（$relatedAreaCount 条）'),
-                ),
-              ],
-            ],
-          ),
-          actions: [
-            TextButton(
-                onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
-            ElevatedButton(
-                onPressed: () => Navigator.pop(ctx, {
-                      'confirm': true,
-                      'deleteRelatedAreas': deleteRelatedAreas,
-                    }),
-                style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color.fromARGB(255, 248, 121, 121)),
-                child: const Text('删除')),
-          ],
-        ),
-      ),
-    );
-    if (result?['confirm'] == true) {
-      await _tagService.deleteTag(
-        tag.id,
-        deleteRelatedAreas: result?['deleteRelatedAreas'] == true,
-      );
-      await _loadTags();
-    }
-  }
+  Future<void> _renameGroup(int dimension) => _runTagDialogAction((isar) async {
+        final result = await showRenameTagGroupDialog(context, dimension);
+        if (!mounted ||
+            !isar.isOpen ||
+            result == null ||
+            !context.isCurrentRoute) {
+          return;
+        }
+        try {
+          await _tagService.saveCustomDimensionName(dimension, result);
+          if (!mounted || !isar.isOpen) return;
+          sendOverlayCommand('reload_data');
+          setState(() {});
+        } catch (e) {
+          _showErrorSnackBar('重命名分组失败：${_formatErrorMessage(e)}');
+        }
+      });
 
   @override
   Widget build(BuildContext context) {
@@ -332,344 +491,24 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
         title: Text('${widget.mapName} - 标签管理'),
         actions: [
           IconButton(
-              icon: const Icon(Icons.add),
-              onPressed: _createTag,
-              tooltip: '新建标签')
+            icon: const Icon(Icons.add),
+            onPressed: (_isLoading || _isHandlingTagDialog) ? null : _createTag,
+            tooltip: '新建标签',
+          ),
         ],
       ),
       body: _isLoading
           ? const Center(child: CircularProgressIndicator())
           : _tags.isEmpty
               ? const Center(
-                  child: Text('暂无标签', style: TextStyle(color: Colors.grey)))
-              : _buildTagList(),
-    );
-  }
-
-  Widget _buildTagList() {
-    final grouped = <int, List<Tag>>{};
-    for (final tag in _tags) {
-      grouped.putIfAbsent(tag.dimension, () => []).add(tag);
-    }
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: grouped.entries
-          .where((e) => e.key != TagDimension.role)
-          .map((e) => _buildGroup(e.key, e.value))
-          .toList(),
-    );
-  }
-
-  Widget _buildGroup(int dimension, List<Tag> tags) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.symmetric(vertical: 8),
-          child: Row(
-            children: [
-              Text(TagDimension.getName(dimension),
-                  style: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.grey)),
-              const SizedBox(width: 8),
-              Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                  decoration: BoxDecoration(
-                      color: Colors.grey.withValues(alpha: 0.2),
-                      borderRadius: BorderRadius.circular(10)),
-                  child: Text('${tags.length}',
-                      style:
-                          const TextStyle(fontSize: 12, color: Colors.grey))),
-              const SizedBox(width: 8),
-              GestureDetector(
-                onTap: () => _renameGroup(dimension),
-                child: const Icon(Icons.edit, size: 14, color: Colors.grey),
-              ),
-            ],
-          ),
-        ),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: tags.map((tag) => _buildTagItem(tag)).toList(),
-        ),
-        const SizedBox(height: 16),
-      ],
-    );
-  }
-
-  Future<void> _renameGroup(int dimension) async {
-    final controller =
-        TextEditingController(text: TagDimension.getName(dimension));
-    final result = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('重命名分组'),
-        content: TextField(
-          controller: controller,
-          decoration: const InputDecoration(
-              labelText: '分组名称', border: OutlineInputBorder()),
-          autofocus: true,
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
-          ElevatedButton(
-              onPressed: () => Navigator.pop(ctx, controller.text.trim()),
-              child: const Text('保存')),
-        ],
-      ),
-    );
-    if (result != null && result.isNotEmpty) {
-      TagDimension.setName(dimension, result);
-      setState(() {});
-    }
-  }
-
-  Widget _buildTagItem(Tag tag) {
-    final color = Color(tag.colorValue);
-    return GestureDetector(
-      onTap: () => _editTag(tag),
-      onLongPress: () => _deleteTag(tag),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        decoration: BoxDecoration(
-            color: color.withValues(alpha: 0.15),
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: color.withValues(alpha: 0.4))),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-                width: 12,
-                height: 12,
-                decoration:
-                    BoxDecoration(color: color, shape: BoxShape.circle)),
-            const SizedBox(width: 8),
-            Text(tag.name, style: TextStyle(color: color)),
-            if (tag.isSystem) ...[
-              const SizedBox(width: 4),
-              Icon(Icons.verified,
-                  size: 12, color: color.withValues(alpha: 0.6))
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _CreateTagDialog extends StatefulWidget {
-  final String? initialName;
-  final int? initialColor;
-  final int? initialDimension;
-  final List<_AreaTemplateOption> areaTemplateOptions;
-
-  const _CreateTagDialog(
-      {this.initialName,
-      this.initialColor,
-      this.initialDimension,
-      this.areaTemplateOptions = const []});
-
-  @override
-  State<_CreateTagDialog> createState() => _CreateTagDialogState();
-}
-
-class _CreateTagDialogState extends State<_CreateTagDialog> {
-  late TextEditingController _nameController;
-  late int _selectedColor;
-  late int _selectedDimension;
-  String _areaSetupMode = 'none';
-  int? _sourceAreaId;
-  bool _continueEditAfterReuse = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _nameController = TextEditingController(text: widget.initialName ?? '');
-    _selectedColor = widget.initialColor ?? presetColors.first;
-    _selectedDimension = widget.initialDimension ?? TagDimension.custom;
-  }
-
-  @override
-  void dispose() {
-    _nameController.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final isEdit = widget.initialName != null;
-    return AlertDialog(
-      title: Text(isEdit ? '编辑标签' : '新建标签'),
-      content: SizedBox(
-        width: 300,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              TextField(
-                controller: _nameController,
-                decoration: const InputDecoration(
-                    labelText: '标签名称', border: OutlineInputBorder()),
-                autofocus: true,
-              ),
-              const SizedBox(height: 16),
-              DropdownButtonFormField<int>(
-                initialValue: _selectedDimension,
-                decoration: const InputDecoration(
-                    labelText: '标签分组', border: OutlineInputBorder()),
-                items: [
-                  TagDimension.phase,
-                  TagDimension.spawn,
-                  TagDimension.purpose,
-                  TagDimension.area,
-                  TagDimension.custom,
-                ]
-                    .map((dim) => DropdownMenuItem(
-                        value: dim, child: Text(TagDimension.getName(dim))))
-                    .toList(),
-                onChanged: (val) {
-                  if (val == null) return;
-                  setState(() {
-                    _selectedDimension = val;
-                    if (_selectedDimension != TagDimension.area) {
-                      _areaSetupMode = 'none';
-                      _sourceAreaId = null;
-                    }
-                  });
-                },
-              ),
-              if (_selectedDimension == TagDimension.area) ...[
-                const SizedBox(height: 16),
-                DropdownButtonFormField<String>(
-                  initialValue: _areaSetupMode,
-                  decoration: const InputDecoration(
-                      labelText: '区域数据快捷操作', border: OutlineInputBorder()),
-                  items: const [
-                    DropdownMenuItem(value: 'none', child: Text('仅创建标签（稍后配置）')),
-                    DropdownMenuItem(value: 'edit', child: Text('立即绘制区域')),
-                    DropdownMenuItem(value: 'reuse', child: Text('复用已有区域数据')),
-                  ],
-                  onChanged: (val) {
-                    if (val == null) return;
-                    setState(() {
-                      _areaSetupMode = val;
-                      if (val != 'reuse') {
-                        _sourceAreaId = null;
-                        _continueEditAfterReuse = false;
-                      }
-                    });
-                  },
+                  child: Text('暂无标签', style: TextStyle(color: Colors.grey)),
+                )
+              : TagGroupList(
+                  tags: _tags,
+                  onRenameGroup: _renameGroup,
+                  onEditTag: _editTag,
+                  onDeleteTag: _deleteTag,
                 ),
-                if (_areaSetupMode == 'reuse') ...[
-                  const SizedBox(height: 12),
-                  if (widget.areaTemplateOptions.isEmpty)
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(
-                            color: Colors.orange.withValues(alpha: 0.4)),
-                        color: Colors.orange.withValues(alpha: 0.12),
-                      ),
-                      child: const Text(
-                        '当前地图还没有可复用的区域数据，请先创建区域或改为“创建后立即绘制区域”。',
-                        style: TextStyle(fontSize: 12),
-                      ),
-                    )
-                  else
-                    DropdownButtonFormField<int>(
-                      initialValue: _sourceAreaId,
-                      decoration: const InputDecoration(
-                          labelText: '选择已有区域数据', border: OutlineInputBorder()),
-                      items: widget.areaTemplateOptions
-                          .map((e) => DropdownMenuItem<int>(
-                                value: e.areaId,
-                                child: Text(
-                                  e.label,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ))
-                          .toList(),
-                      onChanged: (val) => setState(() => _sourceAreaId = val),
-                    ),
-                  const SizedBox(height: 8),
-                  SwitchListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    title:
-                        const Text('复用后立即继续编辑', style: TextStyle(fontSize: 13)),
-                    value: _continueEditAfterReuse,
-                    onChanged: (value) =>
-                        setState(() => _continueEditAfterReuse = value),
-                  ),
-                ],
-              ],
-              const SizedBox(height: 16),
-              const Text('标签颜色',
-                  style: TextStyle(fontSize: 12, color: Colors.grey)),
-              const SizedBox(height: 8),
-              TagColorPicker(
-                  initialColor: _selectedColor,
-                  onColorSelected: (c) => _selectedColor = c,
-                  showPreview: false),
-            ],
-          ),
-        ),
-      ),
-      actions: [
-        if (isEdit)
-          TextButton(
-            onPressed: () => Navigator.pop(context, {'action': 'delete'}),
-            style: TextButton.styleFrom(foregroundColor: Colors.red),
-            child: const Text('删除'),
-          ),
-        TextButton(
-            onPressed: () => Navigator.pop(context), child: const Text('取消')),
-        ElevatedButton(
-          onPressed: () {
-            final name = _nameController.text.trim();
-            if (name.isEmpty) {
-              ScaffoldMessenger.of(context)
-                  .showSnackBar(const SnackBar(content: Text('请输入标签名称')));
-              return;
-            }
-            if (_selectedDimension == TagDimension.area &&
-                _areaSetupMode == 'reuse' &&
-                _sourceAreaId == null) {
-              ScaffoldMessenger.of(context)
-                  .showSnackBar(const SnackBar(content: Text('请选择要复用的区域数据')));
-              return;
-            }
-            Navigator.pop(context, {
-              'action': 'save',
-              'name': name,
-              'color': _selectedColor,
-              'dimension': _selectedDimension,
-              'areaSetupMode': _areaSetupMode,
-              'sourceAreaId': _sourceAreaId,
-              'continueEditAfterReuse': _continueEditAfterReuse,
-            });
-          },
-          child: Text(isEdit ? '保存' : '创建'),
-        ),
-      ],
     );
   }
-}
-
-class _AreaTemplateOption {
-  final int areaId;
-  final String label;
-
-  const _AreaTemplateOption({
-    required this.areaId,
-    required this.label,
-  });
 }

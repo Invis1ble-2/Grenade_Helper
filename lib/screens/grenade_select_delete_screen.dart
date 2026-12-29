@@ -1,14 +1,22 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:isar_community/isar.dart';
+
+import '../main.dart' show sendOverlayCommand;
 import '../models.dart';
 import '../providers.dart';
 import '../services/data_service.dart';
+import '../services/map_management_service.dart';
+import '../utils/dialog_route_guards.dart';
+import '../utils/isar_lifecycle_guards.dart';
+import '../widgets/grenade_selection_bars.dart';
 import '../widgets/map_icon.dart';
 import '../widgets/selectable_grenade_list_item.dart';
 import 'grenade_detail_screen.dart';
 
-/// 道具批量选择删除页面
+/// 道具批量选择删除页面。
 class GrenadeSelectDeleteScreen extends ConsumerStatefulWidget {
   const GrenadeSelectDeleteScreen({super.key});
 
@@ -24,6 +32,11 @@ class _GrenadeSelectDeleteScreenState
   List<Grenade> _grenades = [];
   final Set<int> _selectedIds = {};
   bool _isLoading = false;
+  bool _isDeleting = false;
+  bool _isOpeningPreview = false;
+  int _loadGen = 0;
+
+  bool get _isBusy => _isLoading || _isDeleting || _isOpeningPreview;
 
   @override
   void initState() {
@@ -33,32 +46,66 @@ class _GrenadeSelectDeleteScreenState
 
   Future<void> _loadMaps() async {
     final isar = ref.read(isarProvider);
-    final maps = await isar.gameMaps.where().findAll();
-    if (mounted) setState(() => _maps = maps);
+    if (!isar.isOpen) return;
+    try {
+      await MapManagementService.flushRegisteredPendingDeletes(isar);
+      if (!mounted || !isar.isOpen) return;
+      final maps = await isar.gameMaps.where().findAll();
+      if (!mounted || !isar.isOpen) return;
+      setState(() => _maps = maps);
+    } on IsarError catch (e) {
+      if (!isClosedIsarError(e, isar)) rethrow;
+    }
   }
 
-  Future<void> _loadGrenades() async {
-    if (_selectedMap == null) return;
-    setState(() => _isLoading = true);
+  Future<void> _loadGrenades({bool clearSelection = false}) async {
+    final targetMap = _selectedMap;
+    final isar = ref.read(isarProvider);
+    if (targetMap == null || !isar.isOpen) return;
+    final gen = ++_loadGen;
+    setState(() {
+      if (clearSelection) {
+        _grenades = [];
+        _selectedIds.clear();
+      }
+      _isLoading = true;
+    });
 
-    await _selectedMap!.layers.load();
-    final grenades = <Grenade>[];
-    for (final layer in _selectedMap!.layers) {
-      await layer.grenades.load();
-      grenades.addAll(layer.grenades);
-    }
-    grenades.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    try {
+      if (!isar.isOpen) return;
+      await targetMap.layers.load();
+      if (!mounted || gen != _loadGen || !isar.isOpen) return;
+      final grenades = <Grenade>[];
+      for (final layer in targetMap.layers) {
+        if (!isar.isOpen) return;
+        await layer.grenades.load();
+        if (!mounted || gen != _loadGen || !isar.isOpen) return;
+        grenades.addAll(layer.grenades);
+      }
+      grenades.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
 
-    if (mounted) {
+      if (!mounted || gen != _loadGen || !isar.isOpen) return;
+      final validIds = grenades.map((g) => g.id).toSet();
       setState(() {
         _grenades = grenades;
-        _selectedIds.clear();
+        if (clearSelection) {
+          _selectedIds.clear();
+        } else {
+          _selectedIds.retainWhere(validIds.contains);
+        }
         _isLoading = false;
       });
+    } on IsarError catch (e) {
+      if (!isClosedIsarError(e, isar)) rethrow;
+    } finally {
+      if (mounted && gen == _loadGen && _isLoading) {
+        setState(() => _isLoading = false);
+      }
     }
   }
 
   void _toggleSelection(int id) {
+    if (_isBusy || !context.isCurrentRoute) return;
     setState(() {
       if (_selectedIds.contains(id)) {
         _selectedIds.remove(id);
@@ -69,6 +116,7 @@ class _GrenadeSelectDeleteScreenState
   }
 
   void _selectAll() {
+    if (_isBusy || !context.isCurrentRoute) return;
     setState(() {
       if (_selectedIds.length == _grenades.length) {
         _selectedIds.clear();
@@ -79,244 +127,260 @@ class _GrenadeSelectDeleteScreenState
   }
 
   Future<void> _deleteSelected() async {
-    if (_selectedIds.isEmpty) return;
-
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('确认删除'),
-        content: Text('确定要删除选中的 ${_selectedIds.length} 个道具吗？\n\n此操作不可撤销！'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.red,
-              foregroundColor: Colors.white,
-            ),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
-    );
-
-    if (confirmed != true || !mounted) return;
-
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => const AlertDialog(
-        content: Row(
-          children: [
-            CircularProgressIndicator(),
-            SizedBox(width: 16),
-            Text('正在删除...'),
-          ],
-        ),
-      ),
-    );
+    if (_isBusy || _selectedIds.isEmpty || !context.isCurrentRoute) return;
+    final initialIsar = ref.read(isarProvider);
+    if (!initialIsar.isOpen) return;
+    setState(() => _isDeleting = true);
 
     try {
-      final isar = ref.read(isarProvider);
-      final dataService = DataService(isar);
-      final grenades = _grenades
-          .where((grenade) => _selectedIds.contains(grenade.id))
-          .toList(growable: false);
-      final deletedCount = await dataService.deleteGrenades(grenades);
+      if (!context.isCurrentRoute) return;
+      final closeGuard = DialogCloseGuard();
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          scrollable: true,
+          title: const Text('确认删除'),
+          content: Text('确定要删除选中的 ${_selectedIds.length} 个道具吗？\n\n此操作不可撤销！'),
+          actions: [
+            TextButton(
+              onPressed: () => closeGuard.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            ElevatedButton(
+              onPressed: () => closeGuard.pop(ctx, true),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.red,
+                foregroundColor: Colors.white,
+              ),
+              child: const Text('删除'),
+            ),
+          ],
+        ),
+      );
 
-      if (mounted) {
-        Navigator.pop(context);
+      if (confirmed != true || !mounted || !context.isCurrentRoute) return;
+
+      final isar = ref.read(isarProvider);
+      if (!isar.isOpen) return;
+      final aliveTargets = <Grenade>[];
+      for (final id in _selectedIds.toList(growable: false)) {
+        if (!isar.isOpen) return;
+        final fresh = isar.grenades.getSync(id);
+        if (fresh != null) {
+          aliveTargets.add(fresh);
+        }
+      }
+      if (!mounted || !isar.isOpen || !context.isCurrentRoute) return;
+      if (aliveTargets.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-              content: Text('已删除 $deletedCount 个道具'),
-              backgroundColor: Colors.green),
+          const SnackBar(
+            content: Text('所选道具已不存在，已刷新列表'),
+            backgroundColor: Colors.orange,
+          ),
         );
         await _loadGrenades();
+        return;
       }
-    } catch (e) {
-      if (mounted) {
-        Navigator.pop(context);
+
+      final closeProgress = showBlockingProgressDialog(context, '正在删除...');
+
+      var deletedCount = 0;
+      Object? deleteError;
+      try {
+        await runWithBeforeCloseDatabaseHook(() async {
+          if (!isar.isOpen) return;
+          final dataService = DataService(isar);
+          deletedCount = await dataService.deleteGrenades(aliveTargets);
+          sendOverlayCommand('reload_data');
+        });
+      } catch (e) {
+        deleteError = e;
+      } finally {
+        closeProgress();
+      }
+
+      if (!mounted || !context.isActiveRoute) return;
+      if (deleteError != null) {
+        if (!isar.isOpen && deleteError is IsarError) return;
+        if (!isar.isOpen) return;
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('删除失败: $e'), backgroundColor: Colors.red),
+          SnackBar(
+            content: Text('删除失败: $deleteError'),
+            backgroundColor: Colors.red,
+          ),
         );
+        return;
+      }
+
+      if (!isar.isOpen) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('已删除 $deletedCount 个道具'),
+          backgroundColor: Colors.green,
+        ),
+      );
+      await _loadGrenades();
+    } finally {
+      if (mounted) {
+        setState(() => _isDeleting = false);
+      } else {
+        _isDeleting = false;
       }
     }
   }
 
-  void _previewGrenade(Grenade grenade) {
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) =>
-            GrenadeDetailScreen(grenadeId: grenade.id, isEditing: false),
-      ),
-    );
+  Future<void> _previewGrenade(Grenade grenade) async {
+    if (_isBusy || !context.isCurrentRoute) return;
+    if (!ref.read(isarProvider).isOpen) return;
+    setState(() => _isOpeningPreview = true);
+    try {
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) =>
+              GrenadeDetailScreen(grenadeId: grenade.id, isEditing: false),
+        ),
+      );
+      if (mounted && context.isCurrentRoute && ref.read(isarProvider).isOpen) {
+        await _loadGrenades();
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isOpeningPreview = false);
+      } else {
+        _isOpeningPreview = false;
+      }
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('选择删除道具'),
-        actions: [
-          if (_grenades.isNotEmpty)
-            TextButton.icon(
-              onPressed: _selectAll,
-              icon: Icon(
-                _selectedIds.length == _grenades.length
-                    ? Icons.deselect
-                    : Icons.select_all,
-                size: 20,
+    final allSelected =
+        _grenades.isNotEmpty && _selectedIds.length == _grenades.length;
+    final isBusy = _isBusy;
+
+    return PopScope(
+      canPop: !_isDeleting,
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text('选择删除道具'),
+          actions: [
+            if (!_isLoading && _grenades.isNotEmpty)
+              GrenadeSelectAllAppBarAction(
+                allSelected: allSelected,
+                onPressed: isBusy ? null : _selectAll,
               ),
-              label:
-                  Text(_selectedIds.length == _grenades.length ? '取消全选' : '全选'),
-            ),
-        ],
+          ],
+        ),
+        body: Column(
+          children: [
+            _buildMapSelector(context),
+            Expanded(child: _buildContent()),
+          ],
+        ),
+        bottomNavigationBar:
+            _selectedIds.isNotEmpty ? _buildDeleteBottomBar(context) : null,
       ),
-      body: Column(
-        children: [
-          // 地图选择
-          Container(
-            padding: const EdgeInsets.all(16),
-            color: Theme.of(context).colorScheme.surfaceContainerHighest,
-            child: DropdownButtonFormField<GameMap>(
-              decoration: const InputDecoration(
-                labelText: '选择地图',
-                border: OutlineInputBorder(),
-                contentPadding:
-                    EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              ),
-              initialValue: _selectedMap,
-              items: _maps.map((map) {
-                return DropdownMenuItem(
-                  value: map,
-                  child: _DeleteMapDropdownLabel(
-                    iconPath: map.iconPath,
-                    text: map.name,
-                  ),
-                );
-              }).toList(),
-              onChanged: (value) {
+    );
+  }
+
+  Widget _buildMapSelector(BuildContext context) {
+    final isBusy = _isBusy;
+    return Container(
+      padding: const EdgeInsets.all(16),
+      color: Theme.of(context).colorScheme.surfaceContainerHighest,
+      child: DropdownButtonFormField<GameMap>(
+        isExpanded: true,
+        decoration: const InputDecoration(
+          labelText: '选择地图',
+          border: OutlineInputBorder(),
+          contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        ),
+        initialValue: _selectedMap,
+        items: _maps.map((map) {
+          return DropdownMenuItem(
+            value: map,
+            child: MapDropdownLabel(
+              iconPath: map.iconPath,
+              text: map.name,
+            ),
+          );
+        }).toList(),
+        onChanged: isBusy
+            ? null
+            : (value) {
+                if (_isBusy || !context.isCurrentRoute) return;
+                final changedMap = value?.id != _selectedMap?.id;
                 setState(() => _selectedMap = value);
-                _loadGrenades();
+                _loadGrenades(clearSelection: changedMap);
               },
-            ),
-          ),
-          // 内容
-          Expanded(child: _buildContent()),
-        ],
       ),
-      bottomNavigationBar: _selectedIds.isNotEmpty
-          ? Container(
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: Theme.of(context).colorScheme.surface,
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.1),
-                    blurRadius: 4,
-                    offset: const Offset(0, -2),
-                  ),
-                ],
-              ),
-              child: SafeArea(
-                child: ElevatedButton.icon(
-                  onPressed: _deleteSelected,
-                  icon: const Icon(Icons.delete),
-                  label: Text('删除选中 (${_selectedIds.length})'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.red,
-                    foregroundColor: Colors.white,
-                    minimumSize: const Size(double.infinity, 48),
-                  ),
-                ),
-              ),
-            )
-          : null,
+    );
+  }
+
+  Widget _buildDeleteBottomBar(BuildContext context) {
+    final isBusy = _isBusy;
+    return ResponsiveBottomActionBar(
+      child: SafeArea(
+        child: ElevatedButton.icon(
+          onPressed: isBusy ? null : _deleteSelected,
+          icon: const Icon(Icons.delete),
+          label: Text('删除选中 (${_selectedIds.length})'),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Colors.red,
+            foregroundColor: Colors.white,
+            minimumSize: const Size(double.infinity, 48),
+          ),
+        ),
+      ),
     );
   }
 
   Widget _buildContent() {
-    if (_selectedMap == null) {
-      return const Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(Icons.map, size: 64, color: Colors.grey),
-            SizedBox(height: 16),
-            Text('请先选择一个地图', style: TextStyle(color: Colors.grey)),
-          ],
-        ),
-      );
+    if (!ref.read(isarProvider).isOpen) {
+      return const SizedBox.shrink();
     }
-
+    if (_selectedMap == null) {
+      return _buildEmptyState(Icons.map, '请先选择一个地图');
+    }
     if (_isLoading) {
       return const Center(child: CircularProgressIndicator());
     }
-
     if (_grenades.isEmpty) {
-      return const Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(Icons.inbox, size: 64, color: Colors.grey),
-            SizedBox(height: 16),
-            Text('该地图暂无道具', style: TextStyle(color: Colors.grey)),
-          ],
-        ),
-      );
+      return _buildEmptyState(Icons.inbox, '该地图暂无道具');
     }
 
-    return ListView.builder(
-      padding: const EdgeInsets.all(8),
-      itemCount: _grenades.length,
-      itemBuilder: (context, index) {
-        final grenade = _grenades[index];
-        final isSelected = _selectedIds.contains(grenade.id);
-        return _buildGrenadeItem(grenade, isSelected);
-      },
+    final isBusy = _isBusy;
+    return AbsorbPointer(
+      absorbing: isBusy,
+      child: ListView.builder(
+        padding: const EdgeInsets.all(8),
+        itemCount: _grenades.length,
+        itemBuilder: (context, index) {
+          final grenade = _grenades[index];
+          return SelectableGrenadeListItem(
+            grenade: grenade,
+            selected: _selectedIds.contains(grenade.id),
+            accentColor: Colors.red,
+            onChanged: (_) => _toggleSelection(grenade.id),
+            onTap: isBusy ? null : () => _toggleSelection(grenade.id),
+            onPreview: () => _previewGrenade(grenade),
+          );
+        },
+      ),
     );
   }
 
-  Widget _buildGrenadeItem(Grenade grenade, bool isSelected) {
-    return SelectableGrenadeListItem(
-      grenade: grenade,
-      selected: isSelected,
-      accentColor: Colors.red,
-      onChanged: (_) => _toggleSelection(grenade.id),
-      onTap: () => _toggleSelection(grenade.id),
-      onPreview: () => _previewGrenade(grenade),
-    );
-  }
-}
-
-class _DeleteMapDropdownLabel extends StatelessWidget {
-  final String iconPath;
-  final String text;
-
-  const _DeleteMapDropdownLabel({
-    required this.iconPath,
-    required this.text,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: [
-        MapIcon(path: iconPath, size: 20),
-        const SizedBox(width: 10),
-        ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 220),
-          child: Text(
-            text,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-        ),
-      ],
+  Widget _buildEmptyState(IconData icon, String message) {
+    return Center(
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(icon, size: 64, color: Colors.grey),
+          const SizedBox(height: 16),
+          Text(message, style: const TextStyle(color: Colors.grey)),
+        ],
+      ),
     );
   }
 }

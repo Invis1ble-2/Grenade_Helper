@@ -1,4 +1,4 @@
-#include "flutter_window.h"
+﻿#include "flutter_window.h"
 
 #include <optional>
 
@@ -123,7 +123,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
   switch (message) {
     case WM_FONTCHANGE:
-      flutter_controller_->engine()->ReloadSystemFonts();
+      if (flutter_controller_ && flutter_controller_->engine()) {
+        flutter_controller_->engine()->ReloadSystemFonts();
+      }
       break;
     case WM_TIMER:
       if (wparam == kHotkeyTimerId) {
@@ -194,7 +196,13 @@ void FlutterWindow::HandleHotkeyMethodCall(
       binding.core = GetEncodableBool(*payload, "core");
       binding.repeat = GetEncodableBool(*payload, "repeat");
       hotkey_bindings_[*action] = binding;
+
+      // 统一重置按下态为 false，仅对物理已按下主键占位以消除误连发与孤儿抬起
       last_pressed_state_[*action] = false;
+      if (binding.virtual_key.has_value() &&
+          IsVirtualKeyPressed(*binding.virtual_key)) {
+        consumed_primary_keys_.insert(*binding.virtual_key);
+      }
     }
 
     UpdateHotkeyTimer();
@@ -217,6 +225,18 @@ void FlutterWindow::HandleHotkeyMethodCall(
           if (it != hotkey_bindings_.end() && !it->second.core && was_pressed) {
             was_pressed = false;
             EmitHotkeyEvent(action, false);
+          }
+        }
+      } else {
+        // 启用悬浮窗热键时占位物理已按下的非核心主键，防止未松开直接触发
+        for (const auto& [action, binding] : hotkey_bindings_) {
+          if (binding.core) {
+            continue;
+          }
+          last_pressed_state_[action] = false;
+          if (binding.virtual_key.has_value() &&
+              IsVirtualKeyPressed(*binding.virtual_key)) {
+            consumed_primary_keys_.insert(*binding.virtual_key);
           }
         }
       }
@@ -277,33 +297,41 @@ void FlutterWindow::PollHotkeys() {
     }
   }
 
-  const bool alt_down = IsVirtualKeyPressed(VK_MENU);
-  const bool ctrl_down = IsVirtualKeyPressed(VK_CONTROL);
-  const bool shift_down = IsVirtualKeyPressed(VK_SHIFT);
-  const bool meta_down =
-      IsVirtualKeyPressed(VK_LWIN) || IsVirtualKeyPressed(VK_RWIN);
+  const ModifierState modifiers = ReadModifierState();
+  std::set<int> active_pressed_primary_keys;
 
   for (const auto& [action, binding] : hotkey_bindings_) {
     if (!binding.core && !overlay_hotkeys_enabled_) {
       continue;
     }
+    if (binding.virtual_key.has_value() &&
+        IsVirtualKeyPressed(*binding.virtual_key)) {
+      active_pressed_primary_keys.insert(*binding.virtual_key);
+    }
 
-    const bool is_pressed =
-        IsBindingPressed(binding, alt_down, ctrl_down, shift_down, meta_down);
+    const bool is_pressed = IsBindingPressed(binding, modifiers);
     bool& was_pressed = last_pressed_state_[action];
 
     if (is_pressed) {
-      if (binding.repeat) {
-        EmitHotkeyEvent(action, true);
-      } else if (!was_pressed &&
-                 consumed_primary_keys_.count(*binding.virtual_key) == 0) {
+      if (was_pressed) {
+        // 仅已首次占位的连发动作继续重复派发，避免借壳误触发
+        if (binding.repeat) {
+          EmitHotkeyEvent(action, true);
+        }
+      } else if (consumed_primary_keys_.count(*binding.virtual_key) == 0) {
         consumed_primary_keys_.insert(*binding.virtual_key);
+        was_pressed = true;
         EmitHotkeyEvent(action, true);
       }
     } else if (was_pressed) {
+      was_pressed = false;
       EmitHotkeyEvent(action, false);
     }
-    was_pressed = is_pressed;
+  }
+
+  // 本轮物理按下但未匹配生效组合的主键同步占位，消除先松修饰键误触发
+  for (int virtual_key : active_pressed_primary_keys) {
+    consumed_primary_keys_.insert(virtual_key);
   }
 }
 
@@ -316,9 +344,17 @@ void FlutterWindow::EmitHotkeyEvent(const std::string& action, bool pressed) {
       "onHotkeyEvent", std::make_unique<flutter::EncodableValue>(payload));
 }
 
+FlutterWindow::ModifierState FlutterWindow::ReadModifierState() {
+  return ModifierState{
+      IsVirtualKeyPressed(VK_MENU),
+      IsVirtualKeyPressed(VK_CONTROL),
+      IsVirtualKeyPressed(VK_SHIFT),
+      IsVirtualKeyPressed(VK_LWIN) || IsVirtualKeyPressed(VK_RWIN),
+  };
+}
+
 bool FlutterWindow::IsBindingPressed(const HotkeyBinding& binding,
-                                     bool alt_down, bool ctrl_down,
-                                     bool shift_down, bool meta_down) const {
+                                     const ModifierState& modifiers) const {
   if (!binding.virtual_key.has_value()) {
     return false;
   }
@@ -327,8 +363,8 @@ bool FlutterWindow::IsBindingPressed(const HotkeyBinding& binding,
     return false;
   }
 
-  return alt_down == binding.requires_alt &&
-         ctrl_down == binding.requires_ctrl &&
-         shift_down == binding.requires_shift &&
-         meta_down == binding.requires_meta;
+  return modifiers.alt_down == binding.requires_alt &&
+         modifiers.ctrl_down == binding.requires_ctrl &&
+         modifiers.shift_down == binding.requires_shift &&
+         modifiers.meta_down == binding.requires_meta;
 }

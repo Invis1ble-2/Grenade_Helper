@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show VoidCallback, debugPrint;
+
 import '../models/overlay_snapshot.dart';
 
 typedef OverlayCommandHandler = FutureOr<void> Function(
@@ -9,13 +11,29 @@ typedef OverlayCommandHandler = FutureOr<void> Function(
   Map<String, dynamic>? args,
 );
 
+// 悬浮窗子进程侧 WebSocket IPC 客户端
 class OverlayIpcClient {
+  static const Duration _initTimeout = Duration(seconds: 10);
+
   final int port;
   final String token;
 
   WebSocket? _socket;
-  OverlayCommandHandler? onCommand;
+  OverlayCommandHandler? _onCommand;
+  final List<(String, Map<String, dynamic>?)> _pendingCommands = [];
+  bool _draining = false;
+  bool _closed = false;
+  bool _disconnectNotified = false;
   VoidCallback? onDisconnected;
+
+  OverlayCommandHandler? get onCommand => _onCommand;
+
+  set onCommand(OverlayCommandHandler? value) {
+    _onCommand = value;
+    if (value != null && _pendingCommands.isNotEmpty) {
+      _scheduleDrain();
+    }
+  }
 
   OverlayIpcClient({
     required this.port,
@@ -37,6 +55,9 @@ class OverlayIpcClient {
   }
 
   Future<OverlayInitConfig> connectAndAwaitInit() async {
+    if (_closed) {
+      throw StateError('OverlayIpcClient closed');
+    }
     final uri = Uri(
       scheme: 'ws',
       host: '127.0.0.1',
@@ -45,60 +66,137 @@ class OverlayIpcClient {
     );
 
     final socket = await WebSocket.connect(uri.toString());
+    if (_closed) {
+      try {
+        await socket.close();
+      } catch (_) {}
+      throw StateError('OverlayIpcClient closed');
+    }
     _socket = socket;
-
     final initCompleter = Completer<OverlayInitConfig>();
+    // 防止超时后断连回调向无人监听的 Future 抛出未捕获错误
+    initCompleter.future.ignore();
 
     socket.listen(
-      (raw) {
-        if (raw is! String) return;
-        final dynamic decoded = jsonDecode(raw);
-        if (decoded is! Map) return;
-        final cmd = decoded['cmd'] as String?;
-        if (cmd == null) return;
-        final args = decoded['args'] is Map
-            ? Map<String, dynamic>.from(decoded['args'] as Map)
-            : null;
-
-        if (cmd == 'init' && !initCompleter.isCompleted && args != null) {
-          initCompleter.complete(OverlayInitConfig.fromJson(args));
-          return;
-        }
-        onCommand?.call(cmd, args);
-      },
-      onDone: () {
-        if (!initCompleter.isCompleted) {
-          initCompleter.completeError(StateError('IPC closed before init'));
-        }
-        onDisconnected?.call();
-      },
-      onError: (Object error) {
-        if (!initCompleter.isCompleted) {
-          initCompleter.completeError(error);
-        }
-        onDisconnected?.call();
-      },
+      (raw) => _handleServerMessage(raw, initCompleter),
+      onDone: () => _failInitAndDisconnect(
+        initCompleter,
+        StateError('IPC closed before init'),
+      ),
+      onError: (Object error) => _failInitAndDisconnect(initCompleter, error),
       cancelOnError: true,
     );
 
-    return initCompleter.future.timeout(const Duration(seconds: 10));
+    try {
+      return await initCompleter.future.timeout(_initTimeout);
+    } catch (_) {
+      if (identical(_socket, socket)) {
+        _socket = null;
+      }
+      try {
+        await socket.close();
+      } catch (_) {}
+      rethrow;
+    }
   }
 
   void sendEvent(String event, [Map<String, dynamic>? args]) {
+    if (_closed) return;
     final socket = _socket;
     if (socket == null || socket.readyState != WebSocket.open) return;
-    socket.add(jsonEncode({
-      'event': event,
-      if (args != null) 'args': args,
-    }));
+    try {
+      socket.add(jsonEncode({
+        'event': event,
+        if (args != null) 'args': args,
+      }));
+    } catch (e) {
+      debugPrint('[OverlayIpcClient] Failed to send event $event: $e');
+    }
   }
 
   Future<void> close() async {
+    _closed = true;
+    _pendingCommands.clear();
     try {
       await _socket?.close();
     } catch (_) {}
     _socket = null;
   }
-}
 
-typedef VoidCallback = void Function();
+  void _handleServerMessage(
+    dynamic raw,
+    Completer<OverlayInitConfig> initCompleter,
+  ) {
+    if (_closed || raw is! String) return;
+    try {
+      final dynamic decoded = jsonDecode(raw);
+      if (decoded is! Map) return;
+      final rawCmd = decoded['cmd'];
+      if (rawCmd is! String) return;
+
+      final rawArgs = decoded['args'];
+      final args = rawArgs is Map ? Map<String, dynamic>.from(rawArgs) : null;
+      if (rawCmd == 'init') {
+        if (!initCompleter.isCompleted) {
+          if (args == null) {
+            _failInitAndDisconnect(
+              initCompleter,
+              StateError('Missing init args'),
+            );
+          } else {
+            initCompleter.complete(OverlayInitConfig.fromJson(args));
+          }
+        }
+        return;
+      }
+      // 所有非 init 指令统一入队串行执行，防止异步指令并发交错
+      _pendingCommands.add((rawCmd, args));
+      if (_onCommand != null) {
+        _scheduleDrain();
+      }
+    } catch (e) {
+      if (!initCompleter.isCompleted) {
+        _failInitAndDisconnect(initCompleter, e);
+      } else {
+        debugPrint('[OverlayIpcClient] Invalid server message: $e');
+      }
+    }
+  }
+
+  void _scheduleDrain() {
+    if (_closed || _draining) return;
+    _draining = true;
+    unawaited(_drainPendingCommands());
+  }
+
+  Future<void> _drainPendingCommands() async {
+    try {
+      // 让出当前同步执行栈，避免阻塞 onCommand setter 赋值
+      await Future<void>.value();
+      while (!_closed && _pendingCommands.isNotEmpty && _onCommand != null) {
+        final handler = _onCommand!;
+        final (cmd, args) = _pendingCommands.removeAt(0);
+        try {
+          await handler(cmd, args);
+        } catch (e, st) {
+          debugPrint(
+              '[OverlayIpcClient] Error replaying command $cmd: $e\n$st');
+        }
+      }
+    } finally {
+      _draining = false;
+    }
+  }
+
+  void _failInitAndDisconnect(
+    Completer<OverlayInitConfig> initCompleter,
+    Object error,
+  ) {
+    if (!initCompleter.isCompleted) {
+      initCompleter.completeError(error);
+    }
+    if (_closed || _disconnectNotified) return;
+    _disconnectNotified = true;
+    onDisconnected?.call();
+  }
+}

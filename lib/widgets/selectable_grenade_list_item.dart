@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
 
 import '../models.dart';
+import '../utils/isar_lifecycle_guards.dart';
 import 'grenade_type_icon.dart';
+import 'responsive_scale_box.dart';
 
+/// 可多选的道具列表项卡片，用于导出与批量删除选择。
 class SelectableGrenadeListItem extends StatelessWidget {
   final Grenade grenade;
   final bool selected;
@@ -24,13 +27,14 @@ class SelectableGrenadeListItem extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
-    grenade.layer.loadSync();
-    final layer = grenade.layer.value;
-    layer?.map.loadSync();
+    final (:layer, :map) = loadGrenadeLayerAndMapSync(grenade);
     final layerName = layer?.name ?? '-';
-    final mapName = layer?.map.value?.name ?? '-';
-    final hasImpact =
-        grenade.impactXRatio != null && grenade.impactYRatio != null;
+    final mapName = map?.name ?? '-';
+    final hasImpact = hasValidImpactPoint(grenade);
+    final hasWallbang = hasValidWallbangLine(grenade);
+    final showPointBadge = hasImpact || hasWallbang;
+    final author = grenade.author?.trim();
+    final isLargeScale = context.effectiveTextScale > 1.2;
 
     return Card(
       margin: const EdgeInsets.symmetric(vertical: 4, horizontal: 8),
@@ -55,6 +59,8 @@ class SelectableGrenadeListItem extends StatelessWidget {
                 value: selected,
                 onChanged: (value) => onChanged(value ?? false),
                 activeColor: accentColor,
+                visualDensity: VisualDensity.compact,
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
               ),
               GrenadeTypeIcon(type: grenade.type, size: 26),
               const SizedBox(width: 12),
@@ -72,43 +78,22 @@ class SelectableGrenadeListItem extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                           ),
                         ),
-                        if (hasImpact)
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 6, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: Colors.green.withValues(alpha: 0.16),
-                              borderRadius: BorderRadius.circular(999),
-                            ),
-                            child: const Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(Icons.my_location,
-                                    size: 10, color: Colors.green),
-                                SizedBox(width: 2),
-                                Text(
-                                  '爆点',
-                                  style: TextStyle(
-                                      fontSize: 10, color: Colors.green),
-                                ),
-                              ],
-                            ),
-                          ),
+                        if (showPointBadge && !isLargeScale)
+                          _ImpactBadge(isWallbang: hasWallbang),
                       ],
                     ),
                     const SizedBox(height: 6),
                     Wrap(
                       spacing: 10,
                       runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
+                        if (showPointBadge && isLargeScale)
+                          _ImpactBadge(isWallbang: hasWallbang),
                         _MetaText(icon: Icons.map_outlined, text: mapName),
                         _MetaText(icon: Icons.layers_outlined, text: layerName),
-                        if (grenade.author != null &&
-                            grenade.author!.trim().isNotEmpty)
-                          _MetaText(
-                            icon: Icons.person_outline,
-                            text: grenade.author!.trim(),
-                          ),
+                        if (author != null && author.isNotEmpty)
+                          _MetaText(icon: Icons.person_outline, text: author),
                       ],
                     ),
                   ],
@@ -119,10 +104,49 @@ class SelectableGrenadeListItem extends StatelessWidget {
                 onPressed: onPreview,
                 icon: Icon(Icons.visibility_outlined, color: accentColor),
                 tooltip: '预览',
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(32, 32),
+                ),
               ),
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _ImpactBadge extends StatelessWidget {
+  final bool isWallbang;
+
+  const _ImpactBadge({required this.isWallbang});
+
+  @override
+  Widget build(BuildContext context) {
+    final badgeColor = isWallbang ? Colors.cyan : Colors.green;
+    final badgeIcon = isWallbang ? Icons.north_east_rounded : Icons.my_location;
+    final badgeLabel = isWallbang ? '穿线' : '爆点';
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: badgeColor.withValues(alpha: 0.16),
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(badgeIcon, size: 10, color: badgeColor),
+          const SizedBox(width: 2),
+          Text(
+            badgeLabel,
+            style: TextStyle(fontSize: 10, color: badgeColor),
+          ),
+        ],
       ),
     );
   }
@@ -136,18 +160,21 @@ class _MetaText extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final textColor = Colors.grey[600];
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(icon, size: 12, color: Colors.grey[600]),
+        Icon(icon, size: 12, color: textColor),
         const SizedBox(width: 4),
-        ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 160),
-          child: Text(
-            text,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 12, color: Colors.grey[600]),
+        Flexible(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 160),
+            child: Text(
+              text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12, color: textColor),
+            ),
           ),
         ),
       ],
