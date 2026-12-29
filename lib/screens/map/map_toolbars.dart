@@ -11,38 +11,52 @@ import '../../models/grenade_tag.dart';
 import '../../models/tag.dart';
 import '../../providers.dart';
 import '../../theme/app_design_system.dart';
+import '../../utils/isar_lifecycle_guards.dart';
 import '../../widgets/app_svg_icon.dart';
 import '../../widgets/grenade_type_icon.dart';
 import '../../widgets/map_icon.dart';
+import '../../widgets/responsive_scale_box.dart';
 import 'map_markers_and_lines.dart';
 import 'map_providers.dart';
 
 class MapCapsuleSurface extends StatelessWidget {
   final double radius;
   final bool useBlur;
+  final double? height;
+  final EdgeInsetsGeometry? padding;
   final Widget child;
 
   const MapCapsuleSurface({
     super.key,
     required this.radius,
     required this.useBlur,
+    this.height,
+    this.padding,
     required this.child,
   });
 
   @override
   Widget build(BuildContext context) {
-    if (!useBlur) {
-      return ClipRRect(
+    final decorated = Container(
+      height: height,
+      padding: padding,
+      decoration: BoxDecoration(
+        color: useBlur
+            ? Colors.black.withValues(alpha: 0.56)
+            : const Color(0xD612151B),
         borderRadius: BorderRadius.circular(radius),
-        child: child,
-      );
-    }
+        border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
+      ),
+      child: child,
+    );
     return ClipRRect(
       borderRadius: BorderRadius.circular(radius),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-        child: child,
-      ),
+      child: useBlur
+          ? BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+              child: decorated,
+            )
+          : decorated,
     );
   }
 }
@@ -65,10 +79,8 @@ class MapAppBarTitle extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final textScale =
-        math.max(1.0, MediaQuery.textScalerOf(context).scale(1.0));
-    final desiredHeight =
-        textScale <= 1.0 ? 36.0 : 36.0 + (textScale - 1.0) * 16.0;
+    final textScale = context.effectiveTextScale;
+    final desiredHeight = context.scaledSize(36.0, 16.0);
     return Row(
       children: [
         Hero(
@@ -114,8 +126,7 @@ class MapAppBarTitle extends StatelessWidget {
                               math.max(0.0, innerConstraints.maxWidth - 39.0);
                           nameMaxWidth = math.min(
                             capMaxWidth,
-                            math.max(
-                                0.0,
+                            math.max(0.0,
                                 available - math.min(56.0, available * 0.45)),
                           );
                         } else {
@@ -161,19 +172,23 @@ class MapAppBarTitle extends StatelessWidget {
                                       return true;
                                     }
                                     if (!isar.isOpen) return false;
-                                    final grenadeTags = isar.grenadeTags
-                                        .filter()
-                                        .grenadeIdEqualTo(g.id)
-                                        .findAllSync();
-                                    for (final gt in grenadeTags) {
-                                      if (!isar.isOpen) return false;
-                                      final tag = isar.tags.getSync(gt.tagId);
-                                      if (tag != null &&
-                                          tag.name
-                                              .toLowerCase()
-                                              .contains(query)) {
-                                        return true;
+                                    try {
+                                      final grenadeTags = isar.grenadeTags
+                                          .filter()
+                                          .grenadeIdEqualTo(g.id)
+                                          .findAllSync();
+                                      for (final gt in grenadeTags) {
+                                        if (!isar.isOpen) return false;
+                                        final tag = isar.tags.getSync(gt.tagId);
+                                        if (tag != null &&
+                                            tag.name
+                                                .toLowerCase()
+                                                .contains(query)) {
+                                          return true;
+                                        }
                                       }
+                                    } on IsarError catch (e) {
+                                      if (!isClosedIsarError(e, isar)) rethrow;
                                     }
                                     return false;
                                   }).toList(growable: false);
@@ -202,15 +217,18 @@ class MapAppBarTitle extends StatelessWidget {
                                           itemCount: optionList.length,
                                           itemBuilder: (context, index) {
                                             final option = optionList[index];
-                                            if (isar.isOpen) {
-                                              option.layer.loadSync();
-                                            }
+                                            final layerName =
+                                                loadGrenadeLayerAndMapSync(
+                                                      option,
+                                                      isar,
+                                                    ).layer?.name ??
+                                                    '';
                                             return ListTile(
                                               title: Text(option.title,
                                                   style: const TextStyle(
                                                       color: Colors.white)),
                                               subtitle: Text(
-                                                  "${option.layer.value?.name ?? ''} • ${mapTypeName(option.type)}",
+                                                  "$layerName • ${mapTypeName(option.type)}",
                                                   style: const TextStyle(
                                                       color: Colors.grey,
                                                       fontSize: 12)),
@@ -376,136 +394,126 @@ class MapTopFilterBar extends ConsumerWidget {
     return MapCapsuleSurface(
       radius: 15,
       useBlur: isMobile,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
-        decoration: BoxDecoration(
-          color: isMobile
-              ? Colors.black.withValues(alpha: 0.56)
-              : const Color(0xD612151B),
-          borderRadius: BorderRadius.circular(15),
-          border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
-        ),
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: IntrinsicWidth(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _buildFilterChip(
-                            ref, '全部', TeamType.all, teamFilter, Colors.grey),
-                        const SizedBox(width: 2),
-                        _buildFilterChip(ref, '通用', TeamType.onlyAll,
-                            teamFilter, Colors.white),
-                        const SizedBox(width: 2),
-                        _buildFilterChip(ref, 'CT', TeamType.ct, teamFilter,
-                            Colors.blueAccent),
-                        const SizedBox(width: 2),
-                        _buildFilterChip(
-                            ref, 'T', TeamType.t, teamFilter, Colors.amber),
-                      ],
-                    ),
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          width: 1,
-                          height: 15,
-                          margin: const EdgeInsets.symmetric(horizontal: 6),
-                          color: Colors.white.withValues(alpha: 0.16),
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: IntrinsicWidth(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _buildFilterChip(
+                          ref, '全部', TeamType.all, teamFilter, Colors.grey),
+                      const SizedBox(width: 2),
+                      _buildFilterChip(ref, '通用', TeamType.onlyAll, teamFilter,
+                          Colors.white),
+                      const SizedBox(width: 2),
+                      _buildFilterChip(ref, 'CT', TeamType.ct, teamFilter,
+                          Colors.blueAccent),
+                      const SizedBox(width: 2),
+                      _buildFilterChip(
+                          ref, 'T', TeamType.t, teamFilter, Colors.amber),
+                    ],
+                  ),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 1,
+                        height: 15,
+                        margin: const EdgeInsets.symmetric(horizontal: 6),
+                        color: Colors.white.withValues(alpha: 0.16),
+                      ),
+                      IconButton(
+                        tooltip: '仅显示收藏',
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.all(5),
+                        constraints:
+                            const BoxConstraints(minWidth: 28, minHeight: 28),
+                        onPressed: () => ref
+                            .read(onlyFavoritesProvider.notifier)
+                            .state = !onlyFav,
+                        icon: Icon(
+                          onlyFav
+                              ? Icons.star_rounded
+                              : Icons.star_border_rounded,
+                          color: onlyFav ? Colors.amber : Colors.white60,
+                          size: 18,
                         ),
-                        IconButton(
-                          tooltip: '仅显示收藏',
-                          visualDensity: VisualDensity.compact,
-                          padding: const EdgeInsets.all(5),
-                          constraints:
-                              const BoxConstraints(minWidth: 28, minHeight: 28),
-                          onPressed: () => ref
-                              .read(onlyFavoritesProvider.notifier)
-                              .state = !onlyFav,
-                          icon: Icon(
-                            onlyFav
-                                ? Icons.star_rounded
-                                : Icons.star_border_rounded,
-                            color: onlyFav ? Colors.amber : Colors.white60,
-                            size: 18,
-                          ),
+                      ),
+                      IconButton(
+                        tooltip: showSpawnPoints ? '隐藏出生点' : '显示出生点',
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.all(5),
+                        constraints:
+                            const BoxConstraints(minWidth: 28, minHeight: 28),
+                        onPressed: () {
+                          onBeforeToggleSpawns();
+                          ref.read(showSpawnPointsProvider.notifier).state =
+                              !showSpawnPoints;
+                        },
+                        icon: Icon(
+                          Icons.my_location_rounded,
+                          color: showSpawnPoints
+                              ? const Color(0xFFFF1744)
+                              : Colors.white60,
+                          size: 17,
                         ),
+                      ),
+                      if (hasHostageSpawns)
                         IconButton(
-                          tooltip: showSpawnPoints ? '隐藏出生点' : '显示出生点',
+                          tooltip: showHostagePoints ? '隐藏人质点' : '显示人质点',
                           visualDensity: VisualDensity.compact,
                           padding: const EdgeInsets.all(5),
                           constraints:
                               const BoxConstraints(minWidth: 28, minHeight: 28),
                           onPressed: () {
-                            onBeforeToggleSpawns();
-                            ref.read(showSpawnPointsProvider.notifier).state =
-                                !showSpawnPoints;
+                            ref.read(showHostagePointsProvider.notifier).state =
+                                !showHostagePoints;
                           },
-                          icon: Icon(
-                            Icons.my_location_rounded,
-                            color: showSpawnPoints
-                                ? const Color(0xFFFF1744)
-                                : Colors.white60,
+                          icon: AppSvgIcon(
+                            asset: 'assets/icons/ui_hostage.svg',
                             size: 17,
+                            color: showHostagePoints
+                                ? const Color(0xFF34D399)
+                                : Colors.white60,
                           ),
                         ),
-                        if (hasHostageSpawns)
-                          IconButton(
-                            tooltip: showHostagePoints ? '隐藏人质点' : '显示人质点',
-                            visualDensity: VisualDensity.compact,
-                            padding: const EdgeInsets.all(5),
-                            constraints: const BoxConstraints(
-                                minWidth: 28, minHeight: 28),
-                            onPressed: () {
-                              ref
-                                  .read(showHostagePointsProvider.notifier)
-                                  .state = !showHostagePoints;
-                            },
-                            icon: AppSvgIcon(
-                              asset: 'assets/icons/ui_hostage.svg',
-                              size: 17,
-                              color: showHostagePoints
-                                  ? const Color(0xFF34D399)
-                                  : Colors.white60,
-                            ),
-                          ),
-                      ],
-                    ),
-                  ],
-                ),
-                Container(
-                  height: 1,
-                  margin: const EdgeInsets.symmetric(vertical: 4),
-                  color: Colors.white.withValues(alpha: 0.08),
-                ),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    _buildTypeFilterBtn(ref, selectedTypes, GrenadeType.smoke,
-                        '烟', context.appTheme.smoke),
-                    const SizedBox(width: 3),
-                    _buildTypeFilterBtn(ref, selectedTypes, GrenadeType.flash,
-                        '闪', context.appTheme.flash),
-                    const SizedBox(width: 3),
-                    _buildTypeFilterBtn(ref, selectedTypes, GrenadeType.molotov,
-                        '火', context.appTheme.molotov),
-                    const SizedBox(width: 3),
-                    _buildTypeFilterBtn(ref, selectedTypes, GrenadeType.he, '雷',
-                        context.appTheme.he),
-                    const SizedBox(width: 3),
-                    _buildTypeFilterBtn(ref, selectedTypes,
-                        GrenadeType.wallbang, '穿', context.appTheme.wallbang),
-                  ],
-                ),
-              ],
-            ),
+                    ],
+                  ),
+                ],
+              ),
+              Container(
+                height: 1,
+                margin: const EdgeInsets.symmetric(vertical: 4),
+                color: Colors.white.withValues(alpha: 0.08),
+              ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  _buildTypeFilterBtn(ref, selectedTypes, GrenadeType.smoke,
+                      '烟', context.appTheme.smoke),
+                  const SizedBox(width: 3),
+                  _buildTypeFilterBtn(ref, selectedTypes, GrenadeType.flash,
+                      '闪', context.appTheme.flash),
+                  const SizedBox(width: 3),
+                  _buildTypeFilterBtn(ref, selectedTypes, GrenadeType.molotov,
+                      '火', context.appTheme.molotov),
+                  const SizedBox(width: 3),
+                  _buildTypeFilterBtn(ref, selectedTypes, GrenadeType.he, '雷',
+                      context.appTheme.he),
+                  const SizedBox(width: 3),
+                  _buildTypeFilterBtn(ref, selectedTypes, GrenadeType.wallbang,
+                      '穿', context.appTheme.wallbang),
+                ],
+              ),
+            ],
           ),
         ),
       ),
@@ -543,8 +551,53 @@ class MapCornerToolCapsules extends ConsumerWidget {
     }
   }
 
+  Widget _buildLayerStepButton({
+    required String tooltip,
+    required IconData icon,
+    required VoidCallback? onPressed,
+  }) =>
+      IconButton(
+        tooltip: tooltip,
+        style: IconButton.styleFrom(
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
+        visualDensity: VisualDensity.compact,
+        padding: const EdgeInsets.all(6),
+        constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+        onPressed: onPressed,
+        icon: Icon(
+          icon,
+          size: 20,
+          color: onPressed != null ? Colors.white : Colors.white24,
+        ),
+      );
+
+  Widget _buildCapsuleToggleButton({
+    required String tooltip,
+    required bool active,
+    required Color activeColor,
+    required VoidCallback onPressed,
+    required Widget icon,
+  }) =>
+      IconButton(
+        tooltip: tooltip,
+        visualDensity: VisualDensity.compact,
+        padding: const EdgeInsets.all(6),
+        constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+        style: IconButton.styleFrom(
+          backgroundColor:
+              active ? activeColor.withValues(alpha: 0.22) : Colors.transparent,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+          ),
+        ),
+        onPressed: onPressed,
+        icon: icon,
+      );
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final primaryColor = Theme.of(context).colorScheme.primary;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.end,
       mainAxisSize: MainAxisSize.min,
@@ -553,65 +606,42 @@ class MapCornerToolCapsules extends ConsumerWidget {
           MapCapsuleSurface(
             radius: 14,
             useBlur: isMobile,
-            child: Container(
-              padding: const EdgeInsets.all(4),
-              decoration: BoxDecoration(
-                color: isMobile
-                    ? Colors.black.withValues(alpha: 0.56)
-                    : const Color(0xD612151B),
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(
-                  color: Colors.white.withValues(alpha: 0.12),
+            padding: const EdgeInsets.all(4),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _buildLayerStepButton(
+                  tooltip: '上一层',
+                  icon: Icons.keyboard_arrow_up_rounded,
+                  onPressed: layerIndex < layerCount - 1
+                      ? () => _stepLayer(ref, 1)
+                      : null,
                 ),
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  IconButton(
-                    tooltip: '上一层',
-                    visualDensity: VisualDensity.compact,
-                    padding: const EdgeInsets.all(6),
+                Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  child: ConstrainedBox(
                     constraints:
-                        const BoxConstraints(minWidth: 32, minHeight: 32),
-                    onPressed: layerIndex < layerCount - 1
-                        ? () => _stepLayer(ref, 1)
-                        : null,
-                    icon: Icon(
-                      Icons.keyboard_arrow_up_rounded,
-                      size: 20,
-                      color: layerIndex < layerCount - 1
-                          ? Colors.white
-                          : Colors.white24,
-                    ),
-                  ),
-                  Padding(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                    child: Text(
-                      'F${layerIndex + 1}',
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.primary,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
+                        const BoxConstraints(maxWidth: 32, maxHeight: 20),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        'F${layerIndex + 1}',
+                        style: TextStyle(
+                          color: primaryColor,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
                     ),
                   ),
-                  IconButton(
-                    tooltip: '下一层',
-                    visualDensity: VisualDensity.compact,
-                    padding: const EdgeInsets.all(6),
-                    constraints:
-                        const BoxConstraints(minWidth: 32, minHeight: 32),
-                    onPressed:
-                        layerIndex > 0 ? () => _stepLayer(ref, -1) : null,
-                    icon: Icon(
-                      Icons.keyboard_arrow_down_rounded,
-                      size: 20,
-                      color: layerIndex > 0 ? Colors.white : Colors.white24,
-                    ),
-                  ),
-                ],
-              ),
+                ),
+                _buildLayerStepButton(
+                  tooltip: '下一层',
+                  icon: Icons.keyboard_arrow_down_rounded,
+                  onPressed: layerIndex > 0 ? () => _stepLayer(ref, -1) : null,
+                ),
+              ],
             ),
           ),
           const SizedBox(height: 8),
@@ -619,78 +649,42 @@ class MapCornerToolCapsules extends ConsumerWidget {
         MapCapsuleSurface(
           radius: 14,
           useBlur: isMobile,
-          child: Container(
-            height: 42,
-            padding: const EdgeInsets.symmetric(horizontal: 5),
-            decoration: BoxDecoration(
-              color: isMobile
-                  ? Colors.black.withValues(alpha: 0.56)
-                  : const Color(0xD612151B),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(
-                color: Colors.white.withValues(alpha: 0.12),
+          height: 42,
+          padding: const EdgeInsets.symmetric(horizontal: 5),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _buildCapsuleToggleButton(
+                tooltip: isImpactMode ? '切换回投掷点模式' : '开启爆点浏览模式',
+                active: isImpactMode,
+                activeColor: Colors.redAccent,
+                onPressed: onToggleImpactMode,
+                icon: FaIcon(
+                  isImpactMode
+                      ? FontAwesomeIcons.crosshairs
+                      : FontAwesomeIcons.locationDot,
+                  color: isImpactMode ? Colors.redAccent : Colors.white70,
+                  size: 16,
+                ),
               ),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                IconButton(
-                  tooltip: isImpactMode ? '切换回投掷点模式' : '开启爆点浏览模式',
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.all(6),
-                  constraints:
-                      const BoxConstraints(minWidth: 32, minHeight: 32),
-                  style: IconButton.styleFrom(
-                    backgroundColor: isImpactMode
-                        ? Colors.redAccent.withValues(alpha: 0.22)
-                        : Colors.transparent,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                  ),
-                  onPressed: onToggleImpactMode,
-                  icon: FaIcon(
-                    isImpactMode
-                        ? FontAwesomeIcons.crosshairs
-                        : FontAwesomeIcons.locationDot,
-                    color: isImpactMode ? Colors.redAccent : Colors.white70,
-                    size: 16,
-                  ),
+              Container(
+                width: 1,
+                height: 16,
+                margin: const EdgeInsets.symmetric(horizontal: 4),
+                color: Colors.white.withValues(alpha: 0.16),
+              ),
+              _buildCapsuleToggleButton(
+                tooltip: '标签筛选',
+                active: hasSelectedTags,
+                activeColor: primaryColor,
+                onPressed: onOpenTagFilter,
+                icon: Icon(
+                  Icons.label_outline_rounded,
+                  color: hasSelectedTags ? primaryColor : Colors.white70,
+                  size: 18,
                 ),
-                Container(
-                  width: 1,
-                  height: 16,
-                  margin: const EdgeInsets.symmetric(horizontal: 4),
-                  color: Colors.white.withValues(alpha: 0.16),
-                ),
-                IconButton(
-                  tooltip: '标签筛选',
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.all(6),
-                  constraints:
-                      const BoxConstraints(minWidth: 32, minHeight: 32),
-                  style: IconButton.styleFrom(
-                    backgroundColor: hasSelectedTags
-                        ? Theme.of(context)
-                            .colorScheme
-                            .primary
-                            .withValues(alpha: 0.22)
-                        : Colors.transparent,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                  ),
-                  onPressed: onOpenTagFilter,
-                  icon: Icon(
-                    Icons.label_outline_rounded,
-                    color: hasSelectedTags
-                        ? Theme.of(context).colorScheme.primary
-                        : Colors.white70,
-                    size: 18,
-                  ),
-                ),
-              ],
-            ),
+              ),
+            ],
           ),
         ),
       ],

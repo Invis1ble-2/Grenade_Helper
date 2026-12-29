@@ -14,6 +14,7 @@ import 'package:video_player/video_player.dart';
 
 import '../../services/media_handle_service.dart';
 import '../../services/settings_service.dart';
+import '../../utils/dialog_route_guards.dart';
 import '../../widgets/instant_hide_desktop_video_controls.dart';
 
 /// 道具与悬浮窗共用的视频播放组件。
@@ -49,7 +50,7 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
       _fullScreenClosingNotifiers = {};
   final Map<ValueNotifier<bool>, int> _closingNotifierRefCounts = {};
   final Set<ModalRoute<dynamic>> _pendingAutoPopRoutes = {};
-  final Set<ModalRoute<dynamic>> _activeOptionRoutes = {};
+  final TrackedRouteDisposer _optionRoutes = TrackedRouteDisposer();
   final Expando<bool> _disposedActiveNotifiers = Expando<bool>();
   ValueNotifier<bool>? _controllerActiveNotifier;
   final Object _pendingMediaHandleToken = Object();
@@ -217,6 +218,38 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
     );
   }
 
+  void _popActiveFullScreenRoute(
+    NavigatorState? navigator,
+    ModalRoute<dynamic> route, {
+    bool removeDirectly = false,
+  }) {
+    if (navigator == null || !navigator.mounted || !route.isActive) return;
+    if (removeDirectly) {
+      navigator.removeRoute(route);
+      return;
+    }
+    navigator.popUntil((r) => identical(r, route));
+    if (route.isActive) {
+      navigator.pop();
+    }
+  }
+
+  void _deactivateActiveNotifier(
+    ValueNotifier<bool>? notifier, {
+    required bool defer,
+  }) {
+    if (notifier == null || !notifier.value) return;
+    if (!defer) {
+      notifier.value = false;
+      return;
+    }
+    scheduleMicrotask(() {
+      if (_disposedActiveNotifiers[notifier] != true && notifier.value) {
+        notifier.value = false;
+      }
+    });
+  }
+
   Widget _buildFullScreenRoutePage(
     BuildContext context,
     Animation<double> animation,
@@ -239,17 +272,11 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
         if (route.isActive && _pendingAutoPopRoutes.add(route)) {
           Timer.run(() {
             try {
-              final navigator = route.navigator ?? _rootNavigator;
-              if (navigator != null && navigator.mounted && route.isActive) {
-                if (hasAnotherActiveFullScreenRoute) {
-                  navigator.removeRoute(route);
-                } else {
-                  navigator.popUntil((r) => identical(r, route));
-                  if (route.isActive) {
-                    navigator.pop();
-                  }
-                }
-              }
+              _popActiveFullScreenRoute(
+                route.navigator ?? _rootNavigator,
+                route,
+                removeDirectly: hasAnotherActiveFullScreenRoute,
+              );
             } finally {
               _pendingAutoPopRoutes.remove(route);
             }
@@ -311,12 +338,7 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
     Timer.run(() {
       try {
         _markRouteClosing(fullScreenRoute, deferMicrotask: false);
-        if (navigator.mounted && fullScreenRoute.isActive) {
-          navigator.popUntil((r) => identical(r, fullScreenRoute));
-          if (fullScreenRoute.isActive) {
-            navigator.pop();
-          }
-        }
+        _popActiveFullScreenRoute(navigator, fullScreenRoute);
       } finally {
         if (!completer.isCompleted) {
           completer.complete();
@@ -342,7 +364,15 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
       _registerMediaHandle(widget.file.path, token: _pendingMediaHandleToken);
       final targetGen = ++_initGeneration;
       final previousInit = _initFuture;
-      _initFuture = _switchVideo(previousInit, targetGen);
+      _initFuture = _reinitializeVideo(
+        previousInit,
+        targetGen,
+        beforeInit: () {
+          // 旧控制器彻底释放后再注册新路径，确保切换前删除旧文件仍可触发句柄释放。
+          _registerMediaHandle(widget.file.path);
+          MediaHandleService.unregister(_pendingMediaHandleToken);
+        },
+      );
     }
   }
 
@@ -355,52 +385,46 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
     final previousInit = _initFuture;
     setState(() {});
     late final Future<void> retryFuture;
-    retryFuture = _performRetryVideo(previousInit, targetGen, () {
-      if (identical(_activeRetryFuture, retryFuture)) {
-        _activeRetryFuture = null;
-      }
-    });
+    retryFuture = _reinitializeVideo(
+      previousInit,
+      targetGen,
+      checkDisposed: true,
+      onFinally: () {
+        if (identical(_activeRetryFuture, retryFuture)) {
+          _activeRetryFuture = null;
+        }
+      },
+    );
     _activeRetryFuture = retryFuture;
     _initFuture = retryFuture;
   }
 
-  Future<void> _performRetryVideo(
+  Future<void> _reinitializeVideo(
     Future<void>? previousInit,
-    int targetGen,
-    VoidCallback onClearRetry,
-  ) async {
+    int targetGen, {
+    bool checkDisposed = false,
+    VoidCallback? beforeInit,
+    VoidCallback? onFinally,
+  }) async {
+    bool isCancelled() =>
+        !mounted ||
+        (checkDisposed && _disposed) ||
+        _released ||
+        targetGen != _initGeneration;
     try {
       if (previousInit != null) {
         try {
           await previousInit;
         } catch (_) {}
       }
-      if (!mounted || _disposed || _released || targetGen != _initGeneration) {
-        return;
-      }
+      if (isCancelled()) return;
       await _disposeControllersAsync();
-      if (!mounted || _disposed || _released || targetGen != _initGeneration) {
-        return;
-      }
+      if (isCancelled()) return;
+      beforeInit?.call();
       await _initVideo(generation: targetGen);
     } finally {
-      onClearRetry();
+      onFinally?.call();
     }
-  }
-
-  Future<void> _switchVideo(Future<void>? previousInit, int targetGen) async {
-    if (previousInit != null) {
-      try {
-        await previousInit;
-      } catch (_) {}
-    }
-    if (!mounted || _released || targetGen != _initGeneration) return;
-    await _disposeControllersAsync();
-    if (!mounted || _released || targetGen != _initGeneration) return;
-    // 旧控制器彻底释放后再注册新路径，确保切换前删除旧文件仍可触发句柄释放。
-    _registerMediaHandle(widget.file.path);
-    MediaHandleService.unregister(_pendingMediaHandleToken);
-    await _initVideo(generation: targetGen);
   }
 
   Future<void> _disposeControllersAsync() async {
@@ -437,6 +461,16 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
     await Future<void>.delayed(Duration.zero);
   }
 
+  Future<void> _teardownFullScreenRoute(
+    ModalRoute<dynamic> route,
+    NavigatorState navigator,
+  ) async {
+    if (route.isActive) {
+      await _popFullScreenRouteOnNextTurn(navigator, route);
+    }
+    await _awaitFullScreenRouteExit(route, navigator);
+  }
+
   Future<void> _performDisposeControllersAsync() async {
     final chewie = _chewieController;
     final video = _videoController;
@@ -447,19 +481,11 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
         _disposed ||
         SchedulerBinding.instance.schedulerPhase ==
             SchedulerPhase.persistentCallbacks;
-    if (activeNotifier != null && activeNotifier.value) {
-      if (shouldDeferUiUpdates) {
-        scheduleMicrotask(() {
-          if (_disposedActiveNotifiers[activeNotifier] != true &&
-              activeNotifier.value) {
-            activeNotifier.value = false;
-          }
-        });
-      } else {
-        activeNotifier.value = false;
-      }
-    }
-    _dismissActiveOptionRoutes(defer: shouldDeferUiUpdates);
+    _deactivateActiveNotifier(activeNotifier, defer: shouldDeferUiUpdates);
+    _optionRoutes.dismissAll(
+      fallbackNavigator: _rootNavigator,
+      defer: shouldDeferUiUpdates,
+    );
     if (chewie == null && video == null && fullScreenRoute == null) {
       if (activeNotifier != null) {
         if (shouldDeferUiUpdates) {
@@ -511,10 +537,7 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
           if (fullScreenRoute != null &&
               navigator != null &&
               navigator.mounted) {
-            if (fullScreenRoute.isActive) {
-              await _popFullScreenRouteOnNextTurn(navigator, fullScreenRoute);
-            }
-            await _awaitFullScreenRouteExit(fullScreenRoute, navigator);
+            await _teardownFullScreenRoute(fullScreenRoute, navigator);
           } else if (fullScreenRoute == null) {
             // 首帧未 build 前卸载时先等本帧构建拦截并弹出刚推入的全屏路由
             await _waitForEndOfFrame();
@@ -523,10 +546,7 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
             if (spawnedRoute != null &&
                 spawnedNav != null &&
                 spawnedNav.mounted) {
-              if (spawnedRoute.isActive) {
-                await _popFullScreenRouteOnNextTurn(spawnedNav, spawnedRoute);
-              }
-              await _awaitFullScreenRouteExit(spawnedRoute, spawnedNav);
+              await _teardownFullScreenRoute(spawnedRoute, spawnedNav);
             }
           } else {
             await _waitForEndOfFrame();
@@ -569,35 +589,6 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
     notifier.dispose();
   }
 
-  void _trackOptionRoute(BuildContext sheetContext) {
-    final route = ModalRoute.of(sheetContext);
-    if (route == null || !_activeOptionRoutes.add(route)) return;
-    route.completed.whenComplete(() => _activeOptionRoutes.remove(route));
-  }
-
-  void _dismissActiveOptionRoutes({required bool defer}) {
-    if (_activeOptionRoutes.isEmpty) return;
-    final routes = _activeOptionRoutes.toList(growable: false);
-    void dismiss() {
-      for (final route in routes.reversed) {
-        if (!route.isActive) continue;
-        final navigator = route.navigator ?? _rootNavigator;
-        if (navigator == null || !navigator.mounted) continue;
-        if (route.isCurrent) {
-          navigator.pop();
-        } else {
-          navigator.removeRoute(route);
-        }
-      }
-    }
-
-    if (defer) {
-      Timer.run(dismiss);
-    } else {
-      dismiss();
-    }
-  }
-
   Future<void> _showMobileOptionsSheet(
     BuildContext sheetParentContext,
     ChewieController chewie,
@@ -620,9 +611,12 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
       isScrollControlled: true,
       useRootNavigator: chewie.useRootNavigator,
       builder: (sheetCtx) {
-        _trackOptionRoute(sheetCtx);
+        _optionRoutes.trackContext(sheetCtx);
         if (!isHostStillActive()) {
-          _dismissActiveOptionRoutes(defer: true);
+          _optionRoutes.dismissAll(
+            fallbackNavigator: _rootNavigator,
+            defer: true,
+          );
           return const SizedBox.shrink();
         }
         return PlaybackSpeedDialog(
@@ -807,16 +801,8 @@ class VideoPlayerWidgetState extends State<VideoPlayerWidget>
   @override
   void dispose() {
     _disposed = true;
-    final activeNotifierOnDispose = _controllerActiveNotifier;
-    if (activeNotifierOnDispose != null && activeNotifierOnDispose.value) {
-      scheduleMicrotask(() {
-        if (_disposedActiveNotifiers[activeNotifierOnDispose] != true &&
-            activeNotifierOnDispose.value) {
-          activeNotifierOnDispose.value = false;
-        }
-      });
-    }
-    _dismissActiveOptionRoutes(defer: true);
+    _deactivateActiveNotifier(_controllerActiveNotifier, defer: true);
+    _optionRoutes.dismissAll(fallbackNavigator: _rootNavigator, defer: true);
     final closingPaths = <String>{
       if (_activeControllerPath != null && _activeControllerPath!.isNotEmpty)
         _activeControllerPath!,

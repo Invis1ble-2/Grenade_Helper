@@ -1,16 +1,18 @@
 import 'dart:io';
+import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
 import '../models.dart';
+import 'data/package_sync_helpers.dart'
+    show isAssetPath, kDefaultFavoriteFolderName, normalizeFolderNameKey;
 import 'media_handle_service.dart';
 import 'tag_service.dart';
 
 class MigrationService {
-  static const String _defaultFolderName = '默认收藏夹';
-
   final Isar isar;
 
   const MigrationService(this.isar);
@@ -40,20 +42,18 @@ class MigrationService {
     return TagService(isar).ensureTagUuids();
   }
 
-  String _normalizeName(String value) => value.trim().toLowerCase();
-
   Future<int> migrateFavoriteFolders() async {
     final allFolders = await isar.favoriteFolders.where().findAll();
     final folderById = <int, FavoriteFolder>{};
     final defaultFolderByMap = <int, FavoriteFolder>{};
     final foldersToFix = <FavoriteFolder>[];
-    final defaultNameKey = _normalizeName(_defaultFolderName);
+    final defaultNameKey = normalizeFolderNameKey(kDefaultFavoriteFolderName);
     final foldersByMapAndKey = <String, List<FavoriteFolder>>{};
 
     for (final folder in allFolders) {
       final normalized = folder.name.trim().isNotEmpty
-          ? _normalizeName(folder.name)
-          : _normalizeName(folder.nameKey);
+          ? normalizeFolderNameKey(folder.name)
+          : normalizeFolderNameKey(folder.nameKey);
       if (folder.nameKey != normalized) {
         folder.nameKey = normalized;
         folder.updatedAt = DateTime.now();
@@ -100,20 +100,18 @@ class MigrationService {
       FavoriteFolder? folder;
       for (final item in folders) {
         if (!duplicateWinnerById.containsKey(item.id) &&
-            _normalizeName(item.name) == defaultNameKey) {
+            normalizeFolderNameKey(item.name) == defaultNameKey) {
           folder = item;
           break;
         }
       }
 
       if (folder == null) {
-        final sortOrder = folders.isEmpty
-            ? 0
-            : folders.map((f) => f.sortOrder).reduce((a, b) => a > b ? a : b) +
-                1;
+        final sortOrder =
+            folders.fold<int>(-1, (m, f) => math.max(m, f.sortOrder)) + 1;
         folder = FavoriteFolder(
           mapId: mapId,
-          name: _defaultFolderName,
+          name: kDefaultFavoriteFolderName,
           nameKey: defaultNameKey,
           sortOrder: sortOrder,
         );
@@ -264,14 +262,6 @@ class MigrationService {
           : parts;
     }
 
-    bool listEquals(List<String> a, List<String> b) {
-      if (a.length != b.length) return false;
-      for (var i = 0; i < a.length; i++) {
-        if (a[i] != b[i]) return false;
-      }
-      return true;
-    }
-
     bool endsWithSegments(List<String> full, List<String> suffix) {
       if (full.length < suffix.length) return false;
       final offset = full.length - suffix.length;
@@ -283,11 +273,13 @@ class MigrationService {
 
     String? relocateIfNeeded(String rawPath) {
       final trimmed = rawPath.trim();
-      if (trimmed.isEmpty ||
-          trimmed.replaceAll('\\', '/').toLowerCase().startsWith('assets/')) {
+      if (trimmed.isEmpty || isAssetPath(trimmed)) {
         return null;
       }
       final isAbs = p.isAbsolute(trimmed);
+      String? fallbackRelative() => !isAbs && File(trimmed).existsSync()
+          ? p.normalize(File(trimmed).absolute.path)
+          : null;
       if (!isAbs) {
         final underDataDir = p.normalize(p.join(dataDir, trimmed));
         final normUnder = MediaHandleService.normalizePath(underDataDir);
@@ -303,18 +295,10 @@ class MigrationService {
         return null;
       }
       final fileName = p.posix.basename(trimmed.replaceAll('\\', '/')).trim();
-      if (fileName.isEmpty) {
-        return !isAbs && File(trimmed).existsSync()
-            ? p.normalize(File(trimmed).absolute.path)
-            : null;
-      }
+      if (fileName.isEmpty) return fallbackRelative();
       final baseKey = Platform.isWindows ? fileName.toLowerCase() : fileName;
       final candidates = filesByBaseName[baseKey];
-      if (candidates == null || candidates.isEmpty) {
-        return !isAbs && File(trimmed).existsSync()
-            ? p.normalize(File(trimmed).absolute.path)
-            : null;
-      }
+      if (candidates == null || candidates.isEmpty) return fallbackRelative();
 
       // 多候选时优先按多级子路径消歧，再回退顶层或唯一同名文件
       if (candidates.length > 1) {
@@ -336,9 +320,7 @@ class MigrationService {
         }
         final directCandidate = p.join(dataDir, fileName);
         if (File(directCandidate).existsSync()) return directCandidate;
-        return !isAbs && File(trimmed).existsSync()
-            ? p.normalize(File(trimmed).absolute.path)
-            : null;
+        return fallbackRelative();
       }
 
       return candidates.single;

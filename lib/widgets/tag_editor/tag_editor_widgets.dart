@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../models/tag.dart';
+import '../../utils/dialog_route_guards.dart';
 import '../color_picker_widget.dart';
 
 /// 快速创建标签弹窗返回的数据结构。
@@ -17,14 +18,10 @@ class QuickCreateTagDialog extends StatefulWidget {
 class _QuickCreateTagDialogState extends State<QuickCreateTagDialog> {
   final _nameController = TextEditingController();
   int _selectedColor = presetColors.first;
-  bool _isClosing = false;
+  final DialogCloseGuard _closeGuard = DialogCloseGuard();
 
   void _closeDialog([QuickTagDraft? draft]) {
-    if (!mounted || _isClosing || !(ModalRoute.of(context)?.isCurrent ?? true)) {
-      return;
-    }
-    _isClosing = true;
-    Navigator.pop<QuickTagDraft>(context, draft);
+    _closeGuard.pop<QuickTagDraft>(context, draft);
   }
 
   @override
@@ -91,7 +88,7 @@ class _QuickCreateTagDialogState extends State<QuickCreateTagDialog> {
         ),
         ElevatedButton(
           onPressed: () {
-            if (_isClosing) return;
+            if (_closeGuard.isClosing) return;
             final name = _nameController.text.trim();
             if (name.isEmpty) return;
             _closeDialog((name: name, color: _selectedColor));

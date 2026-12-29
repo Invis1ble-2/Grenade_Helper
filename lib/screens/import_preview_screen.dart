@@ -6,6 +6,7 @@ import '../providers.dart';
 import '../services/data/package_sync_helpers.dart';
 import '../services/data_service.dart';
 import '../services/map_management_service.dart';
+import '../utils/dialog_route_guards.dart';
 import 'grenade_preview_screen.dart';
 import 'import_preview/import_conflict_dialogs.dart';
 import 'import_preview/import_preview_items.dart';
@@ -41,7 +42,9 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
   int? _filterType;
   bool _isImporting = false;
   bool _isNavigating = false;
-  bool _isClosing = false;
+  final DialogCloseGuard _closeGuard = DialogCloseGuard();
+
+  bool get _isBusy => _isImporting || _closeGuard.isClosing || _isNavigating;
 
   @override
   void initState() {
@@ -137,12 +140,6 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
         _selectedIds = allIds;
         _isLoading = false;
       });
-    } on IsarError catch (e) {
-      if (!isar.isOpen) {
-        _handleDatabaseClosedError();
-        return;
-      }
-      _handlePreviewLoadError(e);
     } catch (e) {
       if (!isar.isOpen) {
         _handleDatabaseClosedError();
@@ -156,15 +153,7 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
     final preview = _preview;
     final selectedMap = _selectedMap;
     if (preview == null || selectedMap == null) return const [];
-    final targetKey = normalizeMapNameKey(selectedMap);
-    if (targetKey.isEmpty) return const [];
-    final matched = <GrenadePreviewItem>[];
-    for (final entry in preview.grenadesByMap.entries) {
-      if (normalizeMapNameKey(entry.key) == targetKey) {
-        matched.addAll(entry.value);
-      }
-    }
-    return matched;
+    return grenadesForNormalizedMap(preview, selectedMap);
   }
 
   List<GrenadePreviewItem> _getCurrentGrenades() {
@@ -207,7 +196,11 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
         (item) => item.deletedAt,
       );
 
-  int _metadataChangeCount() => _preview?.metadataChangeCount ?? 0;
+  int _metadataChangeCount({String? mapName}) =>
+      _preview?.metadataChangeCountForMaps(
+        mapName == null ? null : {mapName},
+      ) ??
+      0;
 
   int _tombstoneCount(
     PackagePreviewResult preview, [
@@ -227,7 +220,7 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
   }
 
   void _toggleSelectAll() {
-    if (_isImporting || _isClosing || _isNavigating) return;
+    if (_isBusy) return;
     final currentIds = _getCurrentGrenades().map((g) => g.uniqueId).toSet();
     final allSelected = currentIds.every((id) => _selectedIds.contains(id));
 
@@ -241,26 +234,14 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
   }
 
   void _popScreen([String? result]) {
-    if (!mounted ||
-        _isClosing ||
-        !(ModalRoute.of(context)?.isCurrent ?? true)) {
-      return;
-    }
-    _isClosing = true;
-    Navigator.pop(context, result);
+    _closeGuard.pop(context, result);
   }
 
   bool _canContinueImport(Isar isar) =>
-      mounted &&
-      !_isClosing &&
-      isar.isOpen &&
-      (ModalRoute.of(context)?.isCurrent ?? true);
+      !_closeGuard.isClosing && isar.isOpen && context.isCurrentRoute;
 
   Future<void> _doImport() async {
-    if (_isImporting ||
-        _isClosing ||
-        _isNavigating ||
-        !(ModalRoute.of(context)?.isCurrent ?? true)) {
+    if (!mounted || _isBusy || !context.isCurrentRoute) {
       return;
     }
     final isar = ref.read(isarProvider);
@@ -285,97 +266,20 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
       await MapManagementService.flushRegisteredPendingDeletes(isar);
       if (!mounted || !_canContinueImport(isar)) return;
       final dataService = DataService(isar);
-      final conflictNotice = await dataService.collectImportConflictNotice(
-        preview,
-        selectedIdsSnapshot,
+      final resolved = await resolvePackageImportConflicts(
+        context: context,
+        dataService: dataService,
+        preview: preview,
+        selectedIds: selectedIdsSnapshot,
         mode: widget.importMode,
+        shouldAbort: () async => !_canContinueImport(isar),
       );
-      if (!mounted || !_canContinueImport(isar)) return;
-      if (conflictNotice.hasConflicts) {
-        final continueImport =
-            await showImportConflictNoticeDialog(context, conflictNotice);
-        if (!mounted || !_canContinueImport(isar)) return;
-        if (continueImport != true) {
-          return;
-        }
-      }
-
-      final tagResolutions = <String, ImportTagConflictResolution>{};
-      final areaResolutions = <String, ImportAreaConflictResolution>{};
-      ImportTagConflictResolution? tagResolutionForRemaining;
-      ImportAreaConflictResolution? areaResolutionForRemaining;
-
-      final tagConflictBundle = await dataService.collectTagConflicts(
-        preview,
-        selectedIdsSnapshot,
-        mode: widget.importMode,
-      );
-      if (!mounted || !_canContinueImport(isar)) return;
-      final tagConflicts = tagConflictBundle.tagConflicts;
-      for (var i = 0; i < tagConflicts.length; i++) {
-        if (!mounted || !_canContinueImport(isar)) return;
-        final conflict = tagConflicts[i];
-        final dialogResult = tagResolutionForRemaining != null
-            ? ConflictDialogResult<ImportTagConflictResolution>(
-                resolution: tagResolutionForRemaining,
-                applyToRemaining: true,
-              )
-            : await showImportTagConflictDialog(
-                context,
-                conflict,
-                index: i + 1,
-                total: tagConflicts.length,
-              );
-        if (!mounted || !_canContinueImport(isar)) return;
-        if (dialogResult == null) {
-          return;
-        }
-        final tagUuid = conflict.sharedTag.tagUuid;
-        tagResolutions[scopedTagUuidKey(conflict.sharedTag.mapName, tagUuid)] =
-            dialogResult.resolution;
-        if (dialogResult.applyToRemaining) {
-          tagResolutionForRemaining = dialogResult.resolution;
-        }
-      }
-
-      final areaConflicts = await dataService.collectAreaConflicts(
-        preview,
-        selectedIdsSnapshot,
-        tagResolutions: tagResolutions,
-        mode: widget.importMode,
-      );
-      if (!mounted || !_canContinueImport(isar)) return;
-      for (var i = 0; i < areaConflicts.length; i++) {
-        if (!mounted || !_canContinueImport(isar)) return;
-        final conflict = areaConflicts[i];
-        final dialogResult = areaResolutionForRemaining != null
-            ? ConflictDialogResult<ImportAreaConflictResolution>(
-                resolution: areaResolutionForRemaining,
-                applyToRemaining: true,
-              )
-            : await showImportAreaConflictDialog(
-                context,
-                conflict,
-                index: i + 1,
-                total: areaConflicts.length,
-              );
-        if (!mounted || !_canContinueImport(isar)) return;
-        if (dialogResult == null) {
-          return;
-        }
-        areaResolutions[scopedTagUuidKey(conflict.mapName, conflict.tagUuid)] =
-            dialogResult.resolution;
-        if (dialogResult.applyToRemaining) {
-          areaResolutionForRemaining = dialogResult.resolution;
-        }
-      }
-
-      if (!mounted || !_canContinueImport(isar)) return;
+      if (resolved == null || !mounted || !_canContinueImport(isar)) return;
       final result = await dataService.importFromPreview(
         preview,
         selectedIdsSnapshot,
-        tagResolutions: tagResolutions,
-        areaResolutions: areaResolutions,
+        tagResolutions: resolved.tagResolutions,
+        areaResolutions: resolved.areaResolutions,
         mode: widget.importMode,
       );
       if (!mounted || !isar.isOpen) return;
@@ -406,11 +310,9 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
 
     if (_error != null) {
       return PopScope<dynamic>(
-        canPop: !_isClosing,
+        canPop: !_closeGuard.isClosing,
         onPopInvokedWithResult: (didPop, _) {
-          if (didPop) {
-            _isClosing = true;
-          }
+          if (didPop) _closeGuard.isClosing = true;
         },
         child: Scaffold(
           appBar: AppBar(title: const Text('导入预览')),
@@ -437,7 +339,6 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
     }
 
     final preview = _preview!;
-    final isBusy = _isImporting || _isClosing || _isNavigating;
     final Widget screen;
     if (widget.importMode == ImportPackageMode.lanSync &&
         preview.canApplyTombstones &&
@@ -449,9 +350,9 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
       screen = ImportPreviewMapSelectionView(
         preview: preview,
         isar: ref.read(isarProvider),
-        enabled: !isBusy,
+        enabled: !_isBusy,
         onSelectMap: (mapName) {
-          if (_isImporting || _isClosing || _isNavigating) return;
+          if (_isBusy) return;
           setState(() {
             _selectedMap = mapName;
             _filterType = null;
@@ -464,13 +365,10 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
     }
 
     return PopScope<dynamic>(
-      canPop: !_isClosing &&
-          !_isImporting &&
-          !_isNavigating &&
-          !(preview.isMultiMap && _selectedMap != null),
+      canPop: !_isBusy && !(preview.isMultiMap && _selectedMap != null),
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) {
-          _isClosing = true;
+          _closeGuard.isClosing = true;
           return;
         }
         if (_isImporting || _isNavigating) return;
@@ -505,11 +403,15 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
       appBar: AppBar(title: const Text('删除同步预览')),
       body: Column(
         children: [
-          LegacyPackageNoticeBanner(visible: preview.isLegacyPackage),
           Expanded(
             child: ListView(
               padding: const EdgeInsets.symmetric(horizontal: 16),
               children: [
+                if (preview.isLegacyPackage)
+                  const LegacyPackageNoticeBanner(
+                    visible: true,
+                    margin: EdgeInsets.only(top: 12, bottom: 4),
+                  ),
                 if (_metadataChangeCount() > 0)
                   _buildMetadataChangeCard(preview),
                 ...tombstones.map(_buildTombstoneTile),
@@ -533,9 +435,10 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
     final currentIds = grenades.map((g) => g.uniqueId).toSet();
     final selectedInCurrent =
         currentIds.where((id) => _selectedIds.contains(id)).length;
-    final isBusy = _isImporting || _isClosing || _isNavigating;
+    final currentMapMetadataChanges =
+        _metadataChangeCount(mapName: _selectedMap);
     final hasVisibleItems = grenades.isNotEmpty ||
-        _metadataChangeCount() > 0 ||
+        (mapGrenades.isEmpty && currentMapMetadataChanges > 0) ||
         tombstones.isNotEmpty ||
         entityTombstones.isNotEmpty;
 
@@ -545,7 +448,7 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
         leading: preview.isMultiMap
             ? IconButton(
                 icon: const Icon(Icons.arrow_back),
-                onPressed: isBusy
+                onPressed: _isBusy
                     ? null
                     : () => setState(() {
                           _selectedMap = null;
@@ -556,92 +459,126 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
       ),
       body: Column(
         children: [
-          LegacyPackageNoticeBanner(visible: preview.isLegacyPackage),
-          if (mapGrenades.isNotEmpty)
-            ImportPreviewTypeFilterBar(
-              selectedType: _filterType,
-              enabled: !isBusy,
-              onTypeChanged: (type) {
-                if (_isImporting || _isClosing || _isNavigating) return;
-                setState(() => _filterType = type);
-              },
-            ),
-          if (grenades.isNotEmpty)
-            ImportPreviewSelectAllBar(
-              selectedInCurrent: selectedInCurrent,
-              currentTotal: grenades.length,
-              totalSelectedCount: _selectedIds.length,
-              enabled: !isBusy,
-              onToggleSelectAll: _toggleSelectAll,
-            ),
           Expanded(
-            child: !hasVisibleItems
-                ? const Center(
-                    child: Text('无匹配的道具', style: TextStyle(color: Colors.grey)),
-                  )
-                : ListView(
+            child: CustomScrollView(
+              slivers: [
+                if (mapGrenades.isNotEmpty)
+                  SliverToBoxAdapter(
+                    child: ImportPreviewTypeFilterBar(
+                      selectedType: _filterType,
+                      enabled: !_isBusy,
+                      onTypeChanged: (type) {
+                        if (_isBusy) return;
+                        setState(() => _filterType = type);
+                      },
+                    ),
+                  ),
+                if (grenades.isNotEmpty)
+                  SliverToBoxAdapter(
+                    child: ImportPreviewSelectAllBar(
+                      selectedInCurrent: selectedInCurrent,
+                      currentTotal: grenades.length,
+                      totalSelectedCount: _selectedIds.length,
+                      enabled: !_isBusy,
+                      onToggleSelectAll: _toggleSelectAll,
+                    ),
+                  ),
+                if (!hasVisibleItems) ...[
+                  if (preview.isLegacyPackage)
+                    const SliverPadding(
+                      padding: EdgeInsets.symmetric(horizontal: 16),
+                      sliver: SliverToBoxAdapter(
+                        child: LegacyPackageNoticeBanner(
+                          visible: true,
+                          margin: EdgeInsets.only(top: 12, bottom: 16),
+                        ),
+                      ),
+                    ),
+                  const SliverFillRemaining(
+                    hasScrollBody: false,
+                    child: Center(
+                      child: Text(
+                        '无匹配的道具',
+                        style: TextStyle(color: Colors.grey),
+                      ),
+                    ),
+                  ),
+                ] else
+                  SliverPadding(
                     padding: const EdgeInsets.symmetric(horizontal: 16),
-                    children: [
-                      if (grenades.isEmpty && _metadataChangeCount() > 0)
-                        _buildMetadataChangeCard(preview),
-                      ...grenades.map(
-                        (grenade) => ImportPreviewGrenadeTile(
-                          grenade: grenade,
-                          isSelected: _selectedIds.contains(grenade.uniqueId),
-                          enabled: !isBusy,
-                          onChanged: (selected) {
-                            if (_isImporting || _isClosing || _isNavigating) {
-                              return;
-                            }
-                            setState(() {
-                              if (selected) {
-                                _selectedIds.add(grenade.uniqueId);
-                              } else {
-                                _selectedIds.remove(grenade.uniqueId);
-                              }
-                            });
-                          },
-                          onPreview: () => _openGrenadePreview(
-                            () => GrenadePreviewScreen(
-                              grenade: grenade,
-                              memoryImages: preview.memoryImages,
-                              packageFilePath: preview.filePath,
-                              packageFileHashes: preview.packageFileHashes,
-                              packageFileSizes: preview.packageFileSizes,
+                    sliver: SliverList.list(
+                      children: [
+                        if (preview.isLegacyPackage)
+                          const LegacyPackageNoticeBanner(
+                            visible: true,
+                            margin: EdgeInsets.only(top: 12, bottom: 4),
+                          ),
+                        if (mapGrenades.isEmpty &&
+                            currentMapMetadataChanges > 0)
+                          _buildMetadataChangeCard(preview),
+                        ...grenades.map(
+                          (grenade) => ImportPreviewGrenadeTile(
+                            grenade: grenade,
+                            isSelected: _selectedIds.contains(grenade.uniqueId),
+                            enabled: !_isBusy,
+                            onChanged: (selected) {
+                              if (_isBusy) return;
+                              setState(() {
+                                if (selected) {
+                                  _selectedIds.add(grenade.uniqueId);
+                                } else {
+                                  _selectedIds.remove(grenade.uniqueId);
+                                }
+                              });
+                            },
+                            onPreview: () => _openGrenadePreview(
+                              () => GrenadePreviewScreen(
+                                grenade: grenade,
+                                memoryImages: preview.memoryImages,
+                                packageFilePath: preview.filePath,
+                                packageFileHashes: preview.packageFileHashes,
+                                packageFileSizes: preview.packageFileSizes,
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                      if (tombstones.isNotEmpty) ...[
-                        const SizedBox(height: 8),
-                        Text(
-                          '删除记录',
-                          style:
-                              Theme.of(context).textTheme.titleSmall?.copyWith(
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                        ),
-                        const SizedBox(height: 8),
-                        ...tombstones.map(_buildTombstoneTile),
-                      ],
-                      if (entityTombstones.isNotEmpty) ...[
-                        const SizedBox(height: 8),
-                        Text(
-                          '其他删除记录',
-                          style:
-                              Theme.of(context).textTheme.titleSmall?.copyWith(
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                        ),
-                        const SizedBox(height: 8),
-                        ...entityTombstones.map(
-                          (item) => ImportPreviewEntityTombstoneTile(
-                            item: item,
+                        if (tombstones.isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          Text(
+                            '删除记录',
+                            style: Theme.of(context)
+                                .textTheme
+                                .titleSmall
+                                ?.copyWith(
+                                  fontWeight: FontWeight.bold,
+                                ),
                           ),
-                        ),
+                          const SizedBox(height: 8),
+                          ...tombstones.map(_buildTombstoneTile),
+                        ],
+                        if (entityTombstones.isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          Text(
+                            '其他删除记录',
+                            style: Theme.of(context)
+                                .textTheme
+                                .titleSmall
+                                ?.copyWith(
+                                  fontWeight: FontWeight.bold,
+                                ),
+                          ),
+                          const SizedBox(height: 8),
+                          ...entityTombstones.map(
+                            (item) => ImportPreviewEntityTombstoneTile(
+                              item: item,
+                            ),
+                          ),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
+              ],
+            ),
           ),
           _buildBottomActionBar(preview),
         ],
@@ -650,10 +587,7 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
   }
 
   Future<void> _openGrenadePreview(Widget Function() builder) async {
-    if (_isImporting ||
-        _isClosing ||
-        _isNavigating ||
-        !(ModalRoute.of(context)?.isCurrent ?? true)) {
+    if (!mounted || _isBusy || !context.isCurrentRoute) {
       return;
     }
     setState(() => _isNavigating = true);
@@ -676,15 +610,14 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
     return ImportPreviewTombstoneTile(
       item: item,
       localGrenade: localGrenade,
-      onPreviewLocal:
-          localGrenade == null || _isImporting || _isClosing || _isNavigating
-              ? null
-              : () => _openGrenadePreview(
-                    () => GrenadePreviewScreen(
-                      grenade: localGrenade,
-                      memoryImages: const {},
-                    ),
-                  ),
+      onPreviewLocal: localGrenade == null || _isBusy
+          ? null
+          : () => _openGrenadePreview(
+                () => GrenadePreviewScreen(
+                  grenade: localGrenade,
+                  memoryImages: const {},
+                ),
+              ),
     );
   }
 
@@ -703,7 +636,7 @@ class _ImportPreviewScreenState extends ConsumerState<ImportPreviewScreen> {
         effectiveMetadataCount == 0 &&
         effectiveTombstoneCount == 0;
     return AbsorbPointer(
-      absorbing: _isNavigating || _isClosing,
+      absorbing: _isNavigating || _closeGuard.isClosing,
       child: ImportPreviewBottomActionBar(
         grenadeCount: _selectedIds.length,
         metadataCount: effectiveMetadataCount,

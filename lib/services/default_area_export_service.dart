@@ -1,13 +1,16 @@
 import 'dart:convert';
 import 'dart:math' as math;
+import 'dart:ui' show Offset;
 
 import 'package:isar_community/isar.dart';
 
 import '../models.dart';
 import '../models/map_area.dart';
 import '../models/tag.dart';
-import '../widgets/square_brush.dart';
 import 'area/area_geometry.dart';
+import 'area_service.dart' show compareMapAreasByRecency;
+import 'tag/tag_preset_resolver.dart'
+    show extractMapIconKey, extractPathFileName;
 
 class DefaultAreaExportService {
   const DefaultAreaExportService();
@@ -38,20 +41,23 @@ class DefaultAreaExportService {
     final allAreas =
         await isar.mapAreas.filter().mapIdEqualTo(map.id).findAll();
     final deduped = <String, MapArea>{};
+    final compactedByAreaId = <int, String>{};
 
     for (final area in allAreas) {
       final layerId = area.layerId;
       if (!tagById.containsKey(area.tagId) ||
           layerId == null ||
-          !layerById.containsKey(layerId) ||
-          !_hasValidStrokes(area.strokes)) {
+          !layerById.containsKey(layerId)) {
         continue;
       }
+      final compacted = _compactValidStrokes(area.strokes);
+      if (compacted == null) continue;
 
       final key = '${area.tagId}_$layerId';
       final previous = deduped[key];
-      if (previous == null || _isAreaNewer(area, previous)) {
+      if (previous == null || compareMapAreasByRecency(area, previous) < 0) {
         deduped[key] = area;
+        compactedByAreaId[area.id] = compacted;
       }
     }
 
@@ -76,7 +82,7 @@ class DefaultAreaExportService {
     for (final layer in layers) {
       final layerAreas = areasByLayer[layer.id];
       if (layerAreas == null || layerAreas.isEmpty) continue;
-      final floorKey = _extractFileName(layer.assetPath);
+      final floorKey = extractPathFileName(layer.assetPath);
       for (final area in layerAreas) {
         final tag = tagById[area.tagId];
         if (tag == null) continue;
@@ -85,7 +91,12 @@ class DefaultAreaExportService {
           tagKey,
           () => _MergedTagExport(name: tag.name, colorValue: tag.colorValue),
         );
-        merged.bundles.add(_LayerAreaBundle(floorKey: floorKey, area: area));
+        merged.bundles.add(
+          _LayerAreaBundle(
+            floorKey: floorKey,
+            compactStrokes: compactedByAreaId[area.id]!,
+          ),
+        );
       }
     }
 
@@ -109,17 +120,16 @@ class DefaultAreaExportService {
 
         if (bundles.length == 1) {
           final bundle = bundles.first;
-          final compactStrokes = _compactStrokesJson(bundle.area.strokes);
           if (bundle.floorKey.isNotEmpty) {
             sb.writeln(
                 "        floorKey: '${_escapeDartString(bundle.floorKey)}',");
           }
-          sb.writeln("        strokesJson: r'''$compactStrokes''',");
+          sb.writeln("        strokesJson: r'''${bundle.compactStrokes}''',");
         } else {
           final floorStrokesMap = <String, dynamic>{};
           String? fallbackStrokes;
           for (final bundle in bundles) {
-            final compactStrokes = _compactStrokesJson(bundle.area.strokes);
+            final compactStrokes = bundle.compactStrokes;
             fallbackStrokes ??= compactStrokes;
             if (bundle.floorKey.trim().isEmpty) continue;
             try {
@@ -176,26 +186,18 @@ class DefaultAreaExportService {
     return sb.toString();
   }
 
-  bool _isAreaNewer(MapArea a, MapArea b) {
-    if (a.updatedAt.isAfter(b.updatedAt)) return true;
-    if (a.updatedAt.isBefore(b.updatedAt)) return false;
-    if (a.createdAt.isAfter(b.createdAt)) return true;
-    if (a.createdAt.isBefore(b.createdAt)) return false;
-    return a.id > b.id;
+  String? _compactValidStrokes(String strokesJson) {
+    final parsed = parseAreaStrokes(strokesJson);
+    if (!hasEffectiveAreaStrokes(parsed)) return null;
+    final compacted = _compactParsedStrokes(parsed);
+    if (compacted == '[]') return null;
+    return hasEffectiveAreaStrokes(parseAreaStrokes(compacted))
+        ? compacted
+        : null;
   }
 
-  bool _hasValidStrokes(String strokesJson) {
-    if (!hasEffectiveAreaStrokes(parseAreaStrokes(strokesJson))) {
-      return false;
-    }
-    final compacted = _compactStrokesJson(strokesJson);
-    if (compacted == '[]') return false;
-    return hasEffectiveAreaStrokes(parseAreaStrokes(compacted));
-  }
-
-  String _compactStrokesJson(String rawJson) {
+  String _compactParsedStrokes(List<AreaStrokeData> strokes) {
     try {
-      final strokes = _parseStrokes(rawJson);
       if (strokes.isEmpty) return '[]';
 
       final compact = <Map<String, dynamic>>[];
@@ -210,8 +212,8 @@ class DefaultAreaExportService {
           final points = <List<double>>[];
           List<double>? lastPoint;
           for (final p in simplified) {
-            if (!p.x.isFinite || !p.y.isFinite) continue;
-            final current = [_roundTo(p.x, 3), _roundTo(p.y, 3)];
+            if (!p.dx.isFinite || !p.dy.isFinite) continue;
+            final current = [_roundTo(p.dx, 3), _roundTo(p.dy, 3)];
             if (lastPoint != null &&
                 lastPoint[0] == current[0] &&
                 lastPoint[1] == current[1]) {
@@ -227,7 +229,7 @@ class DefaultAreaExportService {
           if (packed.isEmpty) continue;
 
           final entry = <String, dynamic>{'q': packed};
-          if ((stroke.widthRatio - _defaultBrushRatio).abs() > 1e-4) {
+          if ((stroke.widthRatio - kDefaultParsedAreaBrushRatio).abs() > 1e-4) {
             entry['w'] = (stroke.widthRatio * _quantizeScale).round();
           }
           if (stroke.isEraser) entry['e'] = 1;
@@ -244,119 +246,6 @@ class DefaultAreaExportService {
     } catch (_) {
       return '[]';
     }
-  }
-
-  List<_ExportStroke> _parseStrokes(String json) {
-    final data = jsonDecode(json);
-    if (data is! List) return const [];
-
-    final result = <_ExportStroke>[];
-    for (final stroke in data) {
-      if (stroke is Map) {
-        final points = _parseStrokePoints(stroke);
-        if (points.isEmpty) continue;
-        result.add(
-          _ExportStroke(
-            points: points,
-            widthRatio: _parseWidthRatio(stroke),
-            isEraser: _parseBoolFlag(stroke['isEraser'] ?? stroke['e']),
-            isShape: _parseBoolFlag(stroke['isShape'] ?? stroke['s']),
-            isSquare: parseSquareBrush(stroke),
-          ),
-        );
-        continue;
-      }
-
-      // 兼容旧格式：笔画条目直接存储点位数组。
-      if (stroke is List) {
-        final points = _parsePoints(stroke);
-        if (points.isEmpty) continue;
-        result.add(
-          _ExportStroke(
-            points: points,
-            widthRatio: _defaultBrushRatio,
-            isEraser: false,
-          ),
-        );
-      }
-    }
-    return result;
-  }
-
-  List<_Pt> _parseStrokePoints(Map stroke) {
-    final qRaw = stroke['q'];
-    if (qRaw is List) {
-      final decoded = _decodeQuantizedDelta(qRaw);
-      if (decoded.isNotEmpty) return decoded;
-    }
-
-    final pointsRaw = stroke['points'] ?? stroke['p'];
-    if (pointsRaw is! List) return const [];
-    return _parsePoints(pointsRaw);
-  }
-
-  double _parseWidthRatio(Map stroke) {
-    final raw = (stroke['widthRatio'] as num?) ?? (stroke['w'] as num?);
-    if (raw != null) {
-      final value = raw.toDouble();
-      if (value.isFinite) {
-        final normalized = value > 1.0 ? value / _quantizeScale : value;
-        return normalized.clamp(_minBrushRatio, _maxBrushRatio);
-      }
-    }
-    final rawStrokeWidth = (stroke['strokeWidth'] as num?)?.toDouble();
-    if (rawStrokeWidth != null && rawStrokeWidth.isFinite) {
-      return (rawStrokeWidth / 800.0).clamp(_minBrushRatio, _maxBrushRatio);
-    }
-    return _defaultBrushRatio;
-  }
-
-  bool _parseBoolFlag(dynamic raw) {
-    if (raw is bool) return raw;
-    if (raw is num) return raw != 0;
-    return false;
-  }
-
-  List<_Pt> _parsePoints(List pointsRaw) {
-    if (pointsRaw.length >= 2 && pointsRaw.first is num) {
-      final points = <_Pt>[];
-      for (int i = 0; i + 1 < pointsRaw.length; i += 2) {
-        final xRaw = pointsRaw[i];
-        final yRaw = pointsRaw[i + 1];
-        if (xRaw is! num || yRaw is! num) continue;
-        var x = xRaw.toDouble();
-        var y = yRaw.toDouble();
-        if (!x.isFinite || !y.isFinite) continue;
-        if (x > 1.0 || y > 1.0) {
-          x /= _quantizeScale;
-          y /= _quantizeScale;
-        }
-        if (x.isFinite && y.isFinite) {
-          points.add(_Pt(x, y));
-        }
-      }
-      return points;
-    }
-
-    final points = <_Pt>[];
-    for (final p in pointsRaw) {
-      if (p is Map && p['x'] is num && p['y'] is num) {
-        final x = (p['x'] as num).toDouble();
-        final y = (p['y'] as num).toDouble();
-        if (x.isFinite && y.isFinite) {
-          points.add(_Pt(x, y));
-        }
-        continue;
-      }
-      if (p is List && p.length >= 2 && p[0] is num && p[1] is num) {
-        final x = (p[0] as num).toDouble();
-        final y = (p[1] as num).toDouble();
-        if (x.isFinite && y.isFinite) {
-          points.add(_Pt(x, y));
-        }
-      }
-    }
-    return points;
   }
 
   List<int> _packQuantizedDelta(List<List<double>> points) {
@@ -386,88 +275,33 @@ class DefaultAreaExportService {
     return packed;
   }
 
-  List<_Pt> _decodeQuantizedDelta(List raw) {
-    if (raw.length < 2) return const [];
-
-    final points = <_Pt>[];
-    int? x;
-    int? y;
-    for (int i = 0; i + 1 < raw.length; i += 2) {
-      final dxRaw = raw[i];
-      final dyRaw = raw[i + 1];
-      if (dxRaw is! num || dyRaw is! num) continue;
-      final dxDouble = dxRaw.toDouble();
-      final dyDouble = dyRaw.toDouble();
-      if (!dxDouble.isFinite ||
-          !dyDouble.isFinite ||
-          dxDouble.abs() > 1e12 ||
-          dyDouble.abs() > 1e12) {
-        continue;
-      }
-      final dx = dxDouble.round();
-      final dy = dyDouble.round();
-      if (x == null || y == null) {
-        x = dx;
-        y = dy;
-      } else {
-        x += dx;
-        y += dy;
-      }
-      final ptX = x / _quantizeScale;
-      final ptY = y / _quantizeScale;
-      if (ptX.isFinite && ptY.isFinite) {
-        points.add(_Pt(ptX, ptY));
-      }
-    }
-    return points;
-  }
-
-  List<_Pt> _simplifyStrokePoints(List<_Pt> points, double widthRatio) {
+  List<Offset> _simplifyStrokePoints(List<Offset> points, double widthRatio) {
     if (points.length <= 2) return points;
     final epsilon = (widthRatio * 0.22).clamp(0.0008, 0.01);
     return _rdp(points, epsilon);
   }
 
-  List<_Pt> _rdp(List<_Pt> points, double epsilon) {
+  List<Offset> _rdp(List<Offset> points, double epsilon) {
     if (points.length <= 2) return points;
 
     var index = -1;
-    var dmax = 0.0;
+    var dmax2 = 0.0;
     final end = points.length - 1;
     for (var i = 1; i < end; i++) {
-      final d = _perpendicularDistance(points[i], points[0], points[end]);
-      if (d > dmax) {
+      final d2 = distanceSquaredToSegment(points[i], points[0], points[end]);
+      if (d2.isFinite && d2 > dmax2) {
         index = i;
-        dmax = d;
+        dmax2 = d2;
       }
     }
 
-    if (dmax <= epsilon || index <= 0) {
+    if (dmax2 <= epsilon * epsilon || index <= 0) {
       return [points.first, points.last];
     }
 
     final left = _rdp(points.sublist(0, index + 1), epsilon);
     final right = _rdp(points.sublist(index), epsilon);
     return [...left.sublist(0, left.length - 1), ...right];
-  }
-
-  double _perpendicularDistance(_Pt p, _Pt a, _Pt b) {
-    final dx = b.x - a.x;
-    final dy = b.y - a.y;
-    final len2 = dx * dx + dy * dy;
-    if (!len2.isFinite) return 0.0;
-    if (len2 <= 1e-12) {
-      final px = p.x - a.x;
-      final py = p.y - a.y;
-      final dist = math.sqrt(px * px + py * py);
-      return dist.isFinite ? dist : 0.0;
-    }
-
-    final t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0);
-    final ddx = p.x - (a.x + dx * t);
-    final ddy = p.y - (a.y + dy * t);
-    final dist = math.sqrt(ddx * ddx + ddy * ddy);
-    return dist.isFinite ? dist : 0.0;
   }
 
   double _roundTo(double value, int precision) {
@@ -479,30 +313,11 @@ class DefaultAreaExportService {
   }
 
   String _resolveMapKey(GameMap map) {
-    final iconMatch = RegExp(
-      r'assets[\\/]+icons[\\/]+(.+?)_icon\.svg$',
-      caseSensitive: false,
-    ).firstMatch(map.iconPath.trim());
-
-    if (iconMatch != null && iconMatch.groupCount >= 1) {
-      final key = iconMatch.group(1)?.trim();
-      if (key != null && key.isNotEmpty) {
-        return key.toLowerCase();
-      }
-    }
-
+    final iconKey = extractMapIconKey(map.iconPath);
+    if (iconKey != null) return iconKey;
     final fallback =
         map.name.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '');
     return fallback.isNotEmpty ? fallback : 'map_${map.id}';
-  }
-
-  String _extractFileName(String path) {
-    final normalized = path.trim().replaceAll('\\', '/');
-    if (normalized.isEmpty || normalized.endsWith('/')) {
-      return '';
-    }
-    final parts = normalized.split('/');
-    return parts.last.trim();
   }
 
   String _toHexColor(int value) {
@@ -514,41 +329,15 @@ class DefaultAreaExportService {
   }
 }
 
-const double _defaultBrushRatio = 0.018;
-const double _minBrushRatio = 0.004;
-const double _maxBrushRatio = 0.08;
 const int _quantizeScale = 1000;
-
-class _ExportStroke {
-  final List<_Pt> points;
-  final double widthRatio;
-  final bool isEraser;
-  final bool isShape;
-  final bool isSquare;
-
-  const _ExportStroke({
-    required this.points,
-    required this.widthRatio,
-    required this.isEraser,
-    this.isShape = false,
-    this.isSquare = false,
-  });
-}
-
-class _Pt {
-  final double x;
-  final double y;
-
-  const _Pt(this.x, this.y);
-}
 
 class _LayerAreaBundle {
   final String floorKey;
-  final MapArea area;
+  final String compactStrokes;
 
   const _LayerAreaBundle({
     required this.floorKey,
-    required this.area,
+    required this.compactStrokes,
   });
 }
 

@@ -3,7 +3,8 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
-import 'settings/hotkey_models.dart' show normalizeHotkeyPrimaryKey;
+import 'settings/hotkey_models.dart'
+    show extractHotkeyModifierFlags, normalizeHotkeyPrimaryKey;
 import 'settings_service.dart';
 
 typedef HotkeyActionCallback = void Function(HotkeyAction action);
@@ -28,34 +29,8 @@ class WindowsHotkeyPollingService {
   static const Set<HotkeyAction> _coreActions = {
     HotkeyAction.toggleOverlay,
   };
-  static const Set<HotkeyAction> _overlayActions = {
-    HotkeyAction.hideOverlay,
-    HotkeyAction.navigateUp,
-    HotkeyAction.navigateDown,
-    HotkeyAction.navigateLeft,
-    HotkeyAction.navigateRight,
-    HotkeyAction.prevGrenade,
-    HotkeyAction.nextGrenade,
-    HotkeyAction.prevStep,
-    HotkeyAction.nextStep,
-    HotkeyAction.toggleSmoke,
-    HotkeyAction.toggleFlash,
-    HotkeyAction.toggleMolotov,
-    HotkeyAction.toggleHE,
-    HotkeyAction.toggleWallbang,
-    HotkeyAction.togglePlayPause,
-    HotkeyAction.toggleMediaFullscreenPreview,
-    HotkeyAction.increaseNavSpeed,
-    HotkeyAction.decreaseNavSpeed,
-    HotkeyAction.scrollUp,
-    HotkeyAction.scrollDown,
-  };
-  static final Set<HotkeyAction> _trackedActions = {
-    ..._coreActions,
-    ..._overlayActions,
-  };
   static final Map<String, HotkeyAction> _actionByName = {
-    for (final action in _trackedActions) action.name: action,
+    for (final action in HotkeyAction.values) action.name: action,
   };
   static const Set<HotkeyAction> _repeatWhilePressedActions = {
     HotkeyAction.navigateUp,
@@ -197,18 +172,24 @@ class WindowsHotkeyPollingService {
     await _syncBindings();
   }
 
+  Future<void> _invokeChannel(
+    String method,
+    String failureDesc, [
+    Object? arguments,
+  ]) async {
+    try {
+      await _channel.invokeMethod<void>(method, arguments);
+    } catch (e) {
+      debugPrint('[WindowsHotkeyPollingService] Failed to $failureDesc: $e');
+    }
+  }
+
   Future<void> dispose() async {
     if (_isDisposed) return;
     _isDisposed = true;
     _pressedActions.clear();
     _channel.setMethodCallHandler(null);
-    try {
-      await _channel.invokeMethod<void>('clearHotkeyBindings');
-    } catch (e) {
-      debugPrint(
-        '[WindowsHotkeyPollingService] Failed to clear hotkey bindings: $e',
-      );
-    }
+    await _invokeChannel('clearHotkeyBindings', 'clear hotkey bindings');
   }
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
@@ -237,24 +218,17 @@ class WindowsHotkeyPollingService {
     return null;
   }
 
-  Future<void> _syncOverlayEnabled() async {
-    try {
-      await _channel.invokeMethod<void>(
+  Future<void> _syncOverlayEnabled() => _invokeChannel(
         'setOverlayHotkeysEnabled',
+        'update overlay hotkey state',
         _overlayHotkeysEnabled,
       );
-    } catch (e) {
-      debugPrint(
-        '[WindowsHotkeyPollingService] Failed to update overlay hotkey state: $e',
-      );
-    }
-  }
 
   Future<void> _syncBindings() async {
     final hotkeys = _settings.getHotkeys();
     final bindings = <String, dynamic>{};
 
-    for (final action in _trackedActions) {
+    for (final action in HotkeyAction.values) {
       final config = hotkeys[action];
       if (config == null) continue;
 
@@ -267,13 +241,7 @@ class WindowsHotkeyPollingService {
       bindings[action.name] = binding;
     }
 
-    try {
-      await _channel.invokeMethod<void>('setHotkeyBindings', bindings);
-    } catch (e) {
-      debugPrint(
-        '[WindowsHotkeyPollingService] Failed to set hotkey bindings: $e',
-      );
-    }
+    await _invokeChannel('setHotkeyBindings', 'set hotkey bindings', bindings);
   }
 
   static Map<String, dynamic>? _toBindingPayload(
@@ -284,38 +252,15 @@ class WindowsHotkeyPollingService {
     final virtualKey = _resolveVirtualKey(config.key);
     if (virtualKey == null) return null;
 
-    final modifiers = config.modifiers;
+    final mods = extractHotkeyModifierFlags(config.modifiers);
     return {
       'virtualKey': virtualKey,
-      'requiresAlt': _hasAnyModifier(modifiers, const [
-        LogicalKeyboardKey.alt,
-        LogicalKeyboardKey.altLeft,
-        LogicalKeyboardKey.altRight,
-      ]),
-      'requiresCtrl': _hasAnyModifier(modifiers, const [
-        LogicalKeyboardKey.control,
-        LogicalKeyboardKey.controlLeft,
-        LogicalKeyboardKey.controlRight,
-      ]),
-      'requiresShift': _hasAnyModifier(modifiers, const [
-        LogicalKeyboardKey.shift,
-        LogicalKeyboardKey.shiftLeft,
-        LogicalKeyboardKey.shiftRight,
-      ]),
-      'requiresMeta': _hasAnyModifier(modifiers, const [
-        LogicalKeyboardKey.meta,
-        LogicalKeyboardKey.metaLeft,
-        LogicalKeyboardKey.metaRight,
-      ]),
+      'requiresAlt': mods.alt,
+      'requiresCtrl': mods.ctrl,
+      'requiresShift': mods.shift,
+      'requiresMeta': mods.meta,
       'core': isCore,
       'repeat': repeat,
     };
-  }
-
-  static bool _hasAnyModifier(
-    Set<LogicalKeyboardKey> modifiers,
-    List<LogicalKeyboardKey> candidates,
-  ) {
-    return candidates.any(modifiers.contains);
   }
 }

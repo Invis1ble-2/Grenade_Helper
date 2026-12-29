@@ -24,6 +24,7 @@ import 'package:grenade_helper/screens/settings/settings_sections.dart';
 import 'package:grenade_helper/screens/settings_screen.dart';
 import 'package:grenade_helper/services/area/area_geometry.dart';
 import 'package:grenade_helper/services/area_service.dart';
+import 'package:grenade_helper/services/data/media_cleanup_delegate.dart';
 import 'package:grenade_helper/services/data/package_sync_helpers.dart'
     show buildAreaTombstoneKey;
 import 'package:grenade_helper/services/default_area_export_service.dart';
@@ -4252,7 +4253,8 @@ void main() {
   });
 
   group('UI-04 系统标签与内置区域并发初始化互斥回归', () {
-    test('并发调用 initializeSystemTags、ensureForMap 与 importMissingAreasForMap 不产生重复数据',
+    test(
+        '并发调用 initializeSystemTags、ensureForMap 与 importMissingAreasForMap 不产生重复数据',
         () async {
       final tempDir =
           await Directory.systemTemp.createTemp('gh_ui04_concurrent_');
@@ -4355,7 +4357,8 @@ void main() {
         },
       );
 
-      final first = TagService(flakyIsar).initializeSystemTags(map.id, map.name);
+      final first =
+          TagService(flakyIsar).initializeSystemTags(map.id, map.name);
       final second =
           TagService(flakyIsar).initializeSystemTags(map.id, map.name);
 
@@ -4395,7 +4398,8 @@ void main() {
 
         const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(pathChannel, (call) async => rootDir.path);
+            .setMockMethodCallHandler(
+                pathChannel, (call) async => rootDir.path);
         final picker = _FakeSettingsDirPicker();
         FilePicker.platform = picker;
 
@@ -4543,7 +4547,8 @@ void main() {
               name: 'CustomArena',
               backgroundPath: '',
             );
-            final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+            final layer =
+                MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
             await realIsar.gameMaps.putAll([builtinMap, customMap]);
             await realIsar.mapLayers.put(layer);
             builtinMap.layers.add(layer);
@@ -4831,6 +4836,7 @@ void main() {
 
         // 1) 选择“不迁移直接切换”到 dirB，随后修改设置不得覆写 dirB 的 settings.json
         picker.nextDir = dirB.path;
+        var switchDone = false;
         unawaited(
           SettingsDataActions.changeDataDirectory(
             context: hostCtx,
@@ -4838,23 +4844,29 @@ void main() {
             currentDataPath: dirA.path,
             onPathUpdated: (_) {},
             ref: hostRef,
-          ),
+          ).whenComplete(() => switchDone = true),
         );
-        for (var i = 0; i < 40; i++) {
+        for (var i = 0; i < 200; i++) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 20)),
           );
           await tester.pump(const Duration(milliseconds: 30));
           if (find.text('不迁移直接切换').evaluate().isNotEmpty) break;
         }
+        expect(find.text('不迁移直接切换'), findsOneWidget);
+        await tester.pumpAndSettle();
         await tester.tap(find.text('不迁移直接切换'));
-        for (var i = 0; i < 40; i++) {
+        for (var i = 0;
+            i < 200 &&
+                (!switchDone || find.text('我知道了').evaluate().isEmpty);
+            i++) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 20)),
           );
           await tester.pump(const Duration(milliseconds: 30));
-          if (find.text('我知道了').evaluate().isNotEmpty) break;
         }
+        await tester.pump();
+        expect(find.text('我知道了'), findsOneWidget);
         await tester.tap(find.text('我知道了'));
         await tester.pumpAndSettle();
 
@@ -5151,8 +5163,7 @@ void main() {
         late Directory tempDir;
         late Isar isar;
         await tester.runAsync(() async {
-          tempDir =
-              await Directory.systemTemp.createTemp('gh_r13_del_custom_');
+          tempDir = await Directory.systemTemp.createTemp('gh_r13_del_custom_');
           isar = await _openTestIsar(tempDir, 'r13_del_custom');
           await isar.writeTxn(() async {
             for (var i = 0; i < 8; i++) {
@@ -5222,7 +5233,8 @@ void main() {
           closeTo(320.0 * 0.42, 0.01),
         );
 
-        await tester.tap(find.textContaining('VeryLongCustomMapName_R13_S7_02_0123456789_0'));
+        await tester.tap(find
+            .textContaining('VeryLongCustomMapName_R13_S7_02_0123456789_0'));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         expect(find.text('已选择 1 张地图'), findsOneWidget);
@@ -5411,7 +5423,8 @@ void main() {
 
         const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+            .setMockMethodCallHandler(
+                pathChannel, (call) async => tempDir.path);
         final settings = SettingsService();
         await tester.runAsync(() => settings.init());
         addTearDown(() async {
@@ -5565,14 +5578,14 @@ void main() {
         late Directory tempDir;
         late Isar isar;
         await tester.runAsync(() async {
-          tempDir =
-              await Directory.systemTemp.createTemp('gh_r18_hotkey_dlg_');
+          tempDir = await Directory.systemTemp.createTemp('gh_r18_hotkey_dlg_');
           isar = await _openTestIsar(tempDir, 'r18_hotkey_dlg');
         });
 
         const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+            .setMockMethodCallHandler(
+                pathChannel, (call) async => tempDir.path);
         final settings = SettingsService();
         await tester.runAsync(() => settings.init());
         addTearDown(() async {
@@ -5967,8 +5980,7 @@ void main() {
   });
 
   group('R33-C7 设置持久化异常处理与旧版迁移回滚回归', () {
-    test(
-        'C7-01: saveSettingsEntries 写盘失败显式抛错，损坏配置先备份 .corrupted.<ts> 再写入不静默毁损',
+    test('C7-01: saveSettingsEntries 写盘失败显式抛错，损坏配置先备份 .corrupted.<ts> 再写入不静默毁损',
         () async {
       final rootDir =
           await Directory.systemTemp.createTemp('gh_r33_c7_01_storage_');
@@ -6005,7 +6017,8 @@ void main() {
       final entities = await corruptedDir.list().toList();
       final backups = entities
           .whereType<File>()
-          .where((f) => p.basename(f.path).startsWith('settings.json.corrupted.'))
+          .where(
+              (f) => p.basename(f.path).startsWith('settings.json.corrupted.'))
           .toList();
       expect(backups, hasLength(1));
       expect(await backups.single.readAsString(), rawCorrupted);
@@ -6305,15 +6318,17 @@ void main() {
           ref: hostRef,
         ).whenComplete(() => done = true),
       );
-      for (var i = 0; i < 40; i++) {
+      for (var i = 0; i < 200; i++) {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 20)),
         );
         await tester.pump(const Duration(milliseconds: 20));
         if (find.text('不迁移直接切换').evaluate().isNotEmpty) break;
       }
+      expect(find.text('不迁移直接切换'), findsOneWidget);
+      await tester.pumpAndSettle();
       await tester.tap(find.text('不迁移直接切换'));
-      for (var i = 0; i < 40 && !done; i++) {
+      for (var i = 0; i < 200 && !done; i++) {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 20)),
         );
@@ -6326,6 +6341,7 @@ void main() {
       expect(settings.getCustomDataPath(), dirA.path);
       expect(find.text('需要重启'), findsNothing);
       expect(find.textContaining('保存数据目录配置失败'), findsOneWidget);
+      await tester.pumpAndSettle();
 
       // 恢复默认（删除 custom_data_path.txt）失败时同样中止并提示错误
       await tester.runAsync(() async {
@@ -6354,15 +6370,17 @@ void main() {
           ref: hostRef,
         ).whenComplete(() => resetDone = true),
       );
-      for (var i = 0; i < 40; i++) {
+      for (var i = 0; i < 200; i++) {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 20)),
         );
         await tester.pump(const Duration(milliseconds: 20));
         if (find.text('不迁移直接切换').evaluate().isNotEmpty) break;
       }
+      expect(find.text('不迁移直接切换'), findsOneWidget);
+      await tester.pumpAndSettle();
       await tester.tap(find.text('不迁移直接切换'));
-      for (var i = 0; i < 40 && !resetDone; i++) {
+      for (var i = 0; i < 200 && !resetDone; i++) {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 20)),
         );
@@ -6380,8 +6398,7 @@ void main() {
       }
     });
 
-    test('C7-03: getDataPathBeforeInit 旧版迁移中途失败时回滚不残留半迁移目录且后续可恢复',
-        () async {
+    test('C7-03: getDataPathBeforeInit 旧版迁移中途失败时回滚不残留半迁移目录且后续可恢复', () async {
       TestWidgetsFlutterBinding.ensureInitialized();
       final rootDir =
           await Directory.systemTemp.createTemp('gh_r33_c7_03_legacy_');
@@ -6452,8 +6469,7 @@ void main() {
   });
 
   group('R36-S7 设置类型安全读取与存储异常隔离回归', () {
-    test('R36-S7-01: SettingsService 读取损坏类型及非有限数值时安全回退默认值',
-        () async {
+    test('R36-S7-01: SettingsService 读取损坏类型及非有限数值时安全回退默认值', () async {
       TestWidgetsFlutterBinding.ensureInitialized();
       final rootDir =
           await Directory.systemTemp.createTemp('gh_r36_s7_01_types_');
@@ -6581,8 +6597,7 @@ void main() {
       expect(nanSettings.getOverlayX(), isNull);
     });
 
-    test('R36-S7-02: saveSettingsEntries 遇非法 UTF-8 损坏文件先备份再恢复写入',
-        () async {
+    test('R36-S7-02: saveSettingsEntries 遇非法 UTF-8 损坏文件先备份再恢复写入', () async {
       final rootDir =
           await Directory.systemTemp.createTemp('gh_r36_s7_02_utf8_');
       addTearDown(() async {
@@ -6605,7 +6620,8 @@ void main() {
       final entities = await rootDir.list().toList();
       final backups = entities
           .whereType<File>()
-          .where((f) => p.basename(f.path).startsWith('settings.json.corrupted.'))
+          .where(
+              (f) => p.basename(f.path).startsWith('settings.json.corrupted.'))
           .toList();
       expect(backups, hasLength(1));
       expect(await backups.single.readAsBytes(), invalidUtf8);
@@ -6616,8 +6632,7 @@ void main() {
       expect(decodedOnDisk['theme_mode'], 1);
     });
 
-    test('R36-S7-02: migrateFromSharedPreferences 单键异常隔离并继续迁移其余合法键',
-        () async {
+    test('R36-S7-02: migrateFromSharedPreferences 单键异常隔离并继续迁移其余合法键', () async {
       TestWidgetsFlutterBinding.ensureInitialized();
       final rootDir =
           await Directory.systemTemp.createTemp('gh_r36_s7_02_migrate_');
@@ -6811,13 +6826,13 @@ void main() {
         late Directory tempDir;
         late Isar isar;
         await tester.runAsync(() async {
-          tempDir =
-              await Directory.systemTemp.createTemp('gh_r37_c7_03_set_');
+          tempDir = await Directory.systemTemp.createTemp('gh_r37_c7_03_set_');
           isar = await _openTestIsar(tempDir, 'r37_c7_03_set');
         });
         const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+            .setMockMethodCallHandler(
+                pathChannel, (call) async => tempDir.path);
 
         final resetGate = Completer<void>();
         final settings = _AsyncControlledSettingsService(
@@ -6850,7 +6865,8 @@ void main() {
             overrides: [isarProvider.overrideWithValue(isar)],
             child: MaterialApp(
               theme: AppTheme.dark(),
-              home: SettingsScreen(settingsService: settings, isActiveTab: true),
+              home:
+                  SettingsScreen(settingsService: settings, isActiveTab: true),
             ),
           ),
         );
@@ -6919,8 +6935,9 @@ void main() {
         refreshedEditBtn.onPressed!();
         await tester.pumpAndSettle();
         expect(find.byType(HotkeyEditorDialog), findsOneWidget);
-        final defaultDisplay = defaultHotkeyBindings()[HotkeyAction.toggleOverlay]!
-            .toDisplayString();
+        final defaultDisplay =
+            defaultHotkeyBindings()[HotkeyAction.toggleOverlay]!
+                .toDisplayString();
         expect(
           find.descendant(
             of: find.byType(HotkeyEditorDialog),
@@ -6953,8 +6970,7 @@ void main() {
         late Directory targetDir;
         late Isar realIsar;
         await tester.runAsync(() async {
-          tempDir =
-              await Directory.systemTemp.createTemp('gh_r37_c7_04_data_');
+          tempDir = await Directory.systemTemp.createTemp('gh_r37_c7_04_data_');
           targetDir =
               await Directory.systemTemp.createTemp('gh_r37_c7_04_target_');
           realIsar = await _openTestIsar(tempDir, 'r37_c7_04_data');
@@ -6968,7 +6984,8 @@ void main() {
 
         const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+            .setMockMethodCallHandler(
+                pathChannel, (call) async => tempDir.path);
         final picker = _DelayedDirPicker();
         FilePicker.platform = picker;
         final settings = SettingsService();
@@ -7134,8 +7151,7 @@ void main() {
         late Directory tempDir;
         late Isar isar;
         await tester.runAsync(() async {
-          tempDir =
-              await Directory.systemTemp.createTemp('gh_r38_s7_01_del_');
+          tempDir = await Directory.systemTemp.createTemp('gh_r38_s7_01_del_');
           isar = await _openTestIsar(tempDir, 'r38_s7_01_del');
           final mirage = GameMap(name: 'Mirage', backgroundPath: '');
           final mirageLayer =
@@ -7166,7 +7182,8 @@ void main() {
 
         const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+            .setMockMethodCallHandler(
+                pathChannel, (call) async => tempDir.path);
         final settings = SettingsService();
         await tester.runAsync(() => settings.init());
         addTearDown(() async {
@@ -7297,7 +7314,8 @@ void main() {
             xRatio: 0.5,
             yRatio: 0.5,
           );
-          final extraCustom = GameMap(name: 'CustomDirectR38', backgroundPath: '');
+          final extraCustom =
+              GameMap(name: 'CustomDirectR38', backgroundPath: '');
           await isar.writeTxn(() async {
             final mirage =
                 await isar.gameMaps.filter().nameEqualTo('Mirage').findFirst();
@@ -7553,9 +7571,7 @@ void main() {
   });
 
   group('SystemTagEnsurer SharedPreferences 脏数据防护', () {
-    test(
-        '读取或写入非预期类型脏数据时不抛 TypeError 且能安全降级与写入自愈',
-        () async {
+    test('读取或写入非预期类型脏数据时不抛 TypeError 且能安全降级与写入自愈', () async {
       final savedCustomNames = TagDimension.getCustomNames();
       final tempDir =
           await Directory.systemTemp.createTemp('gh_sys_tag_dirty_prefs_');
@@ -7613,7 +7629,11 @@ void main() {
 
       // 验证混合元素 List 仅保留合法 String 且清空后移除脏键。
       SharedPreferences.setMockInitialValues(<String, Object>{
-        areaKey: <Object>[' UUID-A | Default ', 99, <String, Object>{'x': 1}],
+        areaKey: <Object>[
+          ' UUID-A | Default ',
+          99,
+          <String, Object>{'x': 1}
+        ],
       });
       expect(
         await ensurer.loadDeletedBuiltinAreaKeys(map.id),
@@ -7696,9 +7716,7 @@ void main() {
       final tags = await TagService(isar).getAllTags(map.id);
       expect(
         tags.any(
-          (t) =>
-              t.dimension == TagDimension.role &&
-              t.name == 'CT方',
+          (t) => t.dimension == TagDimension.role && t.name == 'CT方',
         ),
         isFalse,
       );
@@ -7788,8 +7806,7 @@ void main() {
       expect(summary.addedLinks, 2);
     });
 
-    test(
-        'R50-G4 Bug#14 TagService.updateTag 修改非系统标签属性时推进 updatedAt 且保持未编辑标志',
+    test('R50-G4 Bug#14 TagService.updateTag 修改非系统标签属性时推进 updatedAt 且保持未编辑标志',
         () async {
       final dir = await Directory.systemTemp.createTemp('gh_r50_g4_bug14_ts_');
       final isar = await _openTestIsar(
@@ -7870,8 +7887,7 @@ void main() {
   });
 
   group('R51 待生效设置目录同步回归', () {
-    test('源目录无 settings.json 迁移后重启前改设置同步落盘，但目标目录不存在时安全跳过',
-        () async {
+    test('源目录无 settings.json 迁移后重启前改设置同步落盘，但目标目录不存在时安全跳过', () async {
       TestWidgetsFlutterBinding.ensureInitialized();
       SharedPreferences.setMockInitialValues({});
       final prevDesktopOverride = SettingsService.debugIsDesktopOverride;
@@ -8248,8 +8264,8 @@ void main() {
       );
       final tagTombstoneA =
           tombstones['${LanSyncEntityTombstoneType.tag}|$lowerUuidTag'];
-      final areaTombstoneA =
-          tombstones['${LanSyncEntityTombstoneType.area}|$lowerUuidTag|default'];
+      final areaTombstoneA = tombstones[
+          '${LanSyncEntityTombstoneType.area}|$lowerUuidTag|default'];
       final tagTombstoneB =
           tombstones['${LanSyncEntityTombstoneType.tag}|$lowerUuidArea'];
       final areaTombstoneB = tombstones[
@@ -8324,8 +8340,7 @@ void main() {
       );
     });
 
-    test('R53 BuiltinAreaImporter 优先按 tagUuid 匹配自定义改名系统标签并去重预设名',
-        () async {
+    test('R53 BuiltinAreaImporter 优先按 tagUuid 匹配自定义改名系统标签并去重预设名', () async {
       final dir = await Directory.systemTemp.createTemp('gh_r53_importer_');
       final isar = await _openTestIsar(
         dir,
@@ -8390,10 +8405,8 @@ void main() {
       final importer = BuiltinAreaImporter(isar);
       // 直接调用 importMissingAreasForMap 验证优先通过 normalizeTagUuid(expectedUuid) 认领。
       await importer.importMissingAreasForMap(mirage);
-      final areas = await isar.mapAreas
-          .filter()
-          .tagIdEqualTo(renamedSysTag.id)
-          .findAll();
+      final areas =
+          await isar.mapAreas.filter().tagIdEqualTo(renamedSysTag.id).findAll();
       expect(areas, isNotEmpty);
 
       // 再调用 initializeForAllMaps 验证不会因改名而重复新建同名系统标签，且归一化去重生效。
@@ -8404,7 +8417,8 @@ void main() {
           .dimensionEqualTo(TagDimension.area)
           .findAll();
       final uuidHits = areaTags
-          .where((t) => normalizeTagUuid(t.tagUuid) == normalizeTagUuid(expectedUuid))
+          .where((t) =>
+              normalizeTagUuid(t.tagUuid) == normalizeTagUuid(expectedUuid))
           .toList();
       expect(uuidHits, hasLength(1));
       expect(uuidHits.single.id, renamedSysTag.id);
@@ -8492,6 +8506,1047 @@ void main() {
         decoded[HotkeyAction.toggleOverlay]?.modifiers,
         equals({LogicalKeyboardKey.control}),
       );
+    });
+  });
+
+  group('Goal R3 标签与内置区域墓碑单调递增时间戳回归', () {
+    test('R3-4: TagService.deleteTag 与 updateTag 为时钟偏快实体写入严格单调递增的 tag/area 墓碑',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      late Directory dir;
+      late Isar isar;
+      await _initIsarCoreForTest();
+      dir = await Directory.systemTemp.createTemp('gh_r3_tag_mono_');
+      isar = await _openTestIsar(
+        dir,
+        'r3_tag_mono_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+
+      final futureT = DateTime.now().add(const Duration(seconds: 60));
+      final olderExistingMs = futureT.millisecondsSinceEpoch + 5000;
+      late GameMap map;
+      late MapLayer layer;
+      late Tag delTag;
+      late Tag sysAreaTag;
+      late MapArea delArea;
+      late MapArea demoteArea;
+
+      await isar.writeTxn(() async {
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        layer.map.value = map;
+        await layer.map.save();
+        map.layers.add(layer);
+        await map.layers.save();
+
+        delTag = Tag(
+          tagUuid: 'r3-fast-del-tag',
+          name: '未来待删区',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          mapId: map.id,
+          updated: futureT,
+        );
+        sysAreaTag = Tag(
+          tagUuid: TagUuidService.buildSystemTagUuid(
+            mapName: map.name,
+            mapIconPath: map.iconPath,
+            dimension: TagDimension.area,
+            tagName: 'A点',
+          ),
+          name: 'A点',
+          colorValue: 0xFF2196F3,
+          dimension: TagDimension.area,
+          isSystem: true,
+          mapId: map.id,
+          updated: futureT,
+        );
+        await isar.tags.putAll([delTag, sysAreaTag]);
+        delArea = MapArea(
+          name: delTag.name,
+          colorValue: delTag.colorValue,
+          strokes: '[]',
+          mapId: map.id,
+          layerId: layer.id,
+          tagId: delTag.id,
+          createdAt: futureT,
+          updated: futureT.add(const Duration(seconds: 10)),
+        );
+        demoteArea = MapArea(
+          name: sysAreaTag.name,
+          colorValue: sysAreaTag.colorValue,
+          strokes: '[]',
+          mapId: map.id,
+          layerId: layer.id,
+          tagId: sysAreaTag.id,
+          createdAt: futureT,
+          updated: futureT.add(const Duration(seconds: 20)),
+        );
+        await isar.mapAreas.putAll([delArea, demoteArea]);
+      });
+
+      final tagService = TagService(isar);
+      // 预置既有旧墓碑，验证会推高至 strict max + 1
+      await LanSyncLocalStore().upsertEntityTombstones([
+        LanSyncEntityTombstoneEntry(
+          entityType: LanSyncEntityTombstoneType.tag,
+          entityKey: 'r3-fast-del-tag',
+          mapName: 'Mirage',
+          deletedAt: olderExistingMs,
+        ),
+      ]);
+
+      await tagService.deleteTag(delTag.id, deleteRelatedAreas: true);
+      final afterDelete = await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const [
+          LanSyncEntityTombstoneType.tag,
+          LanSyncEntityTombstoneType.area,
+        ],
+        mapKeys: const ['Mirage'],
+      );
+      final delTagTomb = afterDelete.values.firstWhere(
+        (e) =>
+            e.entityType == LanSyncEntityTombstoneType.tag &&
+            e.entityKey == 'r3-fast-del-tag',
+      );
+      final delAreaTomb = afterDelete.values.firstWhere(
+        (e) =>
+            e.entityType == LanSyncEntityTombstoneType.area &&
+            e.entityKey == 'r3-fast-del-tag|default',
+      );
+      expect(delTagTomb.deletedAt, greaterThan(olderExistingMs));
+      expect(
+        delAreaTomb.deletedAt,
+        greaterThan(delArea.updatedAt.millisecondsSinceEpoch),
+      );
+
+      final oldSysUuid = normalizeTagUuid(sysAreaTag.tagUuid);
+      sysAreaTag
+        ..name = '改名降维标'
+        ..dimension = TagDimension.custom;
+      await tagService.updateTag(sysAreaTag);
+
+      final afterUpdate = await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const [
+          LanSyncEntityTombstoneType.tag,
+          LanSyncEntityTombstoneType.area,
+        ],
+        mapKeys: const ['Mirage'],
+      );
+      final demoteTagTomb = afterUpdate.values.firstWhere(
+        (e) =>
+            e.entityType == LanSyncEntityTombstoneType.tag &&
+            e.entityKey == oldSysUuid,
+      );
+      final demoteAreaTomb = afterUpdate.values.firstWhere(
+        (e) =>
+            e.entityType == LanSyncEntityTombstoneType.area &&
+            e.entityKey == '$oldSysUuid|default',
+      );
+      expect(
+        demoteTagTomb.deletedAt,
+        greaterThan(demoteArea.updatedAt.millisecondsSinceEpoch),
+      );
+      expect(
+        demoteAreaTomb.deletedAt,
+        greaterThan(demoteArea.updatedAt.millisecondsSinceEpoch),
+      );
+    });
+
+    test(
+        'R3-5: BuiltinAreaImporter 强制重导入时推高系统区域标签与默认区域 updatedAt 超过未来删除墓碑并清除墓碑',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      late Directory dir;
+      late Isar isar;
+      await _initIsarCoreForTest();
+      dir = await Directory.systemTemp.createTemp('gh_r3_builtin_reimport_');
+      isar = await _openTestIsar(
+        dir,
+        'r3_builtin_reimport_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+
+      final presetByFloor = builtinAreaRegionPresets['mirage'] ??
+          const <String, List<BuiltinAreaPreset>>{};
+      final mergedPresets =
+          presetByFloor['_merged'] ?? const <BuiltinAreaPreset>[];
+      final firstPreset = mergedPresets.first;
+      final floorFileName = firstPreset.floorKey!;
+      late GameMap map;
+      await isar.writeTxn(() async {
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        final layer = MapLayer(
+          name: 'Default',
+          assetPath: floorFileName,
+          sortOrder: 0,
+        );
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(layer);
+        layer.map.value = map;
+        await layer.map.save();
+        map.layers.add(layer);
+        await map.layers.save();
+      });
+
+      final expectedUuid = normalizeTagUuid(
+        TagUuidService.buildSystemTagUuid(
+          mapName: map.name,
+          mapIconPath: map.iconPath,
+          dimension: TagDimension.area,
+          tagName: firstPreset.name,
+        ),
+      );
+      final areaKey = buildAreaTombstoneKey(
+        tagUuid: expectedUuid,
+        layerName: 'Default',
+      );
+      final futureDeletedAtMs = DateTime.now()
+          .add(const Duration(seconds: 90))
+          .millisecondsSinceEpoch;
+      await LanSyncLocalStore().upsertEntityTombstones([
+        LanSyncEntityTombstoneEntry(
+          entityType: LanSyncEntityTombstoneType.tag,
+          entityKey: expectedUuid,
+          mapName: 'Mirage',
+          deletedAt: futureDeletedAtMs,
+        ),
+        LanSyncEntityTombstoneEntry(
+          entityType: LanSyncEntityTombstoneType.area,
+          entityKey: areaKey,
+          mapName: 'Mirage',
+          deletedAt: futureDeletedAtMs,
+        ),
+      ]);
+
+      final importer = BuiltinAreaImporter(isar);
+      await importer.initializeForAllMaps(forceOverwrite: true);
+
+      final restoredTag = await isar.tags
+          .filter()
+          .mapIdEqualTo(map.id)
+          .and()
+          .tagUuidEqualTo(expectedUuid)
+          .findFirst();
+      expect(restoredTag, isNotNull);
+      expect(
+        restoredTag!.updatedAt.millisecondsSinceEpoch,
+        greaterThan(futureDeletedAtMs),
+      );
+
+      final restoredArea = await isar.mapAreas
+          .filter()
+          .mapIdEqualTo(map.id)
+          .and()
+          .tagIdEqualTo(restoredTag.id)
+          .findFirst();
+      expect(restoredArea, isNotNull);
+      expect(
+        restoredArea!.updatedAt.millisecondsSinceEpoch,
+        greaterThan(futureDeletedAtMs),
+      );
+
+      final remainingTombstones =
+          await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const [
+          LanSyncEntityTombstoneType.tag,
+          LanSyncEntityTombstoneType.area,
+        ],
+        entityKeys: [expectedUuid, areaKey],
+        mapKeys: const ['Mirage'],
+      );
+      expect(remainingTombstones, isEmpty);
+    });
+  });
+
+  group('Goal R4 区域与系统标签墓碑单调递增回归', () {
+    test(
+        'R4-1 & R4-6: resolveMonotonicEntityTimestampMs 与 SystemTagEnsurer 推高系统标签 updatedAt 并按 cutoff 清理墓碑',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      await _initIsarCoreForTest();
+      final dir = await Directory.systemTemp.createTemp('gh_r4_1_6_sys_');
+      final isar = await _openTestIsar(
+        dir,
+        'r4_1_6_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+
+      late GameMap map;
+      await isar.writeTxn(() async {
+        map = GameMap(
+          name: 'Mirage',
+          backgroundPath: 'assets/maps/mirage.png',
+          iconPath: 'assets/icons/mirage.svg',
+        );
+        await isar.gameMaps.put(map);
+      });
+
+      final expectedUuid = normalizeTagUuid(
+        TagUuidService.buildSystemTagUuid(
+          mapName: 'Mirage',
+          mapIconPath: 'assets/icons/mirage.svg',
+          dimension: TagDimension.role,
+          tagName: commonSystemTags[TagDimension.role]![0],
+        ),
+      );
+      final expectedCtUuid = normalizeTagUuid(
+        TagUuidService.buildSystemTagUuid(
+          mapName: 'Mirage',
+          mapIconPath: 'assets/icons/mirage.svg',
+          dimension: TagDimension.role,
+          tagName: commonSystemTags[TagDimension.role]![1],
+        ),
+      );
+      final staleDeletedAt = DateTime.now()
+          .add(const Duration(seconds: 90))
+          .millisecondsSinceEpoch;
+      final newerCtTombstoneAt = staleDeletedAt + 50000;
+
+      await LanSyncLocalStore().upsertEntityTombstones([
+        LanSyncEntityTombstoneEntry(
+          entityType: LanSyncEntityTombstoneType.tag,
+          entityKey: expectedUuid,
+          mapName: 'Mirage',
+          deletedAt: staleDeletedAt,
+        ),
+        LanSyncEntityTombstoneEntry(
+          entityType: LanSyncEntityTombstoneType.tag,
+          entityKey: expectedCtUuid,
+          mapName: 'Mirage',
+          deletedAt: newerCtTombstoneAt,
+        ),
+      ]);
+
+      final resolvedMs =
+          await LanSyncLocalStore().resolveMonotonicEntityTimestampMs(
+        candidateMs: DateTime.now().millisecondsSinceEpoch,
+        mapName: 'Mirage',
+        strictlyAfterMs: [staleDeletedAt - 10],
+        entityTypes: const [LanSyncEntityTombstoneType.tag],
+        entityKeys: [expectedUuid],
+      );
+      expect(resolvedMs, greaterThan(staleDeletedAt));
+
+      await SystemTagEnsurer(isar).ensureForMap(map);
+
+      final tags = await isar.tags.filter().mapIdEqualTo(map.id).findAll();
+      final tTag =
+          tags.firstWhere((t) => normalizeTagUuid(t.tagUuid) == expectedUuid);
+      expect(
+          tTag.updatedAt.millisecondsSinceEpoch, greaterThan(staleDeletedAt));
+
+      final remainingT = await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const [LanSyncEntityTombstoneType.tag],
+        entityKeys: [expectedUuid],
+        mapKeys: const ['Mirage'],
+      );
+      expect(remainingT, isEmpty);
+
+      final remainingCt = await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const [LanSyncEntityTombstoneType.tag],
+        entityKeys: [expectedCtUuid],
+        mapKeys: const ['Mirage'],
+      );
+      expect(remainingCt, isEmpty);
+    });
+
+    test('R4-3: AreaService 全链路写入严格单调递增墓碑且处理同名 Default 楼层防误删及全局恢复清理', () async {
+      SharedPreferences.setMockInitialValues({});
+      await _initIsarCoreForTest();
+      final dir = await Directory.systemTemp.createTemp('gh_r4_3_area_');
+      final isar = await _openTestIsar(
+        dir,
+        'r4_3_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+
+      final futureUpdatedAt = DateTime.now().add(const Duration(seconds: 90));
+      final futureMs = futureUpdatedAt.millisecondsSinceEpoch;
+      late GameMap map;
+      late MapLayer defaultLayer;
+      late MapLayer bLayer;
+      late Tag tag;
+      late MapArea globalArea;
+      late MapArea delArea;
+
+      await isar.writeTxn(() async {
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        defaultLayer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        bLayer = MapLayer(name: 'B层', assetPath: '', sortOrder: 1);
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.putAll([defaultLayer, bLayer]);
+        map.layers.addAll([defaultLayer, bLayer]);
+        await map.layers.save();
+        defaultLayer.map.value = map;
+        bLayer.map.value = map;
+        await defaultLayer.map.save();
+        await bLayer.map.save();
+
+        tag = Tag(
+          tagUuid: 'r4-3-tag-uuid',
+          name: '中路区域',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          mapId: map.id,
+          updated: futureUpdatedAt,
+        );
+        await isar.tags.put(tag);
+
+        globalArea = MapArea(
+          name: '中路区域',
+          colorValue: 0xFF4CAF50,
+          strokes: '[[[0.1,0.1],[0.2,0.2]]]',
+          mapId: map.id,
+          layerId: null,
+          tagId: tag.id,
+          createdAt: futureUpdatedAt,
+          updated: futureUpdatedAt,
+        );
+        delArea = MapArea(
+          name: '删除专用区域',
+          colorValue: 0xFFFF9800,
+          strokes: '[[[0.3,0.3],[0.4,0.4]]]',
+          mapId: map.id,
+          layerId: bLayer.id,
+          tagId: 0,
+          createdAt: futureUpdatedAt,
+          updated: futureUpdatedAt,
+        );
+        final delTag = Tag(
+          tagUuid: 'r4-3-del-tag',
+          name: '删除专用区域',
+          colorValue: 0xFFFF9800,
+          dimension: TagDimension.area,
+          mapId: map.id,
+          updated: futureUpdatedAt,
+        );
+        await isar.tags.put(delTag);
+        delArea.tagId = delTag.id;
+        await isar.mapAreas.putAll([globalArea, delArea]);
+      });
+
+      final service = AreaService(isar);
+      // 1) 从全局区域(layerId == null -> Default)迁移到同名具体 Default 楼层时，不应误写 Default 层离开墓碑
+      final saveResult = await service.saveTagBoundMultiLayerAreas(
+        mapId: map.id,
+        tagId: tag.id,
+        name: '中路区域',
+        colorValue: 0xFF4CAF50,
+        emptyLayerIds: const [],
+        activeLayers: [
+          (layerId: defaultLayer.id, strokes: '[[[0.1,0.1],[0.2,0.2]]]'),
+        ],
+      );
+      expect(saveResult, isNotNull);
+      final defaultAreaKey = buildAreaTombstoneKey(
+        tagUuid: 'r4-3-tag-uuid',
+        layerName: 'Default',
+      );
+      final accidentalDefaultTomb =
+          await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const [LanSyncEntityTombstoneType.area],
+        entityKeys: [defaultAreaKey],
+        mapKeys: const ['Mirage'],
+      );
+      expect(accidentalDefaultTomb, isEmpty);
+
+      // 2) updateArea 移动到 B层，离开 Default 层产生 > futureMs 墓碑，随后再移回全局(layerId == null)并清理旧墓碑
+      final migratedDefaultArea =
+          saveResult!.areasByLayerId[defaultLayer.id]!.single;
+      await service.updateArea(
+        area: migratedDefaultArea,
+        name: '中路区域',
+        colorValue: 0xFF4CAF50,
+        strokes: '[[[0.1,0.1],[0.2,0.2]]]',
+        layerId: bLayer.id,
+      );
+      final leftDefaultTomb = await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const [LanSyncEntityTombstoneType.area],
+        entityKeys: [defaultAreaKey],
+        mapKeys: const ['Mirage'],
+      );
+      expect(leftDefaultTomb.values.single.deletedAt, greaterThan(futureMs));
+      final staleDefaultDeletedAt = leftDefaultTomb.values.single.deletedAt;
+
+      await service.updateArea(
+        area: migratedDefaultArea,
+        name: '中路区域',
+        colorValue: 0xFF4CAF50,
+        strokes: '[[[0.1,0.1],[0.2,0.2]]]',
+        layerId: null,
+      );
+      expect(
+        migratedDefaultArea.updatedAt.millisecondsSinceEpoch,
+        greaterThan(staleDefaultDeletedAt),
+      );
+      final clearedDefaultTomb = await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const [LanSyncEntityTombstoneType.area],
+        entityKeys: [defaultAreaKey],
+        mapKeys: const ['Mirage'],
+      );
+      expect(clearedDefaultTomb, isEmpty);
+
+      // 3) deleteArea 对存在更晚已有墓碑和未来 updatedAt 的区域写入严格递增墓碑
+      final delAreaKey = buildAreaTombstoneKey(
+        tagUuid: 'r4-3-del-tag',
+        layerName: 'B层',
+      );
+      final preStaleDelMs = futureMs + 8000;
+      await LanSyncLocalStore().upsertEntityTombstones([
+        LanSyncEntityTombstoneEntry(
+          entityType: LanSyncEntityTombstoneType.area,
+          entityKey: delAreaKey,
+          mapName: 'Mirage',
+          deletedAt: preStaleDelMs,
+        ),
+      ]);
+      await service.deleteArea(delArea);
+      final afterDelTomb = await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const [LanSyncEntityTombstoneType.area],
+        entityKeys: [delAreaKey],
+        mapKeys: const ['Mirage'],
+      );
+      expect(
+        afterDelTomb.values.single.deletedAt,
+        greaterThan(preStaleDelMs),
+      );
+    });
+
+    test('R4-7a: BuiltinAreaImporter 强制重导入对齐非预设楼层系统区域时推高 updatedAt 超过未来墓碑并清理墓碑',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      await _initIsarCoreForTest();
+      final dir = await Directory.systemTemp.createTemp('gh_r4_7a_nonpreset_');
+      final isar = await _openTestIsar(
+        dir,
+        'r4_7a_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+
+      final presetNames = mapAreaPresets['mirage']!;
+      final firstName = presetNames.first;
+      late GameMap map;
+      late MapLayer customFloor;
+      late Tag sysTag;
+      late MapArea nonPresetArea;
+
+      await isar.writeTxn(() async {
+        map = GameMap(
+          name: 'Mirage',
+          backgroundPath: 'assets/maps/mirage.png',
+          iconPath: 'assets/icons/mirage.svg',
+        );
+        customFloor = MapLayer(
+          name: '自定义楼层',
+          assetPath: 'custom_floor.png',
+          sortOrder: 9,
+        );
+        await isar.gameMaps.put(map);
+        await isar.mapLayers.put(customFloor);
+        map.layers.add(customFloor);
+        await map.layers.save();
+        customFloor.map.value = map;
+        await customFloor.map.save();
+
+        sysTag = Tag(
+          tagUuid: TagUuidService.buildSystemTagUuid(
+            mapName: 'Mirage',
+            mapIconPath: 'assets/icons/mirage.svg',
+            dimension: TagDimension.area,
+            tagName: firstName,
+          ),
+          name: firstName,
+          colorValue: 0xFF123456,
+          dimension: TagDimension.area,
+          isSystem: true,
+          mapId: map.id,
+        );
+        await isar.tags.put(sysTag);
+
+        nonPresetArea = MapArea(
+          name: firstName,
+          colorValue: 0xFF123456,
+          strokes: '[[[0.1,0.1],[0.2,0.2]]]',
+          mapId: map.id,
+          layerId: customFloor.id,
+          tagId: sysTag.id,
+          createdAt: DateTime.now(),
+        );
+        await isar.mapAreas.put(nonPresetArea);
+      });
+
+      final sysUuid = normalizeTagUuid(sysTag.tagUuid);
+      final customAreaKey = buildAreaTombstoneKey(
+        tagUuid: sysUuid,
+        layerName: '自定义楼层',
+      );
+      final futureMs = DateTime.now()
+          .add(const Duration(seconds: 90))
+          .millisecondsSinceEpoch;
+      await LanSyncLocalStore().upsertEntityTombstones([
+        LanSyncEntityTombstoneEntry(
+          entityType: LanSyncEntityTombstoneType.area,
+          entityKey: customAreaKey,
+          mapName: 'Mirage',
+          deletedAt: futureMs,
+        ),
+      ]);
+
+      await BuiltinAreaImporter(isar)
+          .initializeForAllMaps(forceOverwrite: true);
+
+      final refreshed = await isar.mapAreas.get(nonPresetArea.id);
+      expect(refreshed, isNotNull);
+      expect(
+          refreshed!.updatedAt.millisecondsSinceEpoch, greaterThan(futureMs));
+      final leftTomb = await LanSyncLocalStore().loadEntityTombstones(
+        entityTypes: const [LanSyncEntityTombstoneType.area],
+        entityKeys: [customAreaKey],
+        mapKeys: const ['Mirage'],
+      );
+      expect(leftTomb, isEmpty);
+    });
+  });
+
+  group('Goal R5 标签区域道具写回单调与删图关库防护回归', () {
+    test(
+      'R5-2: updateTag、道具标签与媒体清理、AreaService兄弟区域同步均保持单调递增且清残余墓碑',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        final dir = await Directory.systemTemp.createTemp('gh_r5_2_mono_');
+        final isar = await _openTestIsar(dir, 'r5_2_mono');
+        addTearDown(() async {
+          if (isar.isOpen) await isar.close();
+          if (await dir.exists()) await dir.delete(recursive: true);
+        });
+
+        final futureBase = DateTime.now().add(const Duration(seconds: 90));
+        final futureMs = futureBase.millisecondsSinceEpoch;
+        final tombMs = futureMs + 5000;
+        final siblingFuture =
+            DateTime.fromMillisecondsSinceEpoch(futureMs + 8000);
+
+        late GameMap map;
+        late MapLayer layerA;
+        late MapLayer layerB;
+        late Tag customTag;
+        late Tag areaTag;
+        late Tag secondTag;
+        late MapArea areaA;
+        late MapArea areaB;
+        late Grenade grenade;
+        late GrenadeStep step;
+        late StepMedia media;
+        late ImpactGroup impactGroup;
+
+        await isar.writeTxn(() async {
+          map = GameMap(name: 'Mirage', backgroundPath: '');
+          layerA = MapLayer(name: 'Upper', assetPath: '', sortOrder: 0);
+          layerB = MapLayer(name: 'Lower', assetPath: '', sortOrder: 1);
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.putAll([layerA, layerB]);
+          layerA.map.value = map;
+          layerB.map.value = map;
+          await layerA.map.save();
+          await layerB.map.save();
+          map.layers.addAll([layerA, layerB]);
+          await map.layers.save();
+
+          customTag = Tag(
+            tagUuid: 'r5-2-custom-uuid',
+            name: 'R5Custom',
+            colorValue: 0xFF4CAF50,
+            dimension: TagDimension.custom,
+            mapId: map.id,
+            updated: futureBase,
+          );
+          secondTag = Tag(
+            tagUuid: 'r5-2-second-uuid',
+            name: 'R5Second',
+            colorValue: 0xFF009688,
+            dimension: TagDimension.custom,
+            mapId: map.id,
+            updated: futureBase,
+          );
+          areaTag = Tag(
+            tagUuid: 'r5-2-area-uuid',
+            name: 'R5AreaTag',
+            colorValue: 0xFF2196F3,
+            dimension: TagDimension.area,
+            mapId: map.id,
+            updated: futureBase,
+          );
+          await isar.tags.putAll([customTag, secondTag, areaTag]);
+
+          areaA = MapArea(
+            name: 'R5AreaTag',
+            colorValue: 0xFF2196F3,
+            strokes:
+                '[{"points":[[0.1,0.1],[0.5,0.1],[0.5,0.5],[0.1,0.5]],"isShape":true}]',
+            mapId: map.id,
+            layerId: layerA.id,
+            tagId: areaTag.id,
+            createdAt: futureBase,
+            updated: futureBase,
+          );
+          areaB = MapArea(
+            name: 'R5AreaTag',
+            colorValue: 0xFF2196F3,
+            strokes: '[{"points":[{"x":0.2,"y":0.2}]}]',
+            mapId: map.id,
+            layerId: layerB.id,
+            tagId: areaTag.id,
+            createdAt: futureBase,
+            updated: siblingFuture,
+          );
+          await isar.mapAreas.putAll([areaA, areaB]);
+
+          impactGroup = ImpactGroup(
+            name: 'R5Group',
+            type: GrenadeType.smoke,
+            impactXRatio: 0.25,
+            impactYRatio: 0.25,
+            layerId: layerA.id,
+            updated: futureBase,
+          );
+          await isar.impactGroups.put(impactGroup);
+
+          grenade = Grenade(
+            title: 'R5Grenade',
+            type: GrenadeType.smoke,
+            team: TeamType.all,
+            xRatio: 0.25,
+            yRatio: 0.25,
+            updated: futureBase,
+          )
+            ..impactXRatio = 0.25
+            ..impactYRatio = 0.25
+            ..impactGroupId = impactGroup.id;
+          await isar.grenades.put(grenade);
+          grenade.layer.value = layerA;
+          await grenade.layer.save();
+
+          step = GrenadeStep(
+            stepIndex: 0,
+            title: 'Step1',
+            description: 'desc',
+          );
+          await isar.grenadeSteps.put(step);
+          step.grenade.value = grenade;
+          await step.grenade.save();
+          grenade.steps.add(step);
+          await grenade.steps.save();
+
+          media = StepMedia(localPath: '', type: MediaType.image);
+          await isar.stepMedias.put(media);
+          media.step.value = step;
+          await media.step.save();
+          step.medias.add(media);
+          await step.medias.save();
+        });
+
+        // 预设残留标签旧墓碑，验证非降级 updateTag 单调推进并清理旧墓碑
+        await LanSyncLocalStore().upsertEntityTombstones([
+          LanSyncEntityTombstoneEntry(
+            entityType: LanSyncEntityTombstoneType.tag,
+            entityKey: customTag.tagUuid,
+            mapName: 'Mirage',
+            deletedAt: tombMs,
+          ),
+        ]);
+
+        final tagService = TagService(isar);
+        customTag.name = 'R5CustomRenamed';
+        await tagService.updateTag(customTag);
+        final updatedCustomTag = await isar.tags.get(customTag.id);
+        expect(
+          updatedCustomTag!.updatedAt.millisecondsSinceEpoch,
+          greaterThan(tombMs),
+        );
+        final remainingCustomTomb =
+            await LanSyncLocalStore().loadEntityTombstones(
+          entityTypes: const [LanSyncEntityTombstoneType.tag],
+          entityKeys: [customTag.tagUuid],
+          mapKeys: const ['Mirage'],
+        );
+        expect(remainingCustomTomb, isEmpty);
+
+        // 验证道具关联写回（addTag / setTags / removeTag）及媒体清理均严格单调递增
+        var prevGrenadeMs = (await isar.grenades.get(grenade.id))!
+            .updatedAt
+            .millisecondsSinceEpoch;
+        await tagService.addTagToGrenade(grenade.id, secondTag.id);
+        final afterAddMs = (await isar.grenades.get(grenade.id))!
+            .updatedAt
+            .millisecondsSinceEpoch;
+        expect(afterAddMs, greaterThan(prevGrenadeMs));
+        prevGrenadeMs = afterAddMs;
+
+        await tagService.setGrenadeTags(
+          grenade.id,
+          {customTag.id, secondTag.id},
+        );
+        final afterSetMs = (await isar.grenades.get(grenade.id))!
+            .updatedAt
+            .millisecondsSinceEpoch;
+        expect(afterSetMs, greaterThan(prevGrenadeMs));
+        prevGrenadeMs = afterSetMs;
+
+        await tagService.removeTagFromGrenade(grenade.id, secondTag.id);
+        final afterRemoveMs = (await isar.grenades.get(grenade.id))!
+            .updatedAt
+            .millisecondsSinceEpoch;
+        expect(afterRemoveMs, greaterThan(prevGrenadeMs));
+        prevGrenadeMs = afterRemoveMs;
+
+        final cleanupDelegate = MediaCleanupDelegate(isar);
+        await cleanupDelegate.deleteStepMedia(media);
+        final afterMediaMs = (await isar.grenades.get(grenade.id))!
+            .updatedAt
+            .millisecondsSinceEpoch;
+        expect(afterMediaMs, greaterThan(prevGrenadeMs));
+        prevGrenadeMs = afterMediaMs;
+
+        await cleanupDelegate.deleteStep(step);
+        final afterStepMs = (await isar.grenades.get(grenade.id))!
+            .updatedAt
+            .millisecondsSinceEpoch;
+        expect(afterStepMs, greaterThan(prevGrenadeMs));
+        prevGrenadeMs = afterStepMs;
+
+        await cleanupDelegate.deleteImpactGroup(impactGroup);
+        final afterGroupMs = (await isar.grenades.get(grenade.id))!
+            .updatedAt
+            .millisecondsSinceEpoch;
+        expect(afterGroupMs, greaterThan(prevGrenadeMs));
+        prevGrenadeMs = afterGroupMs;
+
+        // AreaService.updateArea 与 syncAreaTag 对兄弟区域与道具时间戳均严格大于此前最晚兄弟区域
+        final areaService = AreaService(isar);
+        await areaService.updateArea(
+          area: areaA,
+          name: 'R5AreaTagUpdated',
+          colorValue: 0xFFE91E63,
+          strokes: areaA.strokes,
+        );
+        final refreshedAreaB = await isar.mapAreas.get(areaB.id);
+        expect(
+          refreshedAreaB!.updatedAt.millisecondsSinceEpoch,
+          greaterThan(siblingFuture.millisecondsSinceEpoch),
+        );
+
+        await areaService.syncAreaTag(areaA);
+        final afterSyncGrenadeMs = (await isar.grenades.get(grenade.id))!
+            .updatedAt
+            .millisecondsSinceEpoch;
+        expect(afterSyncGrenadeMs, greaterThan(prevGrenadeMs));
+      },
+    );
+
+    test(
+      'R5-3: MapManagementService 在关库前、关库中与并发删图场景安全返回且无未捕获 IsarError',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        final dir = await Directory.systemTemp.createTemp('gh_r5_3_del_map_');
+        final realIsar = await _openTestIsar(dir, 'r5_3_del_map');
+        addTearDown(() async {
+          if (realIsar.isOpen) await realIsar.close();
+          if (await dir.exists()) await dir.delete(recursive: true);
+        });
+
+        late GameMap customMapA;
+        late GameMap customMapB;
+        await realIsar.writeTxn(() async {
+          customMapA = GameMap(
+            name: 'R5CustomA',
+            backgroundPath: p.join(dir.path, 'a.png'),
+          );
+          customMapB = GameMap(
+            name: 'R5CustomB',
+            backgroundPath: p.join(dir.path, 'b.png'),
+          );
+          await realIsar.gameMaps.putAll([customMapA, customMapB]);
+        });
+
+        // 并发先移除 customMapA，不应再被计入删除数
+        await realIsar.writeTxn(() async {
+          await realIsar.gameMaps.delete(customMapA.id);
+        });
+        expect(
+          await MapManagementService(realIsar).deleteCustomMaps([customMapA]),
+          0,
+        );
+
+        // 删除途中关库触发 IsarLifecycleGuards 安全吞掉并停止后续删除
+        final closingProxy = _SettingsGateWriteTxnIsar(
+          realIsar,
+          onWriteTxn: () async {
+            if (realIsar.isOpen) await realIsar.close();
+          },
+        );
+        expect(
+          await MapManagementService(closingProxy)
+              .deleteCustomMaps([customMapB]),
+          0,
+        );
+        // 已关库状态下再次调用同样安全返回 0
+        expect(
+          await MapManagementService(realIsar).deleteCustomMaps([customMapB]),
+          0,
+        );
+      },
+    );
+  });
+
+  group('Goal R10 系统区域改名降级内置区域黑名单测试', () {
+    test(
+      'R10-1b: TagService.updateTag 与 AreaService.updateArea 改名降级系统区域时均成对写入 deletedBuiltinAreaKeys',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        final tempDir = await Directory.systemTemp.createTemp('gh_r10_1b_');
+        final isar = await _openTestIsar(tempDir, 'r10_1b');
+        addTearDown(() async {
+          if (isar.isOpen) await isar.close(deleteFromDisk: true);
+          if (await tempDir.exists()) await tempDir.delete(recursive: true);
+        });
+
+        late GameMap map;
+        late MapLayer layer;
+        await isar.writeTxn(() async {
+          map = GameMap(name: 'Mirage', backgroundPath: '');
+          layer = MapLayer(
+            name: 'Default',
+            assetPath: 'assets/maps/mirage.png',
+            sortOrder: 0,
+          );
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.put(layer);
+          map.layers.add(layer);
+          await map.layers.save();
+          layer.map.value = map;
+          await layer.map.save();
+        });
+        await TagService(isar).initializeSystemTags(map.id, map.name);
+
+        final sysAreasTags = await isar.tags
+            .filter()
+            .mapIdEqualTo(map.id)
+            .and()
+            .dimensionEqualTo(TagDimension.area)
+            .and()
+            .isSystemEqualTo(true)
+            .findAll();
+        expect(sysAreasTags.length, greaterThanOrEqualTo(2));
+
+        // 1) TagService.updateTag 将第一个系统区域改名降级为自定义区域标签
+        final tag1 = sysAreasTags[0];
+        final oldUuid1 = tag1.tagUuid.trim().toLowerCase();
+        tag1.name = '${tag1.name}_R10改名1';
+        await TagService(isar).updateTag(tag1);
+
+        // 2) AreaService.updateArea 将第二个系统区域改名降级为自定义区域标签
+        final tag2 = sysAreasTags[1];
+        final oldUuid2 = tag2.tagUuid.trim().toLowerCase();
+        final area2 = await isar.mapAreas
+            .filter()
+            .mapIdEqualTo(map.id)
+            .and()
+            .tagIdEqualTo(tag2.id)
+            .findFirst();
+        expect(area2, isNotNull);
+        await AreaService(isar).updateArea(
+          area: area2!,
+          name: '${tag2.name}_R10改名2',
+          colorValue: area2.colorValue,
+          strokes: area2.strokes,
+          layerId: area2.layerId,
+        );
+
+        final deletedAreaKeys =
+            await SystemTagEnsurer(isar).loadDeletedBuiltinAreaKeys(map.id);
+        expect(deletedAreaKeys, contains('$oldUuid1|default'));
+        expect(deletedAreaKeys, contains('$oldUuid2|default'));
+      },
+    );
+  });
+
+  group('双层地图 F1 同时显示 F2 底图设置与 UI 开关测试', () {
+    test('SettingsService 默认关闭双层叠显并支持持久化读写', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SettingsService.debugIsDesktopOverride = false;
+      addTearDown(() {
+        SettingsService.debugIsDesktopOverride = null;
+      });
+      SharedPreferences.setMockInitialValues({});
+      final service = SettingsService();
+      await service.init();
+      expect(service.getShowUpperFloorOnLower(), isFalse);
+
+      await service.setShowUpperFloorOnLower(true);
+      expect(service.getShowUpperFloorOnLower(), isTrue);
+
+      final reloaded = SettingsService();
+      await reloaded.init();
+      expect(reloaded.getShowUpperFloorOnLower(), isTrue);
+    });
+
+    testWidgets('MapDisplaySection 渲染双层地图叠显开关并响应切换', (tester) async {
+      bool? latestValue;
+      var currentValue = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, setState) => SingleChildScrollView(
+                child: MapDisplaySection(
+                  isDesktop: true,
+                  mapLineColor: 0xFFE040FB,
+                  mapLineOpacity: 0.6,
+                  impactAreaOpacity: 0.4,
+                  mapMarkerUseEmoji: false,
+                  showUpperFloorOnLower: currentValue,
+                  onMapLineColorChanged: (_) {},
+                  onMapLineOpacityChanged: (_) {},
+                  onImpactAreaOpacityChanged: (_) {},
+                  onMapMarkerUseEmojiChanged: (_) {},
+                  onShowUpperFloorOnLowerChanged: (val) {
+                    latestValue = val;
+                    setState(() => currentValue = val);
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      final switchTile = find.widgetWithText(
+        SwitchListTile,
+        '双层地图 F1 同时显示 F2 底图',
+      );
+      expect(switchTile, findsOneWidget);
+      await tester.tap(switchTile);
+      await tester.pump();
+      expect(latestValue, isTrue);
     });
   });
 }

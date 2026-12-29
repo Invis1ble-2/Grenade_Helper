@@ -1,10 +1,11 @@
 import 'package:flutter/foundation.dart';
 
 import '../models.dart';
-import '../services/settings/hotkey_models.dart' show defaultHotkeyBindings;
+import '../services/settings/hotkey_models.dart'
+    show decodeHotkeyBindings, encodeHotkeyBindings;
 import '../services/settings_service.dart';
 
-double _normalizeOverlayOpacity(double value) =>
+double normalizeOverlayOpacity(double value) =>
     value.isFinite ? value.clamp(0.3, 1.0) : 0.9;
 
 double? _tryReadFiniteDouble(Object? raw) {
@@ -16,25 +17,28 @@ double? _tryReadFiniteDouble(Object? raw) {
   return null;
 }
 
-double _readFiniteDouble(Object? raw, double fallback) =>
+double readOverlayFiniteDouble(Object? raw, double fallback) =>
     _tryReadFiniteDouble(raw) ?? fallback;
 
-int? _tryReadInt(Object? raw) {
+int? tryReadOverlayInt(Object? raw, {bool round = false}) {
   if (raw is int) return raw;
-  if (raw is num) return raw.isFinite ? raw.toInt() : null;
+  if (raw is num) {
+    if (!raw.isFinite) return null;
+    return round ? raw.round() : raw.toInt();
+  }
   if (raw is String) {
     final trimmed = raw.trim();
     final parsedInt = int.tryParse(trimmed);
     if (parsedInt != null) return parsedInt;
     final parsedDouble = double.tryParse(trimmed);
     if (parsedDouble != null && parsedDouble.isFinite) {
-      return parsedDouble.toInt();
+      return round ? parsedDouble.round() : parsedDouble.toInt();
     }
   }
   return null;
 }
 
-int _readInt(Object? raw, int fallback) => _tryReadInt(raw) ?? fallback;
+int _readInt(Object? raw, int fallback) => tryReadOverlayInt(raw) ?? fallback;
 
 String _readString(Object? raw, [String fallback = '']) =>
     raw is String ? raw : fallback;
@@ -162,18 +166,12 @@ class OverlayGrenadeItem {
       };
 
   static OverlayGrenadeItem? _tryFromJson(Map<String, dynamic> json) {
-    final id = _tryReadInt(json['id']);
-    final rawX = _tryReadFiniteDouble(json['xRatio']);
-    final rawY = _tryReadFiniteDouble(json['yRatio']);
-    if (id == null || rawX == null || rawY == null) return null;
-    return OverlayGrenadeItem(
-      id: id,
-      title: _readString(json['title']),
-      type: _readInt(json['type'], GrenadeType.smoke),
-      xRatio: rawX.clamp(0.0, 1.0).toDouble(),
-      yRatio: rawY.clamp(0.0, 1.0).toDouble(),
-      steps: _decodeJsonList(json['steps'], OverlayStepItem.fromJson),
-    );
+    if (tryReadOverlayInt(json['id']) == null ||
+        _tryReadFiniteDouble(json['xRatio']) == null ||
+        _tryReadFiniteDouble(json['yRatio']) == null) {
+      return null;
+    }
+    return OverlayGrenadeItem.fromJson(json);
   }
 
   factory OverlayGrenadeItem.fromJson(Map<String, dynamic> json) {
@@ -181,8 +179,12 @@ class OverlayGrenadeItem {
       id: _readInt(json['id'], 0),
       title: _readString(json['title']),
       type: _readInt(json['type'], GrenadeType.smoke),
-      xRatio: _readFiniteDouble(json['xRatio'], 0.0).clamp(0.0, 1.0).toDouble(),
-      yRatio: _readFiniteDouble(json['yRatio'], 0.0).clamp(0.0, 1.0).toDouble(),
+      xRatio: readOverlayFiniteDouble(json['xRatio'], 0.0)
+          .clamp(0.0, 1.0)
+          .toDouble(),
+      yRatio: readOverlayFiniteDouble(json['yRatio'], 0.0)
+          .clamp(0.0, 1.0)
+          .toDouble(),
       steps: _decodeJsonList(json['steps'], OverlayStepItem.fromJson),
     );
   }
@@ -195,6 +197,7 @@ class OverlayMapSnapshot {
   final String mapName;
   final int layerId;
   final String layerAssetPath;
+  final String? upperLayerAssetPath;
   final List<OverlayGrenadeItem> grenades;
 
   const OverlayMapSnapshot({
@@ -202,11 +205,14 @@ class OverlayMapSnapshot {
     required this.mapName,
     required this.layerId,
     required this.layerAssetPath,
+    this.upperLayerAssetPath,
     required this.grenades,
   });
 
   /// 同步加载指定图层的道具、步骤与媒体生成快照
   static OverlayMapSnapshot fromIsar(GameMap map, MapLayer layer) {
+    map.layers.loadSync();
+    final upperAssetPath = resolveUpperFloorAssetPath(layer, map.layers);
     layer.grenades.loadSync();
     final grenadeItems = List<OverlayGrenadeItem>.unmodifiable(
       layer.grenades
@@ -223,6 +229,7 @@ class OverlayMapSnapshot {
       mapName: map.name,
       layerId: layer.id,
       layerAssetPath: layer.assetPath,
+      upperLayerAssetPath: upperAssetPath,
       grenades: grenadeItems,
     );
   }
@@ -266,15 +273,19 @@ class OverlayMapSnapshot {
         'mapName': mapName,
         'layerId': layerId,
         'layerAssetPath': layerAssetPath,
+        if (upperLayerAssetPath != null)
+          'upperLayerAssetPath': upperLayerAssetPath,
         'grenades': grenades.map((g) => g.toJson()).toList(),
       };
 
   factory OverlayMapSnapshot.fromJson(Map<String, dynamic> json) {
+    final rawUpper = _readString(json['upperLayerAssetPath']).trim();
     return OverlayMapSnapshot(
       mapId: _readInt(json['mapId'], 0),
       mapName: _readString(json['mapName']),
       layerId: _readInt(json['layerId'], 0),
       layerAssetPath: _readString(json['layerAssetPath']),
+      upperLayerAssetPath: rawUpper.isEmpty ? null : rawUpper,
       grenades: _decodeJsonList(
         json['grenades'],
         OverlayGrenadeItem._tryFromJson,
@@ -292,6 +303,7 @@ class OverlayInitConfig {
   final double opacity;
   final int navSpeedLevel;
   final bool useLegacyIcons;
+  final bool showUpperFloorOnLower;
   final Map<HotkeyAction, HotkeyConfig> hotkeys;
   final OverlayMapSnapshot? mapSnapshot;
 
@@ -302,29 +314,23 @@ class OverlayInitConfig {
     required this.opacity,
     required this.navSpeedLevel,
     required this.useLegacyIcons,
+    this.showUpperFloorOnLower = false,
     required this.hotkeys,
     required this.mapSnapshot,
   });
 
   static Map<String, dynamic> encodeHotkeys(
     Map<HotkeyAction, HotkeyConfig> hotkeys,
-  ) {
-    return {
-      for (final entry in hotkeys.entries) entry.key.name: entry.value.toJson(),
-    };
-  }
+  ) =>
+      encodeHotkeyBindings(hotkeys);
 
   static Map<HotkeyAction, HotkeyConfig> decodeHotkeys(
     Map<dynamic, dynamic>? raw,
   ) {
     if (raw == null) return const {};
-    final defaults = defaultHotkeyBindings();
-    final result = <HotkeyAction, HotkeyConfig>{};
-    for (final action in HotkeyAction.values) {
-      result[action] =
-          HotkeyConfig.tryFromJson(raw[action.name]) ?? defaults[action]!;
-    }
-    return Map<HotkeyAction, HotkeyConfig>.unmodifiable(result);
+    return Map<HotkeyAction, HotkeyConfig>.unmodifiable(
+      decodeHotkeyBindings(raw),
+    );
   }
 
   Map<String, dynamic> toJson() => {
@@ -334,6 +340,7 @@ class OverlayInitConfig {
         'opacity': opacity,
         'navSpeedLevel': navSpeedLevel,
         'useLegacyIcons': useLegacyIcons,
+        'showUpperFloorOnLower': showUpperFloorOnLower,
         'hotkeys': encodeHotkeys(hotkeys),
         'mapSnapshot': mapSnapshot?.toJson(),
       };
@@ -342,12 +349,15 @@ class OverlayInitConfig {
     final rawSnapshot = _asStringKeyMap(json['mapSnapshot']);
     final rawHotkeys = json['hotkeys'];
     return OverlayInitConfig(
-      x: _readFiniteDouble(json['x'], 100.0),
-      y: _readFiniteDouble(json['y'], 100.0),
+      x: readOverlayFiniteDouble(json['x'], 100.0),
+      y: readOverlayFiniteDouble(json['y'], 100.0),
       sizeIndex: _readInt(json['sizeIndex'], 1).clamp(0, 2),
-      opacity: _normalizeOverlayOpacity(_readFiniteDouble(json['opacity'], 0.9)),
+      opacity: normalizeOverlayOpacity(
+        readOverlayFiniteDouble(json['opacity'], 0.9),
+      ),
       navSpeedLevel: _readInt(json['navSpeedLevel'], 3).clamp(1, 5),
       useLegacyIcons: _readBool(json['useLegacyIcons']),
+      showUpperFloorOnLower: _readBool(json['showUpperFloorOnLower']),
       hotkeys: decodeHotkeys(rawHotkeys is Map ? rawHotkeys : null),
       mapSnapshot:
           rawSnapshot != null ? OverlayMapSnapshot.fromJson(rawSnapshot) : null,

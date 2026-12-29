@@ -5,8 +5,11 @@ import '../../models.dart';
 import '../../models/grenade_tag.dart';
 import '../../models/map_area.dart';
 import '../../models/tag.dart';
+import '../favorite_folder_service.dart';
 import '../lan_sync/lan_sync_local_store.dart';
+import '../lan_sync/store/lan_sync_store_codec.dart';
 import '../tag/system_tag_ensurer.dart';
+import '../tag/tag_preset_resolver.dart';
 import '../tag_uuid_service.dart';
 import 'data_package_models.dart';
 import 'data_sync_and_media_models.dart';
@@ -28,17 +31,18 @@ class PackageImportEntityUpserter {
       return const {};
     }
 
+    final defaultFolderKey =
+        normalizeFolderNameKey(FavoriteFolderService.defaultFolderName);
     final referencedKeys = <String>{};
     final referencedRefsByKey = <String, PackageFavoriteFolderRef>{};
     final referencedMapNames = <String>{};
+    final sharedByKey = <String, PackageFavoriteFolderData>{};
     for (final folder in preview.favoriteFolders) {
       final mapName = folder.mapName.trim();
       if (!isMapNameAllowed(allowedMapNames, mapName)) {
         continue;
       }
-      final nameKey = folder.nameKey.trim().isEmpty
-          ? normalizeFolderNameKey(folder.name)
-          : normalizeFolderNameKey(folder.nameKey);
+      final nameKey = effectiveFolderNameKey(folder.name, folder.nameKey);
       if (mapName.isEmpty || nameKey.isEmpty) continue;
       referencedMapNames.add(mapName);
       final key = favoriteFolderRefKey(
@@ -50,6 +54,14 @@ class PackageImportEntityUpserter {
         mapName: mapName,
         nameKey: nameKey,
       );
+      if (nameKey != defaultFolderKey &&
+          normalizeFolderNameKey(folder.name) == defaultFolderKey) {
+        continue;
+      }
+      final existing = sharedByKey[key];
+      if (existing == null || folder.updatedAt >= existing.updatedAt) {
+        sharedByKey[key] = folder;
+      }
     }
     for (final mapGrenades in preview.grenadesByMap.values) {
       for (final previewItem in mapGrenades) {
@@ -76,44 +88,19 @@ class PackageImportEntityUpserter {
       return const {};
     }
 
-    final sharedByKey = <String, PackageFavoriteFolderData>{};
-    for (final folder in preview.favoriteFolders) {
-      final mapName = folder.mapName.trim();
-      if (!isMapNameAllowed(allowedMapNames, mapName)) {
-        continue;
-      }
-      final nameKey = folder.nameKey.trim().isEmpty
-          ? normalizeFolderNameKey(folder.name)
-          : normalizeFolderNameKey(folder.nameKey);
-      final key = favoriteFolderRefKey(mapName: mapName, nameKey: nameKey);
-      if (!referencedKeys.contains(key)) continue;
-      final existing = sharedByKey[key];
-      if (existing == null || folder.updatedAt >= existing.updatedAt) {
-        sharedByKey[key] = folder;
-      }
-    }
     final mapNames = <String>{
       ...sharedByKey.values.map((e) => e.mapName),
       ...referencedMapNames,
     };
     final mapByNormName = await buildGameMapByNormalizedName(isar, mapNames);
-
-    final foldersByMapIdAndNameKey = <String, FavoriteFolder>{};
-    final seenMapIds = <int>{};
-    for (final map in mapByNormName.values) {
-      if (!seenMapIds.add(map.id)) continue;
-      final folders =
-          await isar.favoriteFolders.filter().mapIdEqualTo(map.id).findAll();
-      for (final folder in folders) {
-        final nameKey = folder.nameKey.trim().isEmpty
-            ? normalizeFolderNameKey(folder.name)
-            : normalizeFolderNameKey(folder.nameKey);
-        foldersByMapIdAndNameKey['${map.id}|$nameKey'] = folder;
-      }
-    }
+    final foldersByMapIdAndNameKey = await loadLocalFavoriteFoldersByMapAndKey(
+      isar,
+      mapByNormName.values,
+    );
 
     final toCreate = <FavoriteFolder>[];
     final toUpdate = <FavoriteFolder>[];
+    var changedUpdateCount = 0;
     final result = <String, int>{};
 
     for (final entry in sharedByKey.entries) {
@@ -121,16 +108,19 @@ class PackageImportEntityUpserter {
       final map = mapByNormName[normalizeMapNameKey(shared.mapName)];
       if (map == null) continue;
 
-      final normalizedNameKey = shared.nameKey.trim().isEmpty
-          ? normalizeFolderNameKey(shared.name)
-          : normalizeFolderNameKey(shared.nameKey);
+      final normalizedNameKey =
+          effectiveFolderNameKey(shared.name, shared.nameKey);
       final localKey = '${map.id}|$normalizedNameKey';
       final local = foldersByMapIdAndNameKey[localKey];
 
       if (local == null) {
+        final createdName = resolveImportedFavoriteFolderName(
+          shared,
+          normalizedNameKey,
+        );
         final created = FavoriteFolder(
           mapId: map.id,
-          name: shared.name.isEmpty ? normalizedNameKey : shared.name,
+          name: createdName,
           nameKey: normalizedNameKey,
           sortOrder: shared.sortOrder,
           created: readSafeDateTimeFromMs(shared.createdAt),
@@ -141,19 +131,31 @@ class PackageImportEntityUpserter {
         continue;
       }
 
-      final nextName = shared.name.isEmpty ? local.name : shared.name;
-      final contentDifferent = local.name != nextName ||
-          local.nameKey != normalizedNameKey ||
-          local.sortOrder != shared.sortOrder;
-      if (contentDifferent &&
-          shouldApplyIncomingUpdate(
-            sharedUpdatedAtMs: shared.updatedAt,
-            localUpdatedAtMs: local.updatedAt.millisecondsSinceEpoch,
-            contentDifferent: true,
-          )) {
-        local.name = nextName;
-        local.nameKey = normalizedNameKey;
-        local.sortOrder = shared.sortOrder;
+      final nextName = resolveImportedFavoriteFolderName(
+        shared,
+        normalizedNameKey,
+        fallbackName: local.name,
+      );
+      final contentDifferent = isFavoriteFolderContentDifferent(
+        local,
+        shared,
+        normalizedNameKey,
+      );
+      if (contentDifferent) {
+        if (shouldApplyIncomingUpdate(
+          sharedUpdatedAtMs: shared.updatedAt,
+          localUpdatedAtMs: local.updatedAt.millisecondsSinceEpoch,
+          contentDifferent: true,
+        )) {
+          local.name = nextName;
+          local.nameKey = normalizedNameKey;
+          local.sortOrder = shared.sortOrder;
+          local.updatedAt = readSafeDateTimeFromMs(shared.updatedAt);
+          toUpdate.add(local);
+          changedUpdateCount++;
+        }
+      } else if (preview.packageType == packageTypeLanSync &&
+          shared.updatedAt > local.updatedAt.millisecondsSinceEpoch) {
         local.updatedAt = readSafeDateTimeFromMs(shared.updatedAt);
         toUpdate.add(local);
       }
@@ -161,12 +163,7 @@ class PackageImportEntityUpserter {
 
     if (toCreate.isNotEmpty || toUpdate.isNotEmpty) {
       await isar.writeTxn(() async {
-        if (toCreate.isNotEmpty) {
-          await isar.favoriteFolders.putAll(toCreate);
-        }
-        if (toUpdate.isNotEmpty) {
-          await isar.favoriteFolders.putAll(toUpdate);
-        }
+        await isar.favoriteFolders.putAll([...toCreate, ...toUpdate]);
       });
     }
 
@@ -180,20 +177,8 @@ class PackageImportEntityUpserter {
         result[compositeKey] = local.id;
       }
     }
-    for (final entry in sharedByKey.entries) {
-      final shared = entry.value;
-      final map = mapByNormName[normalizeMapNameKey(shared.mapName)];
-      if (map == null) continue;
-      final normalizedNameKey = shared.nameKey.trim().isEmpty
-          ? normalizeFolderNameKey(shared.name)
-          : normalizeFolderNameKey(shared.nameKey);
-      final local = foldersByMapIdAndNameKey['${map.id}|$normalizedNameKey'];
-      if (local != null) {
-        result[entry.key] = local.id;
-      }
-    }
 
-    onChangedCount?.call(toCreate.length + toUpdate.length);
+    onChangedCount?.call(toCreate.length + changedUpdateCount);
     return result;
   }
 
@@ -210,18 +195,25 @@ class PackageImportEntityUpserter {
 
     final referencedKeys = <String>{};
     final referencedRefs = <PackageImpactGroupRef>[];
+    final sharedByKey = <String, PackageImpactGroupData>{};
     for (final group in preview.impactGroups) {
+      if (!isValidPackageImpactGroup(group)) continue;
       if (!isMapNameAllowed(allowedMapNames, group.mapName)) {
         continue;
       }
-      referencedKeys.add(impactGroupSemanticKey(
+      final key = impactGroupSemanticKey(
         mapName: group.mapName,
         layerName: group.layerName,
         type: group.type,
         name: group.name,
         impactXRatio: group.impactXRatio,
         impactYRatio: group.impactYRatio,
-      ));
+      );
+      referencedKeys.add(key);
+      final previous = sharedByKey[key];
+      if (previous == null || group.updatedAt >= previous.updatedAt) {
+        sharedByKey[key] = group;
+      }
     }
     for (final mapGrenades in preview.grenadesByMap.values) {
       for (final previewItem in mapGrenades) {
@@ -250,105 +242,57 @@ class PackageImportEntityUpserter {
       return const {};
     }
 
-    final sharedByKey = <String, PackageImpactGroupData>{};
-    for (final group in preview.impactGroups) {
-      if (!isMapNameAllowed(allowedMapNames, group.mapName)) {
-        continue;
-      }
-      final key = impactGroupSemanticKey(
-        mapName: group.mapName,
-        layerName: group.layerName,
-        type: group.type,
-        name: group.name,
-        impactXRatio: group.impactXRatio,
-        impactYRatio: group.impactYRatio,
-      );
-      if (!referencedKeys.contains(key)) continue;
-      final previous = sharedByKey[key];
-      if (previous == null || group.updatedAt >= previous.updatedAt) {
-        sharedByKey[key] = group;
-      }
-    }
     final mapNames = <String>{
       ...sharedByKey.values.map((e) => e.mapName),
       ...referencedRefs.map((r) => r.mapName),
       ...(allowedMapNames ?? preview.grenadesByMap.keys),
     };
     final mapByNormName = await buildGameMapByNormalizedName(isar, mapNames);
-    final layerByMapAndName = <String, MapLayer>{};
-    final layerByNormMapAndLowerName = <String, MapLayer>{};
-    for (final map in mapByNormName.values) {
-      final normMap = normalizeMapNameKey(map.name);
-      await map.layers.load();
-      for (final layer in map.layers) {
-        layerByMapAndName['$normMap|${layer.name.trim()}'] = layer;
-        layerByNormMapAndLowerName[
-            '$normMap|${layer.name.trim().toLowerCase()}'] = layer;
-      }
-    }
-
-    MapLayer? resolveLayer(String mapName, String layerName) {
-      final normMap = normalizeMapNameKey(mapName);
-      final trimmedLayer = layerName.trim();
-      return layerByMapAndName['$normMap|$trimmedLayer'] ??
-          layerByNormMapAndLowerName['$normMap|${trimmedLayer.toLowerCase()}'];
-    }
-
-    final localBySemanticKey = <String, ImpactGroup>{};
-    final neededLayerIds = <int>{};
-    for (final shared in sharedByKey.values) {
-      final layer = resolveLayer(shared.mapName, shared.layerName);
-      if (layer != null) neededLayerIds.add(layer.id);
-    }
-    for (final ref in referencedRefs) {
-      final layer = resolveLayer(ref.mapName, ref.layerName);
-      if (layer != null) neededLayerIds.add(layer.id);
-    }
-    for (final layerId in neededLayerIds) {
-      final groups =
-          await isar.impactGroups.filter().layerIdEqualTo(layerId).findAll();
-      final layer = await isar.mapLayers.get(layerId);
-      if (layer == null) continue;
-      await layer.map.load();
-      final map = layer.map.value;
-      if (map == null) continue;
-      for (final group in groups) {
-        final key = impactGroupSemanticKey(
-          mapName: map.name,
-          layerName: layer.name,
-          type: group.type,
-          name: group.name,
-          impactXRatio: group.impactXRatio,
-          impactYRatio: group.impactYRatio,
-        );
-        localBySemanticKey[key] = group;
-      }
-    }
+    final layerIndex = await PackageLayerIndex.build(mapByNormName.values);
+    final neededLayerIds = <int>{
+      for (final shared in sharedByKey.values)
+        if (layerIndex.resolveId(shared.mapName, shared.layerName)
+            case final layerId?)
+          layerId,
+      for (final ref in referencedRefs)
+        if (layerIndex.resolveId(ref.mapName, ref.layerName)
+            case final layerId?)
+          layerId,
+    };
+    final localBySemanticKey = await loadLocalImpactGroupsBySemanticKey(
+      isar,
+      neededLayerIds,
+    );
 
     final toCreate = <ImpactGroup>[];
     final toUpdate = <ImpactGroup>[];
+    var changedUpdateCount = 0;
     for (final entry in sharedByKey.entries) {
       final shared = entry.value;
       final local = localBySemanticKey[entry.key];
       if (local != null) {
-        final contentDifferent = local.name != shared.name ||
-            local.impactXRatio != shared.impactXRatio ||
-            local.impactYRatio != shared.impactYRatio;
-        if (contentDifferent &&
-            shouldApplyIncomingUpdate(
-              sharedUpdatedAtMs: shared.updatedAt,
-              localUpdatedAtMs: local.updatedAt.millisecondsSinceEpoch,
-              contentDifferent: contentDifferent,
-            )) {
-          local.name = shared.name;
-          local.impactXRatio = shared.impactXRatio;
-          local.impactYRatio = shared.impactYRatio;
+        final contentDifferent = isImpactGroupContentDifferent(local, shared);
+        if (contentDifferent) {
+          if (shouldApplyIncomingUpdate(
+            sharedUpdatedAtMs: shared.updatedAt,
+            localUpdatedAtMs: local.updatedAt.millisecondsSinceEpoch,
+            contentDifferent: contentDifferent,
+          )) {
+            local.name = shared.name;
+            local.impactXRatio = shared.impactXRatio;
+            local.impactYRatio = shared.impactYRatio;
+            local.updatedAt = readSafeDateTimeFromMs(shared.updatedAt);
+            toUpdate.add(local);
+            changedUpdateCount++;
+          }
+        } else if (preview.packageType == packageTypeLanSync &&
+            shared.updatedAt > local.updatedAt.millisecondsSinceEpoch) {
           local.updatedAt = readSafeDateTimeFromMs(shared.updatedAt);
           toUpdate.add(local);
         }
         continue;
       }
-      final layer = resolveLayer(shared.mapName, shared.layerName);
+      final layer = layerIndex.resolve(shared.mapName, shared.layerName);
       if (layer == null) continue;
       final created = ImpactGroup(
         name: shared.name,
@@ -365,12 +309,7 @@ class PackageImportEntityUpserter {
 
     if (toCreate.isNotEmpty || toUpdate.isNotEmpty) {
       await isar.writeTxn(() async {
-        if (toCreate.isNotEmpty) {
-          await isar.impactGroups.putAll(toCreate);
-        }
-        if (toUpdate.isNotEmpty) {
-          await isar.impactGroups.putAll(toUpdate);
-        }
+        await isar.impactGroups.putAll([...toCreate, ...toUpdate]);
       });
     }
 
@@ -381,7 +320,7 @@ class PackageImportEntityUpserter {
         result[key] = local.id;
       }
     }
-    onChangedCount?.call(toCreate.length + toUpdate.length);
+    onChangedCount?.call(toCreate.length + changedUpdateCount);
     return result;
   }
 
@@ -391,6 +330,8 @@ class PackageImportEntityUpserter {
     Set<String>? allowedMapNames,
     Set<String>? selectedUniqueIds,
   }) async {
+    final normalizedTargets =
+        targetUuids.map(normalizeTagUuid).where((e) => e.isNotEmpty).toSet();
     final seenScoped = <String>{};
     final refs = <({String mapName, String tagUuid})>[];
 
@@ -398,7 +339,7 @@ class PackageImportEntityUpserter {
       final mapName = rawMapName.trim();
       final uuid = rawUuid.trim();
       if (mapName.isEmpty || uuid.isEmpty) return;
-      if (!targetUuids.contains(uuid)) return;
+      if (!normalizedTargets.contains(normalizeTagUuid(uuid))) return;
       if (!isMapNameAllowed(allowedMapNames, mapName)) return;
       final scoped = scopedTagUuidKey(mapName, uuid);
       if (seenScoped.add(scoped)) {
@@ -479,50 +420,6 @@ class PackageImportEntityUpserter {
           scopedTagUuidKey(tag.mapName, tag.tagUuid),
     };
 
-    if (effectiveTags.isEmpty) {
-      final mapNames = allowedRefs.map((e) => e.mapName).toSet();
-      final mapByNormName = await buildGameMapByNormalizedName(isar, mapNames);
-      final mapNamesByMapIdAndUuid = <String, List<String>>{};
-      for (final ref in allowedRefs) {
-        final map = mapByNormName[normalizeMapNameKey(ref.mapName)];
-        if (map == null) continue;
-        mapNamesByMapIdAndUuid
-            .putIfAbsent('${map.id}|${ref.tagUuid}', () => <String>[])
-            .add(ref.mapName);
-      }
-      final localTagIdByUuid = <String, int>{};
-      final localBySemantic = <String, Tag>{};
-      for (final tag in allTags) {
-        localBySemantic[semanticTagKey(tag.mapId, tag.dimension, tag.name)] =
-            tag;
-        final uuid = tag.tagUuid.trim();
-        if (uuid.isEmpty || !selectedTagUuids.contains(uuid)) continue;
-        final matchedMaps = mapNamesByMapIdAndUuid['${tag.mapId}|$uuid'];
-        if (matchedMaps == null || matchedMaps.isEmpty) continue;
-        for (final mapName in matchedMaps) {
-          localTagIdByUuid[scopedTagUuidKey(mapName, uuid)] = tag.id;
-        }
-        localTagIdByUuid.putIfAbsent(uuid, () => tag.id);
-      }
-      for (final ref in allowedRefs) {
-        final scopedKey = scopedTagUuidKey(ref.mapName, ref.tagUuid);
-        if (localTagIdByUuid.containsKey(scopedKey)) continue;
-        if (sharedTagScopedKeys.contains(scopedKey)) continue;
-        final map = mapByNormName[normalizeMapNameKey(ref.mapName)];
-        if (map == null) continue;
-        final areaName = areaNameByScopedKey[scopedKey];
-        if (areaName == null || areaName.isEmpty) continue;
-        final semanticTag = localBySemantic[
-            semanticTagKey(map.id, TagDimension.area, areaName)];
-        if (semanticTag != null) {
-          localTagIdByUuid[scopedKey] = semanticTag.id;
-          localTagIdByUuid.putIfAbsent(ref.tagUuid, () => semanticTag.id);
-        }
-      }
-      onChangedCount?.call(0);
-      return localTagIdByUuid;
-    }
-
     final scopedTags = collectScopedImportTags(
       preview,
       selectedTagUuids,
@@ -534,19 +431,8 @@ class PackageImportEntityUpserter {
       for (final ref in allowedRefs) ref.mapName,
     };
     final context = await buildLocalTagContext(isar, tagMapNames);
-    final tagsByMapAndUuid = <String, Tag>{};
-    final tagMapIdsByUuid = <String, Set<int>>{};
-    for (final tag in allTags) {
-      final uuid = tag.tagUuid.trim();
-      if (uuid.isEmpty) continue;
-      tagsByMapAndUuid.putIfAbsent('${tag.mapId}|$uuid', () => tag);
-      tagMapIdsByUuid.putIfAbsent(uuid, () => <int>{}).add(tag.mapId);
-    }
-
-    bool isOccupiedByOtherMap(String uuid, int targetMapId) {
-      final owners = tagMapIdsByUuid[uuid];
-      return owners != null && owners.any((id) => id != targetMapId);
-    }
+    final tagMapIdsByUuid =
+        indexLocalTagOwnershipAndRoles(allTags).tagMapIdsByUuid;
 
     bool isSameTagInstance(Tag? existing, Tag target) =>
         identical(existing, target) ||
@@ -560,29 +446,16 @@ class PackageImportEntityUpserter {
       Tag tag, {
       String? oldUuid,
     }) {
-      final normalizedNew = newUuid.trim();
-      final normalizedOld = (oldUuid ?? '').trim();
+      final normalizedNew = normalizeTagUuid(newUuid);
+      final normalizedOld = normalizeTagUuid(oldUuid ?? '');
       if (normalizedOld.isNotEmpty && normalizedOld != normalizedNew) {
         final oldKey = '$mapId|$normalizedOld';
-        if (isSameTagInstance(tagsByMapAndUuid[oldKey], tag)) {
-          tagsByMapAndUuid.remove(oldKey);
+        if (isSameTagInstance(context.localByMapAndUuid[oldKey], tag)) {
+          context.localByMapAndUuid.remove(oldKey);
         }
       }
       if (normalizedNew.isNotEmpty) {
-        tagsByMapAndUuid['$mapId|$normalizedNew'] = tag;
-      }
-      try {
-        if (normalizedOld.isNotEmpty && normalizedOld != normalizedNew) {
-          final oldKey = '$mapId|$normalizedOld';
-          if (isSameTagInstance(context.localByMapAndUuid[oldKey], tag)) {
-            context.localByMapAndUuid.remove(oldKey);
-          }
-        }
-        if (normalizedNew.isNotEmpty) {
-          context.localByMapAndUuid['$mapId|$normalizedNew'] = tag;
-        }
-      } on UnsupportedError {
-        // 忽略不可变映射场景
+        context.localByMapAndUuid['$mapId|$normalizedNew'] = tag;
       }
     }
 
@@ -611,6 +484,7 @@ class PackageImportEntityUpserter {
     }
 
     final toPut = <Tag>[];
+    final timestampOnlyTagIds = <int>{};
     final toCreate = <Tag>[];
     final createdMappings = <({String mapName, String sharedUuid, Tag tag})>[];
     final tagsNeedingAreaSync = <Tag>[];
@@ -618,22 +492,19 @@ class PackageImportEntityUpserter {
         <({Tag tag, bool wasSystemArea, String prevUuid})>[];
     final originalTagMetaById = <int,
         ({
-          String name,
-          int dimension,
-          int colorValue,
-          bool wasArea,
-          bool wasSystemArea,
-          String prevUuid,
-        })>{};
+      String name,
+      int dimension,
+      int colorValue,
+      int updatedAtMs,
+      bool wasArea,
+      bool wasSystemArea,
+      String prevUuid,
+    })>{};
     final demotedSystemTags = <({int mapId, String oldUuid})>[];
     final tagIdByUuid = <String, int>{};
 
-    void recordTagIdMapping(String mapName, String uuid, int tagId) {
-      final trimmedUuid = uuid.trim();
-      if (trimmedUuid.isEmpty) return;
-      tagIdByUuid[scopedTagUuidKey(mapName, trimmedUuid)] = tagId;
-      tagIdByUuid.putIfAbsent(trimmedUuid, () => tagId);
-    }
+    void recordTagIdMapping(String mapName, String uuid, int tagId) =>
+        registerScopedTagMapValue(tagIdByUuid, mapName, uuid, tagId);
 
     void applySharedToLocalTag({
       required Tag target,
@@ -653,6 +524,7 @@ class PackageImportEntityUpserter {
             name: target.name,
             dimension: target.dimension,
             colorValue: target.colorValue,
+            updatedAtMs: target.updatedAt.millisecondsSinceEpoch,
             wasArea: wasArea,
             wasSystemArea: wasSystemArea,
             prevUuid: prevUuid,
@@ -670,6 +542,7 @@ class PackageImportEntityUpserter {
         demotedSystemTags.add((mapId: mapId, oldUuid: prevUuid));
       }
       if (!isPendingCreate) {
+        timestampOnlyTagIds.remove(target.id);
         toPut.add(target);
         if (demotedFromArea) {
           demotedAreaTags.add((
@@ -697,17 +570,17 @@ class PackageImportEntityUpserter {
     // 第一遍优先匹配同地图同 UUID 标签并锁定归属，防止第二遍异 UUID 标签按原语义夺舍
     for (final shared in scopedTags) {
       final tagUuid = shared.tagUuid.trim();
+      final normTagUuid = normalizeTagUuid(tagUuid);
       final mapName = shared.mapName.trim();
-      if (tagUuid.isEmpty || mapName.isEmpty) continue;
+      if (normTagUuid.isEmpty || mapName.isEmpty) continue;
       final sharedUpdatedAt = shared.updatedAt;
-      final scopedKey = scopedTagUuidKey(mapName, tagUuid);
-      final resolution = tagResolutions[scopedKey] ?? tagResolutions[tagUuid];
+      final resolution =
+          lookupScopedTagMapValue(tagResolutions, mapName, tagUuid);
 
       final map = context.mapByName[mapName];
       if (map == null) continue;
 
-      final localByUuid = context.findByMapAndUuid(map.id, tagUuid) ??
-          tagsByMapAndUuid['${map.id}|$tagUuid'];
+      final localByUuid = context.findByMapAndUuid(map.id, normTagUuid);
       if (localByUuid == null) {
         unmatchedTags.add(shared);
         continue;
@@ -719,17 +592,18 @@ class PackageImportEntityUpserter {
       }
       final isTamperingProtectedRole =
           isTamperingProtectedBuiltinRoleTag(localByUuid, shared);
+      final tagDifferent = isTagDifferent(localByUuid, shared);
       final shouldApplyShared = !isTamperingProtectedRole &&
           (resolution == ImportTagConflictResolution.shared ||
               (resolution == null &&
                   sharedUpdatedAt >
                       localByUuid.updatedAt.millisecondsSinceEpoch &&
-                  isTagDifferent(localByUuid, shared)));
+                  tagDifferent));
       if (shouldApplyShared &&
           shouldApplyIncomingUpdate(
             sharedUpdatedAtMs: sharedUpdatedAt,
             localUpdatedAtMs: localByUuid.updatedAt.millisecondsSinceEpoch,
-            contentDifferent: isTagDifferent(localByUuid, shared),
+            contentDifferent: tagDifferent,
           )) {
         applySharedToLocalTag(
           target: localByUuid,
@@ -740,6 +614,16 @@ class PackageImportEntityUpserter {
           isPendingCreate: false,
         );
         firstPassUpdatedTags.add(localByUuid);
+      } else if (!isTamperingProtectedRole &&
+          preview.packageType == packageTypeLanSync &&
+          !tagDifferent &&
+          resolution != ImportTagConflictResolution.local &&
+          sharedUpdatedAt > localByUuid.updatedAt.millisecondsSinceEpoch) {
+        localByUuid.updatedAt = readSafeDateTimeFromMs(sharedUpdatedAt);
+        toPut.add(localByUuid);
+        if (localByUuid.id != Isar.autoIncrement) {
+          timestampOnlyTagIds.add(localByUuid.id);
+        }
       }
       recordTagIdMapping(mapName, tagUuid, localByUuid.id);
     }
@@ -793,29 +677,18 @@ class PackageImportEntityUpserter {
           mergedTargetByMapAndOldUuid[mapKey] = toTag;
         }
       }
-      final fromUuid = fromTag.tagUuid.trim();
+      final fromUuid = normalizeTagUuid(fromTag.tagUuid);
       if (fromUuid.isNotEmpty) {
         mergedTargetByMapAndOldUuid['${fromTag.mapId}|$fromUuid'] = toTag;
         if (fromTag.isSystem) {
           demotedSystemTags.add((mapId: fromTag.mapId, oldUuid: fromUuid));
         }
         final mapUuidKey = '${fromTag.mapId}|$fromUuid';
-        if (isSameTagInstance(tagsByMapAndUuid[mapUuidKey], fromTag)) {
-          tagsByMapAndUuid.remove(mapUuidKey);
-        }
         if (isSameTagInstance(context.localByMapAndUuid[mapUuidKey], fromTag)) {
-          try {
-            context.localByMapAndUuid.remove(mapUuidKey);
-          } on UnsupportedError {
-            // 忽略不可变映射场景
-          }
+          context.localByMapAndUuid.remove(mapUuidKey);
         }
         if (isSameTagInstance(context.localByUuid[fromUuid], fromTag)) {
-          try {
-            context.localByUuid.remove(fromUuid);
-          } on UnsupportedError {
-            // 忽略不可变映射场景
-          }
+          context.localByUuid.remove(fromUuid);
         }
       }
     }
@@ -873,14 +746,16 @@ class PackageImportEntityUpserter {
       String oldName,
       int oldDimension,
       int oldColorValue,
+      int oldUpdatedAtMs,
       bool wasArea,
     })>[];
     for (final shared in unmatchedTags) {
       final tagUuid = shared.tagUuid.trim();
+      final normTagUuid = normalizeTagUuid(tagUuid);
       final mapName = shared.mapName.trim();
       final sharedUpdatedAt = shared.updatedAt;
-      final scopedKey = scopedTagUuidKey(mapName, tagUuid);
-      final resolution = tagResolutions[scopedKey] ?? tagResolutions[tagUuid];
+      final resolution =
+          lookupScopedTagMapValue(tagResolutions, mapName, tagUuid);
 
       final map = context.mapByName[mapName]!;
       final semanticKey = semanticTagKey(map.id, shared.dimension, shared.name);
@@ -895,9 +770,14 @@ class PackageImportEntityUpserter {
           recordTagIdMapping(mapName, tagUuid, semanticTag.id);
           continue;
         }
-        final canAdoptSharedUuid = !isOccupiedByOtherMap(tagUuid, map.id);
-        final contentDifferent = isTagDifferent(semanticTag, shared) ||
-            (canAdoptSharedUuid && semanticTag.tagUuid != tagUuid);
+        final canAdoptSharedUuid =
+            canAdoptIncomingSharedTagUuid(tagMapIdsByUuid, normTagUuid, map.id);
+        final normOldTagUuid = normalizeTagUuid(semanticTag.tagUuid);
+        final contentDifferent = isSemanticTagDifferentOrAdoptable(
+          semanticTag,
+          shared,
+          canAdoptSharedUuid: canAdoptSharedUuid,
+        );
         final shouldApplyShared =
             resolution == ImportTagConflictResolution.shared ||
                 (resolution == null &&
@@ -914,15 +794,16 @@ class PackageImportEntityUpserter {
           final oldName = semanticTag.name;
           final oldDimension = semanticTag.dimension;
           final oldColorValue = semanticTag.colorValue;
+          final oldUpdatedAtMs = semanticTag.updatedAt.millisecondsSinceEpoch;
           final wasArea = semanticTag.dimension == TagDimension.area;
           var uuidChanged = false;
           if (canAdoptSharedUuid) {
-            uuidChanged = oldTagUuid != tagUuid;
+            uuidChanged = normOldTagUuid != normTagUuid;
             semanticTag.tagUuid = tagUuid;
-            tagMapIdsByUuid.putIfAbsent(tagUuid, () => <int>{}).add(map.id);
-            context.localByUuid[tagUuid] = semanticTag;
-            syncMapAndUuidCache(map.id, tagUuid, semanticTag,
-                oldUuid: oldTagUuid);
+            tagMapIdsByUuid.putIfAbsent(normTagUuid, () => <int>{}).add(map.id);
+            context.localByUuid[normTagUuid] = semanticTag;
+            syncMapAndUuidCache(map.id, normTagUuid, semanticTag,
+                oldUuid: normOldTagUuid);
             if (uuidChanged && oldTagUuid.isNotEmpty) {
               if (!isPendingCreate) {
                 adoptedUuidReplacements.add((
@@ -932,21 +813,23 @@ class PackageImportEntityUpserter {
                   oldName: oldName,
                   oldDimension: oldDimension,
                   oldColorValue: oldColorValue,
+                  oldUpdatedAtMs: oldUpdatedAtMs,
                   wasArea: wasArea,
                 ));
               }
-              if (!tagsByMapAndUuid.containsKey('${map.id}|$oldTagUuid')) {
-                final oldOwners = tagMapIdsByUuid[oldTagUuid];
+              if (!context.localByMapAndUuid
+                  .containsKey('${map.id}|$normOldTagUuid')) {
+                final oldOwners = tagMapIdsByUuid[normOldTagUuid];
                 if (oldOwners != null) {
                   oldOwners.remove(map.id);
                   if (oldOwners.isEmpty) {
-                    tagMapIdsByUuid.remove(oldTagUuid);
+                    tagMapIdsByUuid.remove(normOldTagUuid);
                   }
                 }
               }
               if (isSameTagInstance(
-                  context.localByUuid[oldTagUuid], semanticTag)) {
-                context.localByUuid.remove(oldTagUuid);
+                  context.localByUuid[normOldTagUuid], semanticTag)) {
+                context.localByUuid.remove(normOldTagUuid);
               }
             }
           }
@@ -980,15 +863,19 @@ class PackageImportEntityUpserter {
         continue;
       }
 
-      // UUID 被他图占用时分配新的随机 UUID，防止跨图冲突
+      // UUID 被他图或同图其他标签占用时分配新的随机 UUID，防止冲突
       var assignedUuid = tagUuid;
-      if (isOccupiedByOtherMap(assignedUuid, map.id) ||
-          tagsByMapAndUuid.containsKey('${map.id}|$assignedUuid')) {
+      var normAssignedUuid = normTagUuid;
+      if (!canAdoptIncomingSharedTagUuid(
+              tagMapIdsByUuid, normAssignedUuid, map.id) ||
+          context.localByMapAndUuid
+              .containsKey('${map.id}|$normAssignedUuid')) {
         do {
           assignedUuid = TagUuidService.newRandomUuid();
-        } while (tagMapIdsByUuid.containsKey(assignedUuid));
+          normAssignedUuid = normalizeTagUuid(assignedUuid);
+        } while (tagMapIdsByUuid.containsKey(normAssignedUuid));
       }
-      tagMapIdsByUuid.putIfAbsent(assignedUuid, () => <int>{}).add(map.id);
+      tagMapIdsByUuid.putIfAbsent(normAssignedUuid, () => <int>{}).add(map.id);
 
       final newTag = Tag(
         tagUuid: assignedUuid,
@@ -1046,16 +933,21 @@ class PackageImportEntityUpserter {
       return 'Default';
     }
 
-    Future<List<({int? layerId, String layerName})>> loadPreMergeAreaLayers(
+    Future<List<({int? layerId, String layerName, int updatedAtMs})>>
+        loadPreMergeAreaLayers(
       int tagId,
     ) async {
       if (tagId == Isar.autoIncrement) return const [];
       final linkedAreas =
           await isar.mapAreas.filter().tagIdEqualTo(tagId).findAll();
-      final result = <({int? layerId, String layerName})>[];
+      final result = <({int? layerId, String layerName, int updatedAtMs})>[];
       for (final area in linkedAreas) {
         final layerName = await resolveLayerName(area.mapId, area.layerId);
-        result.add((layerId: area.layerId, layerName: layerName));
+        result.add((
+          layerId: area.layerId,
+          layerName: layerName,
+          updatedAtMs: area.updatedAt.millisecondsSinceEpoch,
+        ));
       }
       return result;
     }
@@ -1103,19 +995,24 @@ class PackageImportEntityUpserter {
       String oldName,
       int oldDimension,
       int oldColorValue,
+      int oldUpdatedAtMs,
       bool wasArea,
-      List<({int? layerId, String layerName})> areas,
+      List<({int? layerId, String layerName, int updatedAtMs})> areas,
     })>[];
     for (final merge in tagMerges) {
       final fromTag = merge.fromTag;
       final orig = originalTagMetaById[fromTag.id];
       final oldUuid = (orig?.prevUuid ?? fromTag.tagUuid).trim();
       final finalSurvivor = resolveFinalTagTarget(merge.toTag);
-      if (oldUuid.isEmpty || oldUuid == finalSurvivor.tagUuid.trim()) continue;
+      if (oldUuid.isEmpty ||
+          normalizeTagUuid(oldUuid) ==
+              normalizeTagUuid(finalSurvivor.tagUuid)) {
+        continue;
+      }
       final wasArea = orig?.wasArea ?? (fromTag.dimension == TagDimension.area);
       final preAreas = wasArea
           ? await loadPreMergeAreaLayers(fromTag.id)
-          : const <({int? layerId, String layerName})>[];
+          : const <({int? layerId, String layerName, int updatedAtMs})>[];
       preMergeObsoleteRecords.add((
         survivor: finalSurvivor,
         mapId: fromTag.mapId,
@@ -1123,6 +1020,8 @@ class PackageImportEntityUpserter {
         oldName: orig?.name ?? fromTag.name,
         oldDimension: orig?.dimension ?? fromTag.dimension,
         oldColorValue: orig?.colorValue ?? fromTag.colorValue,
+        oldUpdatedAtMs:
+            orig?.updatedAtMs ?? fromTag.updatedAt.millisecondsSinceEpoch,
         wasArea: wasArea,
         areas: preAreas,
       ));
@@ -1130,12 +1029,13 @@ class PackageImportEntityUpserter {
     for (final adopted in adoptedUuidReplacements) {
       final finalSurvivor = resolveFinalTagTarget(adopted.target);
       if (adopted.oldUuid.isEmpty ||
-          adopted.oldUuid == finalSurvivor.tagUuid.trim()) {
+          normalizeTagUuid(adopted.oldUuid) ==
+              normalizeTagUuid(finalSurvivor.tagUuid)) {
         continue;
       }
       final preAreas = adopted.wasArea
           ? await loadPreMergeAreaLayers(adopted.target.id)
-          : const <({int? layerId, String layerName})>[];
+          : const <({int? layerId, String layerName, int updatedAtMs})>[];
       preMergeObsoleteRecords.add((
         survivor: finalSurvivor,
         mapId: adopted.mapId,
@@ -1143,6 +1043,7 @@ class PackageImportEntityUpserter {
         oldName: adopted.oldName,
         oldDimension: adopted.oldDimension,
         oldColorValue: adopted.oldColorValue,
+        oldUpdatedAtMs: adopted.oldUpdatedAtMs,
         wasArea: adopted.wasArea,
         areas: preAreas,
       ));
@@ -1150,11 +1051,8 @@ class PackageImportEntityUpserter {
 
     if (toPut.isNotEmpty || toCreate.isNotEmpty || tagMerges.isNotEmpty) {
       await isar.writeTxn(() async {
-        if (toPut.isNotEmpty) {
-          await isar.tags.putAll(toPut);
-        }
-        for (final tag in toCreate) {
-          await isar.tags.put(tag);
+        if (toPut.isNotEmpty || toCreate.isNotEmpty) {
+          await isar.tags.putAll([...toPut, ...toCreate]);
         }
         if (demotedAreaTagIds.isNotEmpty) {
           final deleteIds = <int>{};
@@ -1207,56 +1105,34 @@ class PackageImportEntityUpserter {
             final toAreas =
                 await isar.mapAreas.filter().tagIdEqualTo(toTag.id).findAll();
             if (fromAreas.isNotEmpty || toAreas.isNotEmpty) {
-              bool shouldReplaceArea(MapArea candidate, MapArea existing) {
-                if (candidate.updatedAt.isAfter(existing.updatedAt)) return true;
-                if (candidate.updatedAt.isAtSameMomentAs(existing.updatedAt)) {
-                  return candidate.id > existing.id;
-                }
-                return false;
-              }
-
-              final toAreaByLayerId = <int?, MapArea>{};
-              final areaIdsToDelete = <int>{};
-              for (final area in toAreas) {
-                final existing = toAreaByLayerId[area.layerId];
-                if (existing == null) {
-                  toAreaByLayerId[area.layerId] = area;
-                } else if (shouldReplaceArea(area, existing)) {
-                  areaIdsToDelete.add(existing.id);
-                  toAreaByLayerId[area.layerId] = area;
-                } else {
-                  areaIdsToDelete.add(area.id);
-                }
+              final areasByLayerId = <int?, List<MapArea>>{};
+              for (final area in [...toAreas, ...fromAreas]) {
+                areasByLayerId
+                    .putIfAbsent(area.layerId, () => <MapArea>[])
+                    .add(area);
               }
               final areasToPut = <MapArea>[];
-              for (final fromArea in fromAreas) {
-                final existing = toAreaByLayerId[fromArea.layerId];
-                if (existing == null) {
-                  fromArea.tagId = toTag.id;
-                  fromArea.mapId = toTag.mapId;
-                  fromArea.name = toTag.name;
-                  fromArea.colorValue = toTag.colorValue;
-                  toAreaByLayerId[fromArea.layerId] = fromArea;
-                  areasToPut.add(fromArea);
-                } else if (shouldReplaceArea(fromArea, existing)) {
-                  areaIdsToDelete.add(existing.id);
-                  areasToPut.removeWhere((a) => a.id == existing.id);
-                  fromArea.tagId = toTag.id;
-                  fromArea.mapId = toTag.mapId;
-                  fromArea.name = toTag.name;
-                  fromArea.colorValue = toTag.colorValue;
-                  toAreaByLayerId[fromArea.layerId] = fromArea;
-                  areasToPut.add(fromArea);
-                } else {
-                  areaIdsToDelete.add(fromArea.id);
+              final areaIdsToDelete = <int>[];
+              for (final layerAreas in areasByLayerId.values) {
+                final winner = selectLatestMapArea(layerAreas);
+                for (final area in layerAreas) {
+                  if (area.id != winner.id) {
+                    areaIdsToDelete.add(area.id);
+                  }
+                }
+                if (winner.tagId != toTag.id) {
+                  winner.tagId = toTag.id;
+                  winner.mapId = toTag.mapId;
+                  winner.name = toTag.name;
+                  winner.colorValue = toTag.colorValue;
+                  areasToPut.add(winner);
                 }
               }
               if (areasToPut.isNotEmpty) {
                 await isar.mapAreas.putAll(areasToPut);
               }
               if (areaIdsToDelete.isNotEmpty) {
-                await isar.mapAreas
-                    .deleteAll(areaIdsToDelete.toList(growable: false));
+                await isar.mapAreas.deleteAll(areaIdsToDelete);
               }
             }
           } else {
@@ -1279,14 +1155,7 @@ class PackageImportEntityUpserter {
     }
 
     final restoredSystemTagUuidsByMapId = <int, Set<String>>{};
-    for (final tag in toPut) {
-      if (tag.isSystem && tag.tagUuid.trim().isNotEmpty) {
-        restoredSystemTagUuidsByMapId
-            .putIfAbsent(tag.mapId, () => <String>{})
-            .add(tag.tagUuid.trim());
-      }
-    }
-    for (final tag in toCreate) {
+    for (final tag in [...toPut, ...toCreate]) {
       if (tag.isSystem && tag.tagUuid.trim().isNotEmpty) {
         restoredSystemTagUuidsByMapId
             .putIfAbsent(tag.mapId, () => <String>{})
@@ -1321,8 +1190,11 @@ class PackageImportEntityUpserter {
       final tombstonesByKey = <String, LanSyncEntityTombstoneEntry>{};
 
       void putObsoleteTombstone(LanSyncEntityTombstoneEntry entry) {
-        final dedupeKey =
-            '${entry.entityType}|${normalizeMapNameKey(entry.mapName)}|${entry.entityKey}';
+        final dedupeKey = LanSyncStoreCodec.disambiguatedEntityTombstoneKey(
+          entry.entityType,
+          entry.entityKey,
+          entry.mapName,
+        );
         final existing = tombstonesByKey[dedupeKey];
         if (existing == null || entry.deletedAt > existing.deletedAt) {
           tombstonesByKey[dedupeKey] = entry;
@@ -1331,7 +1203,10 @@ class PackageImportEntityUpserter {
 
       for (final record in preMergeObsoleteRecords) {
         final finalSurvivor = resolveFinalTagTarget(record.survivor);
-        if (record.oldUuid == finalSurvivor.tagUuid.trim()) continue;
+        if (normalizeTagUuid(record.oldUuid) ==
+            normalizeTagUuid(finalSurvivor.tagUuid)) {
+          continue;
+        }
         var mapName = mapNameById[record.mapId] ?? '';
         if (mapName.isEmpty) {
           final map = mapByIdCache[record.mapId] ??=
@@ -1361,38 +1236,66 @@ class PackageImportEntityUpserter {
         final deletedAreas = record.areas
             .where((a) => !survivingLayerIds.contains(a.layerId))
             .toList(growable: false);
-        final deletedAtMs = finalSurvivor.updatedAt.millisecondsSinceEpoch;
+        final areaTargetKeys = <String>[
+          for (final area in deletedAreas)
+            buildAreaTombstoneKey(
+              tagUuid: record.oldUuid,
+              layerName: area.layerName,
+            ),
+        ];
+        final strictlyAfterMs = <int>[
+          finalSurvivor.updatedAt.millisecondsSinceEpoch,
+          if (record.oldUpdatedAtMs > 0) record.oldUpdatedAtMs,
+          for (final area in record.areas)
+            if (area.updatedAtMs > 0) area.updatedAtMs,
+          if (tombstonesByKey[LanSyncStoreCodec.disambiguatedEntityTombstoneKey(
+            LanSyncEntityTombstoneType.tag,
+            record.oldUuid,
+            mapName,
+          )]
+              case final existingTagEntry?)
+            existingTagEntry.deletedAt,
+          for (final areaKey in areaTargetKeys)
+            if (tombstonesByKey[
+                    LanSyncStoreCodec.disambiguatedEntityTombstoneKey(
+              LanSyncEntityTombstoneType.area,
+              areaKey,
+              mapName,
+            )]
+                case final existingAreaEntry?)
+              existingAreaEntry.deletedAt,
+        ];
+        final deletedAtMs =
+            await LanSyncLocalStore().resolveMonotonicEntityTimestampMs(
+          candidateMs: DateTime.now().millisecondsSinceEpoch,
+          mapName: mapName,
+          strictlyAfterMs: strictlyAfterMs,
+          entityTypes: [
+            LanSyncEntityTombstoneType.tag,
+            if (areaTargetKeys.isNotEmpty) LanSyncEntityTombstoneType.area,
+          ],
+          entityKeys: [record.oldUuid, ...areaTargetKeys],
+        );
         putObsoleteTombstone(
-          LanSyncEntityTombstoneEntry(
-            entityType: LanSyncEntityTombstoneType.tag,
-            entityKey: record.oldUuid,
+          buildTagTombstoneEntry(
+            tagUuid: record.oldUuid,
+            tagName: record.oldName,
             mapName: mapName,
-            deletedAt: deletedAtMs,
-            payload: {
-              'tagUuid': record.oldUuid,
-              'tagName': record.oldName,
-              'dimension': record.oldDimension,
-              'colorValue': record.oldColorValue,
-              'deleteRelatedAreas': deletedAreas.isNotEmpty ||
-                  (record.wasArea && survivingLayerIds.isEmpty),
-            },
+            dimension: record.oldDimension,
+            colorValue: record.oldColorValue,
+            deleteRelatedAreas: deletedAreas.isNotEmpty ||
+                (record.wasArea && survivingLayerIds.isEmpty),
+            deletedAtMs: deletedAtMs,
           ),
         );
         for (final area in deletedAreas) {
           putObsoleteTombstone(
-            LanSyncEntityTombstoneEntry(
-              entityType: LanSyncEntityTombstoneType.area,
-              entityKey: buildAreaTombstoneKey(
-                tagUuid: record.oldUuid,
-                layerName: area.layerName,
-              ),
+            buildAreaTombstoneEntry(
+              tagUuid: record.oldUuid,
+              tagName: record.oldName,
               mapName: mapName,
-              deletedAt: deletedAtMs,
-              payload: {
-                'tagUuid': record.oldUuid,
-                'tagName': record.oldName,
-                'layerName': area.layerName,
-              },
+              layerName: area.layerName,
+              deletedAtMs: deletedAtMs,
             ),
           );
         }
@@ -1418,9 +1321,9 @@ class PackageImportEntityUpserter {
       if (tagIdByUuid.containsKey(scopedKey)) continue;
       final map = context.mapByName[ref.mapName];
       if (map == null) continue;
-      var local = context.findByMapAndUuid(map.id, ref.tagUuid) ??
-          tagsByMapAndUuid['${map.id}|${ref.tagUuid}'] ??
-          mergedTargetByMapAndOldUuid['${map.id}|${ref.tagUuid}'];
+      final normRefUuid = normalizeTagUuid(ref.tagUuid);
+      var local = context.findByMapAndUuid(map.id, normRefUuid) ??
+          mergedTargetByMapAndOldUuid['${map.id}|$normRefUuid'];
       if (local == null && !sharedTagScopedKeys.contains(scopedKey)) {
         final areaName = areaNameByScopedKey[scopedKey];
         if (areaName != null && areaName.isNotEmpty) {
@@ -1434,7 +1337,8 @@ class PackageImportEntityUpserter {
     }
 
     final changedTagIds = <int>{
-      ...toPut.map((e) => e.id),
+      for (final tag in toPut)
+        if (!timestampOnlyTagIds.contains(tag.id)) tag.id,
       for (final merge in tagMerges) merge.fromTag.id,
     };
     onChangedCount?.call(changedTagIds.length + toCreate.length);
@@ -1463,6 +1367,10 @@ class PackageImportEntityUpserter {
     final deleteAreaIds = <int>{};
     var extraNewCount = 0;
 
+    final normalizedSelectedTagUuids = selectedTagUuids
+        .map(normalizeTagUuid)
+        .where((e) => e.isNotEmpty)
+        .toSet();
     if (hasIncomingAreas) {
       final mapNames = <String>{};
       for (final area in preview.areas) {
@@ -1470,7 +1378,8 @@ class PackageImportEntityUpserter {
         if (!isMapNameAllowed(allowedMapNames, mapName)) {
           continue;
         }
-        if (selectedTagUuids.contains(area.tagUuid.trim()) &&
+        if (normalizedSelectedTagUuids
+                .contains(normalizeTagUuid(area.tagUuid)) &&
             mapName.isNotEmpty) {
           mapNames.add(mapName);
         }
@@ -1496,33 +1405,23 @@ class PackageImportEntityUpserter {
               .add((tagUuid: tagUuid, layerName: layerName));
         }
 
-        final dedupedShared = <String, PackageAreaData>{};
-        for (final area in preview.areas) {
-          final mapName = area.mapName.trim();
-          if (!isMapNameAllowed(allowedMapNames, mapName)) {
-            continue;
-          }
-          if (!selectedTagUuids.contains(area.tagUuid.trim())) continue;
-          final key =
-              '${scopedTagUuidKey(area.mapName, area.tagUuid)}|${area.layerName.trim().toLowerCase()}';
-          final previous = dedupedShared[key];
-          if (previous == null || area.updatedAt >= previous.updatedAt) {
-            dedupedShared[key] = area;
-          }
-        }
+        final dedupedShared = dedupePackageAreasByScopedLayer(
+          preview.areas,
+          allowedMapNames: allowedMapNames,
+          normalizedUsedUuids: normalizedSelectedTagUuids,
+        );
 
         final mergedCandidates = <String,
             ({
           PackageAreaData shared,
-          String scopedKey,
           GameMap map,
           Tag finalTag,
           MapLayer layer,
           bool hasResolution,
         })>{};
         for (final shared in dedupedShared.values) {
-          final scopedKey = scopedTagUuidKey(shared.mapName, shared.tagUuid);
-          final tagId = tagIdByUuid[scopedKey] ?? tagIdByUuid[shared.tagUuid];
+          final tagId = lookupScopedTagMapValue(
+              tagIdByUuid, shared.mapName, shared.tagUuid);
           if (tagId == null) continue;
           final map = mapByNormName[normalizeMapNameKey(shared.mapName)];
           if (map == null) continue;
@@ -1543,18 +1442,22 @@ class PackageImportEntityUpserter {
           }
           // 归并同地图同标签同层候选，防止不同源 UUID 映射至同一标签时重复插库
           final tripleKey = '${map.id}|$tagId|${layer.id}';
-          final hasResolution =
-              (areaResolutions[scopedKey] ?? areaResolutions[shared.tagUuid]) !=
-                  null;
+          final hasResolution = lookupScopedTagMapValue(
+                areaResolutions,
+                shared.mapName,
+                shared.tagUuid,
+              ) !=
+              null;
           final previous = mergedCandidates[tripleKey];
-          final shouldReplace = previous == null ||
-              shared.updatedAt > previous.shared.updatedAt ||
-              (shared.updatedAt == previous.shared.updatedAt &&
-                  !previous.hasResolution);
-          if (shouldReplace) {
+          if (shouldPreferSharedAreaCandidate(
+            candidate: shared,
+            previous: previous?.shared,
+            targetTagUuid: finalTag.tagUuid,
+            candidateHasResolution: hasResolution,
+            previousHasResolution: previous?.hasResolution ?? false,
+          )) {
             mergedCandidates[tripleKey] = (
               shared: shared,
-              scopedKey: scopedKey,
               map: map,
               finalTag: finalTag,
               layer: layer,
@@ -1565,7 +1468,6 @@ class PackageImportEntityUpserter {
 
         for (final candidate in mergedCandidates.values) {
           final shared = candidate.shared;
-          final scopedKey = candidate.scopedKey;
           final map = candidate.map;
           final finalTag = candidate.finalTag;
           final tagId = finalTag.id;
@@ -1598,17 +1500,16 @@ class PackageImportEntityUpserter {
             continue;
           }
 
-          sameLayer.sort((a, b) {
-            if (a.updatedAt.isAfter(b.updatedAt)) return -1;
-            if (a.updatedAt.isBefore(b.updatedAt)) return 1;
-            return b.id.compareTo(a.id);
-          });
-          final target = sameLayer.first;
-          final resolution =
-              areaResolutions[scopedKey] ?? areaResolutions[shared.tagUuid];
+          final target = selectLatestMapArea(sameLayer);
+          final resolution = lookupScopedTagMapValue(
+            areaResolutions,
+            shared.mapName,
+            shared.tagUuid,
+          );
           final isEquivalent = isSharedAreaGeometryEquivalent(target, shared);
           if (isEquivalent) {
-            if (resolution != ImportAreaConflictResolution.keepLocal &&
+            if (preview.packageType == packageTypeLanSync &&
+                resolution != ImportAreaConflictResolution.keepLocal &&
                 shared.updatedAt > target.updatedAt.millisecondsSinceEpoch) {
               target.updatedAt = readSafeDateTimeFromMs(shared.updatedAt);
               putAreas.add(target);
@@ -1618,8 +1519,8 @@ class PackageImportEntityUpserter {
                 countAsChange: sameLayer.length > 1,
               ));
               recordRestoredBuiltinArea(map.id, finalTag, layer);
-              for (final duplicate in sameLayer.skip(1)) {
-                deleteAreaIds.add(duplicate.id);
+              for (final duplicate in sameLayer) {
+                if (duplicate.id != target.id) deleteAreaIds.add(duplicate.id);
               }
             }
             continue;
@@ -1646,8 +1547,8 @@ class PackageImportEntityUpserter {
           putAreas.add(target);
           phase1Entries.add((area: target, isNew: false, countAsChange: true));
           recordRestoredBuiltinArea(map.id, finalTag, layer);
-          for (final duplicate in sameLayer.skip(1)) {
-            deleteAreaIds.add(duplicate.id);
+          for (final duplicate in sameLayer) {
+            if (duplicate.id != target.id) deleteAreaIds.add(duplicate.id);
           }
         }
 
@@ -1656,8 +1557,9 @@ class PackageImportEntityUpserter {
             if (putAreas.isNotEmpty) {
               await isar.mapAreas.putAll(putAreas);
             }
-            for (final id in deleteAreaIds) {
-              await isar.mapAreas.delete(id);
+            if (deleteAreaIds.isNotEmpty) {
+              await isar.mapAreas
+                  .deleteAll(deleteAreaIds.toList(growable: false));
             }
           });
           for (final entry in phase1Entries) {

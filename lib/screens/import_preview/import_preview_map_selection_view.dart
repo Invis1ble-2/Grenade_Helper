@@ -4,6 +4,7 @@ import 'package:isar_community/isar.dart';
 import '../../models.dart';
 import '../../services/data/package_sync_helpers.dart';
 import '../../services/data_service.dart';
+import '../../utils/isar_lifecycle_guards.dart';
 import '../../widgets/map_icon.dart';
 import 'import_preview_items.dart';
 
@@ -30,20 +31,24 @@ class ImportPreviewMapSelectionView extends StatelessWidget {
       appBar: AppBar(title: const Text('选择地图')),
       body: Column(
         children: [
-          LegacyPackageNoticeBanner(visible: preview.isLegacyPackage),
           Expanded(
             child: ListView.builder(
               padding: const EdgeInsets.all(16),
-              itemCount: preview.mapNames.length,
+              itemCount:
+                  preview.mapNames.length + (preview.isLegacyPackage ? 1 : 0),
               itemBuilder: (context, index) {
+                if (preview.isLegacyPackage) {
+                  if (index == 0) {
+                    return const LegacyPackageNoticeBanner(
+                      visible: true,
+                      margin: EdgeInsets.only(bottom: 12),
+                    );
+                  }
+                  index -= 1;
+                }
                 final mapName = preview.mapNames[index];
                 final targetMapKey = normalizeMapNameKey(mapName);
-                var count = 0;
-                for (final entry in preview.grenadesByMap.entries) {
-                  if (normalizeMapNameKey(entry.key) == targetMapKey) {
-                    count += entry.value.length;
-                  }
-                }
+                final count = grenadesForNormalizedMap(preview, mapName).length;
                 final tombstoneCount = preview.grenadeTombstones
                     .where(
                       (item) =>
@@ -63,8 +68,8 @@ class ImportPreviewMapSelectionView extends StatelessWidget {
                         .filter()
                         .nameEqualTo(mapName.trim(), caseSensitive: false)
                         .findFirstSync();
-                  } on IsarError {
-                    if (isar.isOpen) rethrow;
+                  } on IsarError catch (e) {
+                    if (!isClosedIsarError(e, isar)) rethrow;
                   }
                 }
                 var packageIconPath = '';

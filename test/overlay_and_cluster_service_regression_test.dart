@@ -2501,7 +2501,8 @@ void main() {
       const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
       const winChannel = MethodChannel('window_manager');
       const trayChannel = MethodChannel('tray_manager');
-      const screenChannel = MethodChannel('dev.leanflutter.plugins/screen_retriever');
+      const screenChannel =
+          MethodChannel('dev.leanflutter.plugins/screen_retriever');
       final tmpDir = await Directory.systemTemp.createTemp('gh_r43_win_focus_');
 
       var throwOnIsFocused = false;
@@ -2953,7 +2954,8 @@ void main() {
       });
 
       final gameMap = GameMap(name: 'Mirage', iconPath: '', backgroundPath: '');
-      final layer = MapLayer(name: 'Default', assetPath: 'assets/m.png', sortOrder: 0);
+      final layer =
+          MapLayer(name: 'Default', assetPath: 'assets/m.png', sortOrder: 0);
       final g1 = Grenade(
         title: 'Initial Smoke',
         type: GrenadeType.smoke,
@@ -3022,7 +3024,8 @@ void main() {
       );
     });
 
-    test('R58-3 OverlayStateService.setOverlaySize 在异步期间 dispose 不触发 notifyListeners',
+    test(
+        'R58-3 OverlayStateService.setOverlaySize 在异步期间 dispose 不触发 notifyListeners',
         () async {
       TestWidgetsFlutterBinding.ensureInitialized();
       const channel = MethodChannel('window_manager');
@@ -3072,6 +3075,175 @@ void main() {
       expect(setSizeCalls, 1);
       expect(notifyCount, 0);
     });
+
+    test(
+      'R11-1a OverlayIpcServer.clearActiveMap 带 owner 时不会误清后续实例激活状态',
+      () async {
+        TestWidgetsFlutterBinding.ensureInitialized();
+        await _initIsarCoreForOverlayTest();
+        SharedPreferences.setMockInitialValues({});
+
+        const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+        final tempDir =
+            await Directory.systemTemp.createTemp('gh_r11_1a_overlay_');
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(
+                pathChannel, (call) async => tempDir.path);
+        SettingsService.debugIsDesktopOverride = true;
+
+        final isar = await Isar.open(
+          [
+            GameMapSchema,
+            MapLayerSchema,
+            GrenadeSchema,
+            GrenadeStepSchema,
+            StepMediaSchema,
+            ImportHistorySchema,
+            ImpactGroupSchema,
+            FavoriteFolderSchema,
+            TagSchema,
+            GrenadeTagSchema,
+            MapAreaSchema,
+          ],
+          directory: tempDir.path,
+          name: 'r11_1a_ipc_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        final settings = SettingsService();
+        await settings.init();
+        final ipcServer = OverlayIpcServer(
+          isar: isar,
+          settingsService: settings,
+        );
+        WebSocket? ws;
+        StreamSubscription<dynamic>? wsSub;
+        addTearDown(() async {
+          await wsSub?.cancel();
+          await ws?.close().catchError((Object _) {});
+          await ipcServer.dispose();
+          SettingsService.debugIsDesktopOverride = null;
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(pathChannel, null);
+          if (isar.isOpen) {
+            await isar.close(deleteFromDisk: true);
+          }
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+
+        final mapA = GameMap(name: 'Mirage', iconPath: '', backgroundPath: '');
+        final layerA =
+            MapLayer(name: 'Default', assetPath: 'assets/m.png', sortOrder: 0);
+        final mapB = GameMap(name: 'Inferno', iconPath: '', backgroundPath: '');
+        final layerB =
+            MapLayer(name: 'Default', assetPath: 'assets/i.png', sortOrder: 0);
+        await isar.writeTxn(() async {
+          await isar.gameMaps.putAll([mapA, mapB]);
+          await isar.mapLayers.putAll([layerA, layerB]);
+          layerA.map.value = mapA;
+          layerB.map.value = mapB;
+          await layerA.map.save();
+          await layerB.map.save();
+        });
+
+        final info = await ipcServer.startServerForTesting();
+        ws = await WebSocket.connect(
+          'ws://127.0.0.1:${info.port}/?token=${info.token}',
+        );
+        final events = <Map<String, dynamic>>[];
+        wsSub = ws.listen((raw) {
+          if (raw is! String) return;
+          final decoded = jsonDecode(raw);
+          if (decoded is Map<String, dynamic>) {
+            events.add(decoded);
+          }
+        });
+
+        Future<void> waitUntil(
+          bool Function() predicate, {
+          String reason = '等待 IPC 消息超时',
+        }) async {
+          final deadline = DateTime.now().add(const Duration(seconds: 3));
+          while (!predicate()) {
+            if (DateTime.now().isAfter(deadline)) {
+              fail(reason);
+            }
+            await Future<void>.delayed(const Duration(milliseconds: 15));
+          }
+        }
+
+        await waitUntil(() => events.any((e) => e['cmd'] == 'init'));
+
+        final ownerA = Object();
+        final ownerB = Object();
+        ipcServer.setActiveMap(mapA, layerA, owner: ownerA);
+        await waitUntil(
+          () => events.any(
+            (e) =>
+                e['cmd'] == 'set_map_snapshot' &&
+                (e['args'] as Map?)?['mapName'] == 'Mirage',
+          ),
+        );
+
+        ipcServer.setActiveMap(mapB, layerB, owner: ownerB);
+        await waitUntil(
+          () => events.any(
+            (e) =>
+                e['cmd'] == 'set_map_snapshot' &&
+                (e['args'] as Map?)?['mapName'] == 'Inferno',
+          ),
+        );
+
+        // 旧归属方注销不应清除已切换为 Inferno 的激活地图与监听
+        ipcServer.clearActiveMap(owner: ownerA);
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+        expect(events.where((e) => e['cmd'] == 'clear_map'), isEmpty);
+
+        final addedB = Grenade(
+          title: 'Inferno B烟',
+          type: GrenadeType.smoke,
+          team: TeamType.all,
+          xRatio: 0.4,
+          yRatio: 0.4,
+        );
+        await isar.writeTxn(() async {
+          await isar.grenades.put(addedB);
+          addedB.layer.value = layerB;
+          await addedB.layer.save();
+        });
+        await waitUntil(
+          () => events.any(
+            (e) =>
+                e['cmd'] == 'set_map_snapshot' &&
+                (e['args'] as Map?)?['mapName'] == 'Inferno' &&
+                ((e['args'] as Map?)?['grenades'] as List?)?.length == 1,
+          ),
+        );
+
+        // 匹配当前归属方或无参调用应正常清空激活地图
+        ipcServer.clearActiveMap(owner: ownerB);
+        await waitUntil(
+          () => events.where((e) => e['cmd'] == 'clear_map').length == 1,
+        );
+
+        ipcServer.setActiveMap(mapB, layerB, owner: ownerB);
+        await waitUntil(
+          () =>
+              events
+                  .where(
+                    (e) =>
+                        e['cmd'] == 'set_map_snapshot' &&
+                        (e['args'] as Map?)?['mapName'] == 'Inferno',
+                  )
+                  .length >=
+              3,
+        );
+        ipcServer.clearActiveMap();
+        await waitUntil(
+          () => events.where((e) => e['cmd'] == 'clear_map').length == 2,
+        );
+      },
+    );
   });
 }
 

@@ -4,7 +4,7 @@ import 'dart:ui';
 
 import '../../widgets/square_brush.dart';
 
-const double _defaultBrushRatio = 0.018;
+const double kDefaultParsedAreaBrushRatio = 0.018;
 const double _minBrushRatio = 0.004;
 const double _maxBrushRatio = 0.08;
 
@@ -205,8 +205,9 @@ bool _hasSurvivingStrokeSample(
     return _hasSurvivingPointAlongLongestEdge(points, hitsRemaining, step);
   }
 
-  final rawRadius =
-      stroke.widthRatio.isFinite ? stroke.widthRatio / 2 : _defaultBrushRatio / 2;
+  final rawRadius = stroke.widthRatio.isFinite
+      ? stroke.widthRatio / 2
+      : kDefaultParsedAreaBrushRatio / 2;
   final radius = rawRadius.clamp(_minBrushRatio / 2, _maxBrushRatio / 2);
   final diag = stroke.isSquare ? 1.0 : 0.70710678;
   final directions = <Offset>[
@@ -352,7 +353,7 @@ AreaStrokeData? _parseAreaStrokeItem(dynamic stroke) {
             ? _normalizeWidthRatio(rawWidthRatio)
             : (rawStrokeWidth != null
                 ? (rawStrokeWidth / 800.0)
-                : _defaultBrushRatio))
+                : kDefaultParsedAreaBrushRatio))
         .clamp(_minBrushRatio, _maxBrushRatio);
 
     return AreaStrokeData(
@@ -369,7 +370,7 @@ AreaStrokeData? _parseAreaStrokeItem(dynamic stroke) {
     if (points.isEmpty) return null;
     return AreaStrokeData(
       points: points,
-      widthRatio: _defaultBrushRatio,
+      widthRatio: kDefaultParsedAreaBrushRatio,
       isEraser: false,
     );
   }
@@ -387,11 +388,8 @@ AreaStrokeData? _parseAreaStrokeItem(dynamic stroke) {
 }
 
 double? _safePositiveDouble(dynamic value) {
-  if (value is num) {
-    final d = value.toDouble();
-    if (d.isFinite && d > 0) return d;
-  }
-  return null;
+  final d = _safeFiniteDouble(value);
+  return (d != null && d > 0) ? d : null;
 }
 
 double? _safeFiniteDouble(dynamic value) {
@@ -421,20 +419,15 @@ List<Offset> _parseStrokePoints(List raw, {bool isDeltaPacked = false}) {
 
   final points = <Offset>[];
   for (final p in raw) {
-    if (p is Map) {
-      final x = _safeFiniteDouble(p['x']);
-      final y = _safeFiniteDouble(p['y']);
-      if (x != null && y != null) {
-        points.add(Offset(x, y));
-      }
-      continue;
-    }
-    if (p is List && p.length >= 2) {
-      final x = _safeFiniteDouble(p[0]);
-      final y = _safeFiniteDouble(p[1]);
-      if (x != null && y != null) {
-        points.add(Offset(x, y));
-      }
+    final (rawX, rawY) = switch (p) {
+      Map() => (p['x'], p['y']),
+      List() when p.length >= 2 => (p[0], p[1]),
+      _ => (null, null),
+    };
+    final x = _safeFiniteDouble(rawX);
+    final y = _safeFiniteDouble(rawY);
+    if (x != null && y != null) {
+      points.add(Offset(x, y));
     }
   }
   return points;
@@ -456,7 +449,6 @@ List<Offset> _parseFlatNumericPoints(
     if (isDeltaPacked) {
       final dx = xVal / 1000.0;
       final dy = yVal / 1000.0;
-      if (!dx.isFinite || !dy.isFinite) continue;
       final nextX = x == null ? dx : x + dx;
       final nextY = y == null ? dy : y + dy;
       if (!nextX.isFinite || !nextY.isFinite) continue;
@@ -470,7 +462,6 @@ List<Offset> _parseFlatNumericPoints(
         px /= 1000.0;
         py /= 1000.0;
       }
-      if (!px.isFinite || !py.isFinite) continue;
       points.add(Offset(px, py));
     }
   }
@@ -486,9 +477,8 @@ bool _isPointOnStroke(Offset point, AreaStrokeData stroke) {
   }
   final rawWidth = (stroke.widthRatio.isFinite && stroke.widthRatio > 0)
       ? stroke.widthRatio
-      : _defaultBrushRatio;
-  final radius =
-      (rawWidth / 2).clamp(_minBrushRatio / 2, _maxBrushRatio / 2);
+      : kDefaultParsedAreaBrushRatio;
+  final radius = (rawWidth / 2).clamp(_minBrushRatio / 2, _maxBrushRatio / 2);
   if (stroke.isSquare) {
     for (int i = 0; i < points.length; i++) {
       final p = points[i];
@@ -512,7 +502,7 @@ bool _isPointOnStroke(Offset point, AreaStrokeData stroke) {
       if (dx * dx + dy * dy <= radiusSquared) return true;
     }
     if (i + 1 < points.length &&
-        _distanceSquaredToSegment(point, p, points[i + 1]) <= radiusSquared) {
+        distanceSquaredToSegment(point, p, points[i + 1]) <= radiusSquared) {
       return true;
     }
   }
@@ -568,7 +558,7 @@ bool _isPointInPolygon(Offset point, List<Offset> polygon) {
   return inside;
 }
 
-double _distanceSquaredToSegment(Offset p, Offset a, Offset b) {
+double distanceSquaredToSegment(Offset p, Offset a, Offset b) {
   if (!_isFiniteOffset(p) || !_isFiniteOffset(a) || !_isFiniteOffset(b)) {
     return double.infinity;
   }

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:flutter/widgets.dart';
 import 'package:isar_community/isar.dart';
 
 import '../models.dart';
@@ -288,40 +288,17 @@ class DataService {
         entityTombstones: entityTombstones,
       );
 
-  Future<List<Grenade>> loadGrenadesByUniqueIds(
-    Iterable<String> uniqueIds,
-  ) =>
-      _lanSyncBuilder.loadGrenadesByUniqueIds(uniqueIds);
-
   Future<Map<String, GrenadePreviewItem>>
       loadLocalGrenadePreviewItemsByUniqueIds(
     Iterable<String> uniqueIds,
   ) =>
           _lanSyncBuilder.loadLocalGrenadePreviewItemsByUniqueIds(uniqueIds);
 
-  Future<Map<String, Map<String, String>>> buildGrenadeDigestByMap({
-    required Set<String> mapKeys,
-  }) =>
-      _lanSyncBuilder.buildGrenadeDigestByMap(mapKeys: mapKeys);
-
   Future<void> exportSelectedGrenades(
     BuildContext context,
     List<Grenade> grenades,
   ) =>
       _exportEngine.exportSelectedGrenades(context, grenades);
-
-  Future<void> exportData(
-    BuildContext context, {
-    required int scopeType,
-    Grenade? singleGrenade,
-    GameMap? singleMap,
-  }) =>
-      _exportEngine.exportData(
-        context,
-        scopeType: scopeType,
-        singleGrenade: singleGrenade,
-        singleMap: singleMap,
-      );
 
   Future<ImportConflictBundle> collectTagConflicts(
     PackagePreviewResult preview,
@@ -357,8 +334,6 @@ class DataService {
         selectedUniqueIds,
         mode: mode,
       );
-
-  Future<String> importData() => _importApplier.importData();
 
   Future<String> importFromPath(String filePath) =>
       _importApplier.importFromPath(filePath);

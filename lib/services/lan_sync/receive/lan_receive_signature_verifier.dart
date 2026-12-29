@@ -3,6 +3,27 @@ import 'dart:math' as math;
 
 import '../lan_sync_auth.dart';
 
+// 已解析的局域网签名请求头结构
+class ParsedLanSignedHeaders {
+  final String? error;
+  final String peerId;
+  final String tsRaw;
+  final String nonce;
+  final String bodyShaHeader;
+  final String sign;
+  final int nowMs;
+
+  const ParsedLanSignedHeaders({
+    this.error,
+    this.peerId = '',
+    this.tsRaw = '',
+    this.nonce = '',
+    this.bodyShaHeader = '',
+    this.sign = '',
+    this.nowMs = 0,
+  });
+}
+
 /// 局域网上传请求的 HMAC 签名与防重放校验器
 class LanReceiveSignatureVerifier {
   static const Duration _maxClockSkew = Duration(minutes: 5);
@@ -24,46 +45,22 @@ class LanReceiveSignatureVerifier {
     return (value: values.first, duplicate: false);
   }
 
-  static ({
-    String? error,
-    String peerId,
-    String tsRaw,
-    String nonce,
-    String bodyShaHeader,
-    String sign,
-    int nowMs,
-  }) parseSignedHeaders(
+  static ParsedLanSignedHeaders parseSignedHeaders(
     HttpHeaders headers, {
     int? verifiedAtMs,
   }) {
-    const empty = (
-      error: null,
-      peerId: '',
-      tsRaw: '',
-      nonce: '',
-      bodyShaHeader: '',
-      sign: '',
-      nowMs: 0,
-    );
     final peerIdHeader = readSingleHeader(headers, 'x-lan-peer-id');
     final tsHeader = readSingleHeader(headers, 'x-lan-ts');
     final nonceHeader = readSingleHeader(headers, 'x-lan-nonce');
     final bodyShaRaw = readSingleHeader(headers, 'x-lan-body-sha256');
     final signRaw = readSingleHeader(headers, 'x-lan-sign');
+
     if (peerIdHeader.duplicate ||
         tsHeader.duplicate ||
         nonceHeader.duplicate ||
         bodyShaRaw.duplicate ||
         signRaw.duplicate) {
-      return (
-        error: 'duplicate_signature_headers',
-        peerId: empty.peerId,
-        tsRaw: empty.tsRaw,
-        nonce: empty.nonce,
-        bodyShaHeader: empty.bodyShaHeader,
-        sign: empty.sign,
-        nowMs: empty.nowMs,
-      );
+      return const ParsedLanSignedHeaders(error: 'duplicate_signature_headers');
     }
 
     final peerId = peerIdHeader.value?.trim() ?? '';
@@ -76,44 +73,32 @@ class LanReceiveSignatureVerifier {
         nonce.isEmpty ||
         bodyShaHeader.isEmpty ||
         sign.isEmpty) {
-      return (
+      return ParsedLanSignedHeaders(
         error: 'missing_signature_headers',
         peerId: peerId,
         tsRaw: tsRaw,
         nonce: nonce,
         bodyShaHeader: bodyShaHeader,
         sign: sign,
-        nowMs: 0,
       );
     }
 
     final ts = int.tryParse(tsRaw);
     if (ts == null) {
-      return (
+      return ParsedLanSignedHeaders(
         error: 'invalid_timestamp',
         peerId: peerId,
         tsRaw: tsRaw,
         nonce: nonce,
         bodyShaHeader: bodyShaHeader,
         sign: sign,
-        nowMs: 0,
       );
     }
     final now = verifiedAtMs ?? DateTime.now().millisecondsSinceEpoch;
-    if ((now - ts).abs() > _maxClockSkew.inMilliseconds) {
-      return (
-        error: 'timestamp_out_of_range',
-        peerId: peerId,
-        tsRaw: tsRaw,
-        nonce: nonce,
-        bodyShaHeader: bodyShaHeader,
-        sign: sign,
-        nowMs: now,
-      );
-    }
-
-    return (
-      error: null,
+    return ParsedLanSignedHeaders(
+      error: (now - ts).abs() > _maxClockSkew.inMilliseconds
+          ? 'timestamp_out_of_range'
+          : null,
       peerId: peerId,
       tsRaw: tsRaw,
       nonce: nonce,
@@ -126,22 +111,6 @@ class LanReceiveSignatureVerifier {
   void _cleanupNonceCache(int nowMs) {
     final expiryBefore = nowMs - _nonceTtl.inMilliseconds;
     _nonceSeenAt.removeWhere((_, ts) => ts < expiryBefore);
-  }
-
-  String? verifyUploadSignature({
-    required String method,
-    required String path,
-    required List<int> bodyBytes,
-    required HttpHeaders headers,
-    required Map<String, String> trustedPeerSecrets,
-  }) {
-    return verifyUploadSignatureWithBodyHash(
-      method: method,
-      path: path,
-      actualBodySha256Hex: LanSyncAuth.sha256Hex(bodyBytes),
-      headers: headers,
-      trustedPeerSecrets: trustedPeerSecrets,
-    );
   }
 
   String? verifyUploadSignatureWithBodyHash({

@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart' show debugPrint;
+import 'package:flutter/foundation.dart' show VoidCallback, debugPrint;
 
 import '../models/overlay_snapshot.dart';
 
@@ -10,7 +10,6 @@ typedef OverlayCommandHandler = FutureOr<void> Function(
   String command,
   Map<String, dynamic>? args,
 );
-typedef VoidCallback = void Function();
 
 // 悬浮窗子进程侧 WebSocket IPC 客户端
 class OverlayIpcClient {
@@ -22,8 +21,7 @@ class OverlayIpcClient {
   WebSocket? _socket;
   OverlayCommandHandler? _onCommand;
   final List<(String, Map<String, dynamic>?)> _pendingCommands = [];
-  bool _isReplaying = false;
-  bool _drainScheduled = false;
+  bool _draining = false;
   bool _closed = false;
   bool _disconnectNotified = false;
   VoidCallback? onDisconnected;
@@ -166,18 +164,15 @@ class OverlayIpcClient {
   }
 
   void _scheduleDrain() {
-    if (_closed || _isReplaying || _drainScheduled) return;
-    _drainScheduled = true;
+    if (_closed || _draining) return;
+    _draining = true;
     unawaited(_drainPendingCommands());
   }
 
   Future<void> _drainPendingCommands() async {
-    if (_isReplaying) return;
-    _isReplaying = true;
     try {
       // 让出当前同步执行栈，避免阻塞 onCommand setter 赋值
       await Future<void>.value();
-      _drainScheduled = false;
       while (!_closed && _pendingCommands.isNotEmpty && _onCommand != null) {
         final handler = _onCommand!;
         final (cmd, args) = _pendingCommands.removeAt(0);
@@ -189,11 +184,7 @@ class OverlayIpcClient {
         }
       }
     } finally {
-      _drainScheduled = false;
-      _isReplaying = false;
-      if (!_closed && _pendingCommands.isNotEmpty && _onCommand != null) {
-        _scheduleDrain();
-      }
+      _draining = false;
     }
   }
 

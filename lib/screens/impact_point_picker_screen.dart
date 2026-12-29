@@ -1,11 +1,13 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:isar_community/isar.dart';
 import 'package:photo_view/photo_view.dart';
 
 import '../models.dart';
 import '../providers.dart';
+import '../utils/dialog_route_guards.dart';
+import '../utils/isar_lifecycle_guards.dart';
+import '../utils/map_canvas_geometry.dart';
 import '../widgets/path_image_provider.dart';
 import 'area_draw/area_draw_models.dart';
 import 'impact_picker/impact_picker_painters.dart';
@@ -60,7 +62,7 @@ class _ImpactPointPickerScreenState
   late final Offset _fixedPoint;
   MapLayer? _layer;
   bool _isLoadingLayer = true;
-  bool _isClosing = false;
+  final _closeGuard = DialogCloseGuard();
   List<DrawStroke> _drawingStrokes = const [];
 
   bool get _throwMode =>
@@ -119,14 +121,13 @@ class _ImpactPointPickerScreenState
   }
 
   Future<void> _loadLayer() async {
-    Isar? activeIsar;
     try {
       final isar = ref.read(isarProvider);
-      activeIsar = isar;
-      if (!isar.isOpen) return;
-      _layer = await isar.mapLayers.get(widget.layerId);
-    } on IsarError {
-      if (activeIsar?.isOpen ?? false) rethrow;
+      _layer = await runIsarGuarded<MapLayer?>(
+        isar,
+        () => isar.mapLayers.get(widget.layerId),
+        onClosed: () => null,
+      );
     } finally {
       if (mounted) {
         setState(() => _isLoadingLayer = false);
@@ -134,22 +135,9 @@ class _ImpactPointPickerScreenState
     }
   }
 
-  Offset? _getLocalPosition(Offset globalPosition) {
-    final RenderBox? box =
-        _stackKey.currentContext?.findRenderObject() as RenderBox?;
-    if (box == null) return null;
-
-    final localPosition = box.globalToLocal(globalPosition);
-    final size = box.size;
-    final bounds = computePickerImageBounds(size.width, size.height);
-    if (bounds.width <= 0 || bounds.height <= 0) return null;
-    final tapX = localPosition.dx - bounds.offsetX;
-    final tapY = localPosition.dy - bounds.offsetY;
-    return Offset(tapX / bounds.width, tapY / bounds.height);
-  }
-
   void _handleTap(TapUpDetails details) {
-    final localRatio = _getLocalPosition(details.globalPosition);
+    final localRatio =
+        globalPositionToSquareRatio(_stackKey, details.globalPosition);
     if (localRatio == null) return;
 
     if (localRatio.dx < 0 ||
@@ -158,40 +146,19 @@ class _ImpactPointPickerScreenState
         localRatio.dy > 1) {
       return;
     }
-    if (_throwMode &&
-        isZeroLengthPointPair(
-          _fixedPoint.dx,
-          _fixedPoint.dy,
-          localRatio.dx,
-          localRatio.dy,
-        )) {
+    if (isZeroLengthPointPair(
+      _fixedPoint.dx,
+      _fixedPoint.dy,
+      localRatio.dx,
+      localRatio.dy,
+    )) {
+      final overlapMessage = _throwMode
+          ? '投掷点不能与爆点重合，请选择其他位置'
+          : (widget.wallbangLineMode
+              ? '穿线终点不能与穿点重合，请选择其他方位'
+              : '爆点不能与投掷点重合，请选择其他位置');
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('投掷点不能与爆点重合，请选择其他位置')),
-      );
-      return;
-    }
-    if (widget.wallbangLineMode &&
-        isZeroLengthPointPair(
-          widget.throwX,
-          widget.throwY,
-          localRatio.dx,
-          localRatio.dy,
-        )) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('穿线终点不能与穿点重合，请选择其他方位')),
-      );
-      return;
-    }
-    if (!_throwMode &&
-        !widget.wallbangLineMode &&
-        isZeroLengthPointPair(
-          widget.throwX,
-          widget.throwY,
-          localRatio.dx,
-          localRatio.dy,
-        )) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('爆点不能与投掷点重合，请选择其他位置')),
+        SnackBar(content: Text(overlapMessage)),
       );
       return;
     }
@@ -202,14 +169,10 @@ class _ImpactPointPickerScreenState
     });
   }
 
-  bool _canClose() =>
-      mounted && !_isClosing && (ModalRoute.of(context)?.isCurrent ?? true);
-
   void _confirmSelection() {
-    if (!_canClose()) return;
+    if (!_closeGuard.canClose(context)) return;
     if (_selectedX != null && _selectedY != null) {
-      _isClosing = true;
-      Navigator.pop(context, Offset(_selectedX!, _selectedY!));
+      _closeGuard.pop(context, Offset(_selectedX!, _selectedY!));
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -218,41 +181,6 @@ class _ImpactPointPickerScreenState
               : '请先点击地图选择$_targetName位置'),
         ),
       );
-    }
-  }
-
-  void _handleMouseWheelZoom(PointerScrollEvent event, Size viewportSize) {
-    final double scrollDelta = event.scrollDelta.dy;
-    if (scrollDelta == 0) return;
-
-    final double zoomFactor = scrollDelta > 0 ? 0.9 : 1.1;
-    final double currentScale = _photoViewController.scale ?? 1.0;
-    final Offset currentPosition = _photoViewController.position;
-
-    final double newScale =
-        (currentScale * zoomFactor).clamp(_minZoomScale, _maxZoomScale);
-
-    if ((newScale - currentScale).abs() < 0.0001) return;
-
-    final Offset viewportCenter = viewportSize.center(Offset.zero);
-    final Offset cursorPosition = event.localPosition - viewportCenter;
-    final double scaleRatio = newScale / currentScale;
-    final Offset newPosition =
-        cursorPosition * (1 - scaleRatio) + currentPosition * scaleRatio;
-
-    _photoViewController.updateMultiple(
-      scale: newScale,
-      position: newPosition,
-    );
-  }
-
-  Color _getTypeColor() {
-    switch (widget.grenadeType) {
-      case GrenadeType.molotov:
-        return Colors.orange;
-      case GrenadeType.smoke:
-      default:
-        return Colors.white;
     }
   }
 
@@ -276,12 +204,9 @@ class _ImpactPointPickerScreenState
       return Scaffold(
         appBar: AppBar(
           leading: BackButton(
-            onPressed: () async {
-              if (!_canClose()) return;
-              _isClosing = true;
-              final popped = await Navigator.maybePop(context);
-              if (!popped && mounted) {
-                _isClosing = false;
+            onPressed: () {
+              if (Navigator.of(context).canPop()) {
+                _closeGuard.pop(context);
               }
             },
           ),
@@ -294,17 +219,18 @@ class _ImpactPointPickerScreenState
 
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
+    final showUpperOnLower = ref.watch(showUpperFloorOnLowerProvider);
+    final underlayPath = resolveDualFloorUnderlayPath(
+      enabled: showUpperOnLower,
+      currentLayer: _layer,
+    );
 
     return Scaffold(
       backgroundColor: theme.scaffoldBackgroundColor,
       appBar: AppBar(
         leading: IconButton(
           icon: const Icon(Icons.close),
-          onPressed: () {
-            if (!_canClose()) return;
-            _isClosing = true;
-            Navigator.pop(context);
-          },
+          onPressed: () => _closeGuard.pop(context),
         ),
         title: Text(_resolveAppBarTitle()),
         centerTitle: true,
@@ -334,9 +260,7 @@ class _ImpactPointPickerScreenState
                   }
                   if (_photoViewDetached) {
                     _photoViewDetached = false;
-                    // 重挂前复位控制器并同步 prevValue，避免首帧沿用旧缩放
-                    _photoViewController.reset();
-                    _photoViewController.prevValue = _photoViewController.value;
+                    resetPhotoViewOnReattach(_photoViewController);
                   }
                   final imageBounds = computePickerImageBounds(
                       constraints.maxWidth, constraints.maxHeight);
@@ -346,14 +270,21 @@ class _ImpactPointPickerScreenState
                   return Listener(
                     onPointerSignal: (event) {
                       if (event is PointerScrollEvent) {
-                        _handleMouseWheelZoom(event, viewportSize);
+                        handlePhotoViewWheelZoom(
+                          _photoViewController,
+                          event,
+                          viewportSize,
+                          minScaleMultiplier: _minZoomScale,
+                          maxScaleMultiplier: _maxZoomScale,
+                        );
                       }
                     },
                     child: PhotoView.customChild(
                       controller: _photoViewController,
                       backgroundDecoration:
                           const BoxDecoration(color: Colors.black),
-                      minScale: PhotoViewComputedScale.contained * _minZoomScale,
+                      minScale:
+                          PhotoViewComputedScale.contained * _minZoomScale,
                       maxScale: PhotoViewComputedScale.covered * _maxZoomScale,
                       initialScale: PhotoViewComputedScale.contained,
                       child: StreamBuilder<PhotoViewControllerValue>(
@@ -368,7 +299,12 @@ class _ImpactPointPickerScreenState
                             children: [
                               GestureDetector(
                                 onTapUp: widget.readOnly ? null : _handleTap,
-                                child: _buildLayerImage(constraints),
+                                child: ContainedLayerImage(
+                                  path: _layer!.assetPath,
+                                  underlayPath: underlayPath,
+                                  width: constraints.maxWidth,
+                                  height: constraints.maxHeight,
+                                ),
                               ),
                               ..._buildPickerLayers(imageBounds, markerScale),
                             ],
@@ -389,25 +325,6 @@ class _ImpactPointPickerScreenState
             ),
         ],
       ),
-    );
-  }
-
-  Widget _buildLayerImage(BoxConstraints constraints) {
-    final provider = imageProviderFromPath(_layer!.assetPath);
-    final fallback = Container(
-      width: constraints.maxWidth,
-      height: constraints.maxHeight,
-      color: Colors.black,
-    );
-    if (provider == null) {
-      return fallback;
-    }
-    return Image(
-      image: provider,
-      width: constraints.maxWidth,
-      height: constraints.maxHeight,
-      fit: BoxFit.contain,
-      errorBuilder: (_, __, ___) => fallback,
     );
   }
 
@@ -455,7 +372,7 @@ class _ImpactPointPickerScreenState
             child: CustomPaint(
               painter: ImpactAreaPainter(
                 strokes: _drawingStrokes,
-                color: _getTypeColor(),
+                color: resolveImpactDrawColor(widget.grenadeType),
                 imageBounds: imageBounds,
                 opacity: 0.6,
               ),
@@ -474,12 +391,12 @@ class _ImpactPointPickerScreenState
     if (!markerScale.isFinite || markerScale <= 0) {
       return const SizedBox.shrink();
     }
-    final start = resolveFinitePickerCanvasPoint(
+    final start = resolveFiniteSquareCanvasPoint(
       from.dx,
       from.dy,
       imageBounds,
     );
-    final end = resolveFinitePickerCanvasPoint(
+    final end = resolveFiniteSquareCanvasPoint(
       to.dx,
       to.dy,
       imageBounds,

@@ -10,7 +10,7 @@ abstract final class LanSyncStoreCodec {
     String entityType,
     String entityKey,
   ) {
-    return '${entityType.trim()}|${entityKey.trim()}';
+    return '${entityType.trim()}|${entityKey.trim().toLowerCase()}';
   }
 
   static String disambiguatedEntityTombstoneKey(
@@ -18,7 +18,7 @@ abstract final class LanSyncStoreCodec {
     String entityKey,
     String mapName,
   ) {
-    return '${entityType.trim()}|${mapName.trim().toLowerCase()}|${entityKey.trim()}';
+    return '${entityType.trim()}|${mapName.trim().toLowerCase()}|${entityKey.trim().toLowerCase()}';
   }
 
   static String scopedEntityTombstoneStorageKey(

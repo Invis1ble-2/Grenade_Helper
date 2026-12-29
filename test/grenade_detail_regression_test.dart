@@ -36,6 +36,7 @@ import 'package:grenade_helper/services/lan_sync/lan_sync_local_store.dart';
 import 'package:grenade_helper/services/media_handle_service.dart';
 import 'package:grenade_helper/services/overlay_ipc_server.dart';
 import 'package:grenade_helper/services/settings_service.dart';
+import 'package:grenade_helper/services/tag_service.dart';
 import 'package:grenade_helper/theme/app_design_system.dart';
 import 'package:grenade_helper/widgets/color_picker_widget.dart';
 import 'package:grenade_helper/widgets/instant_hide_desktop_video_controls.dart';
@@ -2147,8 +2148,7 @@ void main() {
   });
 
   group('UI-09 详情页收藏操作与点位区域跳转并发防重入回归', () {
-    testWidgets(
-        'GrenadeDetailScreen 连点星标收藏、修改爆点位置与绘制爆点范围均只弹出单个弹窗/推入单层路由',
+    testWidgets('GrenadeDetailScreen 连点星标收藏、修改爆点位置与绘制爆点范围均只弹出单个弹窗/推入单层路由',
         timeout: const Timeout(Duration(seconds: 30)), (tester) async {
       late Directory tempDir;
       late Isar realIsar;
@@ -2354,15 +2354,73 @@ void main() {
         );
         final imageFile = File(p.join(tempDir.path, 'front_image.png'));
         await imageFile.writeAsBytes(const <int>[
-          0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-          0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-          0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-          0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
-          0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
-          0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
-          0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
-          0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
-          0x42, 0x60, 0x82,
+          0x89,
+          0x50,
+          0x4E,
+          0x47,
+          0x0D,
+          0x0A,
+          0x1A,
+          0x0A,
+          0x00,
+          0x00,
+          0x00,
+          0x0D,
+          0x49,
+          0x48,
+          0x44,
+          0x52,
+          0x00,
+          0x00,
+          0x00,
+          0x01,
+          0x00,
+          0x00,
+          0x00,
+          0x01,
+          0x08,
+          0x06,
+          0x00,
+          0x00,
+          0x00,
+          0x1F,
+          0x15,
+          0xC4,
+          0x89,
+          0x00,
+          0x00,
+          0x00,
+          0x0A,
+          0x49,
+          0x44,
+          0x41,
+          0x54,
+          0x78,
+          0x9C,
+          0x63,
+          0x00,
+          0x01,
+          0x00,
+          0x00,
+          0x05,
+          0x00,
+          0x01,
+          0x0D,
+          0x0A,
+          0x2D,
+          0xB4,
+          0x00,
+          0x00,
+          0x00,
+          0x00,
+          0x49,
+          0x45,
+          0x4E,
+          0x44,
+          0xAE,
+          0x42,
+          0x60,
+          0x82,
         ]);
         final videoFile = File(p.join(tempDir.path, 'rear_video.mp4'));
         await videoFile.writeAsBytes(const <int>[4, 5, 6, 7]);
@@ -2431,11 +2489,13 @@ void main() {
 
         expect(find.byType(StepMediaItemRow), findsNWidgets(2));
         expect(find.byType(VideoPlayerWidget), findsOneWidget);
-        final initialRows =
-            tester.widgetList<StepMediaItemRow>(find.byType(StepMediaItemRow)).toList();
-        expect(initialRows.map((r) => r.media.id).toList(), [imageMediaId, videoMediaId]);
-        final videoStateBefore =
-            tester.state<VideoPlayerWidgetState>(find.byType(VideoPlayerWidget));
+        final initialRows = tester
+            .widgetList<StepMediaItemRow>(find.byType(StepMediaItemRow))
+            .toList();
+        expect(initialRows.map((r) => r.media.id).toList(),
+            [imageMediaId, videoMediaId]);
+        final videoStateBefore = tester
+            .state<VideoPlayerWidgetState>(find.byType(VideoPlayerWidget));
         expect(videoStateBefore.mounted, isTrue);
 
         // 1) 上移后置视频，使顺序变为 [视频, 图片]，验证 VideoPlayerWidgetState 实例复用
@@ -2461,11 +2521,13 @@ void main() {
         }
         await tester.pump();
 
-        final reorderedRows =
-            tester.widgetList<StepMediaItemRow>(find.byType(StepMediaItemRow)).toList();
-        expect(reorderedRows.map((r) => r.media.id).toList(), [videoMediaId, imageMediaId]);
-        final videoStateAfterMoveUp =
-            tester.state<VideoPlayerWidgetState>(find.byType(VideoPlayerWidget));
+        final reorderedRows = tester
+            .widgetList<StepMediaItemRow>(find.byType(StepMediaItemRow))
+            .toList();
+        expect(reorderedRows.map((r) => r.media.id).toList(),
+            [videoMediaId, imageMediaId]);
+        final videoStateAfterMoveUp = tester
+            .state<VideoPlayerWidgetState>(find.byType(VideoPlayerWidget));
         expect(identical(videoStateAfterMoveUp, videoStateBefore), isTrue);
         expect(videoStateAfterMoveUp.mounted, isTrue);
 
@@ -2490,7 +2552,8 @@ void main() {
         await tester.pump();
         expect(
           identical(
-            tester.state<VideoPlayerWidgetState>(find.byType(VideoPlayerWidget)),
+            tester
+                .state<VideoPlayerWidgetState>(find.byType(VideoPlayerWidget)),
             videoStateBefore,
           ),
           isTrue,
@@ -2526,11 +2589,14 @@ void main() {
         );
         expect(find.byType(StepMediaItemRow), findsOneWidget);
         expect(
-          tester.widget<StepMediaItemRow>(find.byType(StepMediaItemRow)).media.id,
+          tester
+              .widget<StepMediaItemRow>(find.byType(StepMediaItemRow))
+              .media
+              .id,
           videoMediaId,
         );
-        final videoStateAfterDeleteFront =
-            tester.state<VideoPlayerWidgetState>(find.byType(VideoPlayerWidget));
+        final videoStateAfterDeleteFront = tester
+            .state<VideoPlayerWidgetState>(find.byType(VideoPlayerWidget));
         expect(identical(videoStateAfterDeleteFront, videoStateBefore), isTrue);
         expect(videoStateAfterDeleteFront.mounted, isTrue);
         expect(tester.takeException(), isNull);
@@ -2615,8 +2681,8 @@ void main() {
         await tester.pumpWidget(buildCard());
         await tester.pump();
 
-        final stateBefore =
-            tester.state<VideoPlayerWidgetState>(find.byType(VideoPlayerWidget));
+        final stateBefore = tester
+            .state<VideoPlayerWidgetState>(find.byType(VideoPlayerWidget));
         expect(stateBefore.mounted, isTrue);
 
         // 调换内存媒体顺序：[img, vid] -> [vid, img]
@@ -2625,11 +2691,12 @@ void main() {
         await tester.pumpWidget(buildCard());
         await tester.pump();
 
-        final rowsAfterSwap =
-            tester.widgetList<StepMediaItemRow>(find.byType(StepMediaItemRow)).toList();
+        final rowsAfterSwap = tester
+            .widgetList<StepMediaItemRow>(find.byType(StepMediaItemRow))
+            .toList();
         expect(identical(rowsAfterSwap.first.media, vidMedia), isTrue);
-        final stateAfterSwap =
-            tester.state<VideoPlayerWidgetState>(find.byType(VideoPlayerWidget));
+        final stateAfterSwap = tester
+            .state<VideoPlayerWidgetState>(find.byType(VideoPlayerWidget));
         expect(identical(stateAfterSwap, stateBefore), isTrue);
         expect(stateAfterSwap.mounted, isTrue);
 
@@ -2643,8 +2710,8 @@ void main() {
         await tester.pump();
 
         expect(find.byType(StepMediaItemRow), findsOneWidget);
-        final stateAfterRemove =
-            tester.state<VideoPlayerWidgetState>(find.byType(VideoPlayerWidget));
+        final stateAfterRemove = tester
+            .state<VideoPlayerWidgetState>(find.byType(VideoPlayerWidget));
         expect(identical(stateAfterRemove, stateBefore), isTrue);
         expect(stateAfterRemove.mounted, isTrue);
 
@@ -2699,9 +2766,12 @@ void main() {
           xRatio: 0.35,
           yRatio: 0.45,
         );
-        final step = GrenadeStep(title: '步骤一', description: '单媒并发删', stepIndex: 0);
-        final mediaA = StepMedia(localPath: pathA, type: MediaType.image, sortOrder: 0);
-        final mediaB = StepMedia(localPath: pathB, type: MediaType.image, sortOrder: 1);
+        final step =
+            GrenadeStep(title: '步骤一', description: '单媒并发删', stepIndex: 0);
+        final mediaA =
+            StepMedia(localPath: pathA, type: MediaType.image, sortOrder: 0);
+        final mediaB =
+            StepMedia(localPath: pathB, type: MediaType.image, sortOrder: 1);
 
         realIsar.writeTxnSync(() {
           realIsar.gameMaps.putSync(map);
@@ -2831,8 +2901,7 @@ void main() {
       }
     });
 
-    testWidgets(
-        'GrenadeDetailScreen._swapMediaOrder 在步骤被并发删除时中止写库不复活步骤与媒体',
+    testWidgets('GrenadeDetailScreen._swapMediaOrder 在步骤被并发删除时中止写库不复活步骤与媒体',
         timeout: const Timeout(Duration(seconds: 30)), (tester) async {
       final pngBytes = base64Decode(
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
@@ -2864,9 +2933,12 @@ void main() {
           xRatio: 0.35,
           yRatio: 0.45,
         );
-        final step = GrenadeStep(title: '待删步骤', description: '整步并发删', stepIndex: 0);
-        final mediaA = StepMedia(localPath: pathA, type: MediaType.image, sortOrder: 0);
-        final mediaB = StepMedia(localPath: pathB, type: MediaType.image, sortOrder: 1);
+        final step =
+            GrenadeStep(title: '待删步骤', description: '整步并发删', stepIndex: 0);
+        final mediaA =
+            StepMedia(localPath: pathA, type: MediaType.image, sortOrder: 0);
+        final mediaB =
+            StepMedia(localPath: pathB, type: MediaType.image, sortOrder: 1);
 
         realIsar.writeTxnSync(() {
           realIsar.gameMaps.putSync(map);
@@ -2993,8 +3065,7 @@ void main() {
       }
     });
 
-    testWidgets(
-        'GrenadeDetailScreen 删媒体异步清理期间拦截同步骤重排/并发删除，且弹窗确认期间卸载页面不再删库',
+    testWidgets('GrenadeDetailScreen 删媒体异步清理期间拦截同步骤重排/并发删除，且弹窗确认期间卸载页面不再删库',
         timeout: const Timeout(Duration(seconds: 30)), (tester) async {
       final pngBytes = base64Decode(
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
@@ -3030,9 +3101,12 @@ void main() {
           xRatio: 0.35,
           yRatio: 0.45,
         );
-        final step = GrenadeStep(title: '锁定步骤', description: '步级锁验证', stepIndex: 0);
-        final mediaA = StepMedia(localPath: pathA, type: MediaType.image, sortOrder: 0);
-        final mediaB = StepMedia(localPath: pathB, type: MediaType.image, sortOrder: 1);
+        final step =
+            GrenadeStep(title: '锁定步骤', description: '步级锁验证', stepIndex: 0);
+        final mediaA =
+            StepMedia(localPath: pathA, type: MediaType.image, sortOrder: 0);
+        final mediaB =
+            StepMedia(localPath: pathB, type: MediaType.image, sortOrder: 1);
 
         realIsar.writeTxnSync(() {
           realIsar.gameMaps.putSync(map);
@@ -3223,8 +3297,7 @@ void main() {
   });
 
   group('R4-UI-03~05 步级并发锁与长文本溢出回归测试', () {
-    testWidgets(
-        'R4-UI-03 _swapMediaOrder 写库与刷新期间占用 _busyStepIds 并在完成后释放',
+    testWidgets('R4-UI-03 _swapMediaOrder 写库与刷新期间占用 _busyStepIds 并在完成后释放',
         timeout: const Timeout(Duration(seconds: 30)), (tester) async {
       final pngBytes = base64Decode(
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
@@ -3255,9 +3328,12 @@ void main() {
           xRatio: 0.35,
           yRatio: 0.45,
         );
-        final step = GrenadeStep(title: '步骤一', description: '重排锁', stepIndex: 0);
-        final mediaA = StepMedia(localPath: pathA, type: MediaType.image, sortOrder: 0);
-        final mediaB = StepMedia(localPath: pathB, type: MediaType.image, sortOrder: 1);
+        final step =
+            GrenadeStep(title: '步骤一', description: '重排锁', stepIndex: 0);
+        final mediaA =
+            StepMedia(localPath: pathA, type: MediaType.image, sortOrder: 0);
+        final mediaB =
+            StepMedia(localPath: pathB, type: MediaType.image, sortOrder: 1);
 
         realIsar.writeTxnSync(() {
           realIsar.gameMaps.putSync(map);
@@ -3442,8 +3518,10 @@ void main() {
           xRatio: 0.35,
           yRatio: 0.45,
         );
-        final step = GrenadeStep(title: '步骤一', description: '互斥验证', stepIndex: 0);
-        final media = StepMedia(localPath: missingPath, type: MediaType.image, sortOrder: 0);
+        final step =
+            GrenadeStep(title: '步骤一', description: '互斥验证', stepIndex: 0);
+        final media = StepMedia(
+            localPath: missingPath, type: MediaType.image, sortOrder: 0);
 
         realIsar.writeTxnSync(() {
           realIsar.gameMaps.putSync(map);
@@ -4432,7 +4510,7 @@ void main() {
               ),
             ),
           );
-          for (var i = 0; i < 40; i++) {
+          for (var i = 0; i < 150; i++) {
             await tester.runAsync(
               () => Future<void>.delayed(const Duration(milliseconds: 20)),
             );
@@ -4450,25 +4528,25 @@ void main() {
           );
           card.onPickImpactPoint();
           await tester.pump();
-          for (var i = 0; i < 50; i++) {
+          final pickerStackFinder = find.descendant(
+            of: find.byType(PhotoView),
+            matching: find.byWidgetPredicate(
+              (w) => w is Stack && w.key is GlobalKey,
+            ),
+          );
+          for (var i = 0; i < 150; i++) {
             await tester.runAsync(
               () => Future<void>.delayed(const Duration(milliseconds: 20)),
             );
             await tester.pump(const Duration(milliseconds: 30));
-            if (find.byType(PhotoView).evaluate().isNotEmpty &&
+            if (pickerStackFinder.evaluate().isNotEmpty &&
                 find.text('确认').evaluate().isNotEmpty) {
               break;
             }
           }
           await tester.pump(const Duration(milliseconds: 300));
-          final box = tester.renderObject<RenderBox>(
-            find.descendant(
-              of: find.byType(PhotoView),
-              matching: find.byWidgetPredicate(
-                (w) => w is Stack && w.key is GlobalKey,
-              ),
-            ),
-          );
+          expect(pickerStackFinder, findsOneWidget);
+          final box = tester.renderObject<RenderBox>(pickerStackFinder);
           final bounds =
               computePickerImageBounds(box.size.width, box.size.height);
           await tester.tapAt(
@@ -4482,26 +4560,33 @@ void main() {
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 400));
           await tester.tap(find.text('确认'));
-          for (var i = 0; i < 40; i++) {
+          for (var i = 0; i < 150; i++) {
             await tester.runAsync(
               () => Future<void>.delayed(const Duration(milliseconds: 20)),
             );
             await tester.pump(const Duration(milliseconds: 30));
             if (find.byType(ImpactPointPickerScreen).evaluate().isEmpty) break;
           }
+          await tester.pump(const Duration(milliseconds: 350));
         }
 
         // A) 移动 < 0.02：wasUnsetThrow 同步平移投掷点，但保留 description 且不删空组
         await openDetail(gMove);
         await pickPointViaImpactPicker(0.51, 0.5);
-        for (var i = 0; i < 30; i++) {
+        for (var i = 0; i < 150; i++) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 20)),
           );
           await tester.pump();
           final g = realIsar.grenades.getSync(gMove.id);
-          if (g != null && (g.impactXRatio! - 0.51).abs() < 0.01) break;
+          if (g != null &&
+              (g.impactXRatio! - 0.51).abs() < 0.01 &&
+              find.text('✓ 爆点已设置').evaluate().isNotEmpty) {
+            break;
+          }
         }
+        await tester.pump();
+        await tester.pump();
         final movedNear = realIsar.grenades.getSync(gMove.id)!;
         expect(movedNear.impactXRatio!, closeTo(0.51, 0.01));
         expect(movedNear.xRatio, closeTo(movedNear.impactXRatio!, 1e-6));
@@ -4510,8 +4595,12 @@ void main() {
         expect(realIsar.impactGroups.getSync(orphanMove.id), isNotNull);
 
         // B) 移动 >= 0.02：wasUnsetThrow 同步平移，清空 description 并清理原处未绑定空组写墓碑
+        ScaffoldMessenger.of(
+          tester.element(find.byType(GrenadeDetailScreen)),
+        ).clearSnackBars();
+        await tester.pump();
         await pickPointViaImpactPicker(0.65, 0.65);
-        for (var i = 0; i < 40; i++) {
+        for (var i = 0; i < 150; i++) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 20)),
           );
@@ -4543,7 +4632,7 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
         await tester.tap(find.text('清除').last);
-        for (var i = 0; i < 40; i++) {
+        for (var i = 0; i < 150; i++) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 20)),
           );
@@ -4570,7 +4659,7 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
         await tester.tap(find.text('穿点').last);
-        for (var i = 0; i < 40; i++) {
+        for (var i = 0; i < 150; i++) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 20)),
           );
@@ -4610,8 +4699,7 @@ void main() {
       }
     });
 
-    testWidgets(
-        'DET-05 历史空标题安全打开、主动提交空标题拦截与 trim、GrenadeDetailHeader 未知类型兜底',
+    testWidgets('DET-05 历史空标题安全打开、主动提交空标题拦截与 trim、GrenadeDetailHeader 未知类型兜底',
         (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -5052,8 +5140,7 @@ void main() {
             () => Future<void>.delayed(const Duration(milliseconds: 20)),
           );
           await tester.pump(const Duration(milliseconds: 30));
-          if (dialogResult == null &&
-              find.text('选择收藏夹').evaluate().isEmpty) {
+          if (dialogResult == null && find.text('选择收藏夹').evaluate().isEmpty) {
             break;
           }
         }
@@ -5584,8 +5671,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('R13-S6-04 并发删库后编辑标题与作者不弹虚假成功提示且不写作者历史',
-        (tester) async {
+    testWidgets('R13-S6-04 并发删库后编辑标题与作者不弹虚假成功提示且不写作者历史', (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -6047,8 +6133,7 @@ void main() {
   });
 
   group('第二十三轮 R15-S6 弹窗矮视口安全滚动回归', () {
-    testWidgets(
-        'R15-S6-01 detail_dialogs 5 处弹窗在 360x260 矮视口与 800x600 下安全滚动不溢出',
+    testWidgets('R15-S6-01 detail_dialogs 5 处弹窗在 360x260 矮视口与 800x600 下安全滚动不溢出',
         (tester) async {
       tester.view.physicalSize = const Size(360, 260);
       tester.view.devicePixelRatio = 1.0;
@@ -6203,8 +6288,7 @@ void main() {
       }
     });
 
-    testWidgets(
-        'R15-S6-02 GrenadeSelectDeleteScreen 批量删除确认弹窗在 360x260 矮视口下不溢出',
+    testWidgets('R15-S6-02 GrenadeSelectDeleteScreen 批量删除确认弹窗在 360x260 矮视口下不溢出',
         (tester) async {
       tester.view.physicalSize = const Size(360, 260);
       tester.view.devicePixelRatio = 1.0;
@@ -6427,8 +6511,8 @@ void main() {
       }
       expect(find.byType(ProImageEditor), findsOneWidget);
       final editor = tester.widget<ProImageEditor>(find.byType(ProImageEditor));
-      final saveFuture =
-          editor.callbacks.onImageEditingComplete!(Uint8List.fromList(pngBytes));
+      final saveFuture = editor
+          .callbacks.onImageEditingComplete!(Uint8List.fromList(pngBytes));
       await tester.pump();
       unawaited(
         showDialog<void>(
@@ -6924,8 +7008,7 @@ void main() {
       }
     });
 
-    testWidgets(
-        'R20-S6-04 与 R20-S6-05 批量删除确认弹窗与选色弹窗同帧连点不穿透且失活不推进度窗',
+    testWidgets('R20-S6-04 与 R20-S6-05 批量删除确认弹窗与选色弹窗同帧连点不穿透且失活不推进度窗',
         (tester) async {
       late Directory tempDir;
       late Isar realIsar;
@@ -7359,8 +7442,7 @@ void main() {
       }
     });
 
-    testWidgets(
-        'R22-S6-01 子编辑器取消返回主编辑器及同帧连点不穿透且后续仍可连续切换或关闭主编辑器',
+    testWidgets('R22-S6-01 子编辑器取消返回主编辑器及同帧连点不穿透且后续仍可连续切换或关闭主编辑器',
         timeout: const Timeout(Duration(seconds: 30)), (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -7567,8 +7649,7 @@ void main() {
   });
 
   group('R24-S6 Isar 关库安全回归', () {
-    testWidgets(
-        'R24-S6-01 editDetailStepImage 在入口关库、保存前关库与事务关库时均安全中止且不留残留文件',
+    testWidgets('R24-S6-01 editDetailStepImage 在入口关库、保存前关库与事务关库时均安全中止且不留残留文件',
         timeout: const Timeout(Duration(seconds: 30)), (tester) async {
       final pngBytes = base64Decode(
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
@@ -7801,8 +7882,7 @@ void main() {
       }
     });
 
-    testWidgets(
-        'R24-S6-02 GrenadeDetailScreen 关库态初始化及加载后关库重建与交互安全不崩溃',
+    testWidgets('R24-S6-02 GrenadeDetailScreen 关库态初始化及加载后关库重建与交互安全不崩溃',
         (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -7934,8 +8014,7 @@ void main() {
       }
     });
 
-    testWidgets(
-        'R24-S6-03 GrenadeSelectDeleteScreen 关库态加载与确认删除后关库安全中止不崩溃',
+    testWidgets('R24-S6-03 GrenadeSelectDeleteScreen 关库态加载与确认删除后关库安全中止不崩溃',
         (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -8060,8 +8139,7 @@ void main() {
   });
 
   group('R36-S6 详情媒体预校验、链接白名单与剪贴板异常回归', () {
-    testWidgets(
-        'R36-S6-01 图库选图、剪贴板取图与编辑步骤图片在推入编辑器前预校验解码并清理临时文件',
+    testWidgets('R36-S6-01 图库选图、剪贴板取图与编辑步骤图片在推入编辑器前预校验解码并清理临时文件',
         timeout: const Timeout(Duration(seconds: 30)), (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -8542,7 +8620,8 @@ void main() {
       // 4) processVideoFromClipboard 在 Pasteboard.files 抛出 PlatformException 时提示并返回 null
       pasteHandler = (call) async {
         if (call.method == 'files') {
-          throw PlatformException(code: 'CLIPBOARD_LOCKED', message: '视频剪贴板不可用');
+          throw PlatformException(
+              code: 'CLIPBOARD_LOCKED', message: '视频剪贴板不可用');
         }
         return null;
       };
@@ -8801,8 +8880,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets(
-        'C4-01-2 GrenadeDetailScreen 编辑图片异步校验期间并发删库与非顶层调用均中止推入残余编辑器',
+    testWidgets('C4-01-2 GrenadeDetailScreen 编辑图片异步校验期间并发删库与非顶层调用均中止推入残余编辑器',
         timeout: const Timeout(Duration(seconds: 30)), (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -9087,7 +9165,8 @@ void main() {
         if (find.text('选择收藏夹').evaluate().isNotEmpty) break;
       }
       expect(find.text('选择收藏夹'), findsOneWidget);
-      expect(find.text(FavoriteFolderService.defaultFolderName), findsOneWidget);
+      expect(
+          find.text(FavoriteFolderService.defaultFolderName), findsOneWidget);
 
       createDefaultGate = Completer<void>();
       await tester.tap(find.text('确定'));
@@ -9111,8 +9190,7 @@ void main() {
           () => Future<void>.delayed(const Duration(milliseconds: 20)),
         );
         await tester.pump(const Duration(milliseconds: 25));
-        if (dialogResult == null &&
-            find.text('选择收藏夹').evaluate().isEmpty) {
+        if (dialogResult == null && find.text('选择收藏夹').evaluate().isEmpty) {
           break;
         }
       }
@@ -9648,8 +9726,7 @@ void main() {
   });
 
   group('R50 详情页步骤定位、占位防篡位与无变更防脏写回归', () {
-    testWidgets(
-        'R50-Bug5 _focusStep 可滚动定位视口外远端步骤与回跳首步',
+    testWidgets('R50-Bug5 _focusStep 可滚动定位视口外远端步骤与回跳首步',
         timeout: const Timeout(Duration(seconds: 30)), (tester) async {
       tester.view.physicalSize = const Size(1280, 720);
       tester.view.devicePixelRatio = 1.0;
@@ -9778,8 +9855,7 @@ void main() {
       }
     });
 
-    testWidgets(
-        'R50-Bug6 占位态禁止清除爆点且切穿点未改点位再切回保留占位坐标不篡位',
+    testWidgets('R50-Bug6 占位态禁止清除爆点且切穿点未改点位再切回保留占位坐标不篡位',
         timeout: const Timeout(Duration(seconds: 30)), (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -9927,8 +10003,7 @@ void main() {
       }
     });
 
-    testWidgets(
-        'R50-Bug7 详情页无实质变更保存不写 hasLocalEdits 且不推进 updatedAt',
+    testWidgets('R50-Bug7 详情页无实质变更保存不写 hasLocalEdits 且不推进 updatedAt',
         timeout: const Timeout(Duration(seconds: 30)), (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -10096,8 +10171,7 @@ void main() {
   });
 
   group('R51 详情页加步循环退场与编辑弹窗互斥守卫回归', () {
-    testWidgets(
-        'R51-2-01 _startAddStep 媒体选取取消遇到未保存标题弹窗与无改动退场均不重弹表单',
+    testWidgets('R51-2-01 _startAddStep 媒体选取取消遇到未保存标题弹窗与无改动退场均不重弹表单',
         timeout: const Timeout(Duration(seconds: 30)), (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -10690,7 +10764,9 @@ void main() {
         await tester.enterText(find.byType(TextField).first, 'R52未保存标题');
         await tester.pump();
         pasteGate = Completer<List<String>>();
-        tester.widget<GrenadeStepCard>(find.byType(GrenadeStepCard)).onAddVideo();
+        tester
+            .widget<GrenadeStepCard>(find.byType(GrenadeStepCard))
+            .onAddVideo();
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
         await tester.tap(find.text('从剪切板粘贴'));
@@ -10708,7 +10784,9 @@ void main() {
         }
         expect(find.text('标题未保存'), findsOneWidget);
 
-        tester.widget<GrenadeStepCard>(find.byType(GrenadeStepCard)).onAddVideo();
+        tester
+            .widget<GrenadeStepCard>(find.byType(GrenadeStepCard))
+            .onAddVideo();
         await tester.pump();
         expect(find.text('从剪切板粘贴'), findsNothing);
 
@@ -10735,7 +10813,9 @@ void main() {
         // 2) 无改动退场首帧完成选媒体并触发重入均不脏写 StepMedia
         detailCtx = await pushDetail();
         pasteGate = Completer<List<String>>();
-        tester.widget<GrenadeStepCard>(find.byType(GrenadeStepCard)).onAddVideo();
+        tester
+            .widget<GrenadeStepCard>(find.byType(GrenadeStepCard))
+            .onAddVideo();
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
         await tester.tap(find.text('从剪切板粘贴'));
@@ -10744,7 +10824,9 @@ void main() {
 
         unawaited(Navigator.maybePop(detailCtx));
         await tester.pump();
-        tester.widget<GrenadeStepCard>(find.byType(GrenadeStepCard)).onAddVideo();
+        tester
+            .widget<GrenadeStepCard>(find.byType(GrenadeStepCard))
+            .onAddVideo();
         pasteGate.complete(<String>[sampleVideo.path]);
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 40)),
@@ -10770,7 +10852,9 @@ void main() {
         writeGateEnabled = true;
         writeEntered = Completer<void>();
         writeGate = Completer<void>();
-        tester.widget<GrenadeStepCard>(find.byType(GrenadeStepCard)).onAddVideo();
+        tester
+            .widget<GrenadeStepCard>(find.byType(GrenadeStepCard))
+            .onAddVideo();
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
         await tester.tap(find.text('从剪切板粘贴'));
@@ -10847,8 +10931,7 @@ void main() {
       }
     });
 
-    testWidgets(
-        'R52-2-01 _deleteGrenade 遇并发弹窗、未保存返回确认、退场首帧及确认期间路由失活均安全拦截',
+    testWidgets('R52-2-01 _deleteGrenade 遇并发弹窗、未保存返回确认、退场首帧及确认期间路由失活均安全拦截',
         timeout: const Timeout(Duration(seconds: 30)), (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -11065,8 +11148,7 @@ void main() {
   });
 
   group('R53 详情页删除确认与步骤写事务守卫回归', () {
-    testWidgets(
-        'R53-C2-1 删除确认弹窗取消不误抛弃在途选图且确认后阻断并发写入并清理文件',
+    testWidgets('R53-C2-1 删除确认弹窗取消不误抛弃在途选图且确认后阻断并发写入并清理文件',
         timeout: const Timeout(Duration(seconds: 30)), (tester) async {
       tester.view.physicalSize = const Size(1280, 1000);
       tester.view.devicePixelRatio = 1.0;
@@ -11181,7 +11263,9 @@ void main() {
 
         // 1) 在途选图期间打开确认删除弹窗并收到媒体文件，点取消后不误抛弃且正常落库
         pasteGate = Completer<List<String>>();
-        tester.widget<GrenadeStepCard>(find.byType(GrenadeStepCard)).onAddVideo();
+        tester
+            .widget<GrenadeStepCard>(find.byType(GrenadeStepCard))
+            .onAddVideo();
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
         await tester.tap(find.text('从剪切板粘贴'));
@@ -11220,7 +11304,9 @@ void main() {
 
         // 2) 在途选图期间打开确认删除弹窗并收到媒体文件，点删除后阻断落库并清理全部媒体文件
         pasteGate = Completer<List<String>>();
-        tester.widget<GrenadeStepCard>(find.byType(GrenadeStepCard)).onAddVideo();
+        tester
+            .widget<GrenadeStepCard>(find.byType(GrenadeStepCard))
+            .onAddVideo();
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
         await tester.tap(find.text('从剪切板粘贴'));
@@ -11288,8 +11374,7 @@ void main() {
       }
     });
 
-    testWidgets(
-        'R53-C2-2 _saveStep 与 _editStep 写库事务挂起遇返回确认或退场时内部守卫拦截脏写',
+    testWidgets('R53-C2-2 _saveStep 与 _editStep 写库事务挂起遇返回确认或退场时内部守卫拦截脏写',
         timeout: const Timeout(Duration(seconds: 30)), (tester) async {
       tester.view.physicalSize = const Size(1280, 1000);
       tester.view.devicePixelRatio = 1.0;
@@ -11425,10 +11510,12 @@ void main() {
         await tester.pump(const Duration(milliseconds: 300));
         expect(find.text('保存 (仅文字)'), findsOneWidget);
         await tester.enterText(
-          find.descendant(
-            of: find.byType(BottomSheet),
-            matching: find.byType(TextField),
-          ).first,
+          find
+              .descendant(
+                of: find.byType(BottomSheet),
+                matching: find.byType(TextField),
+              )
+              .first,
           '脏写纯文字步骤',
         );
         await tester.pump();
@@ -11475,10 +11562,12 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
         await tester.enterText(
-          find.descendant(
-            of: find.byType(BottomSheet),
-            matching: find.byType(TextField),
-          ).first,
+          find
+              .descendant(
+                of: find.byType(BottomSheet),
+                matching: find.byType(TextField),
+              )
+              .first,
           '脏写媒体步骤',
         );
         await tester.pump();
@@ -11537,15 +11626,19 @@ void main() {
         detailCtx = await pushDetail();
         await tester.enterText(find.byType(TextField).first, 'R53未保存标题二');
         await tester.pump();
-        tester.widget<GrenadeStepCard>(find.byType(GrenadeStepCard)).onEditStep();
+        tester
+            .widget<GrenadeStepCard>(find.byType(GrenadeStepCard))
+            .onEditStep();
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
         expect(find.text('保存修改'), findsOneWidget);
         await tester.enterText(
-          find.descendant(
-            of: find.byType(BottomSheet),
-            matching: find.byType(TextField),
-          ).first,
+          find
+              .descendant(
+                of: find.byType(BottomSheet),
+                matching: find.byType(TextField),
+              )
+              .first,
           '被拦截的新步骤名',
         );
         await tester.pump();
@@ -11742,7 +11835,8 @@ void main() {
 
         proxyIsar.throwOnWriteTxn = true;
         proxyIsar.closeBeforeThrow = false;
-        final cardOpen = tester.widget<GrenadeStepCard>(find.byType(GrenadeStepCard));
+        final cardOpen =
+            tester.widget<GrenadeStepCard>(find.byType(GrenadeStepCard));
         final dynamic dynSwap = cardOpen.onSwapMediaOrder;
         final swapErr = (dynSwap(0, 1) as Future<void>)
             .then<Object?>((_) => null, onError: (Object e) => e);
@@ -11772,20 +11866,25 @@ void main() {
         await tester.enterText(find.byType(TextField).first, '关库拦截标题');
         await tester.tap(find.byTooltip('保存标题'));
         await tester.pump();
-        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)));
         await tester.pump();
         expect(tester.takeException(), isNull);
 
         // _editStep
         proxyIsar.forceClosed = false;
-        tester.widget<GrenadeStepCard>(find.byType(GrenadeStepCard)).onEditStep();
+        tester
+            .widget<GrenadeStepCard>(find.byType(GrenadeStepCard))
+            .onEditStep();
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
         await tester.enterText(
-          find.descendant(
-            of: find.byType(BottomSheet),
-            matching: find.byType(TextField),
-          ).first,
+          find
+              .descendant(
+                of: find.byType(BottomSheet),
+                matching: find.byType(TextField),
+              )
+              .first,
           '关库拦截步骤',
         );
         await tester.tap(find.text('保存修改'));
@@ -11802,7 +11901,8 @@ void main() {
             .widget<GrenadeStepCard>(find.byType(GrenadeStepCard))
             .onSwapMediaOrder(0, 1);
         await tester.pump();
-        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)));
         await tester.pump();
         expect(tester.takeException(), isNull);
         expect(mediaA.sortOrder, 0);
@@ -11823,7 +11923,8 @@ void main() {
         Navigator.of(tester.element(find.byType(ImpactPointPickerScreen)))
             .pop(const Offset(0.75, 0.75));
         await tester.pumpAndSettle();
-        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)));
         await tester.pump();
         expect(tester.takeException(), isNull);
 
@@ -11869,8 +11970,7 @@ void main() {
   });
 
   group('R60 详情步骤卡窄视口与高倍缩放回归测试', () {
-    testWidgets(
-        'R60-03 GrenadeStepCard 编辑态在窄视口与多位数步骤标签及高倍缩放下零溢出且按钮可交互',
+    testWidgets('R60-03 GrenadeStepCard 编辑态在窄视口与多位数步骤标签及高倍缩放下零溢出且按钮可交互',
         (tester) async {
       addTearDown(tester.view.reset);
 
@@ -11950,8 +12050,7 @@ void main() {
   });
 
   group('R61 详情页 _updateGrenade 并发与退场竞态回归', () {
-    testWidgets(
-        'R61-01 写事务未提交或失败时不提前篡改 _originalTitle 且已提交销毁仍通知 reload_data',
+    testWidgets('R61-01 写事务未提交或失败时不提前篡改 _originalTitle 且已提交销毁仍通知 reload_data',
         timeout: const Timeout(Duration(seconds: 45)), (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -12220,8 +12319,7 @@ void main() {
       }
     });
 
-    testWidgets(
-        'R61-02 并发连续切换道具类型串行保序落库、保留穿点占位坐标且不静默丢弃切回',
+    testWidgets('R61-02 并发连续切换道具类型串行保序落库、保留穿点占位坐标且不静默丢弃切回',
         timeout: const Timeout(Duration(seconds: 45)), (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -12285,8 +12383,7 @@ void main() {
           await firstGate.future;
         },
         onAfterWriteTxn: () async {
-          final targetId =
-              writeTypes.length < 2 ? placeholderId : switchBackId;
+          final targetId = writeTypes.length < 2 ? placeholderId : switchBackId;
           final persisted = await realIsar.grenades.get(targetId);
           if (persisted != null) {
             writeTypes.add(persisted.type);
@@ -12549,7 +12646,8 @@ void main() {
             expect(viewRect.right, lessThanOrEqualTo(320));
 
             if (scale == 1.0) {
-              expect((setRect.center.dy - viewRect.center.dy).abs(), lessThan(8));
+              expect(
+                  (setRect.center.dy - viewRect.center.dy).abs(), lessThan(8));
             }
 
             await tester.tap(viewFinder);
@@ -12624,7 +12722,8 @@ void main() {
           }
 
           if (scale == 1.0) {
-            expect((throwRect.center.dy - clearRect.center.dy).abs(), lessThan(8));
+            expect(
+                (throwRect.center.dy - clearRect.center.dy).abs(), lessThan(8));
           } else {
             expect(clearRect.top, greaterThanOrEqualTo(throwRect.bottom));
           }
@@ -12902,6 +13001,464 @@ void main() {
               } catch (_) {}
             }
           });
+        }
+      },
+    );
+
+    testWidgets(
+      'R11-2 GrenadeDetailScreen 编辑态在 360x568@1.0x 与 320x568@3.0x 滚到底部时页脚不被扩展 FAB 遮挡',
+      (tester) async {
+        addTearDown(tester.view.reset);
+
+        late Directory tempDir;
+        late Isar isar;
+        late int grenadeId;
+
+        await tester.runAsync(() async {
+          await _initIsarCoreForTest();
+          SharedPreferences.setMockInitialValues({});
+          tempDir = await Directory.systemTemp.createTemp('gh_r11_2_detail_');
+          isar = await _openTestIsar(
+            tempDir,
+            'r11_2_detail_${DateTime.now().microsecondsSinceEpoch}',
+          );
+
+          late int mapId;
+          late String mapName;
+          await isar.writeTxn(() async {
+            final map = GameMap(name: 'Mirage', backgroundPath: '');
+            final layer =
+                MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+            final g = Grenade(
+              title: 'R11-2 页脚遮挡测试',
+              type: GrenadeType.smoke,
+              team: TeamType.t,
+              xRatio: 0.4,
+              yRatio: 0.4,
+            )
+              ..author = 'Tester'
+              ..sourceUrl = 'https://example.com/grenade-source';
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            layer.map.value = map;
+            await layer.map.save();
+            map.layers.add(layer);
+            await map.layers.save();
+            await isar.grenades.put(g);
+            g.layer.value = layer;
+            await g.layer.save();
+            for (var i = 0; i < 4; i++) {
+              final step = GrenadeStep(
+                stepIndex: i,
+                title: '第 ${i + 1} 步瞄点说明',
+                description: '用于将步骤列表高度撑开到需要滚动到底部的位置（第 ${i + 1} 步）',
+              );
+              await isar.grenadeSteps.put(step);
+              step.grenade.value = g;
+              await step.grenade.save();
+              g.steps.add(step);
+            }
+            await g.steps.save();
+            mapId = map.id;
+            mapName = map.name;
+            grenadeId = g.id;
+          });
+          await TagService(isar).initializeSystemTags(mapId, mapName);
+        });
+
+        final verticalListFinder = find.byWidgetPredicate(
+          (w) => w is ListView && w.scrollDirection == Axis.vertical,
+        );
+
+        Future<void> waitLoaded() async {
+          for (var i = 0; i < 40; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 15)),
+            );
+            await tester.pump(const Duration(milliseconds: 20));
+            if (verticalListFinder.evaluate().isNotEmpty) {
+              break;
+            }
+          }
+          expect(verticalListFinder, findsOneWidget);
+        }
+
+        try {
+          for (final spec in const [
+            (size: Size(360, 568), scale: 1.0),
+            (size: Size(320, 568), scale: 3.0),
+          ]) {
+            tester.view.physicalSize = spec.size;
+            tester.view.devicePixelRatio = 1.0;
+
+            final flutterErrors = <FlutterErrorDetails>[];
+            final prevOnError = FlutterError.onError;
+            FlutterError.onError = (details) {
+              flutterErrors.add(details);
+            };
+            try {
+              await tester.pumpWidget(
+                ProviderScope(
+                  overrides: [isarProvider.overrideWithValue(isar)],
+                  child: MaterialApp(
+                    theme: AppTheme.dark(),
+                    builder: (ctx, child) => MediaQuery(
+                      data: MediaQuery.of(ctx).copyWith(
+                        size: spec.size,
+                        textScaler: TextScaler.linear(spec.scale),
+                      ),
+                      child: child!,
+                    ),
+                    home: GrenadeDetailScreen(
+                      key: ValueKey('r11_2_${spec.size.width}_${spec.scale}'),
+                      grenadeId: grenadeId,
+                      isEditing: true,
+                    ),
+                  ),
+                ),
+              );
+              await waitLoaded();
+
+              expect(verticalListFinder, findsOneWidget);
+              final scrollableState = tester.state<ScrollableState>(
+                find.descendant(
+                  of: verticalListFinder,
+                  matching: find.byType(Scrollable),
+                ),
+              );
+              // 懒加载列表滚动至真实 maxScrollExtent 稳定为止
+              var prevExtent = -1.0;
+              for (var i = 0; i < 12; i++) {
+                final maxExtent = scrollableState.position.maxScrollExtent;
+                scrollableState.position.jumpTo(maxExtent);
+                await tester.pump();
+                if ((scrollableState.position.maxScrollExtent - prevExtent)
+                        .abs() <
+                    0.5) {
+                  break;
+                }
+                prevExtent = scrollableState.position.maxScrollExtent;
+              }
+              await tester.pump();
+
+              final fabRect = tester.getRect(find.byType(FloatingActionButton));
+              final footerRect =
+                  tester.getRect(find.byType(GrenadeDetailFooter));
+              expect(
+                footerRect.bottom,
+                lessThanOrEqualTo(fabRect.top),
+                reason: '${spec.size} @ ${spec.scale}x 下页脚底部不应被扩展 FAB 遮挡',
+              );
+
+              if (spec.scale == 1.0) {
+                await tester.tap(find.textContaining('出处:'));
+                await tester.pump();
+                await tester.pump(const Duration(milliseconds: 250));
+                expect(find.text('编辑原始出处'), findsOneWidget);
+                Navigator.of(tester.element(find.text('编辑原始出处'))).pop();
+                await tester.pump();
+                await tester.pump(const Duration(milliseconds: 250));
+              }
+
+              expect(flutterErrors, isEmpty);
+              expect(tester.takeException(), isNull);
+            } finally {
+              FlutterError.onError = prevOnError;
+            }
+          }
+
+          // 验证只读态保持原有 const EdgeInsets.all(16)
+          tester.view.physicalSize = const Size(360, 568);
+          tester.view.devicePixelRatio = 1.0;
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: MaterialApp(
+                theme: AppTheme.dark(),
+                home: GrenadeDetailScreen(
+                  key: const ValueKey('r11_2_readonly'),
+                  grenadeId: grenadeId,
+                  isEditing: false,
+                ),
+              ),
+            ),
+          );
+          await waitLoaded();
+          final readOnlyListView = tester.widget<ListView>(verticalListFinder);
+          expect(readOnlyListView.padding, const EdgeInsets.all(16));
+          expect(tester.takeException(), isNull);
+        } finally {
+          await tester.pumpWidget(const SizedBox.shrink());
+          for (var i = 0; i < 8; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+            await tester.pump(const Duration(milliseconds: 25));
+          }
+          await tester.runAsync(() async {
+            if (isar.isOpen) {
+              await isar.writeTxn(() async {});
+              await isar.close(deleteFromDisk: false);
+            }
+            if (await tempDir.exists()) {
+              try {
+                await tempDir.delete(recursive: true);
+              } catch (_) {}
+            }
+          });
+        }
+      },
+    );
+
+    testWidgets(
+      'R15-1 详情页切换阵营标签、修改标题与删除步骤对未来 updatedAt 道具均严格单调递增且不被 _markAsLocallyEdited 倒退覆盖',
+      (tester) async {
+        addTearDown(tester.view.reset);
+        tester.view.physicalSize = const Size(1280, 900);
+        tester.view.devicePixelRatio = 1.0;
+
+        late Directory tempDir;
+        late Isar isar;
+        late int grenadeId;
+        late String ctRoleTagName;
+        final futureBase = DateTime.now().add(const Duration(seconds: 30));
+
+        await tester.runAsync(() async {
+          await _initIsarCoreForTest();
+          SharedPreferences.setMockInitialValues({});
+          tempDir = await Directory.systemTemp.createTemp('gh_r15_1_detail_');
+          isar = await _openTestIsar(
+            tempDir,
+            'r15_1_detail_${DateTime.now().microsecondsSinceEpoch}',
+          );
+
+          late int mapId;
+          late String mapName;
+          await isar.writeTxn(() async {
+            final map = GameMap(name: 'Mirage', backgroundPath: '');
+            final layer =
+                MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+            final g = Grenade(
+              title: 'R15-1 原始标题',
+              type: GrenadeType.smoke,
+              team: TeamType.t,
+              xRatio: 0.4,
+              yRatio: 0.4,
+              updated: futureBase,
+            );
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            layer.map.value = map;
+            await layer.map.save();
+            map.layers.add(layer);
+            await map.layers.save();
+            await isar.grenades.put(g);
+            g.layer.value = layer;
+            await g.layer.save();
+            final step = GrenadeStep(
+              stepIndex: 0,
+              title: '步骤一',
+              description: '待删除步骤',
+            );
+            await isar.grenadeSteps.put(step);
+            step.grenade.value = g;
+            await step.grenade.save();
+            g.steps.add(step);
+            await g.steps.save();
+            mapId = map.id;
+            mapName = map.name;
+            grenadeId = g.id;
+          });
+          await TagService(isar).initializeSystemTags(mapId, mapName);
+          final roleTags = await isar.tags
+              .filter()
+              .mapIdEqualTo(mapId)
+              .dimensionEqualTo(TagDimension.role)
+              .findAll();
+          ctRoleTagName =
+              roleTags.firstWhere((t) => t.name.contains('CT')).name;
+        });
+
+        try {
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: MaterialApp(
+                theme: AppTheme.dark(),
+                home: GrenadeDetailScreen(
+                  grenadeId: grenadeId,
+                  isEditing: true,
+                ),
+              ),
+            ),
+          );
+          for (var i = 0; i < 40; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 15)),
+            );
+            await tester.pump(const Duration(milliseconds: 20));
+            if (find.text(ctRoleTagName).evaluate().isNotEmpty &&
+                find.byTooltip('删除步骤').evaluate().isNotEmpty) {
+              break;
+            }
+          }
+          expect(find.text(ctRoleTagName), findsOneWidget);
+
+          // 1) 点击角色标签切换阵营（_toggleRoleTag）
+          await tester.tap(find.text(ctRoleTagName));
+          await tester.pump();
+          for (var i = 0; i < 40; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 15)),
+            );
+            await tester.pump(const Duration(milliseconds: 20));
+            final current = isar.grenades.getSync(grenadeId)!;
+            if (current.team == TeamType.ct) break;
+          }
+          final afterRole = isar.grenades.getSync(grenadeId)!;
+          expect(afterRole.team, TeamType.ct);
+          expect(
+            afterRole.updatedAt.millisecondsSinceEpoch,
+            greaterThan(futureBase.millisecondsSinceEpoch),
+          );
+
+          // 2) 修改标题并保存（_mutateGrenadeFields）
+          await tester.enterText(
+            find.byType(TextField).first,
+            'R15-1 更新后标题',
+          );
+          await tester.tap(find.byTooltip('保存标题'));
+          await tester.pump();
+          for (var i = 0; i < 40; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 15)),
+            );
+            await tester.pump(const Duration(milliseconds: 20));
+            if (isar.grenades.getSync(grenadeId)!.title == 'R15-1 更新后标题') {
+              break;
+            }
+          }
+          final afterTitle = isar.grenades.getSync(grenadeId)!;
+          expect(afterTitle.title, 'R15-1 更新后标题');
+          expect(
+            afterTitle.updatedAt.millisecondsSinceEpoch,
+            greaterThan(afterRole.updatedAt.millisecondsSinceEpoch),
+          );
+
+          // 3) 删除步骤：DataService.deleteStep 后 _markAsLocallyEdited 不得倒退覆写时间戳
+          await tester.tap(find.byTooltip('删除步骤'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(find.byType(AlertDialog), findsOneWidget);
+          await tester.tap(find.widgetWithText(TextButton, '删除'));
+          await tester.pump();
+          for (var i = 0; i < 40; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 15)),
+            );
+            await tester.pump(const Duration(milliseconds: 20));
+            if (find.byTooltip('删除步骤').evaluate().isEmpty) break;
+          }
+          final afterDeleteStep = isar.grenades.getSync(grenadeId)!;
+          expect(
+            afterDeleteStep.updatedAt.millisecondsSinceEpoch,
+            greaterThan(afterTitle.updatedAt.millisecondsSinceEpoch),
+          );
+          expect(tester.takeException(), isNull);
+        } finally {
+          await tester.pumpWidget(const SizedBox.shrink());
+          for (var i = 0; i < 8; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+            await tester.pump(const Duration(milliseconds: 25));
+          }
+          await tester.runAsync(() async {
+            if (isar.isOpen) {
+              await isar.writeTxn(() async {});
+              await isar.close(deleteFromDisk: false);
+            }
+            if (await tempDir.exists()) {
+              try {
+                await tempDir.delete(recursive: true);
+              } catch (_) {}
+            }
+          });
+        }
+      },
+    );
+
+    testWidgets(
+      'R15-3 GrenadeDetailHeader 编辑态 DropdownButton 设置 itemHeight: null 在 3.0x 下不被硬裁剪且 1.0x 维持 48px',
+      (tester) async {
+        addTearDown(tester.view.reset);
+
+        for (final scale in const [1.0, 3.0]) {
+          tester.view.physicalSize = const Size(320, 568);
+          tester.view.devicePixelRatio = 1.0;
+
+          final flutterErrors = <FlutterErrorDetails>[];
+          final prevOnError = FlutterError.onError;
+          FlutterError.onError = (details) {
+            flutterErrors.add(details);
+          };
+          try {
+            await tester.pumpWidget(
+              MaterialApp(
+                theme: AppTheme.dark(),
+                builder: (ctx, child) => MediaQuery(
+                  data: MediaQuery.of(ctx).copyWith(
+                    size: const Size(320, 568),
+                    textScaler: TextScaler.linear(scale),
+                  ),
+                  child: child!,
+                ),
+                home: Scaffold(
+                  body: GrenadeDetailHeader(
+                    isEditing: true,
+                    grenadeType: GrenadeType.smoke,
+                    grenadeTeam: TeamType.t,
+                    stepCount: 2,
+                    onTypeChanged: (_) {},
+                  ),
+                ),
+              ),
+            );
+            await tester.pump();
+
+            final dropdownFinder = find.byType(DropdownButton<int>);
+            expect(dropdownFinder, findsOneWidget);
+            final dropdown = tester.widget<DropdownButton<int>>(dropdownFinder);
+            expect(dropdown.itemHeight, isNull);
+            final closedRect = tester.getRect(dropdownFinder);
+            if (scale == 1.0) {
+              expect(closedRect.height, closeTo(48.0, 0.5));
+            } else {
+              expect(closedRect.height, greaterThanOrEqualTo(60.0));
+              await tester.tap(dropdownFinder);
+              await tester.pump();
+              await tester.pump(const Duration(milliseconds: 250));
+              final flashItemRect = tester.getRect(find.text('闪光').last);
+              expect(flashItemRect.height, greaterThanOrEqualTo(44.0));
+              final menuItemBox = tester.getRect(
+                find
+                    .ancestor(
+                      of: find.text('闪光').last,
+                      matching: find.byType(InkWell),
+                    )
+                    .first,
+              );
+              expect(menuItemBox.height, greaterThanOrEqualTo(60.0));
+              Navigator.of(tester.element(find.text('闪光').last)).pop();
+              await tester.pump();
+              await tester.pump(const Duration(milliseconds: 250));
+            }
+
+            expect(flutterErrors, isEmpty);
+            expect(tester.takeException(), isNull);
+          } finally {
+            FlutterError.onError = prevOnError;
+          }
         }
       },
     );

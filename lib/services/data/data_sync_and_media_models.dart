@@ -2,8 +2,6 @@ import '../../models/tag.dart';
 import '../lan_sync/lan_sync_local_store.dart';
 import 'data_package_models.dart';
 
-export 'data_package_models.dart' show PackageParams;
-
 class LanSyncManifestItem {
   final String key;
   final String mapName;
@@ -57,31 +55,21 @@ class LanSyncManifestBundle {
       grenadesByMap[entry.value.mapName]![entry.key] =
           entry.value.toManifestJson();
     }
+    Map<String, dynamic> encodeItems(Map<String, LanSyncManifestItem> items) =>
+        {
+          for (final entry in items.entries)
+            entry.key: entry.value.toManifestJson(),
+        };
     return {
       'manifestSchemaVersion': 1,
       'generatedAtMs': DateTime.now().millisecondsSinceEpoch,
       'grenadesByMap': grenadesByMap,
       'entitiesByType': {
-        LanSyncEntityTombstoneType.tag: {
-          for (final entry in tags.entries)
-            entry.key: entry.value.toManifestJson(),
-        },
-        LanSyncEntityTombstoneType.area: {
-          for (final entry in areas.entries)
-            entry.key: entry.value.toManifestJson(),
-        },
-        'map': {
-          for (final entry in maps.entries)
-            entry.key: entry.value.toManifestJson(),
-        },
-        LanSyncEntityTombstoneType.favoriteFolder: {
-          for (final entry in favoriteFolders.entries)
-            entry.key: entry.value.toManifestJson(),
-        },
-        LanSyncEntityTombstoneType.impactGroup: {
-          for (final entry in impactGroups.entries)
-            entry.key: entry.value.toManifestJson(),
-        },
+        LanSyncEntityTombstoneType.tag: encodeItems(tags),
+        LanSyncEntityTombstoneType.area: encodeItems(areas),
+        'map': encodeItems(maps),
+        LanSyncEntityTombstoneType.favoriteFolder: encodeItems(favoriteFolders),
+        LanSyncEntityTombstoneType.impactGroup: encodeItems(impactGroups),
       },
     };
   }

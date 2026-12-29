@@ -9,7 +9,7 @@ import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../../main.dart' show globalWindowService, sendOverlayCommand;
+import '../../main.dart' show sendOverlayCommand;
 import '../../models.dart';
 import '../../models/tag.dart';
 import '../../providers.dart';
@@ -19,133 +19,98 @@ import '../../services/media_handle_service.dart';
 import '../../services/settings/desktop_settings_storage.dart';
 import '../../services/settings_service.dart';
 import '../../services/tag_service.dart';
-import 'hotkey_editor_dialog.dart';
+import '../../utils/dialog_route_guards.dart';
+import '../../utils/isar_lifecycle_guards.dart';
+import '../../widgets/map_icon.dart';
+
+export '../../utils/dialog_route_guards.dart' show DialogCloseGuard;
 
 enum _DataMigrationChoice { migrate, switchWithoutMigrate }
-
-// 弹窗同帧闭合防连点守卫
-class DialogCloseGuard {
-  bool isClosing = false;
-
-  bool canClose(BuildContext dialogContext) =>
-      dialogContext.mounted &&
-      !isClosing &&
-      (ModalRoute.of(dialogContext)?.isCurrent ?? true);
-
-  bool pop(BuildContext dialogContext, [Object? result]) {
-    if (!canClose(dialogContext)) return false;
-    isClosing = true;
-    Navigator.pop(dialogContext, result);
-    return true;
-  }
-
-  // 结束已完成的弹窗自身（非当前栈顶时仅移除自身路由，避免误关上层新弹窗）
-  bool dismissSelf(BuildContext dialogContext, [Object? result]) {
-    if (!dialogContext.mounted || isClosing) return false;
-    final route = ModalRoute.of(dialogContext);
-    if (route == null) {
-      isClosing = true;
-      Navigator.of(dialogContext).pop(result);
-      return true;
-    }
-    if (!route.isActive) return false;
-    final nav = route.navigator ?? Navigator.of(dialogContext);
-    if (!nav.mounted) return false;
-    isClosing = true;
-    if (route.isCurrent) {
-      nav.pop(result);
-    } else {
-      nav.removeRoute(route);
-    }
-    return true;
-  }
-}
 
 /// 设置页数据管理与存储目录操作弹窗集合
 class SettingsDataActions {
   const SettingsDataActions._();
 
-  static final Set<Object> _activeDialogContexts = <Object>{};
+  static final _dialogLock =
+      RouteContextLock(useRouteKey: false, requireVisible: true);
 
-  static bool _isActiveContext(BuildContext context) {
-    if (!(ModalRoute.of(context)?.isCurrent ?? true)) return false;
-    if (!Visibility.of(context)) return false;
-    if (!TickerMode.valuesOf(context).enabled) return false;
-    return true;
+  static bool _isActiveContext(BuildContext context) =>
+      context.isCurrentRoute &&
+      Visibility.of(context) &&
+      TickerMode.valuesOf(context).enabled;
+
+  static void _showSnackBar(
+    BuildContext context,
+    String message, {
+    Color? backgroundColor,
+  }) {
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), backgroundColor: backgroundColor),
+    );
   }
 
-  static Future<void> _runGuardedByContext(
+  static Future<List<GameMap>?> _loadAllMapsGuarded(
+    BuildContext context,
+    Isar isar,
+  ) async {
+    if (!isar.isOpen) return null;
+    await MapManagementService.flushRegisteredPendingDeletes(isar);
+    if (!isar.isOpen || !context.mounted || !_isActiveContext(context)) {
+      return null;
+    }
+    return runIsarGuarded<List<GameMap>?>(
+      isar,
+      () async {
+        final maps = await isar.gameMaps.where().findAll();
+        if (!isar.isOpen || !context.mounted || !_isActiveContext(context)) {
+          return null;
+        }
+        return maps;
+      },
+      onClosed: () => null,
+    );
+  }
+
+  static Future<void> runGuarded(
     BuildContext context,
     Future<void> Function() action,
-  ) async {
-    if (!context.mounted || !_isActiveContext(context)) return;
-    final Object contextKey = context;
-    if (!_activeDialogContexts.add(contextKey)) return;
-    try {
-      await action();
-    } finally {
-      _activeDialogContexts.remove(contextKey);
-    }
-  }
-
-  static Future<T> _runWithBeforeCloseDatabaseGuard<T>(
-    Future<T> Function() action,
-  ) async {
-    final completer = Completer<void>();
-    final windowService = globalWindowService;
-    Future<void> waitBeforeCloseHook() => completer.future;
-    windowService?.addBeforeCloseDatabaseHook(waitBeforeCloseHook);
-    try {
-      return await action();
-    } finally {
-      if (!completer.isCompleted) {
-        completer.complete();
-      }
-      windowService?.removeBeforeCloseDatabaseHook(waitBeforeCloseHook);
-    }
-  }
+  ) =>
+      _dialogLock.run(context, action);
 
   static Future<void> scanAndCleanupOrphanMediaFiles({
     required BuildContext context,
     required WidgetRef ref,
   }) {
-    return _runGuardedByContext(
+    return runGuarded(
       context,
       () async {
         final isar = ref.read(isarProvider);
         final dataService = DataService(isar);
 
-        if (!context.mounted || !_isActiveContext(context)) return;
-        final closeScanProgress =
-            _showBlockingProgressDialog(context, '正在扫描孤儿媒体文件...');
-
-        OrphanMediaScanResult? pendingScanResult;
-        Object? scanError;
-        try {
-          await MapManagementService.flushRegisteredPendingDeletes(isar);
-          pendingScanResult = await dataService.scanOrphanMediaFiles();
-        } catch (e) {
-          scanError = e;
-        } finally {
-          closeScanProgress();
-        }
+        if (!_isActiveContext(context)) return;
+        final scanOutcome = await _runBlockingTask(
+          context,
+          '正在扫描孤儿媒体文件...',
+          () async {
+            await MapManagementService.flushRegisteredPendingDeletes(isar);
+            return dataService.scanOrphanMediaFiles();
+          },
+        );
 
         if (!context.mounted || !_isActiveContext(context)) return;
-        if (scanError != null || pendingScanResult == null) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('扫描失败: $scanError'),
-              backgroundColor: Colors.red,
-            ),
+        final scanResult = scanOutcome.value;
+        if (scanOutcome.error != null || scanResult == null) {
+          _showSnackBar(
+            context,
+            '扫描失败: ${scanOutcome.error}',
+            backgroundColor: Colors.red,
           );
           return;
         }
-        final scanResult = pendingScanResult;
 
         if (!scanResult.hasAnythingToClean) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('未发现可清理的孤儿媒体文件')),
-          );
+          _showSnackBar(context, '未发现可清理的孤儿媒体文件');
           return;
         }
 
@@ -154,7 +119,7 @@ class SettingsDataActions {
         final summaryLines = <String>[];
         if (scanResult.orphanFiles.isNotEmpty) {
           summaryLines.add(
-            '共发现 ${scanResult.orphanFiles.length} 个未被引用的媒体文件，预计可释放 ${_formatBytes(scanResult.totalSizeBytes)}。',
+            '共发现 ${scanResult.orphanFiles.length} 个未被引用的媒体文件，预计可释放 ${DataService.formatBytes(scanResult.totalSizeBytes)}。',
           );
         }
         if (scanResult.orphanRecordCount > 0) {
@@ -163,93 +128,72 @@ class SettingsDataActions {
           );
         }
 
-        final closeGuard = DialogCloseGuard();
-        final confirmed = await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            scrollable: true,
-            title: const Text('发现孤儿媒体文件'),
-            content: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 420),
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(summaryLines.join('\n')),
-                    if (previewItems.isNotEmpty) ...[
-                      const SizedBox(height: 12),
-                      const Text(
-                        '示例文件：',
-                        style: TextStyle(fontWeight: FontWeight.bold),
+        final confirmed = await _showConfirmDialog(
+          context,
+          title: '发现孤儿媒体文件',
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(summaryLines.join('\n')),
+                if (previewItems.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  const Text(
+                    '示例文件：',
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 8),
+                  ...previewItems.map(
+                    (item) => Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Text(
+                        '${File(item.path).uri.pathSegments.isEmpty ? item.path : File(item.path).uri.pathSegments.last} · ${DataService.formatBytes(item.sizeBytes)}',
+                        style: const TextStyle(fontSize: 12),
                       ),
-                      const SizedBox(height: 8),
-                      ...previewItems.map(
-                        (item) => Padding(
-                          padding: const EdgeInsets.only(bottom: 6),
-                          child: Text(
-                            '${File(item.path).uri.pathSegments.isEmpty ? item.path : File(item.path).uri.pathSegments.last} · ${_formatBytes(item.sizeBytes)}',
-                            style: const TextStyle(fontSize: 12),
-                          ),
-                        ),
-                      ),
-                      if (scanResult.orphanFiles.length > previewItems.length)
-                        Text(
-                          '还有 ${scanResult.orphanFiles.length - previewItems.length} 个文件未展开显示。',
-                          style:
-                              TextStyle(fontSize: 12, color: Colors.grey[600]),
-                        ),
-                    ],
-                  ],
-                ),
-              ),
+                    ),
+                  ),
+                  if (scanResult.orphanFiles.length > previewItems.length)
+                    Text(
+                      '还有 ${scanResult.orphanFiles.length - previewItems.length} 个文件未展开显示。',
+                      style: TextStyle(fontSize: 12, color: Colors.grey[600]),
+                    ),
+                ],
+              ],
             ),
-            actions: [
-              TextButton(
-                onPressed: () => closeGuard.pop(ctx, false),
-                child: const Text('取消'),
-              ),
-              ElevatedButton(
-                onPressed: () => closeGuard.pop(ctx, true),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.lightBlueAccent,
-                  foregroundColor: Colors.black,
-                ),
-                child: const Text('立即清理'),
-              ),
-            ],
+          ),
+          confirmLabel: '立即清理',
+          confirmStyle: ElevatedButton.styleFrom(
+            backgroundColor: Colors.lightBlueAccent,
+            foregroundColor: Colors.black,
           ),
         );
 
-        if (confirmed != true || !context.mounted || !_isActiveContext(context)) {
+        if (confirmed != true ||
+            !context.mounted ||
+            !_isActiveContext(context)) {
           return;
         }
-        final closeCleanupProgress =
-            _showBlockingProgressDialog(context, '正在清理孤儿媒体文件...');
-
-        OrphanMediaCleanupResult? cleanupResult;
-        Object? cleanupError;
-        try {
-          cleanupResult = await _runWithBeforeCloseDatabaseGuard(
+        final cleanupOutcome = await _runBlockingTask(
+          context,
+          '正在清理孤儿媒体文件...',
+          () => runWithBeforeCloseDatabaseHook(
             () => dataService.cleanupOrphanMediaFiles(
               scanResult.orphanFiles,
               orphanStepIds: scanResult.orphanStepIds,
               orphanMediaIds: scanResult.orphanMediaIds,
             ),
-          );
-        } catch (e) {
-          cleanupError = e;
-        } finally {
-          closeCleanupProgress();
-        }
+          ),
+        );
 
         if (!context.mounted) return;
-        if (cleanupError != null || cleanupResult == null) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('清理失败: $cleanupError'),
-              backgroundColor: Colors.red,
-            ),
+        final cleanupResult = cleanupOutcome.value;
+        if (cleanupOutcome.error != null || cleanupResult == null) {
+          _showSnackBar(
+            context,
+            '清理失败: ${cleanupOutcome.error}',
+            backgroundColor: Colors.red,
           );
           return;
         }
@@ -260,7 +204,7 @@ class SettingsDataActions {
         final parts = <String>[];
         if (successCount > 0 || failedCount == 0) {
           parts.add(
-            '已清理 $successCount 个孤儿媒体文件，释放 ${_formatBytes(cleanupResult.deletedBytes)}',
+            '已清理 $successCount 个孤儿媒体文件，释放 ${DataService.formatBytes(cleanupResult.deletedBytes)}',
           );
         }
         if (recordCount > 0) {
@@ -269,11 +213,10 @@ class SettingsDataActions {
         if (failedCount > 0) {
           parts.add('失败 $failedCount 个（文件可能被其他程序占用）');
         }
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(parts.join('，')),
-            backgroundColor: failedCount == 0 ? Colors.green : Colors.orange,
-          ),
+        _showSnackBar(
+          context,
+          parts.join('，'),
+          backgroundColor: failedCount == 0 ? Colors.green : Colors.orange,
         );
       },
     );
@@ -283,34 +226,41 @@ class SettingsDataActions {
     required BuildContext context,
     required WidgetRef ref,
   }) {
-    return _runGuardedByContext(
+    return runGuarded(
       context,
       () async {
         final isar = ref.read(isarProvider);
-        await MapManagementService.flushRegisteredPendingDeletes(isar);
-        if (!context.mounted || !_isActiveContext(context)) return;
-        final maps = await isar.gameMaps.where().findAll();
+        final maps = await _loadAllMapsGuarded(context, isar);
+        if (maps == null || !context.mounted) return;
         if (maps.isEmpty) {
-          if (context.mounted && _isActiveContext(context)) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text('暂无地图数据')),
-            );
-          }
+          _showSnackBar(context, '暂无地图数据');
           return;
         }
-
         final mapGrenadeCount = <int, int>{};
-        for (final map in maps) {
-          await map.layers.load();
-          var count = 0;
-          for (final layer in map.layers) {
-            await layer.grenades.load();
-            count += layer.grenades.length;
-          }
-          mapGrenadeCount[map.id] = count;
+        final counted = await runIsarGuarded<bool>(
+          isar,
+          () async {
+            for (final map in maps) {
+              if (!isar.isOpen) return false;
+              await map.layers.load();
+              var count = 0;
+              for (final layer in map.layers) {
+                if (!isar.isOpen) return false;
+                await layer.grenades.load();
+                count += layer.grenades.length;
+              }
+              mapGrenadeCount[map.id] = count;
+            }
+            return true;
+          },
+          onClosed: () => false,
+        );
+        if (!counted ||
+            !isar.isOpen ||
+            !context.mounted ||
+            !_isActiveContext(context)) {
+          return;
         }
-
-        if (!context.mounted || !_isActiveContext(context)) return;
         GameMap? selectedMap;
         final closeGuard = DialogCloseGuard();
         Future<void>? pendingDeleteFuture;
@@ -345,7 +295,7 @@ class SettingsDataActions {
                       final count = mapGrenadeCount[map.id] ?? 0;
                       return DropdownMenuItem(
                         value: map,
-                        child: SettingsMapDropdownLabel(
+                        child: MapDropdownLabel(
                           iconPath: map.iconPath,
                           text: '${map.name} ($count 个道具)',
                         ),
@@ -415,27 +365,21 @@ class SettingsDataActions {
     required BuildContext context,
     required WidgetRef ref,
   }) {
-    return _runGuardedByContext(
+    return runGuarded(
       context,
       () async {
-        final isar = ref.read(isarProvider);
-        await MapManagementService.flushRegisteredPendingDeletes(isar);
-        if (!context.mounted || !_isActiveContext(context)) return;
-        final allMaps = await isar.gameMaps.where().findAll();
+        final allMaps =
+            await _loadAllMapsGuarded(context, ref.read(isarProvider));
+        if (allMaps == null || !context.mounted) return;
         final customMaps = allMaps
             .where(MapManagementService.isCustomMap)
             .toList(growable: false);
         if (customMaps.isEmpty) {
-          if (context.mounted && _isActiveContext(context)) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text('暂无可删除的自定义地图')),
-            );
-          }
+          _showSnackBar(context, '暂无可删除的自定义地图');
           return;
         }
 
         final selectedMapIds = <int>{};
-        if (!context.mounted || !_isActiveContext(context)) return;
         final closeGuard = DialogCloseGuard();
         Future<void>? pendingDeleteFuture;
         await showDialog(
@@ -472,7 +416,7 @@ class SettingsDataActions {
                             dense: true,
                             controlAffinity: ListTileControlAffinity.leading,
                             value: checked,
-                            title: SettingsMapDropdownLabel(
+                            title: MapDropdownLabel(
                               iconPath: map.iconPath,
                               text: map.name,
                             ),
@@ -536,73 +480,53 @@ class SettingsDataActions {
     required BuildContext context,
     required WidgetRef ref,
   }) {
-    return _runGuardedByContext(
+    return runGuarded(
       context,
       () async {
-        final closeGuard = DialogCloseGuard();
-        final confirmed = await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            scrollable: true,
-            title: const Text('重导入默认区域标签/数据？'),
-            content: const Text('将为所有地图补齐内置默认区域标签与区域几何数据，不会删除你已有的自定义区域与标签。'),
-            actions: [
-              TextButton(
-                onPressed: () => closeGuard.pop(ctx, false),
-                child: const Text('取消'),
-              ),
-              ElevatedButton(
-                onPressed: () => closeGuard.pop(ctx, true),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.teal,
-                  foregroundColor: Colors.white,
-                ),
-                child: const Text('开始导入'),
-              ),
-            ],
+        final confirmed = await _showConfirmDialog(
+          context,
+          title: '重导入默认区域标签/数据？',
+          content: const Text('将为所有地图补齐内置默认区域标签与区域几何数据，不会删除你已有的自定义区域与标签。'),
+          confirmLabel: '开始导入',
+          confirmStyle: ElevatedButton.styleFrom(
+            backgroundColor: Colors.teal,
+            foregroundColor: Colors.white,
           ),
         );
 
-        if (confirmed != true || !context.mounted || !_isActiveContext(context)) {
+        if (confirmed != true ||
+            !context.mounted ||
+            !_isActiveContext(context)) {
           return;
         }
-        final closeProgress =
-            _showBlockingProgressDialog(context, '正在导入默认区域标签与区域数据...');
-
-        DefaultAreaTagReimportSummary? result;
-        Object? importError;
-        try {
-          final isar = ref.read(isarProvider);
-          final tagService = TagService(isar);
-          result = await _runWithBeforeCloseDatabaseGuard(
-            () => tagService.initializeBuiltinAreaMetadataForAllMaps(
-              forceOverwrite: true,
-            ),
-          );
-        } catch (e) {
-          importError = e;
-        } finally {
-          closeProgress();
-        }
+        final outcome = await _runBlockingTask(
+          context,
+          '正在导入默认区域标签与区域数据...',
+          () {
+            final tagService = TagService(ref.read(isarProvider));
+            return runWithBeforeCloseDatabaseHook(
+              () => tagService.initializeBuiltinAreaMetadataForAllMaps(
+                forceOverwrite: true,
+              ),
+            );
+          },
+        );
 
         if (!context.mounted) return;
-        if (importError != null || result == null) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('重导入失败: $importError'),
-              backgroundColor: Colors.red,
-            ),
+        final result = outcome.value;
+        if (outcome.error != null || result == null) {
+          _showSnackBar(
+            context,
+            '重导入失败: ${outcome.error}',
+            backgroundColor: Colors.red,
           );
           return;
         }
 
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              '已处理${result.processedMaps}张地图；标签预设${result.mapsWithPresets}张、区域预设${result.mapsWithAreaData}张；标签新增${result.addedTags}/更新${result.updatedTags}；区域新增${result.addedAreas}/更新${result.updatedAreas}/去重删除${result.removedDuplicateAreas}',
-            ),
-            backgroundColor: Colors.green,
-          ),
+        _showSnackBar(
+          context,
+          '已处理${result.processedMaps}张地图；标签预设${result.mapsWithPresets}张、区域预设${result.mapsWithAreaData}张；标签新增${result.addedTags}/更新${result.updatedTags}；区域新增${result.addedAreas}/更新${result.updatedAreas}/去重删除${result.removedDuplicateAreas}',
+          backgroundColor: Colors.green,
         );
       },
     );
@@ -615,7 +539,7 @@ class SettingsDataActions {
     required ValueChanged<String> onPathUpdated,
     WidgetRef? ref,
   }) {
-    return _runGuardedByContext(
+    return runGuarded(
       context,
       () async {
         final result = await FilePicker.platform.getDirectoryPath(
@@ -646,7 +570,7 @@ class SettingsDataActions {
     required ValueChanged<String> onPathUpdated,
     WidgetRef? ref,
   }) {
-    return _runGuardedByContext(
+    return runGuarded(
       context,
       () async {
         await _switchDataDirectory(
@@ -662,12 +586,10 @@ class SettingsDataActions {
     );
   }
 
-  static String _normalizePathForCompare(String rawPath) {
-    final trimmed = rawPath.trim();
-    if (trimmed.isEmpty) return '';
-    final normalized = p.normalize(Directory(trimmed).absolute.path);
-    return Platform.isWindows ? normalized.toLowerCase() : normalized;
-  }
+  static String _normalizePathForCompare(String rawPath) =>
+      rawPath.trim().isEmpty
+          ? ''
+          : DesktopSettingsStorage.normalizeComparePath(rawPath);
 
   // 不迁移切库或重置目录后清理跨库黑名单、维度名与 LAN 墓碑缓存
   @visibleForTesting
@@ -703,12 +625,11 @@ class SettingsDataActions {
           followLinks: false,
         )) {
           if (entity is! File) continue;
-          final lowerName = p.basename(entity.path).toLowerCase();
-          if (lowerName == 'lock' ||
-              lowerName == 'default.isar' ||
-              lowerName == 'default.isar-lck' ||
-              lowerName == 'default.isar.lock' ||
-              lowerName.endsWith('.tmp')) {
+          if (DesktopSettingsStorage.isIgnoredMigrationFileName(
+            entity.path,
+            includeAppBundle: false,
+            includeDefaultDb: true,
+          )) {
             continue;
           }
           paths.add(entity.path);
@@ -817,18 +738,10 @@ class SettingsDataActions {
         onPathUpdated(
           defaultDataPath.isNotEmpty ? defaultDataPath : effectiveTargetPath,
         );
-        if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('已恢复默认数据目录配置')),
-          );
-        }
+        if (context.mounted) _showSnackBar(context, '已恢复默认数据目录配置');
         return;
       }
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('目标目录与当前配置目录相同，无需更改')),
-        );
-      }
+      if (context.mounted) _showSnackBar(context, '目标目录与当前配置目录相同，无需更改');
       return;
     }
 
@@ -837,11 +750,10 @@ class SettingsDataActions {
         (p.isWithin(sourceNorm, targetNorm) ||
             p.isWithin(targetNorm, sourceNorm))) {
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('目标目录不能位于当前数据目录内部或包含当前目录'),
-            backgroundColor: Colors.red,
-          ),
+        _showSnackBar(
+          context,
+          '目标目录不能位于当前数据目录内部或包含当前目录',
+          backgroundColor: Colors.red,
         );
       }
       return;
@@ -856,22 +768,22 @@ class SettingsDataActions {
       if (!saved) return;
       onPathUpdated(effectiveTargetPath);
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('已切回当前正在使用的数据目录，无需重启')),
-        );
+        _showSnackBar(context, '已切回当前正在使用的数据目录，无需重启');
       }
       return;
     }
 
     if (!context.mounted || !_isActiveContext(context)) return;
     final choice = await _showMigrationDialog(context);
-    if (choice == null || !context.mounted || !_isActiveContext(context)) return;
+    if (choice == null || !context.mounted || !_isActiveContext(context)) {
+      return;
+    }
 
     if (choice == _DataMigrationChoice.migrate) {
-      final closeProgress = _showBlockingProgressDialog(context, '正在迁移数据...');
-      Object? migrateError;
-      try {
-        await _runWithBeforeCloseDatabaseGuard(() async {
+      final migrateOutcome = await _runBlockingTask(
+        context,
+        '正在迁移数据...',
+        () => runWithBeforeCloseDatabaseHook(() async {
           if (activeIsar != null && activeIsar.isOpen) {
             await MapManagementService.flushRegisteredPendingDeletes(
               activeIsar,
@@ -890,19 +802,14 @@ class SettingsDataActions {
             normalizedCustomPathToSave,
             syncPendingSettings: true,
           );
-        });
-      } catch (e) {
-        migrateError = e;
-      } finally {
-        closeProgress();
-      }
-      if (migrateError != null) {
+        }),
+      );
+      if (migrateOutcome.error != null) {
         if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('数据迁移失败，已中止切换: $migrateError'),
-              backgroundColor: Colors.red,
-            ),
+          _showSnackBar(
+            context,
+            '数据迁移失败，已中止切换: ${migrateOutcome.error}',
+            backgroundColor: Colors.red,
           );
         }
         return;
@@ -925,22 +832,20 @@ class SettingsDataActions {
     }
   }
 
-  static Future<void> _performDeleteMapGrenades({
-    required BuildContext context,
-    required WidgetRef ref,
-    required GameMap map,
-  }) async {
-    if (!context.mounted || !_isActiveContext(context)) return;
-    final isar = ref.read(isarProvider);
-    final dataService = DataService(isar);
-
+  static Future<bool?> _showConfirmDialog(
+    BuildContext context, {
+    required String title,
+    required Widget content,
+    required String confirmLabel,
+    ButtonStyle? confirmStyle,
+  }) {
     final closeGuard = DialogCloseGuard();
-    final confirmed = await showDialog<bool>(
+    return showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         scrollable: true,
-        title: const Text('二次确认'),
-        content: Text('确定要删除「${map.name}」地图的所有道具吗？\n\n此操作无法恢复！'),
+        title: Text(title),
+        content: content,
         actions: [
           TextButton(
             onPressed: () => closeGuard.pop(ctx, false),
@@ -948,49 +853,91 @@ class SettingsDataActions {
           ),
           ElevatedButton(
             onPressed: () => closeGuard.pop(ctx, true),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.red,
-              foregroundColor: Colors.white,
-            ),
-            child: const Text('确定删除'),
+            style: confirmStyle,
+            child: Text(confirmLabel),
           ),
         ],
       ),
     );
+  }
 
-    if (confirmed != true || !context.mounted || !_isActiveContext(context)) {
-      return;
-    }
-    final closeProgress = _showBlockingProgressDialog(context, '正在删除...');
-
-    var deletedCount = 0;
-    Object? deleteError;
+  static Future<({T? value, Object? error})> _runBlockingTask<T>(
+    BuildContext context,
+    String progressMessage,
+    Future<T> Function() task,
+  ) async {
+    final closeProgress = showBlockingProgressDialog(context, progressMessage);
     try {
-      deletedCount = await _runWithBeforeCloseDatabaseGuard(
-        () => dataService.deleteAllGrenadesForMap(map),
-      );
-      sendOverlayCommand('reload_data');
+      final value = await task();
+      return (value: value, error: null);
     } catch (e) {
-      deleteError = e;
+      return (value: null, error: e);
     } finally {
       closeProgress();
     }
+  }
+
+  static Future<void> _confirmAndRunDelete({
+    required BuildContext context,
+    required String confirmMessage,
+    required String progressMessage,
+    required Future<int> Function() executeDelete,
+    required String Function(int deletedCount) successMessage,
+  }) async {
+    if (!_isActiveContext(context)) return;
+    final confirmed = await _showConfirmDialog(
+      context,
+      title: '二次确认',
+      content: Text(confirmMessage),
+      confirmLabel: '确定删除',
+      confirmStyle: ElevatedButton.styleFrom(
+        backgroundColor: Colors.red,
+        foregroundColor: Colors.white,
+      ),
+    );
+    if (confirmed != true || !context.mounted || !_isActiveContext(context)) {
+      return;
+    }
+
+    final outcome = await _runBlockingTask(
+      context,
+      progressMessage,
+      () async {
+        final deletedCount =
+            await runWithBeforeCloseDatabaseHook(executeDelete);
+        sendOverlayCommand('reload_data');
+        return deletedCount;
+      },
+    );
 
     if (!context.mounted) return;
-    if (deleteError != null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('删除失败: $deleteError'),
-          backgroundColor: Colors.red,
-        ),
+    if (outcome.error != null) {
+      _showSnackBar(
+        context,
+        '删除失败: ${outcome.error}',
+        backgroundColor: Colors.red,
       );
       return;
     }
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('已删除「${map.name}」的 $deletedCount 个道具'),
-        backgroundColor: Colors.green,
-      ),
+    _showSnackBar(
+      context,
+      successMessage(outcome.value ?? 0),
+      backgroundColor: Colors.green,
+    );
+  }
+
+  static Future<void> _performDeleteMapGrenades({
+    required BuildContext context,
+    required WidgetRef ref,
+    required GameMap map,
+  }) {
+    final dataService = DataService(ref.read(isarProvider));
+    return _confirmAndRunDelete(
+      context: context,
+      confirmMessage: '确定要删除「${map.name}」地图的所有道具吗？\n\n此操作无法恢复！',
+      progressMessage: '正在删除...',
+      executeDelete: () => dataService.deleteAllGrenadesForMap(map),
+      successMessage: (count) => '已删除「${map.name}」的 $count 个道具',
     );
   }
 
@@ -998,69 +945,16 @@ class SettingsDataActions {
     required BuildContext context,
     required WidgetRef ref,
     required List<GameMap> maps,
-  }) async {
-    if (maps.isEmpty || !context.mounted || !_isActiveContext(context)) return;
-
-    final closeGuard = DialogCloseGuard();
-    final confirmed = await showDialog<bool>(
+  }) {
+    if (maps.isEmpty) return Future<void>.value();
+    return _confirmAndRunDelete(
       context: context,
-      builder: (ctx) => AlertDialog(
-        scrollable: true,
-        title: const Text('二次确认'),
-        content: Text(
+      confirmMessage:
           '确定删除选中的 ${maps.length} 张自定义地图吗？\n\n这会删除地图及其所有关联数据，且不可恢复。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => closeGuard.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          ElevatedButton(
-            onPressed: () => closeGuard.pop(ctx, true),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.red,
-              foregroundColor: Colors.white,
-            ),
-            child: const Text('确定删除'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !context.mounted || !_isActiveContext(context)) {
-      return;
-    }
-
-    final closeProgress = _showBlockingProgressDialog(context, '正在删除地图...');
-
-    var deletedCount = 0;
-    Object? deleteError;
-    try {
-      final isar = ref.read(isarProvider);
-      deletedCount = await _runWithBeforeCloseDatabaseGuard(
-        () => MapManagementService(isar).deleteCustomMaps(maps),
-      );
-      sendOverlayCommand('reload_data');
-    } catch (e) {
-      deleteError = e;
-    } finally {
-      closeProgress();
-    }
-
-    if (!context.mounted) return;
-    if (deleteError != null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('删除失败: $deleteError'),
-          backgroundColor: Colors.red,
-        ),
-      );
-      return;
-    }
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('已删除 $deletedCount 张自定义地图'),
-        backgroundColor: Colors.green,
-      ),
+      progressMessage: '正在删除地图...',
+      executeDelete: () =>
+          MapManagementService(ref.read(isarProvider)).deleteCustomMaps(maps),
+      successMessage: (count) => '已删除 $count 张自定义地图',
     );
   }
 
@@ -1109,7 +1003,7 @@ class SettingsDataActions {
           children: [
             Icon(Icons.restart_alt, color: Colors.orange),
             SizedBox(width: 8),
-            Text('需要重启'),
+            Flexible(child: Text('需要重启')),
           ],
         ),
         content: const Text('数据目录已更改，请手动重启应用以使更改生效。'),
@@ -1121,53 +1015,5 @@ class SettingsDataActions {
         ],
       ),
     );
-  }
-
-  static VoidCallback _showBlockingProgressDialog(
-      BuildContext context, String message) {
-    final nav = Navigator.of(context, rootNavigator: true);
-    final route = DialogRoute<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => PopScope(
-        canPop: false,
-        child: AlertDialog(
-          scrollable: true,
-          content: Row(
-            children: [
-              const CircularProgressIndicator(),
-              const SizedBox(width: 16),
-              Expanded(child: Text(message)),
-            ],
-          ),
-        ),
-      ),
-    );
-    unawaited(nav.push(route));
-    var closed = false;
-    return () {
-      if (closed) return;
-      closed = true;
-      if (route.isActive && nav.mounted) {
-        if (route.isCurrent) {
-          nav.pop();
-        } else {
-          nav.removeRoute(route);
-        }
-      }
-    };
-  }
-
-  static String _formatBytes(int bytes) {
-    if (bytes < 1024) return '$bytes B';
-    const units = ['KB', 'MB', 'GB', 'TB'];
-    var size = bytes.toDouble();
-    var unitIndex = -1;
-    while (size >= 1024 && unitIndex < units.length - 1) {
-      size /= 1024;
-      unitIndex++;
-    }
-    final fractionDigits = size >= 100 ? 0 : 1;
-    return '${size.toStringAsFixed(fractionDigits)} ${units[unitIndex]}';
   }
 }

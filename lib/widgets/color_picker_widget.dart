@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
+import '../utils/dialog_route_guards.dart';
 import 'color_picker/hsl_color_sliders.dart';
+import 'responsive_scale_box.dart';
 
 /// 预设颜色列表。
 const List<int> presetColors = [
@@ -66,10 +68,14 @@ class _TagColorPickerState extends State<TagColorPicker> {
     _lightness = hslColor.lightness;
   }
 
-  void _updateColorFromHSL() {
-    final hslColor = HSLColor.fromAHSL(1.0, _hue, _saturation, _lightness);
+  void _updateHSL({double? hue, double? saturation, double? lightness}) {
     setState(() {
-      _selectedColor = hslColor.toColor().toARGB32();
+      if (hue != null) _hue = hue;
+      if (saturation != null) _saturation = saturation;
+      if (lightness != null) _lightness = lightness;
+      _selectedColor = HSLColor.fromAHSL(1.0, _hue, _saturation, _lightness)
+          .toColor()
+          .toARGB32();
     });
     widget.onColorSelected(_selectedColor);
   }
@@ -93,18 +99,9 @@ class _TagColorPickerState extends State<TagColorPicker> {
             hue: _hue,
             saturation: _saturation,
             lightness: _lightness,
-            onHueChanged: (val) {
-              setState(() => _hue = val);
-              _updateColorFromHSL();
-            },
-            onSaturationChanged: (val) {
-              setState(() => _saturation = val);
-              _updateColorFromHSL();
-            },
-            onLightnessChanged: (val) {
-              setState(() => _lightness = val);
-              _updateColorFromHSL();
-            },
+            onHueChanged: (val) => _updateHSL(hue: val),
+            onSaturationChanged: (val) => _updateHSL(saturation: val),
+            onLightnessChanged: (val) => _updateHSL(lightness: val),
           ),
         ],
       ],
@@ -216,9 +213,7 @@ class _ColorPreviewRow extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              const FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: Alignment.centerLeft,
+              const ScaleDownBox(
                 child: Text(
                   '当前颜色',
                   maxLines: 1,
@@ -226,9 +221,7 @@ class _ColorPreviewRow extends StatelessWidget {
                   style: TextStyle(fontSize: 12, color: Colors.grey),
                 ),
               ),
-              FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: Alignment.centerLeft,
+              ScaleDownBox(
                 child: Text(
                   '#${hex.toUpperCase()}',
                   maxLines: 1,
@@ -250,21 +243,14 @@ Future<int?> showTagColorPickerDialog(
   int? initialColor,
 }) async {
   int selectedColor = initialColor ?? presetColors.first;
-  var isClosing = false;
-  void closeDialog(BuildContext dialogContext, [int? result]) {
-    if (isClosing || !dialogContext.mounted) return;
-    final route = ModalRoute.of(dialogContext);
-    if (route != null && (!route.isActive || !route.isCurrent)) return;
-    isClosing = true;
-    Navigator.pop(dialogContext, result);
-  }
+  final closeGuard = DialogCloseGuard();
 
   return showDialog<int>(
     context: context,
     builder: (dialogContext) {
       final width = MediaQuery.sizeOf(dialogContext).width;
-      final textScale = MediaQuery.textScalerOf(dialogContext).scale(1.0);
-      final compactDialog = width < 360 || textScale > 1.3;
+      final compactDialog =
+          width < 360 || dialogContext.effectiveTextScale > 1.3;
       return AlertDialog(
         scrollable: true,
         insetPadding: compactDialog
@@ -281,11 +267,11 @@ Future<int?> showTagColorPickerDialog(
         ),
         actions: [
           TextButton(
-            onPressed: () => closeDialog(dialogContext),
+            onPressed: () => closeGuard.pop(dialogContext),
             child: const Text('取消'),
           ),
           ElevatedButton(
-            onPressed: () => closeDialog(dialogContext, selectedColor),
+            onPressed: () => closeGuard.pop(dialogContext, selectedColor),
             child: const Text('确定'),
           ),
         ],

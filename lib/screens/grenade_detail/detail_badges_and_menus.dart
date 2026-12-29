@@ -45,15 +45,15 @@ class GrenadeTypeMenuLabel extends StatelessWidget {
   }
 }
 
-/// 详情页顶部通用信息徽章。
-class DetailBadge extends StatelessWidget {
+class _DetailChipContainer extends StatelessWidget {
+  final Widget? leading;
+  final double gap;
   final String label;
-  final IconData? icon;
 
-  const DetailBadge({
-    super.key,
+  const _DetailChipContainer({
+    this.leading,
+    this.gap = 5,
     required this.label,
-    this.icon,
   });
 
   @override
@@ -68,15 +68,32 @@ class DetailBadge extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (icon != null) ...[
-            Icon(icon, size: 15, color: context.appTheme.mutedText),
-            const SizedBox(width: 5),
-          ],
+          if (leading != null) ...[leading!, SizedBox(width: gap)],
           Text(label, style: const TextStyle(fontSize: 12)),
         ],
       ),
     );
   }
+}
+
+/// 详情页顶部通用信息徽章。
+class DetailBadge extends StatelessWidget {
+  final String label;
+  final IconData? icon;
+
+  const DetailBadge({
+    super.key,
+    required this.label,
+    this.icon,
+  });
+
+  @override
+  Widget build(BuildContext context) => _DetailChipContainer(
+        leading: icon == null
+            ? null
+            : Icon(icon, size: 15, color: context.appTheme.mutedText),
+        label: label,
+      );
 }
 
 /// 道具类型信息徽章。
@@ -91,24 +108,11 @@ class GrenadeTypeBadge extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
-      decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: context.appTheme.subtleBorder),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          GrenadeTypeIcon(type: type, size: 16),
-          const SizedBox(width: 6),
-          Text(label, style: const TextStyle(fontSize: 12)),
-        ],
-      ),
-    );
-  }
+  Widget build(BuildContext context) => _DetailChipContainer(
+        leading: GrenadeTypeIcon(type: type, size: 16),
+        gap: 6,
+        label: label,
+      );
 }
 
 /// 详情页顶部属性栏，编辑态仅展示道具类型与步骤数。
@@ -149,43 +153,23 @@ class GrenadeDetailHeader extends StatelessWidget {
                 children: [
                   DropdownButton<int>(
                     value: grenadeType,
+                    itemHeight: null,
                     underline: const SizedBox.shrink(),
                     items: [
-                      const DropdownMenuItem(
-                        value: GrenadeType.smoke,
-                        child: GrenadeTypeMenuLabel(
-                          type: GrenadeType.smoke,
-                          label: '烟雾',
+                      for (final option in const [
+                        (GrenadeType.smoke, '烟雾'),
+                        (GrenadeType.flash, '闪光'),
+                        (GrenadeType.molotov, '燃烧'),
+                        (GrenadeType.he, '手雷'),
+                        (GrenadeType.wallbang, '穿点'),
+                      ])
+                        DropdownMenuItem(
+                          value: option.$1,
+                          child: GrenadeTypeMenuLabel(
+                            type: option.$1,
+                            label: option.$2,
+                          ),
                         ),
-                      ),
-                      const DropdownMenuItem(
-                        value: GrenadeType.flash,
-                        child: GrenadeTypeMenuLabel(
-                          type: GrenadeType.flash,
-                          label: '闪光',
-                        ),
-                      ),
-                      const DropdownMenuItem(
-                        value: GrenadeType.molotov,
-                        child: GrenadeTypeMenuLabel(
-                          type: GrenadeType.molotov,
-                          label: '燃烧',
-                        ),
-                      ),
-                      const DropdownMenuItem(
-                        value: GrenadeType.he,
-                        child: GrenadeTypeMenuLabel(
-                          type: GrenadeType.he,
-                          label: '手雷',
-                        ),
-                      ),
-                      const DropdownMenuItem(
-                        value: GrenadeType.wallbang,
-                        child: GrenadeTypeMenuLabel(
-                          type: GrenadeType.wallbang,
-                          label: '穿点',
-                        ),
-                      ),
                       if (grenadeType < GrenadeType.smoke ||
                           grenadeType > GrenadeType.wallbang)
                         DropdownMenuItem(

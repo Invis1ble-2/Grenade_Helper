@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../services/data_service.dart';
+import '../../widgets/grenade_selection_bars.dart';
 
 /// 导出页面底部体积估算与操作栏
 class ExportBottomActionBar extends StatelessWidget {
@@ -28,19 +29,8 @@ class ExportBottomActionBar extends StatelessWidget {
     final isOverLimit = exportEstimate?.exceedsLimit ?? false;
     final buttonEnabled =
         enabled && !isExporting && !isEstimating && !isOverLimit;
-
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surface,
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.1),
-            blurRadius: 4,
-            offset: const Offset(0, -2),
-          ),
-        ],
-      ),
+    return ResponsiveBottomActionBar(
+      maxHeightFraction: 0.30,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,

@@ -77,10 +77,6 @@ class _JoystickPadState extends State<JoystickPad> {
     _moveTimer = null;
   }
 
-  void _onPanStart(DragStartDetails details) {
-    _startTimer();
-  }
-
   void _onPanUpdate(DragUpdateDetails details) {
     if (!mounted) return;
     final newPosition = _knobPosition + details.delta;
@@ -99,15 +95,13 @@ class _JoystickPadState extends State<JoystickPad> {
     setState(() => _knobPosition = Offset.zero);
   }
 
-  void _onPanEnd(DragEndDetails details) => _resetPan();
-
   @override
   Widget build(BuildContext context) {
     final primary = Theme.of(context).colorScheme.primary;
     return GestureDetector(
-      onPanStart: _onPanStart,
+      onPanStart: (_) => _startTimer(),
       onPanUpdate: _onPanUpdate,
-      onPanEnd: _onPanEnd,
+      onPanEnd: (_) => _resetPan(),
       onPanCancel: _resetPan,
       child: Container(
         width: widget.baseRadius * 2,

@@ -1,23 +1,12 @@
 import 'package:flutter/material.dart';
 
 import '../../models/tag.dart';
+import '../../services/data/package_sync_helpers.dart';
 import '../../services/data_service.dart';
+import '../../utils/dialog_route_guards.dart';
 
-// 弹窗同帧闭合防连点守卫
-class _DialogCloseGuard {
-  bool isClosing = false;
-
-  bool pop(BuildContext dialogCtx, [Object? result]) {
-    if (!dialogCtx.mounted ||
-        isClosing ||
-        !(ModalRoute.of(dialogCtx)?.isCurrent ?? true)) {
-      return false;
-    }
-    isClosing = true;
-    Navigator.pop(dialogCtx, result);
-    return true;
-  }
-}
+/// 导入冲突解决所处阶段
+enum ImportConflictStage { notice, tag, area }
 
 /// 冲突处理对话框返回结果
 class ConflictDialogResult<T> {
@@ -53,25 +42,24 @@ Future<bool?> showImportConflictNoticeDialog(
     lines.add('还有 $hiddenCount 条冲突未展开');
   }
 
-  final closeGuard = _DialogCloseGuard();
+  final closeGuard = DialogCloseGuard();
   return showDialog<bool>(
     context: context,
     barrierDismissible: false,
     builder: (dialogCtx) => AlertDialog(
+      scrollable: true,
       title: const Text('发现同步冲突'),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text('以下内容会在导入时被保留为本地版本，不会被对端覆盖或删除：'),
-            const SizedBox(height: 8),
-            ...lines.map((line) => Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: Text(line),
-                )),
-          ],
-        ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('以下内容会在导入时被保留为本地版本，不会被对端覆盖或删除：'),
+          const SizedBox(height: 8),
+          ...lines.map((line) => Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Text(line),
+              )),
+        ],
       ),
       actions: [
         TextButton(
@@ -163,34 +151,33 @@ Future<ConflictDialogResult<T>?> _showResolutionConflictDialog<T>({
   required String useSharedLabel,
 }) {
   var applyToRemaining = false;
-  final closeGuard = _DialogCloseGuard();
+  final closeGuard = DialogCloseGuard();
   return showDialog<ConflictDialogResult<T>>(
     context: context,
     barrierDismissible: false,
     builder: (ctx) => StatefulBuilder(
       builder: (dialogCtx, setDialogState) => AlertDialog(
+        scrollable: true,
         title: Text(title),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              ...detailChildren,
-              const SizedBox(height: 4),
-              CheckboxListTile(
-                contentPadding: EdgeInsets.zero,
-                dense: true,
-                controlAffinity: ListTileControlAffinity.leading,
-                value: applyToRemaining,
-                onChanged: (value) {
-                  setDialogState(() {
-                    applyToRemaining = value ?? false;
-                  });
-                },
-                title: const Text('接下来的冲突也一样操作'),
-              ),
-            ],
-          ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            ...detailChildren,
+            const SizedBox(height: 4),
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              controlAffinity: ListTileControlAffinity.leading,
+              value: applyToRemaining,
+              onChanged: (value) {
+                setDialogState(() {
+                  applyToRemaining = value ?? false;
+                });
+              },
+              title: const Text('接下来的冲突也一样操作'),
+            ),
+          ],
         ),
         actions: [
           TextButton(
@@ -221,4 +208,145 @@ Future<ConflictDialogResult<T>?> _showResolutionConflictDialog<T>({
       ),
     ),
   );
+}
+
+Future<Map<String, TResolution>?> _resolveConflictLoop<TConflict, TResolution>({
+  required BuildContext context,
+  required ImportConflictStage stage,
+  required List<TConflict> conflicts,
+  required String Function(TConflict conflict) keyOf,
+  required Future<ConflictDialogResult<TResolution>?> Function(
+    TConflict conflict,
+    int index,
+    int total,
+  ) showDialogFn,
+  required Future<bool> Function() shouldAbort,
+  Future<bool> Function(ImportConflictStage stage)? onNotCurrentBeforeDialog,
+  Future<void> Function(ImportConflictStage stage)? onUserCancelled,
+}) async {
+  final resolutions = <String, TResolution>{};
+  TResolution? resolutionForRemaining;
+  for (var i = 0; i < conflicts.length; i++) {
+    if (await shouldAbort() || !context.mounted) return null;
+    final conflict = conflicts[i];
+    final ConflictDialogResult<TResolution>? dialogResult;
+    if (resolutionForRemaining != null) {
+      dialogResult = ConflictDialogResult<TResolution>(
+        resolution: resolutionForRemaining,
+        applyToRemaining: true,
+      );
+    } else {
+      if (!context.isCurrentRoute) {
+        if (onNotCurrentBeforeDialog != null) {
+          await onNotCurrentBeforeDialog(stage);
+        }
+        return null;
+      }
+      dialogResult = await showDialogFn(conflict, i + 1, conflicts.length);
+    }
+    if (await shouldAbort() || !context.mounted) return null;
+    if (dialogResult == null) {
+      await onUserCancelled?.call(stage);
+      return null;
+    }
+    final key = keyOf(conflict);
+    if (key.isNotEmpty) {
+      resolutions[key] = dialogResult.resolution;
+    }
+    if (dialogResult.applyToRemaining) {
+      resolutionForRemaining = dialogResult.resolution;
+    }
+  }
+  return resolutions;
+}
+
+/// 统一执行同步冲突提示、标签冲突与区域冲突三段式解决流程
+Future<
+    ({
+      Map<String, ImportTagConflictResolution> tagResolutions,
+      Map<String, ImportAreaConflictResolution> areaResolutions,
+    })?> resolvePackageImportConflicts({
+  required BuildContext context,
+  required DataService dataService,
+  required PackagePreviewResult preview,
+  required Set<String> selectedIds,
+  required ImportPackageMode mode,
+  required Future<bool> Function() shouldAbort,
+  Future<bool> Function(ImportConflictStage stage)? onNotCurrentBeforeDialog,
+  Future<void> Function(ImportConflictStage stage)? onUserCancelled,
+}) async {
+  final conflictNotice = await dataService.collectImportConflictNotice(
+    preview,
+    selectedIds,
+    mode: mode,
+  );
+  if (await shouldAbort() || !context.mounted) return null;
+  if (conflictNotice.hasConflicts) {
+    if (!context.isCurrentRoute) {
+      if (onNotCurrentBeforeDialog != null) {
+        await onNotCurrentBeforeDialog(ImportConflictStage.notice);
+      }
+      return null;
+    }
+    final continueImport =
+        await showImportConflictNoticeDialog(context, conflictNotice);
+    if (await shouldAbort() || !context.mounted) return null;
+    if (continueImport != true) {
+      await onUserCancelled?.call(ImportConflictStage.notice);
+      return null;
+    }
+  }
+
+  final tagConflictBundle = await dataService.collectTagConflicts(
+    preview,
+    selectedIds,
+    mode: mode,
+  );
+  if (await shouldAbort() || !context.mounted) return null;
+  final tagResolutions =
+      await _resolveConflictLoop<TagConflictItem, ImportTagConflictResolution>(
+    context: context,
+    stage: ImportConflictStage.tag,
+    conflicts: tagConflictBundle.tagConflicts,
+    keyOf: (conflict) => scopedTagUuidKey(
+      conflict.sharedTag.mapName,
+      conflict.sharedTag.tagUuid,
+    ),
+    showDialogFn: (conflict, index, total) => showImportTagConflictDialog(
+      context,
+      conflict,
+      index: index,
+      total: total,
+    ),
+    shouldAbort: shouldAbort,
+    onNotCurrentBeforeDialog: onNotCurrentBeforeDialog,
+    onUserCancelled: onUserCancelled,
+  );
+  if (tagResolutions == null || !context.mounted) return null;
+
+  final areaConflicts = await dataService.collectAreaConflicts(
+    preview,
+    selectedIds,
+    tagResolutions: tagResolutions,
+    mode: mode,
+  );
+  if (await shouldAbort() || !context.mounted) return null;
+  final areaResolutions = await _resolveConflictLoop<AreaConflictGroup,
+      ImportAreaConflictResolution>(
+    context: context,
+    stage: ImportConflictStage.area,
+    conflicts: areaConflicts,
+    keyOf: (conflict) => scopedTagUuidKey(conflict.mapName, conflict.tagUuid),
+    showDialogFn: (conflict, index, total) => showImportAreaConflictDialog(
+      context,
+      conflict,
+      index: index,
+      total: total,
+    ),
+    shouldAbort: shouldAbort,
+    onNotCurrentBeforeDialog: onNotCurrentBeforeDialog,
+    onUserCancelled: onUserCancelled,
+  );
+  if (areaResolutions == null) return null;
+  return (tagResolutions: tagResolutions, areaResolutions: areaResolutions);
 }

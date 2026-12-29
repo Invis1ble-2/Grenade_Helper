@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../../utils/map_canvas_geometry.dart';
+import '../../widgets/responsive_scale_box.dart';
 import 'area_draw_models.dart';
 
 /// 爆点绘制模式下的地图参考点位标记
@@ -19,46 +21,24 @@ class ImpactReferenceMarker extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (!impactX.isFinite ||
-        !impactY.isFinite ||
-        !imageBounds.width.isFinite ||
-        !imageBounds.height.isFinite ||
-        !imageBounds.offsetX.isFinite ||
-        !imageBounds.offsetY.isFinite ||
-        imageBounds.width <= 0 ||
-        imageBounds.height <= 0 ||
-        !markerScale.isFinite ||
-        markerScale <= 0) {
-      return const SizedBox.shrink();
-    }
-    const double baseHalfSize = 10.0;
-    final safeX = impactX.clamp(-1.0, 2.0);
-    final safeY = impactY.clamp(-1.0, 2.0);
-    final left = imageBounds.offsetX + safeX * imageBounds.width - baseHalfSize;
-    final top = imageBounds.offsetY + safeY * imageBounds.height - baseHalfSize;
-    if (!left.isFinite || !top.isFinite) return const SizedBox.shrink();
-
-    return Positioned(
-      left: left,
-      top: top,
-      child: IgnorePointer(
-        child: Transform.scale(
-          scale: markerScale,
-          alignment: Alignment.center,
-          child: Container(
-            width: 20,
-            height: 20,
-            decoration: BoxDecoration(
-              color: Colors.black.withValues(alpha: 0.5),
-              shape: BoxShape.circle,
-              border: Border.all(color: Colors.purpleAccent, width: 2),
-            ),
-            child: const Icon(
-              Icons.close,
-              size: 12,
-              color: Colors.purpleAccent,
-            ),
-          ),
+    return ScaledMapCanvasPin(
+      xRatio: impactX,
+      yRatio: impactY,
+      imageBounds: imageBounds,
+      markerScale: markerScale,
+      halfSize: 10.0,
+      child: Container(
+        width: 20,
+        height: 20,
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.5),
+          shape: BoxShape.circle,
+          border: Border.all(color: Colors.purpleAccent, width: 2),
+        ),
+        child: const Icon(
+          Icons.close,
+          size: 12,
+          color: Colors.purpleAccent,
         ),
       ),
     );
@@ -106,11 +86,77 @@ class AreaDrawBottomToolbar extends StatelessWidget {
     required this.onStartNewShape,
   });
 
+  Widget _buildCompactSlider(
+    BuildContext context, {
+    required double value,
+    required double min,
+    required double max,
+    required Color activeColor,
+    required ValueChanged<double> onChanged,
+  }) {
+    return SliderTheme(
+      data: SliderTheme.of(context).copyWith(
+        trackHeight: 4,
+        thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
+      ),
+      child: Slider(
+        value: value,
+        min: min,
+        max: max,
+        activeColor: activeColor,
+        onChanged: onChanged,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final accentColor =
         isImpactAreaMode ? theme.colorScheme.primary : drawColor;
+    final toolItems = <({
+      DrawTool tool,
+      IconData icon,
+      String label,
+      Color color,
+    })>[
+      (
+        tool: DrawTool.move,
+        icon: Icons.pan_tool_alt_outlined,
+        label: '移动',
+        color: theme.colorScheme.primary,
+      ),
+      (
+        tool: DrawTool.brush,
+        icon: Icons.brush_rounded,
+        label: '画笔',
+        color: accentColor,
+      ),
+      (
+        tool: DrawTool.pen,
+        icon: Icons.polyline_rounded,
+        label: '钢笔',
+        color: accentColor,
+      ),
+      (
+        tool: DrawTool.eraser,
+        icon: Icons.auto_fix_off_rounded,
+        label: '橡皮',
+        color: Colors.grey,
+      ),
+      (
+        tool: DrawTool.circle,
+        icon: Icons.circle_outlined,
+        label: '圆形',
+        color: accentColor,
+      ),
+      (
+        tool: DrawTool.square,
+        icon: Icons.crop_square_rounded,
+        label: '方块',
+        color: accentColor,
+      ),
+    ];
 
     return Container(
       padding: EdgeInsets.symmetric(
@@ -128,53 +174,16 @@ class AreaDrawBottomToolbar extends StatelessWidget {
                   scrollDirection: Axis.horizontal,
                   child: Row(
                     children: [
-                      _ToolChip(
-                        icon: Icons.pan_tool_alt_outlined,
-                        label: '移动',
-                        selected: activeTool == DrawTool.move,
-                        color: theme.colorScheme.primary,
-                        onTap: () => onSelectTool(DrawTool.move),
-                      ),
-                      const SizedBox(width: 6),
-                      _ToolChip(
-                        icon: Icons.brush_rounded,
-                        label: '画笔',
-                        selected: activeTool == DrawTool.brush,
-                        color: accentColor,
-                        onTap: () => onSelectTool(DrawTool.brush),
-                      ),
-                      const SizedBox(width: 6),
-                      _ToolChip(
-                        icon: Icons.polyline_rounded,
-                        label: '钢笔',
-                        selected: activeTool == DrawTool.pen,
-                        color: accentColor,
-                        onTap: () => onSelectTool(DrawTool.pen),
-                      ),
-                      const SizedBox(width: 6),
-                      _ToolChip(
-                        icon: Icons.auto_fix_off_rounded,
-                        label: '橡皮',
-                        selected: activeTool == DrawTool.eraser,
-                        color: Colors.grey,
-                        onTap: () => onSelectTool(DrawTool.eraser),
-                      ),
-                      const SizedBox(width: 6),
-                      _ToolChip(
-                        icon: Icons.circle_outlined,
-                        label: '圆形',
-                        selected: activeTool == DrawTool.circle,
-                        color: accentColor,
-                        onTap: () => onSelectTool(DrawTool.circle),
-                      ),
-                      const SizedBox(width: 6),
-                      _ToolChip(
-                        icon: Icons.crop_square_rounded,
-                        label: '方块',
-                        selected: activeTool == DrawTool.square,
-                        color: accentColor,
-                        onTap: () => onSelectTool(DrawTool.square),
-                      ),
+                      for (var i = 0; i < toolItems.length; i++) ...[
+                        if (i > 0) const SizedBox(width: 6),
+                        _ToolChip(
+                          icon: toolItems[i].icon,
+                          label: toolItems[i].label,
+                          selected: activeTool == toolItems[i].tool,
+                          color: toolItems[i].color,
+                          onTap: () => onSelectTool(toolItems[i].tool),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -235,19 +244,13 @@ class AreaDrawBottomToolbar extends StatelessWidget {
                   ),
                 ),
                 Expanded(
-                  child: SliderTheme(
-                    data: SliderTheme.of(context).copyWith(
-                      trackHeight: 4,
-                      thumbShape:
-                          const RoundSliderThumbShape(enabledThumbRadius: 7),
-                    ),
-                    child: Slider(
-                      value: brushRatio,
-                      min: kMinAreaBrushRatio,
-                      max: kMaxAreaBrushRatio,
-                      activeColor: theme.colorScheme.primary,
-                      onChanged: onBrushRatioChanged,
-                    ),
+                  child: _buildCompactSlider(
+                    context,
+                    value: brushRatio,
+                    min: kMinAreaBrushRatio,
+                    max: kMaxAreaBrushRatio,
+                    activeColor: theme.colorScheme.primary,
+                    onChanged: onBrushRatioChanged,
                   ),
                 ),
                 SizedBox(
@@ -270,9 +273,8 @@ class AreaDrawBottomToolbar extends StatelessWidget {
             ),
           ] else if (activeTool == DrawTool.pen) ...[
             const SizedBox(height: 8),
-            LayoutBuilder(
-              builder: (context, constraints) {
-                final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+            EffectiveWidthBuilder(
+              builder: (context, constraints, effectiveWidth, _) {
                 final infoText = Text(
                   penPointCount < 3
                       ? '点击地图依次打点（至少3个点自动围成填充区域），可拖拽调整锚点'
@@ -302,8 +304,7 @@ class AreaDrawBottomToolbar extends StatelessWidget {
                         ),
                       )
                     : null;
-                if (actionButton != null &&
-                    constraints.maxWidth < 250 * textScale) {
+                if (actionButton != null && effectiveWidth < 250) {
                   return Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -348,9 +349,8 @@ class AreaDrawBottomToolbar extends StatelessWidget {
           ] else if (activeTool == DrawTool.circle ||
               activeTool == DrawTool.square) ...[
             const SizedBox(height: 6),
-            LayoutBuilder(
-              builder: (context, constraints) {
-                final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+            EffectiveWidthBuilder(
+              builder: (context, constraints, effectiveWidth, _) {
                 final labelText = Text(
                   '形状大小: ${(shapeSize * 100).round()}%',
                   style: TextStyle(
@@ -358,19 +358,13 @@ class AreaDrawBottomToolbar extends StatelessWidget {
                     color: theme.textTheme.bodySmall?.color,
                   ),
                 );
-                final slider = SliderTheme(
-                  data: SliderTheme.of(context).copyWith(
-                    trackHeight: 4,
-                    thumbShape:
-                        const RoundSliderThumbShape(enabledThumbRadius: 7),
-                  ),
-                  child: Slider(
-                    value: shapeSize,
-                    min: 0.02,
-                    max: 0.15,
-                    activeColor: accentColor,
-                    onChanged: onShapeSizeChanged,
-                  ),
+                final slider = _buildCompactSlider(
+                  context,
+                  value: shapeSize,
+                  min: 0.02,
+                  max: 0.15,
+                  activeColor: accentColor,
+                  onChanged: onShapeSizeChanged,
                 );
                 final newShapeButton = IconButton(
                   icon: const Icon(Icons.add_circle_outline_rounded),
@@ -380,7 +374,7 @@ class AreaDrawBottomToolbar extends StatelessWidget {
                   color: accentColor,
                   onPressed: hasActiveShape ? onStartNewShape : null,
                 );
-                if (constraints.maxWidth < 240 * textScale) {
+                if (effectiveWidth < 240) {
                   return Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,

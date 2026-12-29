@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../services/lan_sync/lan_sync_receive_controller.dart';
-import 'lan_sync_conflict_dialogs.dart';
+import '../../utils/dialog_route_guards.dart';
 import 'lan_sync_shared.dart';
 
 /// 构建传入传输请求的确认弹窗主体
@@ -24,30 +24,29 @@ class _LanIncomingTransferApprovalDialog extends StatefulWidget {
 
 class _LanIncomingTransferApprovalDialogState
     extends State<_LanIncomingTransferApprovalDialog> {
-  final _closeGuard = LanDialogCloseGuard();
+  final _closeGuard = DialogCloseGuard();
 
   @override
   Widget build(BuildContext context) {
     final req = widget.req;
     return AlertDialog(
+      scrollable: true,
       title: const Text('收到传输请求'),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('文件：${req.fileName}'),
-            Text('大小：${formatLanBytes(req.sizeBytes)}'),
-            if (req.senderName.isNotEmpty) Text('发送方：${req.senderName}'),
-            Text('模式：${req.syncMode == "delta" ? "增量" : "全量"}'),
-            if (req.scopeSummary.isNotEmpty) Text('范围：${req.scopeSummary}'),
-            if (req.scopeMapKeys.isNotEmpty)
-              Text('地图：${req.scopeMapKeys.join("、")}'),
-            if (req.remoteAddress != null) Text('来源IP：${req.remoteAddress}'),
-            const SizedBox(height: 8),
-            const Text('是否允许对方开始传输？'),
-          ],
-        ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('文件：${req.fileName}'),
+          Text('大小：${formatLanBytes(req.sizeBytes)}'),
+          if (req.senderName.isNotEmpty) Text('发送方：${req.senderName}'),
+          Text('模式：${req.syncMode == "delta" ? "增量" : "全量"}'),
+          if (req.scopeSummary.isNotEmpty) Text('范围：${req.scopeSummary}'),
+          if (req.scopeMapKeys.isNotEmpty)
+            Text('地图：${req.scopeMapKeys.join("、")}'),
+          if (req.remoteAddress != null) Text('来源IP：${req.remoteAddress}'),
+          const SizedBox(height: 8),
+          const Text('是否允许对方开始传输？'),
+        ],
       ),
       actions: [
         TextButton(
@@ -145,10 +144,16 @@ class LanSyncReceiveSection extends StatelessWidget {
             ),
             const SizedBox(height: 6),
             ...pendingIncomingRequests.take(4).map(
-                  (req) => _PendingIncomingRequestCard(
-                    request: req,
-                    onReject: () => onRejectIncomingRequest(req.id),
-                    onApprove: () => onApproveIncomingRequest(req.id),
+                  (req) => _LanPendingItemCard(
+                    title: req.fileName,
+                    subtitle: '${formatLanBytes(req.sizeBytes)}'
+                        ' · ${req.syncMode == "delta" ? "增量" : "全量"}'
+                        '${req.scopeSummary.isEmpty ? '' : ' · ${req.scopeSummary}'}'
+                        '${req.senderName.isEmpty ? '' : ' · ${req.senderName}'}',
+                    secondaryLabel: '拒绝',
+                    onSecondary: () => onRejectIncomingRequest(req.id),
+                    primaryLabel: '同意',
+                    onPrimary: () => onApproveIncomingRequest(req.id),
                   ),
                 ),
             const SizedBox(height: 8),
@@ -160,12 +165,17 @@ class LanSyncReceiveSection extends StatelessWidget {
             ),
             const SizedBox(height: 6),
             ...pendingTasks.take(4).map(
-                  (task) => _PendingReceivedTaskCard(
-                    task: task,
-                    onRemove: onRemovePendingTask == null
+                  (task) => _LanPendingItemCard(
+                    title: task.fileName,
+                    subtitle: '${formatLanBytes(task.sizeBytes)}'
+                        '${task.remoteAddress == null ? '' : ' · ${task.remoteAddress}'}'
+                        '${(task.message ?? '').isEmpty ? '' : ' · ${task.message}'}',
+                    secondaryLabel: '移除',
+                    onSecondary: onRemovePendingTask == null
                         ? null
                         : () => onRemovePendingTask!(task.id),
-                    onImport: onImportPendingTask == null
+                    primaryLabel: '立即导入',
+                    onPrimary: onImportPendingTask == null
                         ? null
                         : () => onImportPendingTask!(task),
                   ),
@@ -236,7 +246,15 @@ class LanReceiveEndpointPanel extends StatelessWidget {
                 spacing: 8,
                 runSpacing: 8,
                 children: receiveController.localIps
-                    .map((ip) => Chip(label: Text('http://$ip:$port')))
+                    .map(
+                      (ip) => Chip(
+                        label: Text(
+                          'http://$ip:$port',
+                          softWrap: true,
+                          maxLines: 3,
+                        ),
+                      ),
+                    )
                     .toList(),
               ),
           ] else
@@ -257,15 +275,21 @@ class LanReceiveEndpointPanel extends StatelessWidget {
   }
 }
 
-class _PendingIncomingRequestCard extends StatelessWidget {
-  final LanIncomingTransferRequest request;
-  final VoidCallback onReject;
-  final VoidCallback onApprove;
+class _LanPendingItemCard extends StatelessWidget {
+  final String title;
+  final String subtitle;
+  final String secondaryLabel;
+  final VoidCallback? onSecondary;
+  final String primaryLabel;
+  final VoidCallback? onPrimary;
 
-  const _PendingIncomingRequestCard({
-    required this.request,
-    required this.onReject,
-    required this.onApprove,
+  const _LanPendingItemCard({
+    required this.title,
+    required this.subtitle,
+    required this.secondaryLabel,
+    this.onSecondary,
+    required this.primaryLabel,
+    this.onPrimary,
   });
 
   @override
@@ -279,17 +303,14 @@ class _PendingIncomingRequestCard extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              request.fileName,
+              title,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(fontWeight: FontWeight.w600),
             ),
             const SizedBox(height: 4),
             Text(
-              '${formatLanBytes(request.sizeBytes)}'
-              ' · ${request.syncMode == "delta" ? "增量" : "全量"}'
-              '${request.scopeSummary.isEmpty ? '' : ' · ${request.scopeSummary}'}'
-              '${request.senderName.isEmpty ? '' : ' · ${request.senderName}'}',
+              subtitle,
               style: Theme.of(context)
                   .textTheme
                   .bodySmall
@@ -303,70 +324,11 @@ class _PendingIncomingRequestCard extends StatelessWidget {
                 spacing: 8,
                 runSpacing: 6,
                 children: [
-                  TextButton(onPressed: onReject, child: const Text('拒绝')),
+                  TextButton(
+                      onPressed: onSecondary, child: Text(secondaryLabel)),
                   FilledButton.tonal(
-                    onPressed: onApprove,
-                    child: const Text('同意'),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _PendingReceivedTaskCard extends StatelessWidget {
-  final LanReceivedPackageTask task;
-  final VoidCallback? onRemove;
-  final VoidCallback? onImport;
-
-  const _PendingReceivedTaskCard({
-    required this.task,
-    this.onRemove,
-    this.onImport,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    return Card(
-      margin: const EdgeInsets.only(bottom: 6),
-      child: Padding(
-        padding: const EdgeInsets.all(10),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              task.fileName,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontWeight: FontWeight.w600),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              '${formatLanBytes(task.sizeBytes)}'
-              '${task.remoteAddress == null ? '' : ' · ${task.remoteAddress}'}'
-              '${(task.message ?? '').isEmpty ? '' : ' · ${task.message}'}',
-              style: Theme.of(context)
-                  .textTheme
-                  .bodySmall
-                  ?.copyWith(color: colorScheme.onSurfaceVariant),
-            ),
-            const SizedBox(height: 6),
-            SizedBox(
-              width: double.infinity,
-              child: Wrap(
-                alignment: WrapAlignment.end,
-                spacing: 8,
-                runSpacing: 6,
-                children: [
-                  TextButton(onPressed: onRemove, child: const Text('移除')),
-                  FilledButton.tonal(
-                    onPressed: onImport,
-                    child: const Text('立即导入'),
+                    onPressed: onPrimary,
+                    child: Text(primaryLabel),
                   ),
                 ],
               ),

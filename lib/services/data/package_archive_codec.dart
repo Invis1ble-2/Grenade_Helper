@@ -3,8 +3,9 @@ import 'dart:io';
 
 import 'package:archive/archive_io.dart';
 import 'package:crypto/crypto.dart';
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart' show compute, visibleForTesting;
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 import 'data_package_models.dart';
 
@@ -86,6 +87,14 @@ const Set<String> trackedMediaExtensions = {
   ...trackedImageExtensions,
   ...trackedVideoExtensions,
 };
+
+bool isTrackedExistingMediaPath(String rawPath) {
+  final trimmed = rawPath.trim();
+  if (trimmed.isEmpty) return false;
+  final extension = p.extension(trimmed).toLowerCase();
+  return trackedMediaExtensions.contains(extension) &&
+      File(trimmed).existsSync();
+}
 
 String formatPackageBytes(int bytes) {
   if (bytes < 1024) return '$bytes B';
@@ -193,55 +202,55 @@ String normalizePackageArchivePath(String rawPath) {
   return segments.join('/');
 }
 
-ArchiveFile? findArchiveFileByNameOrBasename(Archive archive, String fileName) {
-  final trimmed = fileName.trim();
+// 按四级回退规则从归档候选中匹配目标路径或文件名
+T? resolveArchivePathCandidate<T>(
+  String rawPath,
+  Iterable<T> candidates,
+  String Function(T item) keyOf, {
+  bool matchRawBasename = false,
+}) {
+  final trimmed = rawPath.trim();
   if (trimmed.isEmpty) return null;
-  final direct = archive.find(trimmed);
-  if (direct != null && direct.isFile) {
-    return direct;
-  }
   final targetBase = extractArchiveFileNameFromPackagePath(trimmed);
   if (targetBase.isEmpty) return null;
   final trimmedNorm = normalizePackageArchivePath(trimmed);
   final trimmedNormLower = trimmedNorm.toLowerCase();
   final targetLower = targetBase.toLowerCase();
 
-  ArchiveFile? normalizedFullPathMatch;
-  ArchiveFile? exactFileNameMatch;
-  ArchiveFile? exactBasenameMatch;
-  ArchiveFile? caseInsensitiveMatch;
+  T? normalizedFullPathMatch;
+  T? exactFileNameMatch;
+  T? exactBasenameMatch;
+  T? caseInsensitiveMatch;
   var caseInsensitiveCount = 0;
 
-  for (final entry in archive) {
-    if (!entry.isFile) continue;
-    if (entry.name == trimmed) {
-      return entry;
-    }
-    final entryNorm = normalizePackageArchivePath(entry.name);
+  for (final candidate in candidates) {
+    final name = keyOf(candidate);
+    if (name == trimmed) return candidate;
+    final nameNorm = normalizePackageArchivePath(name);
     if (normalizedFullPathMatch == null &&
         trimmedNorm.isNotEmpty &&
-        entryNorm == trimmedNorm) {
-      normalizedFullPathMatch = entry;
+        nameNorm == trimmedNorm) {
+      normalizedFullPathMatch = candidate;
     }
     if (exactFileNameMatch == null &&
-        (entry.name == targetBase || entryNorm == targetBase)) {
-      exactFileNameMatch = entry;
+        (name == targetBase || nameNorm == targetBase)) {
+      exactFileNameMatch = candidate;
     }
-    final entryBase = extractArchiveFileNameFromPackagePath(entry.name);
+    final nameBase = extractArchiveFileNameFromPackagePath(name);
     if (exactBasenameMatch == null &&
-        (entryBase == trimmed ||
-            p.basename(entry.name) == trimmed ||
-            entryBase == targetBase)) {
-      exactBasenameMatch = entry;
+        (nameBase == targetBase ||
+            (matchRawBasename &&
+                (nameBase == trimmed || p.basename(name) == trimmed)))) {
+      exactBasenameMatch = candidate;
     }
-    final entryLower = entry.name.toLowerCase();
-    final entryNormLower = entryNorm.toLowerCase();
-    final entryBaseLower = entryBase.toLowerCase();
-    if ((trimmedNormLower.isNotEmpty && entryNormLower == trimmedNormLower) ||
-        entryLower == targetLower ||
-        entryBaseLower == targetLower) {
+    final nameLower = name.toLowerCase();
+    final nameNormLower = nameNorm.toLowerCase();
+    final nameBaseLower = nameBase.toLowerCase();
+    if ((trimmedNormLower.isNotEmpty && nameNormLower == trimmedNormLower) ||
+        nameLower == targetLower ||
+        nameBaseLower == targetLower) {
       if (caseInsensitiveCount == 0) {
-        caseInsensitiveMatch = entry;
+        caseInsensitiveMatch = candidate;
       }
       caseInsensitiveCount++;
     }
@@ -254,6 +263,21 @@ ArchiveFile? findArchiveFileByNameOrBasename(Archive archive, String fileName) {
   return caseInsensitiveCount == 1 ? caseInsensitiveMatch : null;
 }
 
+ArchiveFile? findArchiveFileByNameOrBasename(Archive archive, String fileName) {
+  final trimmed = fileName.trim();
+  if (trimmed.isEmpty) return null;
+  final direct = archive.find(trimmed);
+  if (direct != null && direct.isFile) {
+    return direct;
+  }
+  return resolveArchivePathCandidate<ArchiveFile>(
+    trimmed,
+    archive.where((entry) => entry.isFile),
+    (entry) => entry.name,
+    matchRawBasename: true,
+  );
+}
+
 String extractArchiveFileNameFromPackagePath(String rawPath) {
   final trimmed = rawPath.trim();
   if (trimmed.isEmpty) return '';
@@ -264,10 +288,32 @@ String extractArchiveFileNameFromPackagePath(String rawPath) {
   return lastSegment;
 }
 
-String normalizePackageMediaCacheKey(String rawPath) {
-  final trimmed = rawPath.trim();
-  if (trimmed.isEmpty) return '';
-  return trimmed.replaceAll('\\', '/');
+({ArchiveFile archiveFile, List<int> bytes})? extractValidatedArchiveMediaEntry(
+  Archive archive,
+  String lookupPath, {
+  int? expectedSizeBytes,
+  String? expectedSha256,
+}) {
+  final archiveFile = findArchiveFileByNameOrBasename(
+    archive,
+    lookupPath.trim(),
+  );
+  if (archiveFile == null ||
+      !archiveFile.isFile ||
+      archiveFile.size < 0 ||
+      archiveFile.size > maxImportPackageEntrySizeBytes) {
+    return null;
+  }
+  final bytes = archiveFile.content;
+  if (expectedSizeBytes != null && expectedSizeBytes != bytes.length) {
+    return null;
+  }
+  if (expectedSha256 != null &&
+      expectedSha256.isNotEmpty &&
+      sha256BytesHex(bytes) != expectedSha256) {
+    return null;
+  }
+  return (archiveFile: archiveFile, bytes: bytes);
 }
 
 Future<List<int>?> readPackageMediaBytesFromArchive({
@@ -285,28 +331,54 @@ Future<List<int>?> readPackageMediaBytesFromArchive({
 
   return withOpenedCs2PackageArchive(packageFilePath, (archive) async {
     if (archive == null) return null;
-    final archiveFile = findArchiveFileByNameOrBasename(
+    return extractValidatedArchiveMediaEntry(
       archive,
-      packageMediaPath.trim(),
-    );
-    if (archiveFile == null || !archiveFile.isFile) {
-      return null;
-    }
-    if (archiveFile.size < 0 ||
-        archiveFile.size > maxImportPackageEntrySizeBytes) {
-      return null;
-    }
-    final bytes = archiveFile.content;
-    if (expectedSizeBytes != null && expectedSizeBytes != bytes.length) {
-      return null;
-    }
-    if (expectedSha256 != null &&
-        expectedSha256.isNotEmpty &&
-        sha256BytesHex(bytes) != expectedSha256) {
-      return null;
-    }
-    return bytes;
+      packageMediaPath,
+      expectedSizeBytes: expectedSizeBytes,
+      expectedSha256: expectedSha256,
+    )?.bytes;
   });
+}
+
+int _tempArchiveBuildSeq = 0;
+
+Future<String> buildPackageArchiveToTemp({
+  required ExportBundle bundle,
+  required int schemaVersion,
+  required String packageType,
+  required String tempDirPrefix,
+  required String zipFilePrefix,
+}) async {
+  final tempDir = await getTemporaryDirectory();
+  final token =
+      '${DateTime.now().microsecondsSinceEpoch}_${++_tempArchiveBuildSeq}';
+  final exportDirPath = p.join(tempDir.path, '${tempDirPrefix}_$token');
+  final zipPath = p.join(tempDir.path, '${zipFilePrefix}_$token.cs2pkg');
+  try {
+    await compute(
+      packageFilesInIsolate,
+      PackageParams(
+        exportDirPath: exportDirPath,
+        zipPath: zipPath,
+        jsonData: jsonEncode(bundle.toJson()),
+        filesToCopy: bundle.filesToZip.toList(),
+        schemaVersion: schemaVersion,
+        packageType: packageType,
+        archiveNameBySourcePath: bundle.archiveNameBySourcePath,
+      ),
+    );
+    return zipPath;
+  } catch (_) {
+    try {
+      final zipFile = File(zipPath);
+      if (await zipFile.exists()) {
+        await zipFile.delete();
+      }
+    } catch (_) {}
+    rethrow;
+  } finally {
+    await cleanupPackageExportDir(exportDirPath);
+  }
 }
 
 Future<void> cleanupPackageExportDir(String exportDirPath) async {

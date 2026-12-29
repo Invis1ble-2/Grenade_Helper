@@ -33,6 +33,7 @@ class SettingsService implements Listenable {
   static const String _keyMapLineColor = 'map_line_color';
   static const String _keyMapLineOpacity = 'map_line_opacity';
   static const String _keyImpactAreaOpacity = 'impact_area_opacity';
+  static const String _keyShowUpperFloorOnLower = 'show_upper_floor_on_lower';
 
   SharedPreferences? _prefs;
   Map<String, dynamic> _cache = {};
@@ -111,6 +112,8 @@ class SettingsService implements Listenable {
           _keyImpactAreaOpacity: (p) => p.getDouble(_keyImpactAreaOpacity),
           _keyHighDensityClusterMode: (p) =>
               p.getBool(_keyHighDensityClusterMode),
+          _keyShowUpperFloorOnLower: (p) =>
+              p.getBool(_keyShowUpperFloorOnLower),
         },
       );
       _lastPersistedCache = Map<String, dynamic>.from(_cache);
@@ -170,8 +173,8 @@ class SettingsService implements Listenable {
         // 启动时即使用默认目录且当前未配置自定义路径，无需重复解析默认目录
         return;
       }
-      if (_normalizeDirPath(pendingDirPath) ==
-          _normalizeDirPath(activeFile.parent.path)) {
+      if (DesktopSettingsStorage.normalizeComparePath(pendingDirPath) ==
+          DesktopSettingsStorage.normalizeComparePath(activeFile.parent.path)) {
         return;
       }
       // 目标目录存在即可同步，允许首启无 settings.json 迁移后创建并落盘
@@ -187,13 +190,19 @@ class SettingsService implements Listenable {
     }
   }
 
-  static String _normalizeDirPath(String rawPath) {
-    final normalized = path.normalize(Directory(rawPath.trim()).absolute.path);
-    return Platform.isWindows ? normalized.toLowerCase() : normalized;
+  Future<void> _writeEntries(
+    Map<String, dynamic> entries,
+    Future<void> Function(SharedPreferences prefs) writePrefs,
+  ) async {
+    if (isDesktop) {
+      await _saveEntries(entries);
+    } else {
+      _writeVersion++;
+      final prefs = _prefs;
+      if (prefs != null) await writePrefs(prefs);
+    }
+    _notifyListeners();
   }
-
-  Future<void> _saveValue(String key, dynamic value) =>
-      _saveEntries({key: value});
 
   int _getInt(String key, int defaultValue) {
     if (isDesktop) {
@@ -205,24 +214,11 @@ class SettingsService implements Listenable {
     return _prefs?.getInt(key) ?? defaultValue;
   }
 
-  Future<void> _setInt(String key, int value) async {
-    if (isDesktop) {
-      await _saveValue(key, value);
-    } else {
-      _writeVersion++;
-      await _prefs?.setInt(key, value);
-    }
-    _notifyListeners();
-  }
+  Future<void> _setInt(String key, int value) =>
+      _writeEntries({key: value}, (prefs) => prefs.setInt(key, value));
 
-  double _getDouble(String key, double defaultValue) {
-    if (isDesktop) {
-      final raw = _cache[key];
-      if (raw is num && raw.isFinite) return raw.toDouble();
-      return defaultValue;
-    }
-    return _prefs?.getDouble(key) ?? defaultValue;
-  }
+  double _getDouble(String key, double defaultValue) =>
+      _getNullableDouble(key) ?? defaultValue;
 
   double? _getNullableDouble(String key) {
     if (isDesktop) {
@@ -235,13 +231,7 @@ class SettingsService implements Listenable {
 
   Future<void> _setDouble(String key, double value) async {
     if (!value.isFinite) return;
-    if (isDesktop) {
-      await _saveValue(key, value);
-    } else {
-      _writeVersion++;
-      await _prefs?.setDouble(key, value);
-    }
-    _notifyListeners();
+    await _writeEntries({key: value}, (prefs) => prefs.setDouble(key, value));
   }
 
   bool _getBool(String key, bool defaultValue) {
@@ -253,15 +243,8 @@ class SettingsService implements Listenable {
     return _prefs?.getBool(key) ?? defaultValue;
   }
 
-  Future<void> _setBool(String key, bool value) async {
-    if (isDesktop) {
-      await _saveValue(key, value);
-    } else {
-      _writeVersion++;
-      await _prefs?.setBool(key, value);
-    }
-    _notifyListeners();
-  }
+  Future<void> _setBool(String key, bool value) =>
+      _writeEntries({key: value}, (prefs) => prefs.setBool(key, value));
 
   Future<void> reload() async {
     final startVersion = _writeVersion;
@@ -303,12 +286,7 @@ class SettingsService implements Listenable {
         return defaults;
       }
       if (decodedMap == null) return defaults;
-      final result = <HotkeyAction, HotkeyConfig>{};
-      for (final action in HotkeyAction.values) {
-        result[action] = HotkeyConfig.tryFromJson(decodedMap[action.name]) ??
-            defaults[action]!;
-      }
-      return result;
+      return decodeHotkeyBindings(decodedMap);
     } catch (_) {
       return defaults;
     }
@@ -316,41 +294,25 @@ class SettingsService implements Listenable {
 
   Future<void> saveHotkey(HotkeyAction action, HotkeyConfig config) async {
     final hotkeys = getHotkeys();
-    for (final entry in hotkeys.entries) {
-      if (entry.key == action) continue;
-      if (entry.value.conflictsWith(config)) {
-        throw HotkeyConflictException(
-          action: action,
-          conflictingAction: entry.key,
-          config: config,
-        );
-      }
+    final conflictAction = findConflictingHotkeyAction(hotkeys, action, config);
+    if (conflictAction != null) {
+      throw HotkeyConflictException(
+        action: action,
+        conflictingAction: conflictAction,
+        config: config,
+      );
     }
 
     hotkeys[action] = config;
-    final json = <String, dynamic>{
-      for (final entry in hotkeys.entries) entry.key.name: entry.value.toJson(),
-    };
-    final encoded = jsonEncode(json);
-
-    if (isDesktop) {
-      await _saveValue(_keyHotkeys, encoded);
-    } else {
-      _writeVersion++;
-      await _prefs?.setString(_keyHotkeys, encoded);
-    }
-    _notifyListeners();
+    final encoded = jsonEncode(encodeHotkeyBindings(hotkeys));
+    await _writeEntries(
+      {_keyHotkeys: encoded},
+      (prefs) => prefs.setString(_keyHotkeys, encoded),
+    );
   }
 
-  Future<void> resetHotkeys() async {
-    if (isDesktop) {
-      await _saveValue(_keyHotkeys, null);
-    } else {
-      _writeVersion++;
-      await _prefs?.remove(_keyHotkeys);
-    }
-    _notifyListeners();
-  }
+  Future<void> resetHotkeys() =>
+      _writeEntries({_keyHotkeys: null}, (prefs) => prefs.remove(_keyHotkeys));
 
   double getOverlayOpacity() => _getDouble(_keyOverlayOpacity, 0.9);
   Future<void> setOverlayOpacity(double value) =>
@@ -367,14 +329,13 @@ class SettingsService implements Listenable {
 
   Future<void> setOverlayPosition(double x, double y) async {
     if (!x.isFinite || !y.isFinite) return;
-    if (isDesktop) {
-      await _saveEntries({_keyOverlayX: x, _keyOverlayY: y});
-    } else {
-      _writeVersion++;
-      await _prefs?.setDouble(_keyOverlayX, x);
-      await _prefs?.setDouble(_keyOverlayY, y);
-    }
-    _notifyListeners();
+    await _writeEntries(
+      {_keyOverlayX: x, _keyOverlayY: y},
+      (prefs) async {
+        await prefs.setDouble(_keyOverlayX, x);
+        await prefs.setDouble(_keyOverlayY, y);
+      },
+    );
   }
 
   (double width, double height) getOverlaySizePixels() =>
@@ -415,6 +376,10 @@ class SettingsService implements Listenable {
   bool getMapMarkerUseEmoji() => _getBool(_keyMapMarkerUseEmoji, false);
   Future<void> setMapMarkerUseEmoji(bool value) =>
       _setBool(_keyMapMarkerUseEmoji, value);
+
+  bool getShowUpperFloorOnLower() => _getBool(_keyShowUpperFloorOnLower, false);
+  Future<void> setShowUpperFloorOnLower(bool value) =>
+      _setBool(_keyShowUpperFloorOnLower, value);
 
   double getJoystickOpacity() => _getDouble(_keyJoystickOpacity, 0.8);
   Future<void> setJoystickOpacity(double value) =>
@@ -467,19 +432,16 @@ class SettingsService implements Listenable {
       await DesktopSettingsStorage.writeCustomDataPathToConfigFile(
         normalizedPath,
       );
-      if (_customDataPathWriteVersion == pathWriteVersion) {
-        _customDataPath = normalizedPath;
-        _syncPendingSettings = syncPendingSettings;
-      }
+    } else if (normalizedPath == null) {
+      await _prefs?.remove(_keyDataPath);
     } else {
-      if (normalizedPath == null) {
-        await _prefs?.remove(_keyDataPath);
-      } else {
-        await _prefs?.setString(_keyDataPath, normalizedPath);
+      await _prefs?.setString(_keyDataPath, normalizedPath);
+    }
+    if (_customDataPathWriteVersion == pathWriteVersion) {
+      if (isDesktop) {
+        _customDataPath = normalizedPath;
       }
-      if (_customDataPathWriteVersion == pathWriteVersion) {
-        _syncPendingSettings = syncPendingSettings;
-      }
+      _syncPendingSettings = syncPendingSettings;
     }
     _notifyListeners();
   }

@@ -8,6 +8,9 @@ import '../models.dart';
 import '../providers.dart';
 import '../services/data_service.dart';
 import '../services/map_management_service.dart';
+import '../utils/dialog_route_guards.dart';
+import '../utils/isar_lifecycle_guards.dart';
+import '../widgets/grenade_selection_bars.dart';
 import 'export_select/export_bottom_action_bar.dart';
 import 'export_select/export_select_views.dart';
 import 'grenade_detail_screen.dart';
@@ -93,10 +96,7 @@ class _ExportSelectScreenState extends ConsumerState<ExportSelectScreen> {
               _stopLoading(gen);
               return;
             }
-            g.layer.loadSync();
-            if (g.layer.isLoaded) {
-              g.layer.value?.map.loadSync();
-            }
+            loadGrenadeLayerAndMapSync(g, isar);
             grenades.add(g);
           }
         }
@@ -133,8 +133,8 @@ class _ExportSelectScreenState extends ConsumerState<ExportSelectScreen> {
         _isLoading = false;
       });
       _refreshExportEstimate();
-    } on IsarError {
-      if (isar.isOpen) rethrow;
+    } on IsarError catch (e) {
+      if (!isClosedIsarError(e, isar)) rethrow;
       _stopLoading(gen);
     }
   }
@@ -239,9 +239,7 @@ class _ExportSelectScreenState extends ConsumerState<ExportSelectScreen> {
   }
 
   Future<void> _doExport() async {
-    if (_isExporting ||
-        _isNavigating ||
-        !(ModalRoute.of(context)?.isCurrent ?? true)) {
+    if (_isExporting || _isNavigating || !context.isCurrentRoute) {
       return;
     }
     Isar? activeIsar;
@@ -276,49 +274,26 @@ class _ExportSelectScreenState extends ConsumerState<ExportSelectScreen> {
 
       // 让出主线程一帧以先渲染加载态指示器
       await Future.delayed(const Duration(milliseconds: 50));
-      if (!mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
+      if (!mounted || !context.isCurrentRoute) return;
 
       final isar = ref.read(isarProvider);
       activeIsar = isar;
-      if (!isar.isOpen) return;
+      bool canContinue() => mounted && isar.isOpen && context.isCurrentRoute;
+      if (!canContinue()) return;
       final aliveGrenades = <Grenade>[];
       final seenIds = <int>{};
       for (final candidate in grenadesToExport) {
         if (!seenIds.add(candidate.id)) continue;
-        if (!mounted ||
-            !isar.isOpen ||
-            !(ModalRoute.of(context)?.isCurrent ?? true)) {
-          return;
-        }
-        final fresh = await isar.grenades.get(candidate.id);
-        if (!mounted ||
-            !isar.isOpen ||
-            !(ModalRoute.of(context)?.isCurrent ?? true)) {
-          return;
-        }
-        if (fresh == null) continue;
-        await fresh.layer.load();
-        if (!mounted ||
-            !isar.isOpen ||
-            !(ModalRoute.of(context)?.isCurrent ?? true)) {
-          return;
-        }
-        final layer = fresh.layer.isLoaded ? fresh.layer.value : null;
-        if (layer == null) continue;
-        await layer.map.load();
-        if (!mounted ||
-            !isar.isOpen ||
-            !(ModalRoute.of(context)?.isCurrent ?? true)) {
-          return;
-        }
-        if ((layer.map.isLoaded ? layer.map.value : null) == null) continue;
-        aliveGrenades.add(fresh);
+        final fresh = await reloadLiveGrenadeWithMap(
+          isar,
+          candidate.id,
+          canContinue: canContinue,
+          requireMap: true,
+        );
+        if (!canContinue()) return;
+        if (fresh != null) aliveGrenades.add(fresh);
       }
-      if (!mounted ||
-          !isar.isOpen ||
-          !(ModalRoute.of(context)?.isCurrent ?? true)) {
-        return;
-      }
+      if (!mounted || !canContinue()) return;
       if (aliveGrenades.isEmpty) {
         setState(() => _isExporting = false);
         ScaffoldMessenger.of(context).showSnackBar(
@@ -334,7 +309,7 @@ class _ExportSelectScreenState extends ConsumerState<ExportSelectScreen> {
       final dataService = DataService(isar);
       await dataService.exportSelectedGrenades(context, aliveGrenades);
     } catch (e) {
-      if (e is IsarError && !(activeIsar?.isOpen ?? true)) {
+      if (e is IsarError && isClosedIsarError(e, activeIsar)) {
         return;
       }
       if (mounted) {
@@ -432,9 +407,7 @@ class _ExportSelectScreenState extends ConsumerState<ExportSelectScreen> {
           });
         },
         onOpenMap: (mapName) {
-          if (_isExporting ||
-              _isNavigating ||
-              !(ModalRoute.of(context)?.isCurrent ?? true)) {
+          if (_isExporting || _isNavigating || !context.isCurrentRoute) {
             return;
           }
           setState(() {
@@ -455,9 +428,7 @@ class _ExportSelectScreenState extends ConsumerState<ExportSelectScreen> {
   }
 
   Future<void> _previewGrenade(Grenade grenade) async {
-    if (_isExporting ||
-        _isNavigating ||
-        !(ModalRoute.of(context)?.isCurrent ?? true)) {
+    if (_isExporting || _isNavigating || !context.isCurrentRoute) {
       return;
     }
     setState(() => _isNavigating = true);
@@ -473,14 +444,11 @@ class _ExportSelectScreenState extends ConsumerState<ExportSelectScreen> {
       );
       if (!mounted) return;
       final isar = ref.read(isarProvider);
-      if (!isar.isOpen) return;
-      final refreshed = await isar.grenades.get(grenade.id);
-      if (!mounted || !isar.isOpen) return;
-      if (refreshed != null) {
-        await refreshed.layer.load();
-        if (!mounted || !isar.isOpen) return;
-        await refreshed.layer.value?.map.load();
-      }
+      final refreshed = await reloadLiveGrenadeWithMap(
+        isar,
+        grenade.id,
+        canContinue: () => mounted,
+      );
       if (!mounted || !isar.isOpen) return;
       setState(() {
         for (final entry in _grenadesByMap.entries.toList()) {
@@ -501,8 +469,8 @@ class _ExportSelectScreenState extends ConsumerState<ExportSelectScreen> {
         }
       });
       _refreshExportEstimate();
-    } on IsarError {
-      if (ref.read(isarProvider).isOpen) rethrow;
+    } on IsarError catch (e) {
+      if (!isClosedIsarError(e, ref.read(isarProvider))) rethrow;
     } finally {
       if (mounted) {
         setState(() => _isNavigating = false);
@@ -554,52 +522,67 @@ class _ExportSelectScreenState extends ConsumerState<ExportSelectScreen> {
         ),
         body: Column(
           children: [
-            ExportTypeFilterBar(
-              selectedType: _filterType,
-              onTypeChanged: (type) {
-                if (_isExporting || _isNavigating) return;
-                setState(() => _filterType = type);
-              },
-            ),
-            ExportSelectAllBar(
-              value: isPartial ? null : allSelected,
-              tristate: isPartial,
-              label: '全选 ($selectedInCurrent/${grenades.length})',
-              onToggle: _toggleSelectAllGrenades,
-              trailing: Text(
-                '共选 ${_selectedGrenadeIds.length} 个',
-                style: TextStyle(color: Colors.grey[600], fontSize: 12),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
             Expanded(
-              child: grenades.isEmpty
-                  ? const Center(
-                      child:
-                          Text('无匹配的道具', style: TextStyle(color: Colors.grey)),
-                    )
-                  : ListView.builder(
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
-                      itemCount: grenades.length,
-                      itemBuilder: (context, index) {
-                        final grenade = grenades[index];
-                        return ExportGrenadeTile(
-                          grenade: grenade,
-                          isSelected: _selectedGrenadeIds.contains(grenade.id),
-                          onChanged: (selected) {
-                            _updateSelectionState(() {
-                              if (selected) {
-                                _selectedGrenadeIds.add(grenade.id);
-                              } else {
-                                _selectedGrenadeIds.remove(grenade.id);
-                              }
-                            });
-                          },
-                          onPreview: () => _previewGrenade(grenade),
-                        );
+              child: CustomScrollView(
+                slivers: [
+                  SliverToBoxAdapter(
+                    child: GrenadeTypeFilterBar(
+                      selectedType: _filterType,
+                      onTypeChanged: (type) {
+                        if (_isExporting || _isNavigating) return;
+                        setState(() => _filterType = type);
                       },
                     ),
+                  ),
+                  SliverToBoxAdapter(
+                    child: ExportSelectAllBar(
+                      value: isPartial ? null : allSelected,
+                      tristate: isPartial,
+                      label: '全选 ($selectedInCurrent/${grenades.length})',
+                      onToggle: _toggleSelectAllGrenades,
+                      trailing: Text(
+                        '共选 ${_selectedGrenadeIds.length} 个',
+                        style: TextStyle(color: Colors.grey[600], fontSize: 12),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                  if (grenades.isEmpty)
+                    const SliverFillRemaining(
+                      hasScrollBody: false,
+                      child: Center(
+                        child: Text('无匹配的道具',
+                            style: TextStyle(color: Colors.grey)),
+                      ),
+                    )
+                  else
+                    SliverPadding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      sliver: SliverList.builder(
+                        itemCount: grenades.length,
+                        itemBuilder: (context, index) {
+                          final grenade = grenades[index];
+                          return ExportGrenadeTile(
+                            grenade: grenade,
+                            isSelected:
+                                _selectedGrenadeIds.contains(grenade.id),
+                            onChanged: (selected) {
+                              _updateSelectionState(() {
+                                if (selected) {
+                                  _selectedGrenadeIds.add(grenade.id);
+                                } else {
+                                  _selectedGrenadeIds.remove(grenade.id);
+                                }
+                              });
+                            },
+                            onPreview: () => _previewGrenade(grenade),
+                          );
+                        },
+                      ),
+                    ),
+                ],
+              ),
             ),
             _buildBottomActionBar(_selectedGrenadeIds.isNotEmpty),
           ],

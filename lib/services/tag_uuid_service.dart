@@ -1,5 +1,7 @@
 import 'package:uuid/uuid.dart';
 
+import 'tag/tag_preset_resolver.dart' show extractMapIconKey;
+
 class TagUuidService {
   static const Uuid _uuid = Uuid();
 
@@ -16,7 +18,7 @@ class TagUuidService {
     required String tagName,
   }) {
     final mapKey = _resolveMapKey(mapName: mapName, mapIconPath: mapIconPath);
-    final normalizedTagName = _normalize(tagName);
+    final normalizedTagName = normalizeName(tagName);
     final seed =
         'grenade_helper.system_tag|$mapKey|$dimension|$normalizedTagName';
     return _uuid.v5(_systemTagNamespace, seed);
@@ -26,16 +28,8 @@ class TagUuidService {
     required String mapName,
     String? mapIconPath,
   }) {
-    final iconPath = mapIconPath ?? '';
-    final match = RegExp(
-      r'assets[\\/]+icons[\\/]+(.+?)_icon\.svg$',
-      caseSensitive: false,
-    ).firstMatch(iconPath);
-    if (match != null && match.groupCount >= 1) {
-      final key = _normalize(match.group(1) ?? '');
-      if (key.isNotEmpty) return key;
-    }
-    return _normalize(mapName);
+    final iconKey = normalizeName(extractMapIconKey(mapIconPath) ?? '');
+    return iconKey.isNotEmpty ? iconKey : normalizeName(mapName);
   }
 
   static String normalizeName(String value) {
@@ -55,6 +49,4 @@ class TagUuidService {
         .trim()
         .toLowerCase();
   }
-
-  static String _normalize(String value) => normalizeName(value);
 }

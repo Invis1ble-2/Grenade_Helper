@@ -8,6 +8,10 @@ import '../../data/map_area_presets.dart';
 import '../../models.dart';
 import '../../models/map_area.dart';
 import '../../models/tag.dart';
+import '../../utils/async_serial_locks.dart';
+import '../../utils/isar_lifecycle_guards.dart';
+import '../area_service.dart';
+import '../data/package_sync_helpers.dart';
 import '../lan_sync/lan_sync_local_store.dart';
 import '../tag_uuid_service.dart';
 import 'system_tag_ensurer.dart';
@@ -81,6 +85,16 @@ class BuiltinAreaImporter {
     );
   }
 
+  DateTime _resolveMonotonicDateTime(
+    DateTime base,
+    int? staleTombstoneMs, {
+    int? origUpdatedAtMs,
+  }) =>
+      resolveMonotonicTimestamp(
+        candidate: base,
+        strictlyAfterMs: [staleTombstoneMs, origUpdatedAtMs],
+      );
+
   Future<_SingleMapBuiltinInitResult?> _initializeForSingleMap(
     GameMap map, {
     required bool forceOverwrite,
@@ -131,29 +145,39 @@ class BuiltinAreaImporter {
           tagName: name,
         ),
     };
-    final allMapTags = await SystemTagEnsurer.runIsarInRootZone(
+    final allMapTags = await runInRootZonePreservingLocks(
       () => isar.tags.filter().mapIdEqualTo(map.id).findAll(),
     );
-    final existingAreaTags = allMapTags
-        .where((tag) => tag.dimension == TagDimension.area)
-        .toList();
+    final existingAreaTags =
+        allMapTags.where((tag) => tag.dimension == TagDimension.area).toList();
     final customAreaNames = existingAreaTags
         .where((tag) => !tag.isSystem)
         .map((tag) => normalizeTagName(tag.name))
         .toSet();
-    final restoredTagUuids = <String>{};
+    final restoredTagUpdatedAtByUuid = <String, int>{};
     final uuidsToClear = forceOverwrite
         ? expectedUuidByName.entries
             .where((e) => !customAreaNames.contains(normalizeTagName(e.key)))
             .map((e) => normalizeTagUuid(e.value))
             .toList(growable: false)
         : const <String>[];
-    if (forceOverwrite) {
-      restoredTagUuids.addAll(uuidsToClear);
-    }
     final deletedSystemTagUuids = forceOverwrite
         ? const <String>{}
         : await systemEnsurer.loadDeletedSystemTagUuids(map.id);
+    final tombstoneMaxMsByKey = forceOverwrite && map.name.trim().isNotEmpty
+        ? await LanSyncLocalStore().loadEntityTombstoneMaxMsByKey(
+            entityTypes: const [
+              LanSyncEntityTombstoneType.tag,
+              LanSyncEntityTombstoneType.area,
+            ],
+            mapName: map.name,
+          )
+        : const <String, int>{};
+    int? tagTombstoneMs(String uuid) => tombstoneMaxMsByKey[
+        LanSyncLocalStore.maxMsLookupKey(LanSyncEntityTombstoneType.tag, uuid)];
+    int? areaTombstoneMs(String areaKey) =>
+        tombstoneMaxMsByKey[LanSyncLocalStore.maxMsLookupKey(
+            LanSyncEntityTombstoneType.area, areaKey)];
 
     final maxOrderTag = await isar.tags
         .filter()
@@ -164,7 +188,18 @@ class BuiltinAreaImporter {
 
     final toCreate = <({Tag tag, AreaTagSyncDetail detail})>[];
     final toUpdate = <({Tag tag, AreaTagSyncDetail detail})>[];
+    final tagsToBump = <Tag>[];
     final colorResetExpectedByTagId = <int, int>{};
+    final tagUuidByTagId = <int, String>{};
+
+    void recordRestoredTag(String uuid, int updatedAtMs) {
+      final norm = normalizeTagUuid(uuid);
+      if (norm.isEmpty) return;
+      final prev = restoredTagUpdatedAtByUuid[norm];
+      if (prev == null || updatedAtMs > prev) {
+        restoredTagUpdatedAtByUuid[norm] = updatedAtMs;
+      }
+    }
 
     for (final name in requiredNames) {
       final expectedUuid = expectedUuidByName[name]!;
@@ -195,10 +230,17 @@ class BuiltinAreaImporter {
           isSystem: true,
           sortOrder: nextOrder++,
           mapId: map.id,
+          updated: _resolveMonotonicDateTime(
+            DateTime.now(),
+            forceOverwrite ? tagTombstoneMs(normalizedExpectedUuid) : null,
+          ),
         );
         allMapTags.add(created);
         existingAreaTags.add(created);
-        restoredTagUuids.add(normalizeTagUuid(created.tagUuid));
+        recordRestoredTag(
+          created.tagUuid,
+          created.updatedAt.millisecondsSinceEpoch,
+        );
         toCreate.add((
           tag: created,
           detail: AreaTagSyncDetail(
@@ -228,6 +270,10 @@ class BuiltinAreaImporter {
             forceOverwrite && existing.colorValue != expectedColor;
         final shouldFixUuid =
             !uuidOccupiedByOther && existing.tagUuid != expectedUuid;
+        final existingNormUuid = normalizeTagUuid(existing.tagUuid);
+        final origUpdatedAtMs = existing.updatedAt.millisecondsSinceEpoch;
+        final staleTagMs =
+            forceOverwrite ? tagTombstoneMs(existingNormUuid) : null;
         if (shouldResetColor || shouldFixUuid) {
           final oldTagUuid = existing.tagUuid;
           final oldColorValue = existing.colorValue;
@@ -237,7 +283,17 @@ class BuiltinAreaImporter {
           if (shouldFixUuid) {
             existing.tagUuid = expectedUuid;
           }
-          existing.updatedAt = DateTime.now();
+          final postFixUuid = normalizeTagUuid(existing.tagUuid);
+          final postStaleMs =
+              forceOverwrite ? tagTombstoneMs(postFixUuid) : null;
+          final effectiveStaleMs = (staleTagMs != null && postStaleMs != null)
+              ? (staleTagMs > postStaleMs ? staleTagMs : postStaleMs)
+              : (postStaleMs ?? staleTagMs);
+          existing.updatedAt = _resolveMonotonicDateTime(
+            DateTime.now(),
+            effectiveStaleMs,
+            origUpdatedAtMs: origUpdatedAtMs,
+          );
           toUpdate.add((
             tag: existing,
             detail: AreaTagSyncDetail(
@@ -251,8 +307,20 @@ class BuiltinAreaImporter {
               newColorValue: existing.colorValue,
             ),
           ));
+        } else if (staleTagMs != null && origUpdatedAtMs <= staleTagMs) {
+          existing.updatedAt = _resolveMonotonicDateTime(
+            DateTime.now(),
+            staleTagMs,
+            origUpdatedAtMs: origUpdatedAtMs,
+          );
+          tagsToBump.add(existing);
         }
-        restoredTagUuids.add(normalizeTagUuid(existing.tagUuid));
+        final resolvedNormUuid = normalizeTagUuid(existing.tagUuid);
+        tagUuidByTagId[existing.id] = resolvedNormUuid;
+        recordRestoredTag(
+          resolvedNormUuid,
+          existing.updatedAt.millisecondsSinceEpoch,
+        );
       }
     }
 
@@ -262,72 +330,90 @@ class BuiltinAreaImporter {
     final updatedTagDetails = <AreaTagSyncDetail>[
       for (final entry in toUpdate) entry.detail,
     ];
-    if (toCreate.isNotEmpty || toUpdate.isNotEmpty) {
-      final tagsToCreate = [for (final entry in toCreate) entry.tag];
-      final tagsToUpdate = [for (final entry in toUpdate) entry.tag];
-      await SystemTagEnsurer.runIsarInRootZone(() => isar.writeTxn(() async {
-            if (tagsToCreate.isNotEmpty) {
-              await isar.tags.putAll(tagsToCreate);
-            }
-            if (tagsToUpdate.isNotEmpty) {
-              final existingTags = await isar.tags.getAll(
-                tagsToUpdate.map((t) => t.id).toList(growable: false),
-              );
-              final liveIds =
-                  existingTags.whereType<Tag>().map((t) => t.id).toSet();
-              final liveToUpdate = tagsToUpdate
-                  .where((t) => liveIds.contains(t.id))
-                  .toList(growable: false);
-              if (liveToUpdate.isNotEmpty) {
-                await isar.tags.putAll(liveToUpdate);
-              }
-            }
-          }));
-    }
+    await SystemTagEnsurer.commitEntitiesInRootTxn(
+      isar,
+      isar.tags,
+      toCreate: [for (final entry in toCreate) entry.tag],
+      toUpdate: [for (final entry in toUpdate) entry.tag],
+      toBump: tagsToBump,
+      idOf: (t) => t.id,
+    );
     final int addedTags = toCreate.length;
     final int updatedTags = toUpdate.length;
 
     final upsertSummary = await _reimportAreaDataForMap(
       map,
       overwriteExisting: forceOverwrite,
+      tombstoneMaxMsByKey: tombstoneMaxMsByKey,
     );
     int addedAreas = upsertSummary.addedAreas;
     int updatedAreas = upsertSummary.updatedAreas;
     final int removedDuplicateAreas = upsertSummary.removedDuplicateAreas;
 
     if (forceOverwrite && colorResetExpectedByTagId.isNotEmpty) {
+      await runInRootZonePreservingLocks(() => map.layers.load());
+      final layerNameById = <int, String>{
+        for (final layer in map.layers) layer.id: layer.name,
+      };
       final areasToAlign = <MapArea>[];
+      final alignedAreasToBump = <MapArea>[];
       final now = DateTime.now();
       for (final entry in colorResetExpectedByTagId.entries) {
         final linked =
             await isar.mapAreas.filter().tagIdEqualTo(entry.key).findAll();
         for (final area in linked) {
           if (upsertSummary.writtenAreaIds.contains(area.id)) continue;
+          final tagUuid = tagUuidByTagId[area.tagId] ?? '';
+          final layerName = area.layerId == null
+              ? 'Default'
+              : (layerNameById[area.layerId!] ?? 'Default');
+          final areaKey = buildAreaTombstoneKey(
+            tagUuid: tagUuid,
+            layerName: layerName,
+          );
+          final staleAreaMs = tagUuid.isEmpty ? null : areaTombstoneMs(areaKey);
+          final origAreaUpdatedAtMs = area.updatedAt.millisecondsSinceEpoch;
           if (area.colorValue != entry.value) {
             area.colorValue = entry.value;
-            area.updatedAt = now;
+            area.updatedAt = _resolveMonotonicDateTime(
+              now,
+              staleAreaMs,
+              origUpdatedAtMs: origAreaUpdatedAtMs,
+            );
             areasToAlign.add(area);
+          } else if (staleAreaMs != null &&
+              origAreaUpdatedAtMs <= staleAreaMs) {
+            area.updatedAt = _resolveMonotonicDateTime(
+              now,
+              staleAreaMs,
+              origUpdatedAtMs: origAreaUpdatedAtMs,
+            );
+            alignedAreasToBump.add(area);
           }
         }
       }
-      if (areasToAlign.isNotEmpty) {
-        var alignedCount = 0;
-        await SystemTagEnsurer.runIsarInRootZone(() => isar.writeTxn(() async {
-              final existingAreas = await isar.mapAreas.getAll(
-                areasToAlign.map((a) => a.id).toList(growable: false),
-              );
-              final liveIds =
-                  existingAreas.whereType<MapArea>().map((a) => a.id).toSet();
-              final liveAreasToAlign = areasToAlign
-                  .where((a) => liveIds.contains(a.id))
-                  .toList(growable: false);
-              if (liveAreasToAlign.isNotEmpty) {
-                await isar.mapAreas.putAll(liveAreasToAlign);
-                alignedCount = liveAreasToAlign.length;
-              }
-            }));
-        updatedAreas += alignedCount;
+      final alignCommitted = await SystemTagEnsurer.commitEntitiesInRootTxn(
+        isar,
+        isar.mapAreas,
+        toUpdate: areasToAlign,
+        toBump: alignedAreasToBump,
+        idOf: (a) => a.id,
+      );
+      for (final written in alignCommitted.liveUpdated) {
+        final tagUuid = tagUuidByTagId[written.tagId] ?? '';
+        if (tagUuid.isEmpty) continue;
+        final layerName = written.layerId == null
+            ? 'Default'
+            : (layerNameById[written.layerId!] ?? 'Default');
+        if (layerName.trim().isNotEmpty) {
+          upsertSummary.restoredAreaKeys.add((
+            tagUuid: tagUuid,
+            layerName: layerName.trim(),
+            updatedAtMs: written.updatedAt.millisecondsSinceEpoch,
+          ));
+        }
       }
+      updatedAreas += alignCommitted.countedUpdated;
     }
 
     // 所有写入事务提交成功后才清除删除黑名单，避免写库失败时丢失用户删除保护。
@@ -341,37 +427,35 @@ class BuiltinAreaImporter {
 
     if (forceOverwrite && map.name.trim().isNotEmpty) {
       final mapName = map.name.trim();
-      final tombstoneKeys =
-          <({String entityType, String entityKey, String mapName})>[];
-      final seenKeys = <String>{};
-      void addTombstoneKey(String entityType, String entityKey) {
-        final trimmedKey = entityKey.trim();
-        if (trimmedKey.isEmpty) return;
-        if (seenKeys.add('$entityType::$trimmedKey')) {
-          tombstoneKeys.add((
-            entityType: entityType,
-            entityKey: trimmedKey,
+      final staleTargets = <({
+        String entityType,
+        String entityKey,
+        String mapName,
+        int updatedAtMs,
+      })>[
+        for (final entry in restoredTagUpdatedAtByUuid.entries)
+          (
+            entityType: LanSyncEntityTombstoneType.tag,
+            entityKey: entry.key,
             mapName: mapName,
-          ));
-        }
-      }
-
-      for (final uuid in restoredTagUuids) {
-        addTombstoneKey(
-          LanSyncEntityTombstoneType.tag,
-          normalizeTagUuid(uuid),
-        );
-      }
-      for (final areaKey in upsertSummary.restoredAreaKeys) {
-        final uuid = normalizeTagUuid(areaKey.tagUuid);
-        final layer = areaKey.layerName.trim().toLowerCase();
-        if (uuid.isNotEmpty && layer.isNotEmpty) {
-          addTombstoneKey(LanSyncEntityTombstoneType.area, '$uuid|$layer');
-        }
-      }
-      if (tombstoneKeys.isNotEmpty) {
+            updatedAtMs: entry.value,
+          ),
+        for (final areaKey in upsertSummary.restoredAreaKeys)
+          if (normalizeTagUuid(areaKey.tagUuid).isNotEmpty &&
+              areaKey.layerName.trim().isNotEmpty)
+            (
+              entityType: LanSyncEntityTombstoneType.area,
+              entityKey: buildAreaTombstoneKey(
+                tagUuid: areaKey.tagUuid,
+                layerName: areaKey.layerName,
+              ),
+              mapName: mapName,
+              updatedAtMs: areaKey.updatedAtMs,
+            ),
+      ];
+      if (staleTargets.isNotEmpty) {
         try {
-          await LanSyncLocalStore().removeEntityTombstones(tombstoneKeys);
+          await LanSyncLocalStore().removeStaleEntityTombstones(staleTargets);
         } on MissingPluginException catch (_) {}
       }
     }
@@ -434,6 +518,7 @@ class BuiltinAreaImporter {
   Future<_BuiltinAreaUpsertSummary> _reimportAreaDataForMap(
     GameMap map, {
     required bool overwriteExisting,
+    Map<String, int> tombstoneMaxMsByKey = const {},
   }) async {
     final presetByFloor = resolveMapPreset(map, builtinAreaRegionPresets);
     if (presetByFloor == null || presetByFloor.isEmpty) {
@@ -444,7 +529,7 @@ class BuiltinAreaImporter {
       );
     }
 
-    await SystemTagEnsurer.runIsarInRootZone(() => map.layers.load());
+    await runInRootZonePreservingLocks(() => map.layers.load());
     final layers = map.layers.toList();
     if (layers.isEmpty) {
       return const _BuiltinAreaUpsertSummary(
@@ -461,7 +546,7 @@ class BuiltinAreaImporter {
       layerByFloorKey[stripFileExtension(fileName)] = layer;
     }
 
-    final areaTags = await SystemTagEnsurer.runIsarInRootZone(
+    final areaTags = await runInRootZonePreservingLocks(
       () => isar.tags
           .filter()
           .mapIdEqualTo(map.id)
@@ -487,7 +572,7 @@ class BuiltinAreaImporter {
         : await SystemTagEnsurer(isar).loadDeletedBuiltinAreaKeys(map.id);
 
     final systemTagIds = areaTags.map((tag) => tag.id).toSet();
-    final existingAreas = await SystemTagEnsurer.runIsarInRootZone(
+    final existingAreas = await runInRootZonePreservingLocks(
       () => isar.mapAreas.filter().mapIdEqualTo(map.id).findAll(),
     );
     final grouped = <String, List<MapArea>>{};
@@ -506,7 +591,9 @@ class BuiltinAreaImporter {
 
     final deleteIds = <int>{};
     final toPut = <MapArea>[];
-    final restoredAreaKeys = <({String tagUuid, String layerName})>[];
+    final areasToBump = <MapArea>[];
+    final restoredAreaKeys =
+        <({String tagUuid, String layerName, int updatedAtMs})>[];
 
     MapLayer? resolveLayer(String rawFloorKey) {
       final lower = rawFloorKey.toLowerCase();
@@ -535,13 +622,8 @@ class BuiltinAreaImporter {
       // 优先按系统 tagUuid 认领自定义改名标签，未命中再按归一化名称兜底。
       final tag = tagByUuid[expectedUuid] ?? tagByName[normalizedPresetName];
       if (tag == null) return;
-      final legacyGlobalAreas =
-          globalAreasByTagId[tag.id] ?? const <MapArea>[];
+      final legacyGlobalAreas = globalAreasByTagId[tag.id] ?? const <MapArea>[];
       if (overwriteExisting) {
-        restoredAreaKeys.add((
-          tagUuid: normalizeTagUuid(tag.tagUuid),
-          layerName: layer.name.trim(),
-        ));
         for (final legacy in legacyGlobalAreas) {
           deleteIds.add(legacy.id);
         }
@@ -552,7 +634,8 @@ class BuiltinAreaImporter {
 
       MapArea? newest;
       if (currentList.isNotEmpty) {
-        newest = currentList.reduce((a, b) => _isAreaNewer(a, b) ? a : b);
+        newest = currentList
+            .reduce((a, b) => compareMapAreasByRecency(a, b) < 0 ? a : b);
         for (final area in currentList) {
           if (area.id != newest.id) {
             deleteIds.add(area.id);
@@ -560,6 +643,16 @@ class BuiltinAreaImporter {
         }
       }
 
+      final areaKey = buildAreaTombstoneKey(
+        tagUuid: tag.tagUuid,
+        layerName: layer.name,
+      );
+      final staleAreaMs = overwriteExisting
+          ? tombstoneMaxMsByKey[LanSyncLocalStore.maxMsLookupKey(
+              LanSyncEntityTombstoneType.area,
+              areaKey,
+            )]
+          : null;
       if (newest == null) {
         if (!overwriteExisting && legacyGlobalAreas.isNotEmpty) {
           return;
@@ -573,16 +666,25 @@ class BuiltinAreaImporter {
             deletedBuiltinAreaKeys.contains(deletedAreaKey)) {
           return;
         }
-        toPut.add(MapArea(
+        final now = DateTime.now();
+        final created = MapArea(
           name: preset.name,
           colorValue: preset.colorValue,
           strokes: strokesJson,
           mapId: map.id,
           layerId: layer.id,
           tagId: tag.id,
-          createdAt: DateTime.now(),
-          updated: DateTime.now(),
-        ));
+          createdAt: now,
+          updated: _resolveMonotonicDateTime(now, staleAreaMs),
+        );
+        toPut.add(created);
+        if (overwriteExisting) {
+          restoredAreaKeys.add((
+            tagUuid: normalizeTagUuid(tag.tagUuid),
+            layerName: layer.name.trim(),
+            updatedAtMs: created.updatedAt.millisecondsSinceEpoch,
+          ));
+        }
         return;
       }
 
@@ -593,6 +695,7 @@ class BuiltinAreaImporter {
           newest.strokes != strokesJson ||
           newest.layerId != layer.id ||
           newest.tagId != tag.id;
+      final origUpdatedAtMs = newest.updatedAt.millisecondsSinceEpoch;
 
       if (changed) {
         newest.name = preset.name;
@@ -600,9 +703,25 @@ class BuiltinAreaImporter {
         newest.strokes = strokesJson;
         newest.layerId = layer.id;
         newest.tagId = tag.id;
-        newest.updatedAt = DateTime.now();
+        newest.updatedAt = _resolveMonotonicDateTime(
+          DateTime.now(),
+          staleAreaMs,
+          origUpdatedAtMs: origUpdatedAtMs,
+        );
         toPut.add(newest);
+      } else if (staleAreaMs != null && origUpdatedAtMs <= staleAreaMs) {
+        newest.updatedAt = _resolveMonotonicDateTime(
+          DateTime.now(),
+          staleAreaMs,
+          origUpdatedAtMs: origUpdatedAtMs,
+        );
+        areasToBump.add(newest);
       }
+      restoredAreaKeys.add((
+        tagUuid: normalizeTagUuid(tag.tagUuid),
+        layerName: layer.name.trim(),
+        updatedAtMs: newest.updatedAt.millisecondsSinceEpoch,
+      ));
     }
 
     for (final entry in presetByFloor.entries) {
@@ -646,56 +765,27 @@ class BuiltinAreaImporter {
     final toUpdate = toPut
         .where((area) => area.id != Isar.autoIncrement)
         .toList(growable: false);
-    final addedAreas = toCreate.length;
-    var updatedAreas = 0;
-    final writtenAreaIds = <int>{};
-    if (toCreate.isNotEmpty || toUpdate.isNotEmpty || deleteIds.isNotEmpty) {
-      await SystemTagEnsurer.runIsarInRootZone(() => isar.writeTxn(() async {
-            if (toCreate.isNotEmpty) {
-              await isar.mapAreas.putAll(toCreate);
-              for (final area in toCreate) {
-                writtenAreaIds.add(area.id);
-              }
-            }
-            if (toUpdate.isNotEmpty) {
-              // 复核待更新区域仍在库中，防止并发删除后复活。
-              final existing = await isar.mapAreas.getAll(
-                toUpdate.map((area) => area.id).toList(growable: false),
-              );
-              final liveIds =
-                  existing.whereType<MapArea>().map((area) => area.id).toSet();
-              final liveToUpdate = toUpdate
-                  .where((area) => liveIds.contains(area.id))
-                  .toList(growable: false);
-              if (liveToUpdate.isNotEmpty) {
-                await isar.mapAreas.putAll(liveToUpdate);
-                updatedAreas = liveToUpdate.length;
-                for (final area in liveToUpdate) {
-                  writtenAreaIds.add(area.id);
-                }
-              }
-            }
-            if (deleteIds.isNotEmpty) {
-              await isar.mapAreas.deleteAll(deleteIds.toList(growable: false));
-            }
-          }));
-    }
+    final committed = await SystemTagEnsurer.commitEntitiesInRootTxn(
+      isar,
+      isar.mapAreas,
+      toCreate: toCreate,
+      toUpdate: toUpdate,
+      toBump: areasToBump,
+      deleteIds: deleteIds,
+      idOf: (area) => area.id,
+    );
+    final writtenAreaIds = <int>{
+      for (final area in toCreate) area.id,
+      for (final area in committed.liveUpdated) area.id,
+    };
 
     return _BuiltinAreaUpsertSummary(
-      addedAreas: addedAreas,
-      updatedAreas: updatedAreas,
+      addedAreas: toCreate.length,
+      updatedAreas: committed.countedUpdated,
       removedDuplicateAreas: deleteIds.length,
       writtenAreaIds: writtenAreaIds,
       restoredAreaKeys: restoredAreaKeys,
     );
-  }
-
-  bool _isAreaNewer(MapArea a, MapArea b) {
-    if (a.updatedAt.isAfter(b.updatedAt)) return true;
-    if (a.updatedAt.isBefore(b.updatedAt)) return false;
-    if (a.createdAt.isAfter(b.createdAt)) return true;
-    if (a.createdAt.isBefore(b.createdAt)) return false;
-    return a.id > b.id;
   }
 
   Map<String, String> _decodeFloorStrokesMap(String? floorStrokesJson) {
@@ -749,13 +839,18 @@ class _BuiltinAreaUpsertSummary {
   final int updatedAreas;
   final int removedDuplicateAreas;
   final Set<int> writtenAreaIds;
-  final List<({String tagUuid, String layerName})> restoredAreaKeys;
+  final List<({String tagUuid, String layerName, int updatedAtMs})>
+      restoredAreaKeys;
 
   const _BuiltinAreaUpsertSummary({
     required this.addedAreas,
     required this.updatedAreas,
     required this.removedDuplicateAreas,
     this.writtenAreaIds = const <int>{},
-    this.restoredAreaKeys = const <({String tagUuid, String layerName})>[],
+    this.restoredAreaKeys = const <({
+      String tagUuid,
+      String layerName,
+      int updatedAtMs
+    })>[],
   });
 }

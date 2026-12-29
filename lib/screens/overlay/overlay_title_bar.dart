@@ -51,20 +51,21 @@ class OverlayTitleBar extends StatelessWidget {
           if (isCompact) {
             final available = constraints.maxWidth - (16 + 18 + 95 + 28);
             if (available >= 76) {
-              mapMaxWidth = (available * 0.42).clamp(32.0, 110.0);
-              speedMaxWidth = (available * 0.48).clamp(36.0, 120.0);
+              mapMaxWidth = (available * 0.28).clamp(32.0, 110.0);
+              speedMaxWidth = (available * 0.28).clamp(36.0, 120.0);
             } else {
-              final fallbackMaxWidth = math.max(0.0, available * 0.45);
+              final fallbackMaxWidth = math.max(0.0, available * 0.28);
               mapMaxWidth = fallbackMaxWidth;
               speedMaxWidth = fallbackMaxWidth;
             }
           } else {
-            mapMaxWidth = 110.0;
-            speedMaxWidth = 120.0;
+            final available = constraints.maxWidth - 212;
+            mapMaxWidth = (available * 0.30).clamp(64.0, 110.0);
+            speedMaxWidth = (available * 0.34).clamp(72.0, 120.0);
           }
 
           return Container(
-            height: 44,
+            constraints: const BoxConstraints(minHeight: 44),
             padding: EdgeInsets.symmetric(horizontal: horizontalPadding),
             decoration: BoxDecoration(
               color: Colors.black.withValues(alpha: 0.4),

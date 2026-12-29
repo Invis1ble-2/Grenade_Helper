@@ -9,258 +9,15 @@ import '../../models.dart';
 import '../../providers.dart';
 import '../../services/data/package_sync_helpers.dart';
 import '../../services/data_service.dart';
+import '../../services/impact_group_helper.dart';
 import '../../services/lan_sync/lan_sync_local_store.dart';
-import '../../services/lan_sync/store/lan_sync_store_codec.dart';
+import '../../utils/dialog_route_guards.dart';
+import '../../utils/isar_lifecycle_guards.dart';
 import '../../widgets/grenade_type_icon.dart';
-import '../area_draw/area_draw_models.dart';
 import 'map_clustering.dart';
 import 'map_markers_and_lines.dart';
 
-Offset? _shiftFiniteImpactPoint(Offset pt, double dx, double dy) {
-  final nx = pt.dx + dx;
-  final ny = pt.dy + dy;
-  if (!nx.isFinite || !ny.isFinite) return null;
-  return Offset(nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0));
-}
-
-// 同步平移爆点区域笔画坐标并限制在 0..1 区间
-String? translateImpactAreaStrokes(String? strokesJson, double dx, double dy) {
-  if (strokesJson == null || strokesJson.isEmpty) return strokesJson;
-  if (!dx.isFinite || !dy.isFinite) return strokesJson;
-  if (dx.abs() < 1e-9 && dy.abs() < 1e-9) return strokesJson;
-  final decoded = AreaDrawCodec.decodeStrokes(strokesJson);
-  if (decoded.isEmpty) return strokesJson;
-  final shifted = <DrawStroke>[];
-  for (final stroke in decoded) {
-    final safePoints = <Offset>[];
-    for (final pt in stroke.points) {
-      final moved = _shiftFiniteImpactPoint(pt, dx, dy);
-      if (moved != null) safePoints.add(moved);
-    }
-    if (safePoints.isEmpty) {
-      continue;
-    }
-    final safeWidth = stroke.widthRatio.isFinite
-        ? stroke.widthRatio
-        : kDefaultAreaBrushRatio;
-    final safeCenter = stroke.center == null
-        ? null
-        : _shiftFiniteImpactPoint(stroke.center!, dx, dy);
-    shifted.add(
-      DrawStroke(
-        points: safePoints,
-        widthRatio: safeWidth,
-        isEraser: stroke.isEraser,
-        isShape: stroke.isShape,
-        shapeType: stroke.shapeType,
-        center: safeCenter,
-        isSquare: stroke.isSquare,
-      ),
-    );
-  }
-  return AreaDrawCodec.encodeStrokes(shifted);
-}
-
-// 已删除空爆点分组的墓碑快照数据
-typedef DeletedImpactGroupSnapshot = ({
-  String mapName,
-  String layerName,
-  int type,
-  String name,
-  double impactXRatio,
-  double impactYRatio,
-});
-
-// 事务内清理已孤立且原处无其他爆点的空分组并返回待写墓碑快照
-Future<DeletedImpactGroupSnapshot?> detachAndDeleteEmptyImpactGroupInTxn(
-  Isar isar,
-  int groupId,
-) async {
-  final oldGroup = await isar.impactGroups.get(groupId);
-  if (oldGroup == null) return null;
-  final memberCount =
-      await isar.grenades.filter().impactGroupIdEqualTo(groupId).count();
-  if (memberCount > 0) return null;
-  final layerGrenades = await isar.grenades
-      .filter()
-      .layer((q) => q.idEqualTo(oldGroup.layerId))
-      .findAll();
-  final hasPointAtOld = layerGrenades.any((g) {
-    if (g.type == GrenadeType.wallbang) return false;
-    final gx = g.impactXRatio;
-    final gy = g.impactYRatio;
-    if (gx == null || gy == null) return false;
-    final dx = gx - oldGroup.impactXRatio;
-    final dy = gy - oldGroup.impactYRatio;
-    return dx * dx + dy * dy < 0.02 * 0.02;
-  });
-  if (hasPointAtOld) return null;
-  DeletedImpactGroupSnapshot? snapshot;
-  final layer = await isar.mapLayers.get(oldGroup.layerId);
-  if (layer != null) {
-    await layer.map.load();
-    final map = layer.map.value;
-    if (map != null) {
-      snapshot = (
-        mapName: map.name,
-        layerName: layer.name,
-        type: oldGroup.type,
-        name: oldGroup.name,
-        impactXRatio: oldGroup.impactXRatio,
-        impactYRatio: oldGroup.impactYRatio,
-      );
-    }
-  }
-  await isar.impactGroups.delete(oldGroup.id);
-  return snapshot;
-}
-
-// 构建单条爆点分组删除同步墓碑条目
-LanSyncEntityTombstoneEntry buildImpactGroupTombstoneEntry({
-  required String mapName,
-  required String layerName,
-  required int type,
-  required String name,
-  required double impactXRatio,
-  required double impactYRatio,
-  required int deletedAtMs,
-}) {
-  final entityKey = buildImpactGroupTombstoneKey(
-    mapName: mapName,
-    layerName: layerName,
-    type: type,
-    name: name,
-    impactXRatio: impactXRatio,
-    impactYRatio: impactYRatio,
-  );
-  return LanSyncEntityTombstoneEntry(
-    entityType: LanSyncEntityTombstoneType.impactGroup,
-    entityKey: entityKey,
-    mapName: mapName,
-    deletedAt: deletedAtMs,
-    payload: {
-      'name': name,
-      'layerName': layerName,
-      'type': type,
-      'impactXRatio': impactXRatio,
-      'impactYRatio': impactYRatio,
-    },
-  );
-}
-
-// 为事务内删除的空爆点分组写入同步墓碑
-Future<void> recordDeletedImpactGroupTombstone(
-  DeletedImpactGroupSnapshot snapshot, {
-  DateTime? deletedAt,
-}) async {
-  await LanSyncLocalStore().upsertEntityTombstones([
-    buildImpactGroupTombstoneEntry(
-      mapName: snapshot.mapName,
-      layerName: snapshot.layerName,
-      type: snapshot.type,
-      name: snapshot.name,
-      impactXRatio: snapshot.impactXRatio,
-      impactYRatio: snapshot.impactYRatio,
-      deletedAtMs: (deletedAt ?? DateTime.now()).millisecondsSinceEpoch,
-    ),
-  ]);
-}
-
-// 解析严格晚于既有墓碑时间戳的单调时间
-DateTime resolveMonotonicImpactGroupTimestamp({
-  DateTime? candidate,
-  Iterable<int?> strictlyAfterMs = const [],
-}) {
-  final base = candidate ?? DateTime.now();
-  var targetMs = base.millisecondsSinceEpoch;
-  for (final ms in strictlyAfterMs) {
-    if (ms != null && ms + 1 > targetMs) {
-      targetMs = ms + 1;
-    }
-  }
-  return targetMs > base.millisecondsSinceEpoch
-      ? DateTime.fromMillisecondsSinceEpoch(targetMs, isUtc: base.isUtc)
-      : base;
-}
-
-// 安全读取图层名称与所属地图名称用于语义键定位
-Future<({String mapName, String layerName})?> loadImpactGroupLayerScope(
-  Isar isar,
-  int layerId,
-) async {
-  if (!isar.isOpen) return null;
-  final layer = await isar.mapLayers.get(layerId);
-  if (layer == null) return null;
-  await layer.map.load();
-  final map = layer.map.value;
-  if (map == null) return null;
-  return (mapName: map.name, layerName: layer.name);
-}
-
-// 查询指定爆点分组语义键在本地存储中的最新墓碑时间戳，异常时静默兜底
-Future<Map<String, int>> loadExistingImpactGroupTombstoneDeletedAtMs({
-  required String mapName,
-  required Iterable<String> entityKeys,
-}) async {
-  final trimmedMap = mapName.trim();
-  final keys =
-      entityKeys.map((k) => k.trim()).where((k) => k.isNotEmpty).toSet();
-  if (trimmedMap.isEmpty || keys.isEmpty) return const {};
-  try {
-    final tombstones = await LanSyncLocalStore().loadEntityTombstones(
-      entityTypes: const [LanSyncEntityTombstoneType.impactGroup],
-      entityKeys: keys,
-      mapKeys: [trimmedMap],
-    );
-    final result = <String, int>{};
-    for (final entry in tombstones.values) {
-      final prev = result[entry.entityKey];
-      if (prev == null || entry.deletedAt > prev) {
-        result[entry.entityKey] = entry.deletedAt;
-      }
-    }
-    return result;
-  } catch (_) {
-    return const {};
-  }
-}
-
-// 清理不晚于当前实体更新时间的目标爆点分组旧墓碑，异常时静默兜底
-Future<void> clearStaleImpactGroupTombstones({
-  required String mapName,
-  required Iterable<({String entityKey, int maxDeletedAtMs})> targets,
-}) async {
-  final trimmedMap = mapName.trim();
-  if (trimmedMap.isEmpty) return;
-  final removeTargets =
-      <({String entityType, String entityKey, String mapName})>[];
-  final maxByScopedKey = <String, int>{};
-  for (final item in targets) {
-    final key = item.entityKey.trim();
-    if (key.isEmpty) continue;
-    removeTargets.add((
-      entityType: LanSyncEntityTombstoneType.impactGroup,
-      entityKey: key,
-      mapName: trimmedMap,
-    ));
-    final scopedKey = LanSyncStoreCodec.disambiguatedEntityTombstoneKey(
-      LanSyncEntityTombstoneType.impactGroup,
-      key,
-      trimmedMap,
-    );
-    final prev = maxByScopedKey[scopedKey];
-    if (prev == null || item.maxDeletedAtMs > prev) {
-      maxByScopedKey[scopedKey] = item.maxDeletedAtMs;
-    }
-  }
-  if (removeTargets.isEmpty) return;
-  try {
-    await LanSyncLocalStore().removeEntityTombstones(
-      removeTargets,
-      entityUpdatedAtMsByScopedKey: maxByScopedKey,
-    );
-  } catch (_) {}
-}
+export '../../services/impact_group_helper.dart';
 
 bool isGrenadeUnassignedToGroup(Grenade g, Set<int> validGroupIds) =>
     g.impactGroupId == null || !validGroupIds.contains(g.impactGroupId);
@@ -271,40 +28,41 @@ Future<List<ImpactGroup>> loadImpactGroups(
   GrenadeCluster? cluster,
   int? layerId, {
   double threshold = 0.02,
-}) async {
-  if (!isar.isOpen || cluster == null || layerId == null) return [];
-  try {
-    final allGroups =
-        await isar.impactGroups.filter().layerIdEqualTo(layerId).findAll();
-    if (allGroups.isEmpty || !isar.isOpen) return [];
-    final clusterGrenadeIds = cluster.grenades.map((g) => g.id).toSet();
-    final referencedIds =
-        cluster.grenades.map((g) => g.impactGroupId).whereType<int>().toSet();
-    final layerGrenades = await isar.grenades
-        .filter()
-        .layer((q) => q.idEqualTo(layerId))
-        .findAll();
-    if (!isar.isOpen) return [];
-    final otherOccupiedGroupIds = <int>{};
-    for (final g in layerGrenades) {
-      if (clusterGrenadeIds.contains(g.id)) continue;
-      final groupId = g.impactGroupId;
-      if (groupId != null) {
-        otherOccupiedGroupIds.add(groupId);
+}) {
+  if (cluster == null || layerId == null) return Future.value(const []);
+  return runIsarGuarded(
+    isar,
+    () async {
+      final allGroups =
+          await isar.impactGroups.filter().layerIdEqualTo(layerId).findAll();
+      if (allGroups.isEmpty || !isar.isOpen) return const <ImpactGroup>[];
+      final clusterGrenadeIds = cluster.grenades.map((g) => g.id).toSet();
+      final referencedIds =
+          cluster.grenades.map((g) => g.impactGroupId).whereType<int>().toSet();
+      final layerGrenades = await isar.grenades
+          .filter()
+          .layer((q) => q.idEqualTo(layerId))
+          .findAll();
+      if (!isar.isOpen) return const <ImpactGroup>[];
+      final otherOccupiedGroupIds = <int>{};
+      for (final g in layerGrenades) {
+        if (clusterGrenadeIds.contains(g.id)) continue;
+        final groupId = g.impactGroupId;
+        if (groupId != null) {
+          otherOccupiedGroupIds.add(groupId);
+        }
       }
-    }
-    final thresholdSq = threshold * threshold;
-    return allGroups.where((g) {
-      if (referencedIds.contains(g.id)) return true;
-      if (otherOccupiedGroupIds.contains(g.id)) return false;
-      final dx = (g.impactXRatio - cluster.xRatio).abs();
-      final dy = (g.impactYRatio - cluster.yRatio).abs();
-      return (dx * dx + dy * dy) < thresholdSq;
-    }).toList();
-  } on IsarError {
-    if (isar.isOpen) rethrow;
-    return [];
-  }
+      final thresholdSq = threshold * threshold;
+      return allGroups.where((g) {
+        if (referencedIds.contains(g.id)) return true;
+        if (otherOccupiedGroupIds.contains(g.id)) return false;
+        final dx = (g.impactXRatio - cluster.xRatio).abs();
+        final dy = (g.impactYRatio - cluster.yRatio).abs();
+        return (dx * dx + dy * dy) < thresholdSq;
+      }).toList();
+    },
+    onClosed: () => const <ImpactGroup>[],
+  );
 }
 
 class MapImpactTypeSelector extends ConsumerWidget {
@@ -453,31 +211,33 @@ class MapImpactTypeSelector extends ConsumerWidget {
               allGrenades.where((g) => g.impactGroupId == group.id).toList();
 
           return ListTile(
-            leading: Container(
-              width: 40,
-              height: 40,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: Colors.purpleAccent.withValues(alpha: 0.2),
-                shape: BoxShape.circle,
-                border: Border.all(color: Colors.purpleAccent, width: 2),
-              ),
-              child: GrenadeTypeIcon(
-                type: group.type,
-                size: useLegacyMarkers ? 21 : 26,
-                color: typeColor,
+            leading: MapGrenadeTypeBadge(
+              type: group.type,
+              color: typeColor,
+              size: 40,
+              iconSize: useLegacyMarkers ? 21 : 26,
+              backgroundColor: Colors.purpleAccent.withValues(alpha: 0.2),
+              borderColor: Colors.purpleAccent,
+            ),
+            title: Text(
+              group.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: Colors.purpleAccent,
+                fontWeight: FontWeight.bold,
+                fontSize: 14,
               ),
             ),
-            title: Text(group.name,
-                style: const TextStyle(
-                    color: Colors.purpleAccent,
-                    fontWeight: FontWeight.bold,
-                    fontSize: 14)),
             subtitle: Text(
-                "${mapTypeName(group.type)} · ${groupGrenades.length} 个投掷点",
-                style: TextStyle(
-                    color: Theme.of(context).textTheme.bodySmall?.color,
-                    fontSize: 12)),
+              "${mapTypeName(group.type)} · ${groupGrenades.length} 个投掷点",
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: Theme.of(context).textTheme.bodySmall?.color,
+                fontSize: 12,
+              ),
+            ),
             trailing: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -485,7 +245,7 @@ class MapImpactTypeSelector extends ConsumerWidget {
                         group.type == GrenadeType.molotov) &&
                     layerId != null &&
                     isEditMode)
-                  IconButton(
+                  buildCompactMapActionButton(
                     onPressed: () {
                       if (groupGrenades.isEmpty) {
                         ScaffoldMessenger.of(context).hideCurrentSnackBar();
@@ -505,16 +265,12 @@ class MapImpactTypeSelector extends ConsumerWidget {
                         setPanelState,
                       );
                     },
-                    icon: const Icon(Icons.brush),
+                    icon: Icons.brush,
                     color: Colors.amber,
-                    iconSize: 18,
-                    padding: EdgeInsets.zero,
-                    constraints:
-                        const BoxConstraints(minWidth: 32, minHeight: 32),
                     tooltip: "绘制分组爆点范围",
                   ),
                 if (isEditMode)
-                  IconButton(
+                  buildCompactMapActionButton(
                     onPressed: () => showAssignGrenadesToGroupDialog(
                       context: context,
                       isar: isar,
@@ -524,16 +280,12 @@ class MapImpactTypeSelector extends ConsumerWidget {
                       setPanelState: setPanelState,
                       onSaved: onParentRefresh,
                     ),
-                    icon: const Icon(Icons.playlist_add),
+                    icon: Icons.playlist_add,
                     color: Colors.amber,
-                    iconSize: 18,
-                    padding: EdgeInsets.zero,
-                    constraints:
-                        const BoxConstraints(minWidth: 32, minHeight: 32),
                     tooltip: "分类投掷点",
                   ),
                 if (isEditMode)
-                  IconButton(
+                  buildCompactMapActionButton(
                     onPressed: () => deleteImpactGroup(
                       context: context,
                       isar: isar,
@@ -541,12 +293,8 @@ class MapImpactTypeSelector extends ConsumerWidget {
                       setPanelState: setPanelState,
                       onDeleted: onParentRefresh,
                     ),
-                    icon: const Icon(Icons.delete_outline),
+                    icon: Icons.delete_outline,
                     color: Colors.red.withValues(alpha: 0.7),
-                    iconSize: 18,
-                    padding: EdgeInsets.zero,
-                    constraints:
-                        const BoxConstraints(minWidth: 32, minHeight: 32),
                     tooltip: "删除分组",
                   ),
                 Icon(Icons.chevron_right,
@@ -618,27 +366,105 @@ class _MapImpactTypeChip extends StatelessWidget {
   }
 }
 
-// 弹窗同帧闭合防连点守卫
-class _MapDialogCloseGuard {
-  bool isClosing = false;
+final _impactDialogLock = RouteContextLock();
 
-  bool canClose(BuildContext dialogContext) =>
-      dialogContext.mounted &&
-      !isClosing &&
-      (ModalRoute.of(dialogContext)?.isCurrent ?? true);
-
-  bool pop(BuildContext dialogContext, [Object? result]) {
-    if (!canClose(dialogContext)) return false;
-    isClosing = true;
-    Navigator.pop(dialogContext, result);
-    return true;
-  }
+// 校验同层同类型邻域内是否已存在同名爆点分组
+Future<bool> _hasDuplicateImpactGroupNameInArea({
+  required Isar isar,
+  required int layerId,
+  required int type,
+  required String normalizedName,
+  required double xRatio,
+  required double yRatio,
+  int? excludeGroupId,
+  Set<int> alwaysMatchGroupIds = const <int>{},
+  bool inclusiveRadius = false,
+}) async {
+  final sameLayerTypeGroups = await isar.impactGroups
+      .filter()
+      .layerIdEqualTo(layerId)
+      .typeEqualTo(type)
+      .findAll();
+  return sameLayerTypeGroups.any((other) {
+    if (excludeGroupId != null && other.id == excludeGroupId) return false;
+    if (normalizeImpactGroupName(other.name) != normalizedName) return false;
+    if (alwaysMatchGroupIds.contains(other.id)) return true;
+    if (!inclusiveRadius) {
+      return isWithinImpactGroupRadius(other, xRatio, yRatio);
+    }
+    final dx = other.impactXRatio - xRatio;
+    final dy = other.impactYRatio - yRatio;
+    return dx * dx + dy * dy <= 0.02 * 0.02;
+  });
 }
 
-final Set<Object> _activeImpactDialogContexts = <Object>{};
-
-Object _resolveImpactDialogLockKey(BuildContext context) =>
-    ModalRoute.of(context) ?? context;
+// 解析爆点分组创建或重命名所需的作用域、语义键及晚于历史墓碑的单调时间戳
+Future<
+    ({
+      ({String mapName, String layerName})? scope,
+      String? targetEntityKey,
+      String? oldEntityKey,
+      DateTime updatedAt,
+    })> _resolveImpactGroupMutationContext({
+  required Isar isar,
+  required int layerId,
+  required int type,
+  required String name,
+  required double xRatio,
+  required double yRatio,
+  String? oldName,
+  int? minExistingUpdatedAtMs,
+}) async {
+  final scope = await loadImpactGroupLayerScope(isar, layerId);
+  var updatedAt = DateTime.now();
+  if (scope == null) {
+    return (
+      scope: null,
+      targetEntityKey: null,
+      oldEntityKey: null,
+      updatedAt: updatedAt,
+    );
+  }
+  final targetEntityKey = buildImpactGroupTombstoneKey(
+    mapName: scope.mapName,
+    layerName: scope.layerName,
+    type: type,
+    name: name,
+    impactXRatio: xRatio,
+    impactYRatio: yRatio,
+  );
+  final oldEntityKey = oldName == null
+      ? null
+      : buildImpactGroupTombstoneKey(
+          mapName: scope.mapName,
+          layerName: scope.layerName,
+          type: type,
+          name: oldName,
+          impactXRatio: xRatio,
+          impactYRatio: yRatio,
+        );
+  final existingTombstones = await loadExistingImpactGroupTombstoneDeletedAtMs(
+    mapName: scope.mapName,
+    entityKeys: [
+      targetEntityKey,
+      if (oldEntityKey != null) oldEntityKey,
+    ],
+  );
+  updatedAt = resolveMonotonicImpactGroupTimestamp(
+    candidate: updatedAt,
+    strictlyAfterMs: [
+      minExistingUpdatedAtMs,
+      existingTombstones[targetEntityKey],
+      if (oldEntityKey != null) existingTombstones[oldEntityKey],
+    ],
+  );
+  return (
+    scope: scope,
+    targetEntityKey: targetEntityKey,
+    oldEntityKey: oldEntityKey,
+    updatedAt: updatedAt,
+  );
+}
 
 Future<void> showAddImpactGroupDialog({
   required BuildContext context,
@@ -647,27 +473,19 @@ Future<void> showAddImpactGroupDialog({
   required int layerId,
   required void Function(void Function()) setPanelState,
   required VoidCallback onCreated,
-}) async {
-  if (!context.mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) {
-    return;
-  }
-  final lockKey = _resolveImpactDialogLockKey(context);
-  if (!_activeImpactDialogContexts.add(lockKey)) return;
-  try {
-    await showDialog<void>(
-      context: context,
-      builder: (_) => _AddImpactGroupDialog(
-        isar: isar,
-        cluster: cluster,
-        layerId: layerId,
-        setPanelState: setPanelState,
-        onCreated: onCreated,
-      ),
-    );
-  } finally {
-    _activeImpactDialogContexts.remove(lockKey);
-  }
-}
+}) =>
+    _impactDialogLock.run(context, () async {
+      await showDialog<void>(
+        context: context,
+        builder: (_) => _AddImpactGroupDialog(
+          isar: isar,
+          cluster: cluster,
+          layerId: layerId,
+          setPanelState: setPanelState,
+          onCreated: onCreated,
+        ),
+      );
+    });
 
 class _AddImpactGroupDialog extends StatefulWidget {
   final Isar isar;
@@ -690,7 +508,7 @@ class _AddImpactGroupDialog extends StatefulWidget {
 
 class _AddImpactGroupDialogState extends State<_AddImpactGroupDialog> {
   final TextEditingController _nameController = TextEditingController();
-  final _MapDialogCloseGuard _closeGuard = _MapDialogCloseGuard();
+  final _closeGuard = DialogCloseGuard();
   int _selectedType = GrenadeType.smoke;
   String? _errorText;
   bool _isSubmitting = false;
@@ -715,18 +533,16 @@ class _AddImpactGroupDialogState extends State<_AddImpactGroupDialog> {
           .map((g) => g.impactGroupId)
           .whereType<int>()
           .toSet();
-      final sameLayerTypeGroups = await widget.isar.impactGroups
-          .filter()
-          .layerIdEqualTo(widget.layerId)
-          .typeEqualTo(_selectedType)
-          .findAll();
-      final hasDuplicate = sameLayerTypeGroups.any((g) {
-        if (normalizeImpactGroupName(g.name) != normalizedName) return false;
-        if (referencedGroupIds.contains(g.id)) return true;
-        final dx = g.impactXRatio - widget.cluster.xRatio;
-        final dy = g.impactYRatio - widget.cluster.yRatio;
-        return dx * dx + dy * dy <= 0.02 * 0.02;
-      });
+      final hasDuplicate = await _hasDuplicateImpactGroupNameInArea(
+        isar: widget.isar,
+        layerId: widget.layerId,
+        type: _selectedType,
+        normalizedName: normalizedName,
+        xRatio: widget.cluster.xRatio,
+        yRatio: widget.cluster.yRatio,
+        alwaysMatchGroupIds: referencedGroupIds,
+        inclusiveRadius: true,
+      );
       if (hasDuplicate) {
         if (mounted) {
           setState(() {
@@ -736,45 +552,31 @@ class _AddImpactGroupDialogState extends State<_AddImpactGroupDialog> {
         }
         return;
       }
-      final scope = await loadImpactGroupLayerScope(widget.isar, widget.layerId);
-      String? targetEntityKey;
-      var updatedAt = DateTime.now();
-      if (scope != null) {
-        targetEntityKey = buildImpactGroupTombstoneKey(
-          mapName: scope.mapName,
-          layerName: scope.layerName,
-          type: _selectedType,
-          name: name,
-          impactXRatio: widget.cluster.xRatio,
-          impactYRatio: widget.cluster.yRatio,
-        );
-        final existingTombstones =
-            await loadExistingImpactGroupTombstoneDeletedAtMs(
-          mapName: scope.mapName,
-          entityKeys: [targetEntityKey],
-        );
-        updatedAt = resolveMonotonicImpactGroupTimestamp(
-          candidate: updatedAt,
-          strictlyAfterMs: [existingTombstones[targetEntityKey]],
-        );
-      }
+      final ctx = await _resolveImpactGroupMutationContext(
+        isar: widget.isar,
+        layerId: widget.layerId,
+        type: _selectedType,
+        name: name,
+        xRatio: widget.cluster.xRatio,
+        yRatio: widget.cluster.yRatio,
+      );
       final group = ImpactGroup(
         name: name,
         type: _selectedType,
         impactXRatio: widget.cluster.xRatio,
         impactYRatio: widget.cluster.yRatio,
         layerId: widget.layerId,
-        updated: updatedAt,
+        updated: ctx.updatedAt,
       );
       await widget.isar.writeTxn(() async {
         await widget.isar.impactGroups.put(group);
       });
-      if (scope != null && targetEntityKey != null) {
+      if (ctx.scope != null && ctx.targetEntityKey != null) {
         await clearStaleImpactGroupTombstones(
-          mapName: scope.mapName,
+          mapName: ctx.scope!.mapName,
           targets: [
             (
-              entityKey: targetEntityKey,
+              entityKey: ctx.targetEntityKey!,
               maxDeletedAtMs: group.updatedAt.millisecondsSinceEpoch,
             ),
           ],
@@ -782,7 +584,10 @@ class _AddImpactGroupDialogState extends State<_AddImpactGroupDialog> {
       }
       sendOverlayCommand('reload_data');
       if (mounted) {
-        _closeGuard.pop(context);
+        final closed = _closeGuard.dismissSelf(context);
+        if (!closed) {
+          setState(() => _isSubmitting = false);
+        }
       }
       widget.setPanelState(() {});
       widget.onCreated();
@@ -796,126 +601,93 @@ class _AddImpactGroupDialogState extends State<_AddImpactGroupDialog> {
     }
   }
 
+  Widget _buildTypeChipRow(int leftType, int rightType) {
+    Widget chip(int type) => Expanded(
+          child: _MapImpactTypeChip(
+            type: type,
+            selectedType: _selectedType,
+            onTap: (selected) {
+              if (_isSubmitting) return;
+              setState(() {
+                _selectedType = selected;
+                _errorText = null;
+              });
+            },
+          ),
+        );
+    return Row(
+      children: [chip(leftType), const SizedBox(width: 8), chip(rightType)],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return PopScope(
       canPop: !_isSubmitting,
       child: AlertDialog(
-      backgroundColor: Theme.of(context).colorScheme.surface,
-      scrollable: true,
-      title: Row(
-        children: [
-          const Icon(Icons.add_circle, color: Colors.purpleAccent),
-          const SizedBox(width: 8),
-          Flexible(
-            child: Text("添加爆点分组",
-                style: TextStyle(
-                    color: Theme.of(context).textTheme.bodyLarge?.color)),
-          ),
-        ],
-      ),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text("选择道具类型",
-              style: TextStyle(
-                  color: Theme.of(context).textTheme.bodySmall?.color,
-                  fontSize: 12)),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                  child: _MapImpactTypeChip(
-                      type: GrenadeType.smoke,
-                      selectedType: _selectedType,
-                      onTap: (type) {
-                        if (_isSubmitting) return;
-                        setState(() {
-                          _selectedType = type;
-                          _errorText = null;
-                        });
-                      })),
-              const SizedBox(width: 8),
-              Expanded(
-                  child: _MapImpactTypeChip(
-                      type: GrenadeType.flash,
-                      selectedType: _selectedType,
-                      onTap: (type) {
-                        if (_isSubmitting) return;
-                        setState(() {
-                          _selectedType = type;
-                          _errorText = null;
-                        });
-                      })),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                  child: _MapImpactTypeChip(
-                      type: GrenadeType.molotov,
-                      selectedType: _selectedType,
-                      onTap: (type) {
-                        if (_isSubmitting) return;
-                        setState(() {
-                          _selectedType = type;
-                          _errorText = null;
-                        });
-                      })),
-              const SizedBox(width: 8),
-              Expanded(
-                  child: _MapImpactTypeChip(
-                      type: GrenadeType.he,
-                      selectedType: _selectedType,
-                      onTap: (type) {
-                        if (_isSubmitting) return;
-                        setState(() {
-                          _selectedType = type;
-                          _errorText = null;
-                        });
-                      })),
-            ],
-          ),
-          const SizedBox(height: 16),
-          Text("分组名称",
-              style: TextStyle(
-                  color: Theme.of(context).textTheme.bodySmall?.color,
-                  fontSize: 12)),
-          const SizedBox(height: 8),
-          TextField(
-            controller: _nameController,
-            enabled: !_isSubmitting,
-            decoration: InputDecoration(
-              hintText: "例如: 烟雾1、A点闪等",
-              errorText: _errorText,
-              border: const OutlineInputBorder(),
-              isDense: true,
+        backgroundColor: Theme.of(context).colorScheme.surface,
+        scrollable: true,
+        title: Row(
+          children: [
+            const Icon(Icons.add_circle, color: Colors.purpleAccent),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Text("添加爆点分组",
+                  style: TextStyle(
+                      color: Theme.of(context).textTheme.bodyLarge?.color)),
             ),
-            autofocus: true,
-            onChanged: (_) {
-              if (_errorText != null) {
-                setState(() => _errorText = null);
-              }
-            },
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text("选择道具类型",
+                style: TextStyle(
+                    color: Theme.of(context).textTheme.bodySmall?.color,
+                    fontSize: 12)),
+            const SizedBox(height: 12),
+            _buildTypeChipRow(GrenadeType.smoke, GrenadeType.flash),
+            const SizedBox(height: 8),
+            _buildTypeChipRow(GrenadeType.molotov, GrenadeType.he),
+            const SizedBox(height: 16),
+            Text("分组名称",
+                style: TextStyle(
+                    color: Theme.of(context).textTheme.bodySmall?.color,
+                    fontSize: 12)),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _nameController,
+              enabled: !_isSubmitting,
+              decoration: InputDecoration(
+                hintText: "例如: 烟雾1、A点闪等",
+                errorText: _errorText,
+                border: const OutlineInputBorder(),
+                isDense: true,
+              ),
+              autofocus: true,
+              onChanged: (_) {
+                if (_errorText != null) {
+                  setState(() => _errorText = null);
+                }
+              },
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: _isSubmitting ? null : () => _closeGuard.pop(context),
+            child: const Text("取消"),
+          ),
+          ElevatedButton(
+            onPressed: _isSubmitting ? null : _submit,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.purpleAccent,
+              foregroundColor: Colors.white,
+            ),
+            child: const Text("创建"),
           ),
         ],
-      ),
-      actions: [
-        TextButton(
-          onPressed: _isSubmitting ? null : () => _closeGuard.pop(context),
-          child: const Text("取消"),
-        ),
-        ElevatedButton(
-          onPressed: _isSubmitting ? null : _submit,
-          style: ElevatedButton.styleFrom(
-            backgroundColor: Colors.purpleAccent,
-            foregroundColor: Colors.white,
-          ),
-          child: const Text("创建"),
-        ),
-      ],
       ),
     );
   }
@@ -929,311 +701,298 @@ Future<void> showAssignGrenadesToGroupDialog({
   required bool useLegacyMarkers,
   required void Function(void Function())? setPanelState,
   required VoidCallback onSaved,
-}) async {
-  if (!context.mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) {
-    return;
-  }
-  final lockKey = _resolveImpactDialogLockKey(context);
-  if (!_activeImpactDialogContexts.add(lockKey)) return;
-  final eligibleGrenades =
-      allGrenades.where((g) => g.type == group.type).toList();
-  final assignedIds = eligibleGrenades
-      .where((g) => g.impactGroupId == group.id)
-      .map((g) => g.id)
-      .toSet();
-  Set<int> selectedIds = Set.from(assignedIds);
-  bool isSubmitting = false;
-  final closeGuard = _MapDialogCloseGuard();
+}) =>
+    _impactDialogLock.run(context, () async {
+      final eligibleGrenades =
+          allGrenades.where((g) => g.type == group.type).toList();
+      final assignedIds = eligibleGrenades
+          .where((g) => g.impactGroupId == group.id)
+          .map((g) => g.id)
+          .toSet();
+      Set<int> selectedIds = Set.from(assignedIds);
+      bool isSubmitting = false;
+      final closeGuard = DialogCloseGuard();
 
-  try {
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) {
-          final maxContentHeight =
-              math.min(300.0, MediaQuery.sizeOf(ctx).height * 0.45);
-          return PopScope(
-            canPop: !isSubmitting,
-            child: AlertDialog(
-            backgroundColor: Theme.of(ctx).colorScheme.surface,
-            title: Row(
-              children: [
-                const Icon(Icons.playlist_add, color: Colors.amber),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text("分类投掷点到 \"${group.name}\"",
-                      style: TextStyle(
-                          color: Theme.of(ctx).textTheme.bodyLarge?.color,
-                          fontSize: 16),
-                      overflow: TextOverflow.ellipsis),
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final maxContentHeight =
+                math.min(300.0, MediaQuery.sizeOf(ctx).height * 0.45);
+            return PopScope(
+              canPop: !isSubmitting,
+              child: AlertDialog(
+                backgroundColor: Theme.of(ctx).colorScheme.surface,
+                title: Row(
+                  children: [
+                    const Icon(Icons.playlist_add, color: Colors.amber),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text("分类投掷点到 \"${group.name}\"",
+                          maxLines: 1,
+                          style: TextStyle(
+                              color: Theme.of(ctx).textTheme.bodyLarge?.color,
+                              fontSize: 16),
+                          overflow: TextOverflow.ellipsis),
+                    ),
+                  ],
                 ),
-              ],
-            ),
-            content: SizedBox(
-              width: double.maxFinite,
-              child: ConstrainedBox(
-                constraints: BoxConstraints(maxHeight: maxContentHeight),
-                child: eligibleGrenades.isEmpty
-                    ? Center(
-                        child: SingleChildScrollView(
-                          child: Text("没有 ${mapTypeName(group.type)} 类型的投掷点",
-                              style: TextStyle(
-                                  color:
-                                      Theme.of(ctx).textTheme.bodySmall?.color)),
-                        ),
-                      )
-                    : ListView.builder(
-                        shrinkWrap: true,
-                        itemCount: eligibleGrenades.length,
-                        itemBuilder: (ctx, index) {
-                          final g = eligibleGrenades[index];
-                          final isSelected = selectedIds.contains(g.id);
-                          final typeColor = mapGroupTypeColor(g.type);
-
-                          return CheckboxListTile(
-                            value: isSelected,
-                            onChanged: isSubmitting
-                                ? null
-                                : (val) {
-                                    setDialogState(() {
-                                      if (val == true) {
-                                        selectedIds.add(g.id);
-                                      } else {
-                                        selectedIds.remove(g.id);
-                                      }
-                                    });
-                                  },
-                            activeColor: Colors.purpleAccent,
-                            title: Text(g.title,
+                content: SizedBox(
+                  width: double.maxFinite,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxHeight: maxContentHeight),
+                    child: eligibleGrenades.isEmpty
+                        ? Center(
+                            child: SingleChildScrollView(
+                              child: Text(
+                                "没有 ${mapTypeName(group.type)} 类型的投掷点",
                                 style: TextStyle(
-                                    color:
-                                        Theme.of(ctx).textTheme.bodyLarge?.color,
-                                    fontSize: 14),
-                                overflow: TextOverflow.ellipsis),
-                            subtitle: Text(mapTypeName(g.type),
-                                style: TextStyle(color: typeColor, fontSize: 12)),
-                            secondary: Container(
-                              width: 30,
-                              height: 30,
-                              alignment: Alignment.center,
-                              decoration: BoxDecoration(
-                                color: typeColor.withValues(alpha: 0.2),
-                                shape: BoxShape.circle,
-                                border: Border.all(color: typeColor, width: 1.5),
-                              ),
-                              child: GrenadeTypeIcon(
-                                type: g.type,
-                                size: useLegacyMarkers ? 15 : 20,
-                                color: typeColor,
+                                  color:
+                                      Theme.of(ctx).textTheme.bodySmall?.color,
+                                ),
                               ),
                             ),
-                            dense: true,
-                          );
-                        },
-                      ),
-              ),
-            ),
-            actions: [
-            TextButton(
-              onPressed: isSubmitting ? null : () => closeGuard.pop(ctx),
-              child: const Text("取消"),
-            ),
-            ElevatedButton(
-              onPressed: isSubmitting
-                  ? null
-                  : () async {
-                      if (isSubmitting || !closeGuard.canClose(ctx)) return;
-                      setDialogState(() => isSubmitting = true);
-                      try {
-                        if (!isar.isOpen) throw StateError('数据库已关闭');
-                        var hasChanges = false;
-                        String? overlapConflictTitle;
-                        final deletedSnapshots = <DeletedImpactGroupSnapshot>[];
-                        final syncedPairs =
-                            <({Grenade memory, Grenade persisted})>[];
-                        late final DateTime now;
-                        await isar.writeTxn(() async {
-                          if (!isar.isOpen) throw StateError('数据库已关闭');
-                          now = DateTime.now();
-                          final latestGroup =
-                              await isar.impactGroups.get(group.id);
-                          final candidateOldGroupIds = <int>{};
-                          final pendingGrenades = <Grenade>[];
-                          final pendingPairs =
-                              <({Grenade memory, Grenade persisted})>[];
-                          for (final g in eligibleGrenades) {
-                            final fresh = await isar.grenades.get(g.id);
-                            if (fresh == null) continue;
-                            final prevGroupId = fresh.impactGroupId;
-                            final wantsAssign = selectedIds.contains(g.id);
-                            if (wantsAssign && latestGroup == null) continue;
-                            final targetGroupId = wantsAssign
-                                ? latestGroup!.id
-                                : (prevGroupId == group.id ? null : prevGroupId);
-                            var grenadeChanged = false;
-                            if (prevGroupId != targetGroupId) {
-                              if (prevGroupId != null) {
-                                candidateOldGroupIds.add(prevGroupId);
-                              }
-                              fresh.impactGroupId = targetGroupId;
-                              grenadeChanged = true;
+                          )
+                        : ListView.builder(
+                            shrinkWrap: true,
+                            itemCount: eligibleGrenades.length,
+                            itemBuilder: (ctx, index) {
+                              final g = eligibleGrenades[index];
+                              final isSelected = selectedIds.contains(g.id);
+                              final typeColor = mapGroupTypeColor(g.type);
+
+                              return CheckboxListTile(
+                                value: isSelected,
+                                onChanged: isSubmitting
+                                    ? null
+                                    : (val) {
+                                        setDialogState(() {
+                                          if (val == true) {
+                                            selectedIds.add(g.id);
+                                          } else {
+                                            selectedIds.remove(g.id);
+                                          }
+                                        });
+                                      },
+                                activeColor: Colors.purpleAccent,
+                                title: Text(g.title,
+                                    style: TextStyle(
+                                        color: Theme.of(ctx)
+                                            .textTheme
+                                            .bodyLarge
+                                            ?.color,
+                                        fontSize: 14),
+                                    overflow: TextOverflow.ellipsis),
+                                subtitle: Text(mapTypeName(g.type),
+                                    style: TextStyle(
+                                        color: typeColor, fontSize: 12)),
+                                secondary: MapGrenadeTypeBadge(
+                                  type: g.type,
+                                  color: typeColor,
+                                  size: 30,
+                                  iconSize: useLegacyMarkers ? 15 : 20,
+                                  backgroundColor:
+                                      typeColor.withValues(alpha: 0.2),
+                                  borderWidth: 1.5,
+                                ),
+                                dense: true,
+                              );
+                            },
+                          ),
+                  ),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: isSubmitting ? null : () => closeGuard.pop(ctx),
+                    child: const Text("取消"),
+                  ),
+                  ElevatedButton(
+                    onPressed: isSubmitting
+                        ? null
+                        : () async {
+                            if (isSubmitting || !closeGuard.canClose(ctx)) {
+                              return;
                             }
-                            if (targetGroupId == group.id &&
-                                latestGroup != null) {
-                              final oldX = fresh.impactXRatio;
-                              final oldY = fresh.impactYRatio;
-                              final needsShift = oldX == null ||
-                                  oldY == null ||
-                                  ((oldX - latestGroup.impactXRatio) *
-                                              (oldX - latestGroup.impactXRatio) +
-                                          (oldY - latestGroup.impactYRatio) *
-                                              (oldY - latestGroup.impactYRatio)) >=
-                                      0.02 * 0.02;
-                              if (needsShift) {
-                                final wasUnsetThrow =
-                                    fresh.type != GrenadeType.wallbang &&
-                                        oldX != null &&
-                                        oldY != null &&
-                                        isZeroLengthPointPair(
-                                          fresh.xRatio,
-                                          fresh.yRatio,
+                            setDialogState(() => isSubmitting = true);
+                            try {
+                              if (!isar.isOpen) throw StateError('数据库已关闭');
+                              var hasChanges = false;
+                              String? overlapConflictTitle;
+                              final deletedSnapshots =
+                                  <DeletedImpactGroupSnapshot>[];
+                              final syncedPairs =
+                                  <({Grenade memory, Grenade persisted})>[];
+                              late final DateTime now;
+                              await isar.writeTxn(() async {
+                                if (!isar.isOpen) throw StateError('数据库已关闭');
+                                now = DateTime.now();
+                                final latestGroup =
+                                    await isar.impactGroups.get(group.id);
+                                final candidateOldGroupIds = <int>{};
+                                final pendingGrenades = <Grenade>[];
+                                final pendingPairs =
+                                    <({Grenade memory, Grenade persisted})>[];
+                                for (final g in eligibleGrenades) {
+                                  final fresh = await isar.grenades.get(g.id);
+                                  if (fresh == null) continue;
+                                  final prevGroupId = fresh.impactGroupId;
+                                  final wantsAssign =
+                                      selectedIds.contains(g.id);
+                                  if (wantsAssign && latestGroup == null) {
+                                    continue;
+                                  }
+                                  final targetGroupId = wantsAssign
+                                      ? latestGroup!.id
+                                      : (prevGroupId == group.id
+                                          ? null
+                                          : prevGroupId);
+                                  var grenadeChanged = false;
+                                  if (prevGroupId != targetGroupId) {
+                                    if (prevGroupId != null) {
+                                      candidateOldGroupIds.add(prevGroupId);
+                                    }
+                                    fresh.impactGroupId = targetGroupId;
+                                    grenadeChanged = true;
+                                  }
+                                  if (targetGroupId == group.id &&
+                                      latestGroup != null) {
+                                    final oldX = fresh.impactXRatio;
+                                    final oldY = fresh.impactYRatio;
+                                    final needsShift = oldX == null ||
+                                        oldY == null ||
+                                        !isWithinImpactGroupRadius(
+                                          latestGroup,
                                           oldX,
                                           oldY,
                                         );
-                                // 独立投掷点若与目标分组坐标重合会退化为零长度，拦截此次写入
-                                if (fresh.type != GrenadeType.wallbang &&
-                                    !wasUnsetThrow &&
-                                    isZeroLengthPointPair(
-                                      fresh.xRatio,
-                                      fresh.yRatio,
-                                      latestGroup.impactXRatio,
-                                      latestGroup.impactYRatio,
-                                    )) {
-                                  overlapConflictTitle = fresh.title;
-                                  return;
-                                }
-                                if (oldX != null && oldY != null) {
-                                  if (wasUnsetThrow) {
-                                    fresh.xRatio = latestGroup.impactXRatio;
-                                    fresh.yRatio = latestGroup.impactYRatio;
+                                    if (needsShift) {
+                                      final wasUnsetThrow =
+                                          fresh.type != GrenadeType.wallbang &&
+                                              oldX != null &&
+                                              oldY != null &&
+                                              isZeroLengthPointPair(
+                                                fresh.xRatio,
+                                                fresh.yRatio,
+                                                oldX,
+                                                oldY,
+                                              );
+                                      // 独立投掷点若与目标分组坐标重合会退化为零长度，拦截此次写入
+                                      if (fresh.type != GrenadeType.wallbang &&
+                                          !wasUnsetThrow &&
+                                          isZeroLengthPointPair(
+                                            fresh.xRatio,
+                                            fresh.yRatio,
+                                            latestGroup.impactXRatio,
+                                            latestGroup.impactYRatio,
+                                          )) {
+                                        overlapConflictTitle = fresh.title;
+                                        return;
+                                      }
+                                      applyImpactPointMoveToGrenade(
+                                        fresh,
+                                        latestGroup.impactXRatio,
+                                        latestGroup.impactYRatio,
+                                      );
+                                      grenadeChanged = true;
+                                    }
                                   }
-                                  fresh.impactAreaStrokes =
-                                      translateImpactAreaStrokes(
-                                    fresh.impactAreaStrokes,
-                                    latestGroup.impactXRatio - oldX,
-                                    latestGroup.impactYRatio - oldY,
+                                  if (grenadeChanged) {
+                                    fresh.updatedAt =
+                                        resolveMonotonicImpactGroupTimestamp(
+                                      candidate: now,
+                                      strictlyAfterMs: [
+                                        fresh.updatedAt.millisecondsSinceEpoch,
+                                      ],
+                                    );
+                                    fresh.hasLocalEdits = true;
+                                    pendingGrenades.add(fresh);
+                                    pendingPairs
+                                        .add((memory: g, persisted: fresh));
+                                  }
+                                }
+                                if (!isar.isOpen) throw StateError('数据库已关闭');
+                                if (pendingGrenades.isNotEmpty) {
+                                  await isar.grenades.putAll(pendingGrenades);
+                                  syncedPairs.addAll(pendingPairs);
+                                  hasChanges = true;
+                                }
+                                for (final oldGroupId in candidateOldGroupIds) {
+                                  final snapshot =
+                                      await detachAndDeleteEmptyImpactGroupInTxn(
+                                    isar,
+                                    oldGroupId,
+                                  );
+                                  if (snapshot != null) {
+                                    deletedSnapshots.add(snapshot);
+                                  }
+                                }
+                              });
+                              if (overlapConflictTitle != null) {
+                                if (ctx.mounted) {
+                                  setDialogState(() => isSubmitting = false);
+                                  ScaffoldMessenger.maybeOf(ctx)?.showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        '「$overlapConflictTitle」的投掷点与目标分组爆点重合，不能归入该分组',
+                                      ),
+                                      backgroundColor: Colors.orange,
+                                    ),
                                   );
                                 }
-                                fresh.impactXRatio = latestGroup.impactXRatio;
-                                fresh.impactYRatio = latestGroup.impactYRatio;
-                                grenadeChanged = true;
+                                return;
+                              }
+                              for (final pair in syncedPairs) {
+                                syncPersistedGrenadeImpactFields(
+                                  pair.memory,
+                                  pair.persisted,
+                                );
+                              }
+                              if (deletedSnapshots.isNotEmpty) {
+                                try {
+                                  await recordDeletedImpactGroupTombstones(
+                                    deletedSnapshots,
+                                    deletedAt: now,
+                                  );
+                                } catch (e, st) {
+                                  debugPrint('写入爆点分组墓碑失败: $e\n$st');
+                                }
+                              }
+                              if (hasChanges || deletedSnapshots.isNotEmpty) {
+                                sendOverlayCommand('reload_data');
+                              }
+                              if (ctx.mounted) {
+                                final closed = closeGuard.dismissSelf(ctx);
+                                if (!closed) {
+                                  setDialogState(() => isSubmitting = false);
+                                }
+                              }
+                              setPanelState?.call(() {});
+                              onSaved();
+                            } catch (e) {
+                              if (ctx.mounted) {
+                                setDialogState(() => isSubmitting = false);
+                                ScaffoldMessenger.maybeOf(ctx)?.showSnackBar(
+                                  SnackBar(
+                                    content: Text('保存失败: $e'),
+                                    backgroundColor: Colors.red,
+                                  ),
+                                );
                               }
                             }
-                            if (grenadeChanged) {
-                              fresh.updatedAt = now;
-                              fresh.hasLocalEdits = true;
-                              pendingGrenades.add(fresh);
-                              pendingPairs.add((memory: g, persisted: fresh));
-                            }
-                          }
-                          if (!isar.isOpen) throw StateError('数据库已关闭');
-                          if (pendingGrenades.isNotEmpty) {
-                            await isar.grenades.putAll(pendingGrenades);
-                            syncedPairs.addAll(pendingPairs);
-                            hasChanges = true;
-                          }
-                          for (final oldGroupId in candidateOldGroupIds) {
-                            final snapshot =
-                                await detachAndDeleteEmptyImpactGroupInTxn(
-                              isar,
-                              oldGroupId,
-                            );
-                            if (snapshot != null) {
-                              deletedSnapshots.add(snapshot);
-                            }
-                          }
-                        });
-                        if (overlapConflictTitle != null) {
-                          if (ctx.mounted) {
-                            setDialogState(() => isSubmitting = false);
-                            ScaffoldMessenger.maybeOf(ctx)?.showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  '「$overlapConflictTitle」的投掷点与目标分组爆点重合，不能归入该分组',
-                                ),
-                                backgroundColor: Colors.orange,
-                              ),
-                            );
-                          }
-                          return;
-                        }
-                        for (final pair in syncedPairs) {
-                          pair.memory.xRatio = pair.persisted.xRatio;
-                          pair.memory.yRatio = pair.persisted.yRatio;
-                          pair.memory.impactXRatio = pair.persisted.impactXRatio;
-                          pair.memory.impactYRatio = pair.persisted.impactYRatio;
-                          pair.memory.impactAreaStrokes =
-                              pair.persisted.impactAreaStrokes;
-                          pair.memory.impactGroupId =
-                              pair.persisted.impactGroupId;
-                          pair.memory.updatedAt = now;
-                          pair.memory.hasLocalEdits = true;
-                        }
-                        if (deletedSnapshots.isNotEmpty) {
-                          try {
-                            final deletedAtMs = now.millisecondsSinceEpoch;
-                            await LanSyncLocalStore().upsertEntityTombstones([
-                              for (final s in deletedSnapshots)
-                                buildImpactGroupTombstoneEntry(
-                                  mapName: s.mapName,
-                                  layerName: s.layerName,
-                                  type: s.type,
-                                  name: s.name,
-                                  impactXRatio: s.impactXRatio,
-                                  impactYRatio: s.impactYRatio,
-                                  deletedAtMs: deletedAtMs,
-                                ),
-                            ]);
-                          } catch (e, st) {
-                            debugPrint('写入爆点分组墓碑失败: $e\n$st');
-                          }
-                        }
-                        if (hasChanges || deletedSnapshots.isNotEmpty) {
-                          sendOverlayCommand('reload_data');
-                        }
-                        if (ctx.mounted) {
-                          closeGuard.pop(ctx);
-                        }
-                        setPanelState?.call(() {});
-                        onSaved();
-                      } catch (e) {
-                        if (ctx.mounted) {
-                          setDialogState(() => isSubmitting = false);
-                          ScaffoldMessenger.maybeOf(ctx)?.showSnackBar(
-                            SnackBar(
-                              content: Text('保存失败: $e'),
-                              backgroundColor: Colors.red,
-                            ),
-                          );
-                        }
-                      }
-                    },
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.purpleAccent,
-                foregroundColor: Colors.white,
+                          },
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.purpleAccent,
+                      foregroundColor: Colors.white,
+                    ),
+                    child: const Text("确定"),
+                  ),
+                ],
               ),
-              child: const Text("确定"),
-            ),
-            ],
-            ),
-          );
-        },
-      ),
-    );
-  } finally {
-    _activeImpactDialogContexts.remove(lockKey);
-  }
-}
+            );
+          },
+        ),
+      );
+    });
 
 Future<void> deleteImpactGroup({
   required BuildContext context,
@@ -1241,61 +1000,37 @@ Future<void> deleteImpactGroup({
   required ImpactGroup group,
   required void Function(void Function())? setPanelState,
   required VoidCallback onDeleted,
-}) async {
-  if (!context.mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) {
-    return;
-  }
-  final lockKey = _resolveImpactDialogLockKey(context);
-  if (!_activeImpactDialogContexts.add(lockKey)) return;
-  try {
-    final closeGuard = _MapDialogCloseGuard();
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: Theme.of(ctx).colorScheme.surface,
-        scrollable: true,
-        title: Text("删除分组",
-            style: TextStyle(color: Theme.of(ctx).textTheme.bodyLarge?.color)),
-        content: Text("确定要删除分组 \"${group.name}\" 吗？\n该分组下的投掷点不会被删除。",
-            style: TextStyle(color: Theme.of(ctx).textTheme.bodySmall?.color)),
-        actions: [
-          TextButton(
-              onPressed: () => closeGuard.pop(ctx, false),
-              child: const Text("取消")),
-          TextButton(
-            onPressed: () => closeGuard.pop(ctx, true),
-            child: const Text("删除", style: TextStyle(color: Colors.red)),
-          ),
-        ],
-      ),
-    );
-    if (confirm != true) return;
-    if (!context.mounted ||
-        !(ModalRoute.of(context)?.isCurrent ?? true) ||
-        !isar.isOpen) {
-      return;
-    }
-    try {
-      await DataService(isar).deleteImpactGroup(group);
-      if (!isar.isOpen) return;
-      sendOverlayCommand('reload_data');
-      setPanelState?.call(() {});
-      onDeleted();
-    } catch (e) {
-      if (e is IsarError && !isar.isOpen) return;
-      if (context.mounted) {
-        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-          SnackBar(
-            content: Text('删除失败: $e'),
-            backgroundColor: Colors.red,
-          ),
-        );
+}) =>
+    _impactDialogLock.run(context, () async {
+      final confirm = await showMapDeleteConfirmDialog(
+        context,
+        title: "删除分组",
+        content: "确定要删除分组 \"${group.name}\" 吗？\n该分组下的投掷点不会被删除。",
+      );
+      if (confirm != true ||
+          !context.mounted ||
+          !context.isCurrentRoute ||
+          !isar.isOpen) {
+        return;
       }
-    }
-  } finally {
-    _activeImpactDialogContexts.remove(lockKey);
-  }
-}
+      try {
+        await DataService(isar).deleteImpactGroup(group);
+        if (!isar.isOpen) return;
+        sendOverlayCommand('reload_data');
+        setPanelState?.call(() {});
+        onDeleted();
+      } catch (e) {
+        if (isClosedIsarError(e, isar)) return;
+        if (context.mounted) {
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+            SnackBar(
+              content: Text('删除失败: $e'),
+              backgroundColor: Colors.red,
+            ),
+          );
+        }
+      }
+    });
 
 Future<void> showRenameImpactPointDialog({
   required BuildContext context,
@@ -1303,26 +1038,18 @@ Future<void> showRenameImpactPointDialog({
   ImpactGroup? group,
   Grenade? grenade,
   required VoidCallback onSuccess,
-}) async {
-  if (!context.mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) {
-    return;
-  }
-  final lockKey = _resolveImpactDialogLockKey(context);
-  if (!_activeImpactDialogContexts.add(lockKey)) return;
-  try {
-    await showDialog<void>(
-      context: context,
-      builder: (_) => _RenameImpactPointDialog(
-        isar: isar,
-        group: group,
-        grenade: grenade,
-        onSuccess: onSuccess,
-      ),
-    );
-  } finally {
-    _activeImpactDialogContexts.remove(lockKey);
-  }
-}
+}) =>
+    _impactDialogLock.run(context, () async {
+      await showDialog<void>(
+        context: context,
+        builder: (_) => _RenameImpactPointDialog(
+          isar: isar,
+          group: group,
+          grenade: grenade,
+          onSuccess: onSuccess,
+        ),
+      );
+    });
 
 class _RenameImpactPointDialog extends StatefulWidget {
   final Isar isar;
@@ -1344,7 +1071,7 @@ class _RenameImpactPointDialog extends StatefulWidget {
 
 class _RenameImpactPointDialogState extends State<_RenameImpactPointDialog> {
   late final TextEditingController _controller;
-  final _MapDialogCloseGuard _closeGuard = _MapDialogCloseGuard();
+  final _closeGuard = DialogCloseGuard();
   String? _errorText;
   bool _isSubmitting = false;
 
@@ -1371,25 +1098,26 @@ class _RenameImpactPointDialogState extends State<_RenameImpactPointDialog> {
       setState(() => _errorText = '分组名称不能为空');
       return;
     }
+    final isar = widget.isar;
+    final group = widget.group;
+    if (group != null && group.name.trim() == trimmed) {
+      _closeGuard.pop(context);
+      return;
+    }
     setState(() => _isSubmitting = true);
     try {
-      final isar = widget.isar;
       if (!isar.isOpen) throw StateError('数据库已关闭');
-      final group = widget.group;
       if (group != null) {
-        final sameLayerTypeGroups = await isar.impactGroups
-            .filter()
-            .layerIdEqualTo(group.layerId)
-            .typeEqualTo(group.type)
-            .findAll();
         final normalizedTarget = normalizeImpactGroupName(trimmed);
-        final hasDuplicate = sameLayerTypeGroups.any((other) {
-          if (other.id == group.id) return false;
-          final dx = other.impactXRatio - group.impactXRatio;
-          final dy = other.impactYRatio - group.impactYRatio;
-          if (dx * dx + dy * dy >= 0.02 * 0.02) return false;
-          return normalizeImpactGroupName(other.name) == normalizedTarget;
-        });
+        final hasDuplicate = await _hasDuplicateImpactGroupNameInArea(
+          isar: isar,
+          layerId: group.layerId,
+          type: group.type,
+          normalizedName: normalizedTarget,
+          xRatio: group.impactXRatio,
+          yRatio: group.impactYRatio,
+          excludeGroupId: group.id,
+        );
         if (hasDuplicate) {
           if (!mounted) return;
           setState(() {
@@ -1398,60 +1126,33 @@ class _RenameImpactPointDialogState extends State<_RenameImpactPointDialog> {
           });
           return;
         }
-        if (group.name.trim() == trimmed) {
-          if (mounted) {
-            _closeGuard.pop(context);
-          }
-          return;
-        }
 
         final oldName = group.name;
         final isCrossSemanticRename =
             normalizeImpactGroupName(oldName) != normalizedTarget;
-        final scope = await loadImpactGroupLayerScope(isar, group.layerId);
-        String? targetEntityKey;
-        String? oldEntityKey;
-        var now = DateTime.now();
-        if (scope != null) {
-          targetEntityKey = buildImpactGroupTombstoneKey(
-            mapName: scope.mapName,
-            layerName: scope.layerName,
-            type: group.type,
-            name: trimmed,
-            impactXRatio: group.impactXRatio,
-            impactYRatio: group.impactYRatio,
-          );
-          if (isCrossSemanticRename) {
-            oldEntityKey = buildImpactGroupTombstoneKey(
-              mapName: scope.mapName,
-              layerName: scope.layerName,
-              type: group.type,
-              name: oldName,
-              impactXRatio: group.impactXRatio,
-              impactYRatio: group.impactYRatio,
-            );
-          }
-          final existingTombstones =
-              await loadExistingImpactGroupTombstoneDeletedAtMs(
-            mapName: scope.mapName,
-            entityKeys: [
-              targetEntityKey,
-              if (oldEntityKey != null) oldEntityKey,
-            ],
-          );
-          now = resolveMonotonicImpactGroupTimestamp(
-            candidate: now,
-            strictlyAfterMs: [
-              existingTombstones[targetEntityKey],
-              if (oldEntityKey != null) existingTombstones[oldEntityKey],
-            ],
-          );
-        }
+        final ctx = await _resolveImpactGroupMutationContext(
+          isar: isar,
+          layerId: group.layerId,
+          type: group.type,
+          name: trimmed,
+          xRatio: group.impactXRatio,
+          yRatio: group.impactYRatio,
+          oldName: isCrossSemanticRename ? oldName : null,
+          minExistingUpdatedAtMs: group.updatedAt.millisecondsSinceEpoch,
+        );
+        final scope = ctx.scope;
+        final targetEntityKey = ctx.targetEntityKey;
+        final oldEntityKey = ctx.oldEntityKey;
+        var now = ctx.updatedAt;
         var groupUpdated = false;
         await isar.writeTxn(() async {
           if (!isar.isOpen) throw StateError('数据库已关闭');
           final targetGroup = await isar.impactGroups.get(group.id);
           if (targetGroup == null) return;
+          now = resolveMonotonicImpactGroupTimestamp(
+            candidate: now,
+            strictlyAfterMs: [targetGroup.updatedAt.millisecondsSinceEpoch],
+          );
           targetGroup.name = trimmed;
           targetGroup.updatedAt = now;
           await isar.impactGroups.put(targetGroup);
@@ -1463,7 +1164,10 @@ class _RenameImpactPointDialogState extends State<_RenameImpactPointDialog> {
           for (final g in linkedGrenades) {
             final fresh = await isar.grenades.get(g.id);
             if (fresh == null) continue;
-            fresh.updatedAt = now;
+            fresh.updatedAt = resolveMonotonicImpactGroupTimestamp(
+              candidate: now,
+              strictlyAfterMs: [fresh.updatedAt.millisecondsSinceEpoch],
+            );
             fresh.hasLocalEdits = true;
             await isar.grenades.put(fresh);
           }
@@ -1526,7 +1230,10 @@ class _RenameImpactPointDialogState extends State<_RenameImpactPointDialog> {
           widget.onSuccess();
         }
         if (mounted) {
-          _closeGuard.pop(context);
+          final closed = _closeGuard.dismissSelf(context);
+          if (!closed) {
+            setState(() => _isSubmitting = false);
+          }
         }
         return;
       }
@@ -1540,14 +1247,17 @@ class _RenameImpactPointDialogState extends State<_RenameImpactPointDialog> {
         if (grenade != null) {
           final fresh = await isar.grenades.get(grenade.id);
           if (fresh != null) {
-            final now = DateTime.now();
+            final nextUpdatedAt = resolveMonotonicImpactGroupTimestamp(
+              candidate: DateTime.now(),
+              strictlyAfterMs: [fresh.updatedAt.millisecondsSinceEpoch],
+            );
             final nextDesc = trimmed.isEmpty ? null : trimmed;
             fresh.description = nextDesc;
-            fresh.updatedAt = now;
+            fresh.updatedAt = nextUpdatedAt;
             fresh.hasLocalEdits = true;
             await isar.grenades.put(fresh);
             savedDesc = nextDesc;
-            savedUpdatedAt = now;
+            savedUpdatedAt = nextUpdatedAt;
             updated = true;
           }
         }
@@ -1560,7 +1270,10 @@ class _RenameImpactPointDialogState extends State<_RenameImpactPointDialog> {
       }
       widget.onSuccess();
       if (mounted) {
-        _closeGuard.pop(context);
+        final closed = _closeGuard.dismissSelf(context);
+        if (!closed) {
+          setState(() => _isSubmitting = false);
+        }
       }
     } catch (e) {
       if (mounted) {

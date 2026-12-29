@@ -16,6 +16,7 @@ import '../services/media_handle_service.dart';
 import '../services/overlay_ipc_client.dart';
 import '../services/overlay_state_service.dart';
 import '../services/settings_service.dart';
+import '../utils/async_serial_locks.dart';
 import '../widgets/grenade_type_icon.dart';
 
 // 显示器物理工作区与缩放信息
@@ -168,11 +169,11 @@ List<DisplayMonitorInfo> enumerateWindowsDisplayMonitors() {
   try {
     final kernel32 = DynamicLibrary.open('kernel32.dll');
     final user32 = DynamicLibrary.open('user32.dll');
-    final getProcessHeap = kernel32
-        .lookupFunction<_GetProcessHeapNative, _GetProcessHeapDart>(
+    final getProcessHeap =
+        kernel32.lookupFunction<_GetProcessHeapNative, _GetProcessHeapDart>(
             'GetProcessHeap');
-    final heapAlloc = kernel32
-        .lookupFunction<_HeapAllocNative, _HeapAllocDart>('HeapAlloc');
+    final heapAlloc =
+        kernel32.lookupFunction<_HeapAllocNative, _HeapAllocDart>('HeapAlloc');
     final heapFree =
         kernel32.lookupFunction<_HeapFreeNative, _HeapFreeDart>('HeapFree');
     final enumDisplayMonitors = user32.lookupFunction<
@@ -185,8 +186,9 @@ List<DisplayMonitorInfo> enumerateWindowsDisplayMonitors() {
     _GetDpiForMonitorDart? getDpiForMonitor;
     try {
       final shcore = DynamicLibrary.open('shcore.dll');
-      getDpiForMonitor = shcore.lookupFunction<_GetDpiForMonitorNative,
-          _GetDpiForMonitorDart>('GetDpiForMonitor');
+      getDpiForMonitor =
+          shcore.lookupFunction<_GetDpiForMonitorNative, _GetDpiForMonitorDart>(
+              'GetDpiForMonitor');
     } catch (_) {
       getDpiForMonitor = null;
     }
@@ -194,21 +196,20 @@ List<DisplayMonitorInfo> enumerateWindowsDisplayMonitors() {
     final heap = getProcessHeap();
     if (heap == 0) return const <DisplayMonitorInfo>[];
 
-    final infoPtr = heapAlloc(
+    final infoBytes = sizeOf<_Win32MonitorInfo>();
+    final uint32Bytes = sizeOf<Uint32>();
+    final blockPtr = heapAlloc(
       heap,
       _win32HeapZeroMemory,
-      sizeOf<_Win32MonitorInfo>(),
-    ).cast<_Win32MonitorInfo>();
-    final dpiXPtr =
-        heapAlloc(heap, _win32HeapZeroMemory, sizeOf<Uint32>()).cast<Uint32>();
-    final dpiYPtr =
-        heapAlloc(heap, _win32HeapZeroMemory, sizeOf<Uint32>()).cast<Uint32>();
-    if (infoPtr == nullptr || dpiXPtr == nullptr || dpiYPtr == nullptr) {
-      if (infoPtr != nullptr) heapFree(heap, 0, infoPtr.cast<Void>());
-      if (dpiXPtr != nullptr) heapFree(heap, 0, dpiXPtr.cast<Void>());
-      if (dpiYPtr != nullptr) heapFree(heap, 0, dpiYPtr.cast<Void>());
+      infoBytes + uint32Bytes * 2,
+    );
+    if (blockPtr == nullptr) {
       return const <DisplayMonitorInfo>[];
     }
+    final byteBase = blockPtr.cast<Uint8>();
+    final infoPtr = blockPtr.cast<_Win32MonitorInfo>();
+    final dpiXPtr = (byteBase + infoBytes).cast<Uint32>();
+    final dpiYPtr = (byteBase + infoBytes + uint32Bytes).cast<Uint32>();
 
     final monitors = <DisplayMonitorInfo>[];
     final callback = NativeCallable<_MonitorEnumProcNative>.isolateLocal(
@@ -265,9 +266,7 @@ List<DisplayMonitorInfo> enumerateWindowsDisplayMonitors() {
       return List<DisplayMonitorInfo>.unmodifiable(monitors);
     } finally {
       callback.close();
-      heapFree(heap, 0, infoPtr.cast<Void>());
-      heapFree(heap, 0, dpiXPtr.cast<Void>());
-      heapFree(heap, 0, dpiYPtr.cast<Void>());
+      heapFree(heap, 0, blockPtr);
     }
   } catch (_) {
     return const <DisplayMonitorInfo>[];
@@ -357,8 +356,8 @@ ResolvedOverlayPlacement resolveOverlayPlacement({
       logicalSize: logicalSize,
       primaryDpr: safeFallbackDpr,
       targetDpr: safeFallbackDpr,
-      wasClamped: !normalizedPosition.dx.isFinite ||
-          !normalizedPosition.dy.isFinite,
+      wasClamped:
+          !normalizedPosition.dx.isFinite || !normalizedPosition.dy.isFinite,
     );
   }
 
@@ -372,25 +371,31 @@ ResolvedOverlayPlacement resolveOverlayPlacement({
     logicalSize.height * primaryDpr,
   );
 
-  if (!normalizedPosition.dx.isFinite || !normalizedPosition.dy.isFinite) {
-    final fallbackOriginPx = _clampOriginToWorkArea(
-      Offset(
-        primary.workRectPx.left + 100.0 * primaryDpr,
-        primary.workRectPx.top + 100.0 * primaryDpr,
-      ),
+  ResolvedOverlayPlacement clampToPrimary(Offset rawOriginPx) {
+    final clampedOriginPx = _clampOriginToWorkArea(
+      rawOriginPx,
       primaryWindowSizePx,
       primary.workRectPx,
     );
     return ResolvedOverlayPlacement(
-      physicalPosition: fallbackOriginPx,
+      physicalPosition: clampedOriginPx,
       normalizedPosition: Offset(
-        fallbackOriginPx.dx / primaryDpr,
-        fallbackOriginPx.dy / primaryDpr,
+        clampedOriginPx.dx / primaryDpr,
+        clampedOriginPx.dy / primaryDpr,
       ),
       logicalSize: logicalSize,
       primaryDpr: primaryDpr,
       targetDpr: primaryDpr,
       wasClamped: true,
+    );
+  }
+
+  if (!normalizedPosition.dx.isFinite || !normalizedPosition.dy.isFinite) {
+    return clampToPrimary(
+      Offset(
+        primary.workRectPx.left + 100.0 * primaryDpr,
+        primary.workRectPx.top + 100.0 * primaryDpr,
+      ),
     );
   }
 
@@ -452,22 +457,33 @@ ResolvedOverlayPlacement resolveOverlayPlacement({
     );
   }
 
-  final clampedOriginPx = _clampOriginToWorkArea(
-    Offset(rawPhysX, rawPhysY),
-    primaryWindowSizePx,
-    primary.workRectPx,
+  return clampToPrimary(Offset(rawPhysX, rawPhysY));
+}
+
+// 跨屏移动后若目标显示器 DPR 发生变化则按最新 DPR 执行二次尺寸与位置校准
+Future<void> recalibrateOverlayDprIfNeeded({
+  required ResolvedOverlayPlacement placement,
+  required double initialWindowDpr,
+  required Size logicalSize,
+  required double Function() readCurrentWindowDpr,
+  required Future<void> Function(Size size) setSize,
+  required Future<void> Function(Offset position) setPosition,
+}) async {
+  if ((placement.targetDpr - initialWindowDpr).abs() <= 0.001) return;
+  await Future<void>.delayed(Duration.zero);
+  final postMoveDpr = _sanitizeOverlayDpr(
+    readCurrentWindowDpr(),
+    fallback: placement.targetDpr,
   );
-  return ResolvedOverlayPlacement(
-    physicalPosition: clampedOriginPx,
-    normalizedPosition: Offset(
-      clampedOriginPx.dx / primaryDpr,
-      clampedOriginPx.dy / primaryDpr,
-    ),
-    logicalSize: logicalSize,
-    primaryDpr: primaryDpr,
-    targetDpr: primaryDpr,
-    wasClamped: true,
-  );
+  final scaleFactor = placement.targetDpr / postMoveDpr;
+  await setSize(Size(
+    logicalSize.width * scaleFactor,
+    logicalSize.height * scaleFactor,
+  ));
+  await setPosition(Offset(
+    placement.physicalPosition.dx / postMoveDpr,
+    placement.physicalPosition.dy / postMoveDpr,
+  ));
 }
 
 // 下发悬浮窗尺寸与位置并在跨屏 DPR 变化时二次校准
@@ -492,67 +508,41 @@ Future<ResolvedOverlayPlacement> applyOverlayWindowPlacement({
     placement.physicalPosition.dx / initialWindowDpr,
     placement.physicalPosition.dy / initialWindowDpr,
   ));
-  if ((placement.targetDpr - initialWindowDpr).abs() > 0.001) {
-    await Future<void>.delayed(Duration.zero);
-    final postMoveDpr = _sanitizeOverlayDpr(
-      readCurrentWindowDpr(),
-      fallback: placement.targetDpr,
-    );
-    final scaleFactor = placement.targetDpr / postMoveDpr;
-    await setSize(Size(
-      logicalSize.width * scaleFactor,
-      logicalSize.height * scaleFactor,
-    ));
-    await setPosition(Offset(
-      placement.physicalPosition.dx / postMoveDpr,
-      placement.physicalPosition.dy / postMoveDpr,
-    ));
-  }
+  await recalibrateOverlayDprIfNeeded(
+    placement: placement,
+    initialWindowDpr: initialWindowDpr,
+    logicalSize: logicalSize,
+    readCurrentWindowDpr: readCurrentWindowDpr,
+    setSize: setSize,
+    setPosition: setPosition,
+  );
   return placement;
 }
 
-double _readCommandFiniteDouble(Object? raw, double fallback) {
-  if (raw is num) return raw.isFinite ? raw.toDouble() : fallback;
-  if (raw is String) {
-    final parsed = double.tryParse(raw.trim());
-    if (parsed != null && parsed.isFinite) return parsed;
-  }
-  return fallback;
-}
+const Map<String, NavigationDirection> _directionByName = {
+  'up': NavigationDirection.up,
+  'down': NavigationDirection.down,
+  'left': NavigationDirection.left,
+  'right': NavigationDirection.right,
+};
 
-int? _tryReadCommandInt(Object? raw, {bool round = false}) {
-  if (raw is int) return raw;
-  if (raw is num) {
-    if (!raw.isFinite) return null;
-    return round ? raw.round() : raw.toInt();
-  }
-  if (raw is String) {
-    final trimmed = raw.trim();
-    final parsedInt = int.tryParse(trimmed);
-    if (parsedInt != null) return parsedInt;
-    final parsedDouble = double.tryParse(trimmed);
-    if (parsedDouble != null && parsedDouble.isFinite) {
-      return round ? parsedDouble.round() : parsedDouble.toInt();
-    }
-  }
-  return null;
-}
+const Map<String, int> _filterTypeByCommand = {
+  'toggle_smoke': GrenadeType.smoke,
+  'toggle_flash': GrenadeType.flash,
+  'toggle_molotov': GrenadeType.molotov,
+  'toggle_he': GrenadeType.he,
+  'toggle_wallbang': GrenadeType.wallbang,
+};
 
-NavigationDirection? _parseDirection(Object? dirRaw) {
-  if (dirRaw is! String) return null;
-  switch (dirRaw) {
-    case 'up':
-      return NavigationDirection.up;
-    case 'down':
-      return NavigationDirection.down;
-    case 'left':
-      return NavigationDirection.left;
-    case 'right':
-      return NavigationDirection.right;
-    default:
-      return null;
-  }
-}
+const Map<String, NavigationDirection> _navigateDirectionByCommand = {
+  'navigate_up': NavigationDirection.up,
+  'navigate_down': NavigationDirection.down,
+  'navigate_left': NavigationDirection.left,
+  'navigate_right': NavigationDirection.right,
+};
+
+NavigationDirection? _parseDirection(Object? dirRaw) =>
+    dirRaw is String ? _directionByName[dirRaw] : null;
 
 // 悬浮窗显隐串口队列与代次状态协调器
 @visibleForTesting
@@ -567,7 +557,7 @@ class OverlayVisibilityCoordinator {
   final VoidCallback? _sendHiddenEvent;
   final Future<void> Function()? _onCloseProcess;
 
-  Future<void> _visibilityQueue = Future<void>.value();
+  final SerialActionQueue _visibilityQueue = SerialActionQueue();
   int _visibilityEpoch = 0;
   bool _desiredVisible = false;
   bool _isClosingProcess = false;
@@ -596,9 +586,19 @@ class OverlayVisibilityCoordinator {
   bool get desiredVisible => _desiredVisible;
 
   Future<void> enqueueVisibilityOp(Future<void> Function() task) {
-    final next = _visibilityQueue.then((_) => task());
-    _visibilityQueue = next.catchError((Object _) {});
-    return next;
+    return _visibilityQueue.run(task);
+  }
+
+  Future<void> _teardownVisibleOverlay({bool Function()? isStale}) async {
+    await _pauseVideoPlayback?.call();
+    await _exitFullscreenPreview?.call();
+    if (isStale?.call() == true) return;
+    if (isVisibleNotifier.value) {
+      await _persistBounds?.call();
+    }
+    if (isStale?.call() == true) return;
+    _stopAllNavigation?.call();
+    isVisibleNotifier.value = false;
   }
 
   Future<void> hideOverlay({bool notifyMain = false}) {
@@ -606,36 +606,19 @@ class OverlayVisibilityCoordinator {
     final epoch = ++_visibilityEpoch;
     _desiredVisible = false;
     return enqueueVisibilityOp(() async {
-      if (_isClosingProcess || epoch != _visibilityEpoch || _desiredVisible) {
-        return;
-      }
+      bool isStale() =>
+          _isClosingProcess || epoch != _visibilityEpoch || _desiredVisible;
+      if (isStale()) return;
       if (!isVisibleNotifier.value) {
-        if (notifyMain &&
-            !_isClosingProcess &&
-            epoch == _visibilityEpoch &&
-            !_desiredVisible) {
+        if (notifyMain && !isStale()) {
           _sendHiddenEvent?.call();
         }
         return;
       }
-      await _pauseVideoPlayback?.call();
-      await _exitFullscreenPreview?.call();
-      if (_isClosingProcess || epoch != _visibilityEpoch || _desiredVisible) {
-        return;
-      }
-      if (isVisibleNotifier.value) {
-        await _persistBounds?.call();
-      }
-      if (_isClosingProcess || epoch != _visibilityEpoch || _desiredVisible) {
-        return;
-      }
-      _stopAllNavigation?.call();
-      isVisibleNotifier.value = false;
+      await _teardownVisibleOverlay(isStale: isStale);
+      if (isStale()) return;
       await _hideNativeOverlay?.call();
-      if (notifyMain &&
-          !_isClosingProcess &&
-          epoch == _visibilityEpoch &&
-          !_desiredVisible) {
+      if (notifyMain && !isStale()) {
         _sendHiddenEvent?.call();
       }
     });
@@ -659,13 +642,7 @@ class OverlayVisibilityCoordinator {
     ++_visibilityEpoch;
     _desiredVisible = false;
     return enqueueVisibilityOp(() async {
-      await _pauseVideoPlayback?.call();
-      await _exitFullscreenPreview?.call();
-      if (isVisibleNotifier.value) {
-        await _persistBounds?.call();
-      }
-      _stopAllNavigation?.call();
-      isVisibleNotifier.value = false;
+      await _teardownVisibleOverlay();
       await _onCloseProcess?.call();
     });
   }
@@ -691,11 +668,7 @@ Future<void> runOverlayProcess(List<String> args) async {
   GrenadeTypeIcon.useLegacy = initConfig.useLegacyIcons;
 
   await windowManager.ensureInitialized();
-  final initSizeIndex = initConfig.sizeIndex.clamp(0, 2);
-  final initNavSpeedLevel = initConfig.navSpeedLevel.clamp(1, 5);
-  final initX = initConfig.x.isFinite ? initConfig.x : 100.0;
-  final initY = initConfig.y.isFinite ? initConfig.y : 100.0;
-  final size = SettingsService.calculateSizePixels(initSizeIndex);
+  final size = SettingsService.calculateSizePixels(initConfig.sizeIndex);
 
   const windowOptions = WindowOptions(
     minimumSize: Size(300, 400),
@@ -708,7 +681,7 @@ Future<void> runOverlayProcess(List<String> args) async {
 
   await windowManager.waitUntilReadyToShow(windowOptions, () {});
   await applyOverlayWindowPlacement(
-    normalizedPosition: Offset(initX, initY),
+    normalizedPosition: Offset(initConfig.x, initConfig.y),
     logicalSize: Size(size.$1, size.$2),
     monitors: enumerateWindowsDisplayMonitors(),
     readCurrentWindowDpr: currentOverlayWindowDpr,
@@ -717,9 +690,10 @@ Future<void> runOverlayProcess(List<String> args) async {
   );
 
   final overlayState = OverlayStateService();
-  overlayState.initOverlaySizeIndex(initSizeIndex);
+  overlayState.initOverlaySizeIndex(initConfig.sizeIndex);
   overlayState.setOpacity(initConfig.opacity);
-  overlayState.setNavSpeedLevel(initNavSpeedLevel);
+  overlayState.setShowUpperFloorOnLower(initConfig.showUpperFloorOnLower);
+  overlayState.setNavSpeedLevel(initConfig.navSpeedLevel);
   if (initConfig.mapSnapshot != null) {
     overlayState.applyMapSnapshot(initConfig.mapSnapshot!);
   }
@@ -728,34 +702,27 @@ Future<void> runOverlayProcess(List<String> args) async {
   final isOverlayVisibleNotifier = ValueNotifier<bool>(false);
   const overlayWindowChannel = MethodChannel('grenade_helper/overlay_window');
 
-  Future<void> showNativeOverlay() async {
+  Future<void> setNativeOverlayVisibility({required bool visible}) async {
     try {
       if (Platform.isWindows) {
-        await overlayWindowChannel.invokeMethod<void>('showNoActivate');
-      } else {
+        await overlayWindowChannel.invokeMethod<void>(
+          visible ? 'showNoActivate' : 'hide',
+        );
+      } else if (visible) {
         await windowManager.show(inactive: true);
-      }
-    } catch (e) {
-      debugPrint('[OverlayProcess] Failed to show native overlay: $e');
-    }
-  }
-
-  Future<void> hideNativeOverlay() async {
-    try {
-      if (Platform.isWindows) {
-        await overlayWindowChannel.invokeMethod<void>('hide');
       } else {
         await windowManager.hide();
       }
     } catch (e) {
-      debugPrint('[OverlayProcess] Failed to hide native overlay: $e');
+      debugPrint(
+        '[OverlayProcess] Failed to ${visible ? "show" : "hide"} native overlay: $e',
+      );
     }
   }
 
   Future<void> persistOverlayBounds() async {
     try {
-      final windowState =
-          overlayAppKey.currentState?.overlayWindowKey.currentState;
+      final windowState = overlayAppKey.currentState?.windowState;
       final preferredPosition = windowState?.persistedWindowPosition;
       final position =
           preferredPosition ?? (await windowManager.getBounds()).topLeft;
@@ -780,26 +747,23 @@ Future<void> runOverlayProcess(List<String> args) async {
 
   Future<void> pauseOverlayVideoPlayback() async {
     try {
-      await overlayAppKey.currentState?.overlayWindowKey.currentState
-          ?.pauseActiveVideoPlayback();
+      await overlayAppKey.currentState?.windowState?.pauseActiveVideoPlayback();
     } catch (e) {
       debugPrint('[OverlayProcess] Failed to pause overlay video: $e');
     }
   }
 
-  bool blocksDirectionalNavigation() {
-    return overlayAppKey.currentState?.overlayWindowKey.currentState
-            ?.blocksDirectionalNavigation ==
-        true;
-  }
+  bool blocksDirectionalNavigation() =>
+      overlayAppKey.currentState?.windowState?.blocksDirectionalNavigation ==
+      true;
 
   final visibilityCoordinator = OverlayVisibilityCoordinator(
     isVisibleNotifier: isOverlayVisibleNotifier,
-    showNativeOverlay: showNativeOverlay,
-    hideNativeOverlay: hideNativeOverlay,
+    showNativeOverlay: () => setNativeOverlayVisibility(visible: true),
+    hideNativeOverlay: () => setNativeOverlayVisibility(visible: false),
     pauseVideoPlayback: pauseOverlayVideoPlayback,
     exitFullscreenPreview: () async {
-      await overlayAppKey.currentState?.overlayWindowKey.currentState
+      await overlayAppKey.currentState?.windowState
           ?.exitFullscreenPreviewIfNeeded();
     },
     persistBounds: persistOverlayBounds,
@@ -844,7 +808,7 @@ Future<void> runOverlayProcess(List<String> args) async {
     overlayAppKey: overlayAppKey,
     isDisposed: () => visibilityCoordinator.isClosingProcess,
     onCommand: (command, cmdArgs) async {
-      await _handleOverlayCommand(
+      await handleOverlayCommandForTesting(
         command: command,
         cmdArgs: cmdArgs,
         client: client,
@@ -873,8 +837,7 @@ Future<void> bindOverlayClientWhenMounted({
   bool Function()? isDisposed,
 }) async {
   final activeBinding = binding ?? WidgetsBinding.instance;
-  bool isMountedReady() =>
-      overlayAppKey.currentState?.overlayWindowKey.currentState != null;
+  bool isMountedReady() => overlayAppKey.currentState?.windowState != null;
   var attempts = 0;
   while (!isMountedReady() && attempts < 20) {
     if (isDisposed?.call() == true) return;
@@ -906,20 +869,13 @@ Future<void> bindOverlayClientWhenMounted({
   client.sendEvent('ready');
 }
 
-const Set<String> _interactiveOverlayCommands = {
+final Set<String> _interactiveOverlayCommands = {
+  ..._filterTypeByCommand.keys,
+  ..._navigateDirectionByCommand.keys,
   'prev_grenade',
   'next_grenade',
   'prev_step',
   'next_step',
-  'toggle_smoke',
-  'toggle_flash',
-  'toggle_molotov',
-  'toggle_he',
-  'toggle_wallbang',
-  'navigate_up',
-  'navigate_down',
-  'navigate_left',
-  'navigate_right',
   'toggle_play_pause',
   'increase_nav_speed',
   'decrease_nav_speed',
@@ -934,33 +890,11 @@ const Set<String> _configSyncOverlayCommands = {
   'update_nav_speed',
   'update_size',
   'set_legacy_icons',
+  'set_show_upper_on_lower',
   'reload_hotkeys',
 };
 
-class _AlwaysTrueListenable implements ValueListenable<bool> {
-  const _AlwaysTrueListenable();
-
-  @override
-  bool get value => true;
-
-  @override
-  void addListener(VoidCallback listener) {}
-
-  @override
-  void removeListener(VoidCallback listener) {}
-}
-
-Future<void> _noopAsync() async {}
-
-Future<void> _noopHideOverlay({bool notifyMain = false}) async {}
-
-Future<void> _directVisibilityOp(Future<void> Function() task) => task();
-
-bool _returnFalse() => false;
-
-bool _returnTrue() => true;
-
-// 供单测直接验证真实命令分发与显隐关闭态守卫逻辑
+// 分发悬浮窗 IPC 指令并执行显隐与关闭态守卫（同时供单测直调）
 @visibleForTesting
 Future<void> handleOverlayCommandForTesting({
   required String command,
@@ -976,47 +910,30 @@ Future<void> handleOverlayCommandForTesting({
   bool Function()? isClosing,
   bool Function()? isDesiredVisible,
   ValueListenable<bool>? isOverlayVisibleNotifier,
-}) {
-  return _handleOverlayCommand(
-    command: command,
-    cmdArgs: cmdArgs,
-    client: client ?? OverlayIpcClient(port: 0, token: 'test'),
-    overlayState: overlayState,
-    overlayAppKey: overlayAppKey ?? GlobalKey<OverlayWindowAppState>(),
-    showOverlay: showOverlay ?? _noopAsync,
-    hideOverlay: hideOverlay ?? _noopHideOverlay,
-    closeOverlayProcess: closeOverlayProcess ?? _noopAsync,
-    enqueueVisibilityOp: enqueueVisibilityOp ?? _directVisibilityOp,
-    blocksDirectionalNavigation: blocksDirectionalNavigation ?? _returnFalse,
-    isClosing: isClosing ?? _returnFalse,
-    isDesiredVisible: isDesiredVisible ?? _returnTrue,
-    isOverlayVisibleNotifier:
-        isOverlayVisibleNotifier ?? const _AlwaysTrueListenable(),
-  );
-}
-
-Future<void> _handleOverlayCommand({
-  required String command,
-  required Map<String, dynamic>? cmdArgs,
-  required OverlayIpcClient client,
-  required OverlayStateService overlayState,
-  required GlobalKey<OverlayWindowAppState> overlayAppKey,
-  required Future<void> Function() showOverlay,
-  required Future<void> Function({bool notifyMain}) hideOverlay,
-  required Future<void> Function() closeOverlayProcess,
-  required Future<void> Function(Future<void> Function() task)
-      enqueueVisibilityOp,
-  required bool Function() blocksDirectionalNavigation,
-  required bool Function() isClosing,
-  required bool Function() isDesiredVisible,
-  required ValueListenable<bool> isOverlayVisibleNotifier,
 }) async {
+  bool closing() => isClosing?.call() == true;
+  bool blocked() => blocksDirectionalNavigation?.call() == true;
   bool isInteractiveReady() =>
-      !isClosing() && isDesiredVisible() && isOverlayVisibleNotifier.value;
+      !closing() &&
+      (isDesiredVisible?.call() ?? true) &&
+      (isOverlayVisibleNotifier?.value ?? true);
   if (_interactiveOverlayCommands.contains(command) && !isInteractiveReady()) {
     return;
   }
-  if (_configSyncOverlayCommands.contains(command) && isClosing()) {
+  if (_configSyncOverlayCommands.contains(command) && closing()) {
+    return;
+  }
+
+  final filterType = _filterTypeByCommand[command];
+  if (filterType != null) {
+    overlayState.toggleFilter(filterType);
+    return;
+  }
+  final navDir = _navigateDirectionByCommand[command];
+  if (navDir != null) {
+    if (!blocked()) {
+      overlayState.navigateDirection(navDir);
+    }
     return;
   }
 
@@ -1030,13 +947,13 @@ Future<void> _handleOverlayCommand({
       overlayState.clearMap();
       break;
     case 'show_overlay':
-      await showOverlay();
+      await showOverlay?.call();
       break;
     case 'hide_overlay':
-      await hideOverlay();
+      await hideOverlay?.call();
       break;
     case 'close':
-      await closeOverlayProcess();
+      await closeOverlayProcess?.call();
       break;
     case 'prev_grenade':
       overlayState.prevGrenade();
@@ -1050,43 +967,8 @@ Future<void> _handleOverlayCommand({
     case 'next_step':
       overlayState.nextStep();
       break;
-    case 'toggle_smoke':
-      overlayState.toggleFilter(GrenadeType.smoke);
-      break;
-    case 'toggle_flash':
-      overlayState.toggleFilter(GrenadeType.flash);
-      break;
-    case 'toggle_molotov':
-      overlayState.toggleFilter(GrenadeType.molotov);
-      break;
-    case 'toggle_he':
-      overlayState.toggleFilter(GrenadeType.he);
-      break;
-    case 'toggle_wallbang':
-      overlayState.toggleFilter(GrenadeType.wallbang);
-      break;
-    case 'navigate_up':
-      if (!blocksDirectionalNavigation()) {
-        overlayState.navigateDirection(NavigationDirection.up);
-      }
-      break;
-    case 'navigate_down':
-      if (!blocksDirectionalNavigation()) {
-        overlayState.navigateDirection(NavigationDirection.down);
-      }
-      break;
-    case 'navigate_left':
-      if (!blocksDirectionalNavigation()) {
-        overlayState.navigateDirection(NavigationDirection.left);
-      }
-      break;
-    case 'navigate_right':
-      if (!blocksDirectionalNavigation()) {
-        overlayState.navigateDirection(NavigationDirection.right);
-      }
-      break;
     case 'start_navigation':
-      if (!isInteractiveReady() || blocksDirectionalNavigation()) {
+      if (!isInteractiveReady() || blocked()) {
         overlayState.stopAllNavigation();
         return;
       }
@@ -1109,72 +991,72 @@ Future<void> _handleOverlayCommand({
       overlayState.triggerVideoTogglePlayPause();
       break;
     case 'toggle_media_fullscreen_preview':
-      await enqueueVisibilityOp(() async {
-        if (isClosing() ||
-            !isDesiredVisible() ||
-            !isOverlayVisibleNotifier.value) {
-          return;
-        }
-        await overlayAppKey.currentState?.overlayWindowKey.currentState
+      Future<void> togglePreview() async {
+        if (!isInteractiveReady()) return;
+        await overlayAppKey?.currentState?.windowState
             ?.toggleMediaFullscreenPreview();
-      });
+      }
+      if (enqueueVisibilityOp != null) {
+        await enqueueVisibilityOp(togglePreview);
+      } else {
+        await togglePreview();
+      }
       break;
     case 'update_opacity':
-      final opacity = OverlayStateService.normalizeOpacity(
-        _readCommandFiniteDouble(cmdArgs?['opacity'], 0.9),
+      final opacity = normalizeOverlayOpacity(
+        readOverlayFiniteDouble(cmdArgs?['opacity'], 0.9),
       );
       overlayState.setOpacity(opacity);
       break;
     case 'update_nav_speed':
       final speed =
-          (_tryReadCommandInt(cmdArgs?['speed'], round: true) ?? 3).clamp(1, 5);
+          (tryReadOverlayInt(cmdArgs?['speed'], round: true) ?? 3).clamp(1, 5);
       overlayState.setNavSpeedLevel(speed);
       break;
     case 'update_size':
       final sizeIndex =
-          (_tryReadCommandInt(cmdArgs?['sizeIndex']) ?? 1).clamp(0, 2);
+          (tryReadOverlayInt(cmdArgs?['sizeIndex']) ?? 1).clamp(0, 2);
       await overlayState.setOverlaySize(sizeIndex);
       break;
     case 'increase_nav_speed':
-      overlayState.increaseNavSpeed();
-      client.sendEvent('nav_speed_changed', {
-        'speed': overlayState.navSpeedLevel,
-      });
-      break;
     case 'decrease_nav_speed':
-      overlayState.decreaseNavSpeed();
-      client.sendEvent('nav_speed_changed', {
+      if (command == 'increase_nav_speed') {
+        overlayState.increaseNavSpeed();
+      } else {
+        overlayState.decreaseNavSpeed();
+      }
+      client?.sendEvent('nav_speed_changed', {
         'speed': overlayState.navSpeedLevel,
       });
       break;
     case 'scroll_up':
-      overlayAppKey.currentState?.overlayWindowKey.currentState
-          ?.scrollContent(-300);
-      break;
     case 'scroll_down':
-      overlayAppKey.currentState?.overlayWindowKey.currentState
-          ?.scrollContent(300);
+      overlayAppKey?.currentState?.windowState
+          ?.scrollContent(command == 'scroll_up' ? -300 : 300);
       break;
     case 'set_legacy_icons':
       GrenadeTypeIcon.useLegacy = cmdArgs?['value'] == true;
       overlayState.refresh();
       break;
+    case 'set_show_upper_on_lower':
+      overlayState.setShowUpperFloorOnLower(cmdArgs?['value'] == true);
+      break;
     case 'reload_hotkeys':
       final rawHotkeys = cmdArgs?['hotkeys'];
       if (rawHotkeys is Map) {
         final hotkeys = OverlayInitConfig.decodeHotkeys(rawHotkeys);
-        overlayAppKey.currentState?.applyHotkeys(hotkeys);
+        overlayAppKey?.currentState?.applyHotkeys(hotkeys);
       }
       break;
     case 'release_media':
-      final requestId = _tryReadCommandInt(cmdArgs?['requestId']);
+      final requestId = tryReadOverlayInt(cmdArgs?['requestId']);
       final rawPaths = cmdArgs?['paths'];
       final paths = rawPaths is List
           ? rawPaths.whereType<String>().toList(growable: false)
           : const <String>[];
       await MediaHandleService.releaseLocalPaths(paths);
       if (requestId != null) {
-        client.sendEvent('media_released', {'requestId': requestId});
+        client?.sendEvent('media_released', {'requestId': requestId});
       }
       break;
   }
@@ -1208,9 +1090,11 @@ class OverlayWindowAppState extends State<OverlayWindowApp> {
   late Map<HotkeyAction, HotkeyConfig> _latestHotkeys =
       Map<HotkeyAction, HotkeyConfig>.from(widget.initialHotkeys);
 
+  OverlayWindowState? get windowState => overlayWindowKey.currentState;
+
   void applyHotkeys(Map<HotkeyAction, HotkeyConfig> hotkeys) {
     _latestHotkeys = Map<HotkeyAction, HotkeyConfig>.from(hotkeys);
-    overlayWindowKey.currentState?.reloadHotkeys(_latestHotkeys);
+    windowState?.reloadHotkeys(_latestHotkeys);
   }
 
   @override

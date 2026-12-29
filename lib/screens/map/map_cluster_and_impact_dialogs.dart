@@ -7,27 +7,15 @@ import 'package:isar_community/isar.dart';
 
 import '../../models.dart';
 import '../../providers.dart';
-import '../../widgets/grenade_type_icon.dart';
+import '../../utils/dialog_route_guards.dart';
+import '../../utils/isar_lifecycle_guards.dart';
+import '../../widgets/responsive_scale_box.dart';
 import 'map_clustering.dart';
 import 'map_impact_dialogs.dart';
 import 'map_markers_and_lines.dart';
 import 'map_providers.dart';
 
-// 弹窗同帧闭合防连点守卫
-class _ClusterDialogCloseGuard {
-  bool isClosing = false;
-
-  bool pop(BuildContext dialogContext, [Object? result]) {
-    if (!dialogContext.mounted ||
-        isClosing ||
-        !(ModalRoute.of(dialogContext)?.isCurrent ?? true)) {
-      return false;
-    }
-    isClosing = true;
-    Navigator.pop(dialogContext, result);
-    return true;
-  }
-}
+final _clusterDeleteDialogLock = RouteContextLock();
 
 class MapClusterListPanel extends ConsumerWidget {
   final GrenadeCluster cluster;
@@ -256,13 +244,16 @@ class _MapClusterListPanelContentState
     extends ConsumerState<MapClusterListPanelContent> {
   bool _isMultiSelectMode = false;
   bool _isBatchDeleting = false;
+  bool _isConfirmingDeleteDialog = false;
   int _deleteActionGeneration = 0;
   final Set<int> _confirmingSwipeDeleteIds = <int>{};
   final Set<int> _pendingSwipeDeleteIds = <int>{};
+  final Map<int, Object> _activeSwipeGuardTokens = <int, Object>{};
   final Set<int> _selectedIds = <int>{};
 
   bool get _isDeleteBusy =>
       _isBatchDeleting ||
+      _isConfirmingDeleteDialog ||
       _confirmingSwipeDeleteIds.isNotEmpty ||
       _pendingSwipeDeleteIds.isNotEmpty;
   final Set<int> _dismissedIds = <int>{};
@@ -280,32 +271,20 @@ class _MapClusterListPanelContentState
     _subscribeImpactGroupChanges();
   }
 
-  void _onImpactGroupsChanged(Zone callerZone) {
-    callerZone.run(() {
-      if (!mounted || !_isar.isOpen) return;
-      setState(_reloadGroups);
-    });
-  }
-
   void _subscribeImpactGroupChanges() {
     _cancelImpactGroupWatchSubscription();
     if (!_isar.isOpen) return;
-    final callerZone = Zone.current;
-    Zone.root.run(() {
-      _impactGroupWatchSubscription = _isar.impactGroups
-          .watchLazy()
-          .listen((_) => _onImpactGroupsChanged(callerZone));
-    });
+    _impactGroupWatchSubscription = watchLazyInRootZone(
+      () => _isar.impactGroups.watchLazy(),
+      () => setState(_reloadGroups),
+      isAlive: () => mounted && _isar.isOpen,
+    );
   }
 
   void _cancelImpactGroupWatchSubscription() {
     final sub = _impactGroupWatchSubscription;
     _impactGroupWatchSubscription = null;
-    if (sub == null) return;
-    // 在根 Zone 取消监听，避免 FakeAsync 下阻塞 isar.close()
-    Zone.root.run(() {
-      unawaited(sub.cancel().catchError((_) {}));
-    });
+    cancelSubscriptionsInRootZone([sub]);
   }
 
   @override
@@ -315,17 +294,25 @@ class _MapClusterListPanelContentState
     super.dispose();
   }
 
+  void _exitMultiSelectMode() {
+    _isMultiSelectMode = false;
+    _selectedIds.clear();
+  }
+
+  void _resetDeleteTrackingState() {
+    _deleteActionGeneration++;
+    _exitMultiSelectMode();
+    _isBatchDeleting = false;
+    _confirmingSwipeDeleteIds.clear();
+    _pendingSwipeDeleteIds.clear();
+  }
+
   @override
   void didUpdateWidget(covariant MapClusterListPanelContent oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.layerId != widget.layerId ||
         !isSameCluster(oldWidget.cluster, widget.cluster)) {
-      _deleteActionGeneration++;
-      _isMultiSelectMode = false;
-      _isBatchDeleting = false;
-      _confirmingSwipeDeleteIds.clear();
-      _pendingSwipeDeleteIds.clear();
-      _selectedIds.clear();
+      _resetDeleteTrackingState();
       _dismissedIds.clear();
       _dismissRetryEpochs.clear();
       _startLoadGroups(resetGroups: true);
@@ -335,16 +322,14 @@ class _MapClusterListPanelContentState
       _dismissedIds.retainWhere(validIds.contains);
       _dismissRetryEpochs.removeWhere((id, _) => !validIds.contains(id));
       if (!widget.isEditMode) {
-        _isMultiSelectMode = false;
+        _exitMultiSelectMode();
         _confirmingSwipeDeleteIds.clear();
-        _selectedIds.clear();
       } else if (!_isDeleteBusy &&
           (oldWidget.selectedImpactGroupId != widget.selectedImpactGroupId ||
               oldWidget.selectedImpactTypeFilter !=
                   widget.selectedImpactTypeFilter ||
               oldWidget.isImpactMode != widget.isImpactMode)) {
-        _isMultiSelectMode = false;
-        _selectedIds.clear();
+        _exitMultiSelectMode();
       } else {
         _selectedIds.removeWhere((id) => !validIds.contains(id));
       }
@@ -476,6 +461,43 @@ class _MapClusterListPanelContentState
     }
   }
 
+  Widget _compactActionButton({
+    required IconData icon,
+    required Color color,
+    required VoidCallback? onPressed,
+    String? tooltip,
+  }) =>
+      buildCompactMapActionButton(
+        icon: icon,
+        color: color,
+        onPressed: onPressed,
+        tooltip: tooltip,
+      );
+
+  Future<bool?> _confirmClusterDelete({
+    required String title,
+    required String content,
+    required bool Function() canShow,
+  }) =>
+      _clusterDeleteDialogLock.run<bool?>(
+        context,
+        () async {
+          if (!mounted || !canShow()) return false;
+          _updatePanelState(() => _isConfirmingDeleteDialog = true);
+          try {
+            return await showMapDeleteConfirmDialog(
+              context,
+              title: title,
+              content: content,
+            );
+          } finally {
+            if (mounted) {
+              _updatePanelState(() => _isConfirmingDeleteDialog = false);
+            }
+          }
+        },
+      );
+
   Map<int, List<Grenade>> _getTypeGroups() {
     final groups = <int, List<Grenade>>{};
     for (final g in _activeGrenades) {
@@ -547,7 +569,13 @@ class _MapClusterListPanelContentState
                     isSubView &&
                     displayGrenades.isEmpty &&
                     activeGrenades.isNotEmpty;
-                if (hasMissingSelectedGroup || hasEmptyBrowseSubView) {
+                void scheduleForCurrentCluster(
+                  void Function(
+                    GrenadeCluster targetCluster,
+                    int targetLayerId,
+                    int? targetEpoch,
+                  ) action,
+                ) {
                   final targetCluster = widget.cluster;
                   final targetLayerId = widget.layerId;
                   final targetEpoch = widget.selectionEpoch;
@@ -558,19 +586,26 @@ class _MapClusterListPanelContentState
                         !isSameCluster(widget.cluster, targetCluster)) {
                       return;
                     }
-                    if (widget.selectedImpactGroupId != null ||
-                        widget.selectedImpactTypeFilter != null) {
-                      _isMultiSelectMode = false;
-                      _selectedIds.clear();
-                      _emitSelectImpactFilter(
-                        null,
-                        null,
-                        cluster: targetCluster,
-                        layerId: targetLayerId,
-                        selectionEpoch: targetEpoch,
-                      );
-                    }
+                    action(targetCluster, targetLayerId, targetEpoch);
                   });
+                }
+
+                if (hasMissingSelectedGroup || hasEmptyBrowseSubView) {
+                  scheduleForCurrentCluster(
+                    (targetCluster, targetLayerId, targetEpoch) {
+                      if (widget.selectedImpactGroupId != null ||
+                          widget.selectedImpactTypeFilter != null) {
+                        _resetDeleteTrackingState();
+                        _emitSelectImpactFilter(
+                          null,
+                          null,
+                          cluster: targetCluster,
+                          layerId: targetLayerId,
+                          selectionEpoch: targetEpoch,
+                        );
+                      }
+                    },
+                  );
                 }
                 // 浏览模式下只有一个分组且无未分类道具时自动选中该分组
                 final isSingleGroupAutoSelected = isDone &&
@@ -582,33 +617,51 @@ class _MapClusterListPanelContentState
                 if (isSingleGroupAutoSelected &&
                     widget.selectedImpactGroupId == null &&
                     widget.selectedImpactTypeFilter == null) {
-                  final targetCluster = widget.cluster;
-                  final targetLayerId = widget.layerId;
-                  final targetEpoch = widget.selectionEpoch;
-                  WidgetsBinding.instance.addPostFrameCallback((_) {
-                    if (!mounted ||
-                        widget.selectionEpoch != targetEpoch ||
-                        widget.layerId != targetLayerId ||
-                        !isSameCluster(widget.cluster, targetCluster)) {
-                      return;
-                    }
-                    if (widget.selectedImpactGroupId == null &&
-                        widget.selectedImpactTypeFilter == null) {
-                      _emitSelectImpactFilter(
-                        customGroups.first.id,
-                        customGroups.first.type,
-                        cluster: targetCluster,
-                        layerId: targetLayerId,
-                        selectionEpoch: targetEpoch,
-                      );
-                    }
-                  });
+                  scheduleForCurrentCluster(
+                    (targetCluster, targetLayerId, targetEpoch) {
+                      if (widget.selectedImpactGroupId == null &&
+                          widget.selectedImpactTypeFilter == null) {
+                        _emitSelectImpactFilter(
+                          customGroups.first.id,
+                          customGroups.first.type,
+                          cluster: targetCluster,
+                          layerId: targetLayerId,
+                          selectionEpoch: targetEpoch,
+                        );
+                      }
+                    },
+                  );
                 }
                 final hideBackArrow = isSingleGroupAutoSelected &&
                     widget.selectedImpactGroupId == customGroups.first.id;
                 final showTypeSelector = widget.isImpactMode &&
                     !isSubView &&
                     (activeGrenades.length > 1 || customGroups.isNotEmpty);
+                final selectedGroup = widget.selectedImpactGroupId == null
+                    ? null
+                    : customGroups
+                        .where((g) => g.id == widget.selectedImpactGroupId)
+                        .firstOrNull;
+                final String headerTitle;
+                if (showTypeSelector) {
+                  headerTitle = "该爆点共 ${activeGrenades.length} 个道具";
+                } else if (widget.selectedImpactGroupId != null) {
+                  final groupLabel = widget.selectedImpactGroupId == -1
+                      ? "未分类"
+                      : (selectedGroup?.name ?? "未知分组");
+                  headerTitle = "$groupLabel (${displayGrenades.length})";
+                } else if (widget.selectedImpactTypeFilter != null) {
+                  headerTitle =
+                      "${mapTypeName(widget.selectedImpactTypeFilter!)} (${displayGrenades.length})";
+                } else if (widget.isImpactMode && activeGrenades.length == 1) {
+                  headerTitle = activeGrenades.first.description ?? "未命名爆点";
+                } else {
+                  headerTitle = "该点位共 ${activeGrenades.length} 个道具";
+                }
+                final compactRenameButtonStyle = IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(24, 32),
+                );
                 final headerWidget = Container(
                   padding:
                       const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
@@ -618,22 +671,15 @@ class _MapClusterListPanelContentState
                               widget.selectedImpactGroupId != null) &&
                           widget.isImpactMode &&
                           !hideBackArrow)
-                        IconButton(
+                        _compactActionButton(
                           onPressed: _isDeleteBusy
                               ? null
                               : () {
                                   _emitSelectImpactFilter(null, null);
-                                  _updatePanelState(() {
-                                    _isMultiSelectMode = false;
-                                    _selectedIds.clear();
-                                  });
+                                  _updatePanelState(_exitMultiSelectMode);
                                 },
-                          icon: const Icon(Icons.arrow_back),
+                          icon: Icons.arrow_back,
                           color: Colors.grey,
-                          iconSize: 18,
-                          padding: EdgeInsets.zero,
-                          constraints:
-                              const BoxConstraints(minWidth: 32, minHeight: 32),
                         ),
                       if (_isMultiSelectMode)
                         Expanded(
@@ -649,70 +695,61 @@ class _MapClusterListPanelContentState
                             ),
                           ),
                         )
-                      else ...[
-                        Flexible(
-                          child: Text(
-                            showTypeSelector
-                                ? "该爆点共 ${activeGrenades.length} 个道具"
-                                : widget.selectedImpactGroupId != null
-                                    ? "${widget.selectedImpactGroupId == -1 ? "未分类" : (customGroups.any((g) => g.id == widget.selectedImpactGroupId) ? customGroups.firstWhere((g) => g.id == widget.selectedImpactGroupId).name : "未知分组")} (${displayGrenades.length})"
-                                    : widget.selectedImpactTypeFilter != null
-                                        ? "${mapTypeName(widget.selectedImpactTypeFilter!)} (${displayGrenades.length})"
-                                        : (widget.isImpactMode &&
-                                                activeGrenades.length == 1)
-                                            ? (activeGrenades
-                                                    .first.description ??
-                                                "未命名爆点")
-                                            : "该点位共 ${activeGrenades.length} 个道具",
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.bold,
-                              color:
-                                  Theme.of(context).textTheme.bodyLarge?.color,
-                            ),
+                      else
+                        Expanded(
+                          child: Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  headerTitle,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.bold,
+                                    color: Theme.of(context)
+                                        .textTheme
+                                        .bodyLarge
+                                        ?.color,
+                                  ),
+                                ),
+                              ),
+                              if (widget.isEditMode &&
+                                  !showTypeSelector &&
+                                  ((widget.selectedImpactGroupId != null &&
+                                          widget.selectedImpactGroupId != -1) ||
+                                      (widget.selectedImpactGroupId == null &&
+                                          widget.selectedImpactTypeFilter ==
+                                              null &&
+                                          widget.isImpactMode &&
+                                          activeGrenades.length == 1)))
+                                IconButton(
+                                  icon: const Icon(Icons.edit, size: 16),
+                                  padding: const EdgeInsets.only(left: 4),
+                                  visualDensity: VisualDensity.compact,
+                                  style: compactRenameButtonStyle,
+                                  constraints: const BoxConstraints(),
+                                  tooltip: "重命名",
+                                  color: Colors.grey,
+                                  onPressed: () {
+                                    showRenameImpactPointDialog(
+                                      context: context,
+                                      isar: isar,
+                                      group: selectedGroup,
+                                      grenade: activeGrenades.length == 1 &&
+                                              selectedGroup == null
+                                          ? activeGrenades.first
+                                          : null,
+                                      onSuccess: () {
+                                        _updatePanelState(_reloadGroups);
+                                        widget.onParentRefresh();
+                                      },
+                                    );
+                                  },
+                                ),
+                            ],
                           ),
                         ),
-                        if (widget.isEditMode &&
-                            !showTypeSelector &&
-                            ((widget.selectedImpactGroupId != null &&
-                                    widget.selectedImpactGroupId != -1) ||
-                                (widget.selectedImpactGroupId == null &&
-                                    widget.selectedImpactTypeFilter == null &&
-                                    widget.isImpactMode &&
-                                    activeGrenades.length == 1)))
-                          IconButton(
-                            icon: const Icon(Icons.edit, size: 16),
-                            padding: const EdgeInsets.only(left: 4),
-                            constraints: const BoxConstraints(),
-                            tooltip: "重命名",
-                            color: Colors.grey,
-                            onPressed: () {
-                              ImpactGroup? group;
-                              if (widget.selectedImpactGroupId != null) {
-                                try {
-                                  group = customGroups.firstWhere((g) =>
-                                      g.id == widget.selectedImpactGroupId);
-                                } catch (_) {}
-                              }
-                              showRenameImpactPointDialog(
-                                context: context,
-                                isar: isar,
-                                group: group,
-                                grenade:
-                                    activeGrenades.length == 1 && group == null
-                                        ? activeGrenades.first
-                                        : null,
-                                onSuccess: () {
-                                  _updatePanelState(_reloadGroups);
-                                  widget.onParentRefresh();
-                                },
-                              );
-                            },
-                          ),
-                        const Spacer(),
-                      ],
                       if (widget.isEditMode &&
                           !showTypeSelector &&
                           _isMultiSelectMode) ...[
@@ -736,40 +773,12 @@ class _MapClusterListPanelContentState
                                           widget.selectedImpactTypeFilter;
                                       final originIsImpactMode =
                                           widget.isImpactMode;
-                                      final closeGuard =
-                                          _ClusterDialogCloseGuard();
-                                      final confirm = await showDialog<bool>(
-                                        context: context,
-                                        builder: (ctx) => AlertDialog(
-                                          backgroundColor:
-                                              Theme.of(ctx).colorScheme.surface,
-                                          scrollable: true,
-                                          title: Text("批量删除",
-                                              style: TextStyle(
-                                                  color: Theme.of(ctx)
-                                                      .textTheme
-                                                      .bodyLarge
-                                                      ?.color)),
-                                          content: Text(
-                                              "确定要删除选中的 ${visibleSelectedIds.length} 个道具吗？",
-                                              style: TextStyle(
-                                                  color: Theme.of(ctx)
-                                                      .textTheme
-                                                      .bodySmall
-                                                      ?.color)),
-                                          actions: [
-                                            TextButton(
-                                                onPressed: () =>
-                                                    closeGuard.pop(ctx, false),
-                                                child: const Text("取消")),
-                                            TextButton(
-                                                onPressed: () =>
-                                                    closeGuard.pop(ctx, true),
-                                                child: const Text("删除",
-                                                    style: TextStyle(
-                                                        color: Colors.red))),
-                                          ],
-                                        ),
+                                      final confirm =
+                                          await _confirmClusterDelete(
+                                        title: "批量删除",
+                                        content:
+                                            "确定要删除选中的 ${visibleSelectedIds.length} 个道具吗？",
+                                        canShow: () => !_isDeleteBusy,
                                       );
                                       if (confirm != true) return;
                                       if (!mounted ||
@@ -799,14 +808,11 @@ class _MapClusterListPanelContentState
                                           _computeVisibleSelectedIds(
                                               latestDisplayGrenades);
                                       final toDelete = latestDisplayGrenades
-                                          .where((g) =>
-                                              selectedSet.contains(g.id))
+                                          .where(
+                                              (g) => selectedSet.contains(g.id))
                                           .toList();
                                       if (toDelete.isEmpty) {
-                                        _updatePanelState(() {
-                                          _isMultiSelectMode = false;
-                                          _selectedIds.clear();
-                                        });
+                                        _updatePanelState(_exitMultiSelectMode);
                                         return;
                                       }
                                       final toDeleteIds =
@@ -830,10 +836,9 @@ class _MapClusterListPanelContentState
                                             _closeEmptyClusterPanel(
                                                 originCluster, originLayerId);
                                           } else {
-                                            _updatePanelState(() {
-                                              _isMultiSelectMode = false;
-                                              _selectedIds.clear();
-                                            });
+                                            _updatePanelState(
+                                              _exitMultiSelectMode,
+                                            );
                                           }
                                         }
                                       } catch (e) {
@@ -870,61 +875,41 @@ class _MapClusterListPanelContentState
                             ),
                           ),
                         ),
-                        IconButton(
+                        _compactActionButton(
                           onPressed: _isDeleteBusy
                               ? null
-                              : () {
-                                  _updatePanelState(() {
-                                    _isMultiSelectMode = false;
-                                    _selectedIds.clear();
-                                  });
-                                },
-                          icon: const Icon(Icons.close),
+                              : () => _updatePanelState(_exitMultiSelectMode),
+                          icon: Icons.close,
                           color: Colors.grey,
-                          iconSize: 18,
-                          padding: EdgeInsets.zero,
-                          constraints:
-                              const BoxConstraints(minWidth: 32, minHeight: 32),
                         ),
                       ] else if (widget.isEditMode && !showTypeSelector)
                         Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            IconButton(
+                            _compactActionButton(
                               onPressed: _isDeleteBusy
                                   ? null
-                                  : () {
-                                      _updatePanelState(() {
-                                        _isMultiSelectMode = true;
-                                      });
-                                    },
-                              icon: const Icon(Icons.delete_outline),
+                                  : () => _updatePanelState(
+                                      () => _isMultiSelectMode = true),
+                              icon: Icons.delete_outline,
                               color: Colors.red,
                               tooltip: "批量删除",
-                              iconSize: 18,
-                              padding: EdgeInsets.zero,
-                              constraints: const BoxConstraints(
-                                  minWidth: 32, minHeight: 32),
                             ),
                             if (!widget.isImpactMode)
-                              IconButton(
+                              _compactActionButton(
                                 onPressed: _isDeleteBusy
                                     ? null
                                     : () {
                                         widget.onClosePanel();
                                         widget.onStartMoveCluster();
                                       },
-                                icon: const Icon(Icons.open_with),
+                                icon: Icons.open_with,
                                 color: Colors.cyan,
                                 tooltip: "移动整体",
-                                iconSize: 18,
-                                padding: EdgeInsets.zero,
-                                constraints: const BoxConstraints(
-                                    minWidth: 32, minHeight: 32),
                               ),
                             if (widget.isImpactMode &&
                                 !(isSubView && displayGrenades.isEmpty))
-                              IconButton(
+                              _compactActionButton(
                                 onPressed: _isDeleteBusy
                                     ? null
                                     : () {
@@ -950,15 +935,11 @@ class _MapClusterListPanelContentState
                                           widget.onStartMoveImpactCluster();
                                         }
                                       },
-                                icon: const Icon(Icons.gps_fixed),
+                                icon: Icons.gps_fixed,
                                 color: Colors.purpleAccent,
                                 tooltip: "移动爆点",
-                                iconSize: 18,
-                                padding: EdgeInsets.zero,
-                                constraints: const BoxConstraints(
-                                    minWidth: 32, minHeight: 32),
                               ),
-                            IconButton(
+                            _compactActionButton(
                               onPressed: _isDeleteBusy
                                   ? null
                                   : () {
@@ -966,18 +947,14 @@ class _MapClusterListPanelContentState
                                       widget.onCreateGrenadeAtCluster();
                                       widget.onClosePanel();
                                     },
-                              icon: const Icon(Icons.add_circle),
+                              icon: Icons.add_circle,
                               color: Colors.orange,
                               tooltip: "添加道具",
-                              iconSize: 18,
-                              padding: EdgeInsets.zero,
-                              constraints: const BoxConstraints(
-                                  minWidth: 32, minHeight: 32),
                             ),
                           ],
                         ),
                       if (showTypeSelector && widget.isEditMode)
-                        IconButton(
+                        _compactActionButton(
                           onPressed: () => showAddImpactGroupDialog(
                             context: context,
                             isar: isar,
@@ -989,27 +966,19 @@ class _MapClusterListPanelContentState
                               widget.onParentRefresh();
                             },
                           ),
-                          icon: const Icon(Icons.add_circle),
+                          icon: Icons.add_circle,
                           color: Colors.purpleAccent,
                           tooltip: "添加爆点分组",
-                          iconSize: 18,
-                          padding: EdgeInsets.zero,
-                          constraints:
-                              const BoxConstraints(minWidth: 32, minHeight: 32),
                         ),
-                      IconButton(
+                      _compactActionButton(
                         onPressed: _isDeleteBusy ? null : widget.onClosePanel,
-                        icon: const Icon(Icons.close),
+                        icon: Icons.close,
                         color: Colors.grey,
-                        iconSize: 18,
-                        padding: EdgeInsets.zero,
-                        constraints:
-                            const BoxConstraints(minWidth: 32, minHeight: 32),
                       ),
                     ],
                   ),
                 );
-                if (panelHeight < 52.0) {
+                if (panelHeight < context.scaledSize(52.0, 20.0)) {
                   return SingleChildScrollView(
                     physics: const NeverScrollableScrollPhysics(),
                     child: headerWidget,
@@ -1031,8 +1000,7 @@ class _MapClusterListPanelContentState
                               customGroups: customGroups,
                               setPanelState: _updatePanelState,
                               onSelectImpactFilter: (groupId, typeFilter) =>
-                                  _emitSelectImpactFilter(
-                                      groupId, typeFilter),
+                                  _emitSelectImpactFilter(groupId, typeFilter),
                               onOpenGroupImpactAreaDrawing:
                                   widget.onOpenGroupImpactAreaDrawing,
                               onParentRefresh: () {
@@ -1120,23 +1088,14 @@ class _MapClusterListPanelContentState
                                               visualDensity:
                                                   VisualDensity.compact,
                                             ),
-                                          Container(
-                                            width: 26,
-                                            height: 26,
-                                            alignment: Alignment.center,
-                                            decoration: BoxDecoration(
-                                              color: Colors.black54,
-                                              shape: BoxShape.circle,
-                                              border: Border.all(
-                                                  color: typeColor, width: 2),
-                                            ),
-                                            child: GrenadeTypeIcon(
-                                              type: g.type,
-                                              size: widget.useLegacyMarkers
-                                                  ? 15
-                                                  : 16.5,
-                                              color: typeColor,
-                                            ),
+                                          MapGrenadeTypeBadge(
+                                            type: g.type,
+                                            color: typeColor,
+                                            size: 26,
+                                            iconSize: widget.useLegacyMarkers
+                                                ? 15
+                                                : 16.5,
+                                            backgroundColor: Colors.black54,
                                           ),
                                         ],
                                       ),
@@ -1195,7 +1154,7 @@ class _MapClusterListPanelContentState
                                               children: [
                                                 if (g.type ==
                                                     GrenadeType.wallbang) ...[
-                                                  IconButton(
+                                                  _compactActionButton(
                                                     onPressed: _isDeleteBusy
                                                         ? null
                                                         : () {
@@ -1205,41 +1164,29 @@ class _MapClusterListPanelContentState
                                                                 .onStartMoveSingleGrenadeImpact(
                                                                     g);
                                                           },
-                                                    icon: const Icon(Icons
-                                                        .north_east_rounded),
+                                                    icon: Icons
+                                                        .north_east_rounded,
                                                     color: Colors.cyanAccent,
                                                     tooltip: hasWallbangLine
                                                         ? '修改穿线'
                                                         : '设置穿线',
-                                                    iconSize: 18,
-                                                    padding: EdgeInsets.zero,
-                                                    constraints:
-                                                        const BoxConstraints(
-                                                            minWidth: 32,
-                                                            minHeight: 32),
                                                   ),
                                                   if (canClearWallbang)
-                                                    IconButton(
+                                                    _compactActionButton(
                                                       onPressed: _isDeleteBusy
                                                           ? null
                                                           : () => widget
-                                                              .onClearWallbangLine(
-                                                            g,
-                                                            _updatePanelState,
-                                                          ),
-                                                      icon: const Icon(Icons
-                                                          .link_off_rounded),
+                                                                  .onClearWallbangLine(
+                                                                g,
+                                                                _updatePanelState,
+                                                              ),
+                                                      icon: Icons
+                                                          .link_off_rounded,
                                                       color: Colors.redAccent,
                                                       tooltip: '清除穿线',
-                                                      iconSize: 18,
-                                                      padding: EdgeInsets.zero,
-                                                      constraints:
-                                                          const BoxConstraints(
-                                                              minWidth: 32,
-                                                              minHeight: 32),
                                                     ),
                                                 ] else
-                                                  IconButton(
+                                                  _compactActionButton(
                                                     onPressed: _isDeleteBusy
                                                         ? null
                                                         : () {
@@ -1249,16 +1196,9 @@ class _MapClusterListPanelContentState
                                                                 .onStartMoveSingleGrenadeImpact(
                                                                     g);
                                                           },
-                                                    icon: const Icon(
-                                                        Icons.gps_fixed),
+                                                    icon: Icons.gps_fixed,
                                                     color: Colors.purpleAccent,
                                                     tooltip: "设置/移动爆点",
-                                                    iconSize: 18,
-                                                    padding: EdgeInsets.zero,
-                                                    constraints:
-                                                        const BoxConstraints(
-                                                            minWidth: 32,
-                                                            minHeight: 32),
                                                   ),
                                                 if (widget.isImpactMode &&
                                                     (g.type ==
@@ -1266,7 +1206,7 @@ class _MapClusterListPanelContentState
                                                         g.type ==
                                                             GrenadeType
                                                                 .molotov))
-                                                  IconButton(
+                                                  _compactActionButton(
                                                     onPressed: _isDeleteBusy
                                                         ? null
                                                         : () {
@@ -1276,19 +1216,12 @@ class _MapClusterListPanelContentState
                                                                 .onOpenImpactAreaDrawing(
                                                                     g);
                                                           },
-                                                    icon:
-                                                        const Icon(Icons.brush),
+                                                    icon: Icons.brush,
                                                     color: Colors.amber,
                                                     tooltip: "绘制爆点区域",
-                                                    iconSize: 18,
-                                                    padding: EdgeInsets.zero,
-                                                    constraints:
-                                                        const BoxConstraints(
-                                                            minWidth: 32,
-                                                            minHeight: 32),
                                                   ),
                                                 if (!widget.isImpactMode)
-                                                  IconButton(
+                                                  _compactActionButton(
                                                     onPressed: _isDeleteBusy
                                                         ? null
                                                         : () {
@@ -1298,16 +1231,9 @@ class _MapClusterListPanelContentState
                                                                 .onStartMoveSingleGrenade(
                                                                     g);
                                                           },
-                                                    icon: const Icon(
-                                                        Icons.open_with),
+                                                    icon: Icons.open_with,
                                                     color: Colors.cyan,
                                                     tooltip: "移动投掷点",
-                                                    iconSize: 18,
-                                                    padding: EdgeInsets.zero,
-                                                    constraints:
-                                                        const BoxConstraints(
-                                                            minWidth: 32,
-                                                            minHeight: 32),
                                                   ),
                                               ],
                                             ),
@@ -1338,127 +1264,135 @@ class _MapClusterListPanelContentState
 
                                     if (widget.isEditMode &&
                                         !_isMultiSelectMode) {
-                                      return Dismissible(
+                                      final retryEpoch =
+                                          _dismissRetryEpochs[g.id] ?? 0;
+                                      return _SwipeDismissLifecycleGuard(
                                         key: ValueKey(
-                                          'grenade_${g.id}_${_dismissRetryEpochs[g.id] ?? 0}',
+                                          'swipe_guard_${g.id}_$retryEpoch',
                                         ),
-                                        direction: _isBatchDeleting
-                                            ? DismissDirection.none
-                                            : DismissDirection.endToStart,
-                                        background: Container(
-                                          alignment: Alignment.centerRight,
-                                          padding:
-                                              const EdgeInsets.only(right: 16),
-                                          color: Colors.red,
-                                          child: const Icon(Icons.delete,
-                                              color: Colors.white),
-                                        ),
-                                        confirmDismiss: (_) async {
-                                          if (_isBatchDeleting ||
-                                              _confirmingSwipeDeleteIds
-                                                  .contains(g.id) ||
-                                              _pendingSwipeDeleteIds
-                                                  .contains(g.id)) {
-                                            return false;
-                                          }
-                                          final originGeneration =
-                                              _deleteActionGeneration;
-                                          final originLayerId = widget.layerId;
-                                          final originCluster = widget.cluster;
-                                          final closeGuard =
-                                              _ClusterDialogCloseGuard();
-                                          final confirmed =
-                                              await showDialog<bool>(
-                                            context: context,
-                                            builder: (ctx) => AlertDialog(
-                                              backgroundColor: Theme.of(ctx)
-                                                  .colorScheme
-                                                  .surface,
-                                              scrollable: true,
-                                              title: Text("删除道具",
-                                                  style: TextStyle(
-                                                      color: Theme.of(ctx)
-                                                          .textTheme
-                                                          .bodyLarge
-                                                          ?.color)),
-                                              content: Text(
-                                                  "确定要删除 \"${g.title}\" 吗？",
-                                                  style: TextStyle(
-                                                      color: Theme.of(ctx)
-                                                          .textTheme
-                                                          .bodySmall
-                                                          ?.color)),
-                                              actions: [
-                                                TextButton(
-                                                    onPressed: () =>
-                                                        closeGuard.pop(
-                                                            ctx, false),
-                                                    child: const Text("取消")),
-                                                TextButton(
-                                                    onPressed: () =>
-                                                        closeGuard.pop(
-                                                            ctx, true),
-                                                    child: const Text("删除",
-                                                        style: TextStyle(
-                                                            color:
-                                                                Colors.red))),
-                                              ],
-                                            ),
-                                          );
-                                          if (confirmed != true) return false;
-                                          if (!mounted ||
-                                              !widget.isEditMode ||
-                                              _isMultiSelectMode ||
-                                              _isBatchDeleting ||
-                                              _confirmingSwipeDeleteIds
-                                                  .contains(g.id) ||
-                                              _pendingSwipeDeleteIds
-                                                  .contains(g.id) ||
-                                              originGeneration !=
-                                                  _deleteActionGeneration ||
-                                              widget.layerId != originLayerId ||
-                                              !isSameCluster(
-                                                  widget.cluster, originCluster)) {
-                                            return false;
-                                          }
-                                          _updatePanelState(() {
-                                            _confirmingSwipeDeleteIds.add(g.id);
-                                          });
-                                          return true;
+                                        onMount: (token) {
+                                          _activeSwipeGuardTokens[g.id] = token;
                                         },
-                                        onDismissed: (_) async {
-                                          final originLayerId = widget.layerId;
-                                          final originCluster = widget.cluster;
-                                          final deleteGeneration =
-                                              _deleteActionGeneration;
-                                          // 同步剔除已滑出条目并登记在途滑删锁，避免并发触发多选批删
-                                          _updatePanelState(() {
-                                            _confirmingSwipeDeleteIds
+                                        onDispose: (token) {
+                                          if (identical(
+                                            _activeSwipeGuardTokens[g.id],
+                                            token,
+                                          )) {
+                                            _activeSwipeGuardTokens
                                                 .remove(g.id);
-                                            _dismissedIds.add(g.id);
-                                            _selectedIds.remove(g.id);
-                                            _pendingSwipeDeleteIds.add(g.id);
-                                          });
-                                          try {
-                                            await widget
-                                                .onDeleteGrenadesInBatch([g]);
-                                            if (mounted &&
-                                                deleteGeneration ==
-                                                    _deleteActionGeneration &&
-                                                widget.layerId ==
-                                                    originLayerId &&
-                                                isSameCluster(
-                                                  widget.cluster,
-                                                  originCluster,
-                                                ) &&
-                                                _activeGrenades.isEmpty) {
-                                              _closeEmptyClusterPanel(
-                                                  originCluster, originLayerId);
+                                          } else {
+                                            return;
+                                          }
+                                          if (!_confirmingSwipeDeleteIds
+                                              .remove(g.id)) {
+                                            return;
+                                          }
+                                          if (mounted) {
+                                            WidgetsBinding.instance
+                                                .addPostFrameCallback((_) {
+                                              if (mounted) setState(() {});
+                                            });
+                                          }
+                                        },
+                                        child: Dismissible(
+                                          key: ValueKey(
+                                            'grenade_${g.id}_$retryEpoch',
+                                          ),
+                                          direction: _isBatchDeleting
+                                              ? DismissDirection.none
+                                              : DismissDirection.endToStart,
+                                          background: Container(
+                                            alignment: Alignment.centerRight,
+                                            padding: const EdgeInsets.only(
+                                                right: 16),
+                                            color: Colors.red,
+                                            child: const Icon(Icons.delete,
+                                                color: Colors.white),
+                                          ),
+                                          confirmDismiss: (_) async {
+                                            if (_isBatchDeleting ||
+                                                _isConfirmingDeleteDialog) {
+                                              return false;
                                             }
-                                          } catch (e) {
-                                            if (!mounted) return;
-                                            if (deleteGeneration ==
-                                                _deleteActionGeneration) {
+                                            final guardToken =
+                                                _activeSwipeGuardTokens[g.id];
+                                            if (guardToken == null) {
+                                              return false;
+                                            }
+                                            final originGeneration =
+                                                _deleteActionGeneration;
+                                            final originLayerId =
+                                                widget.layerId;
+                                            final originCluster =
+                                                widget.cluster;
+                                            final confirmed =
+                                                await _confirmClusterDelete(
+                                              title: "删除道具",
+                                              content:
+                                                  "确定要删除 \"${g.title}\" 吗？",
+                                              canShow: () =>
+                                                  !_isBatchDeleting &&
+                                                  !_isConfirmingDeleteDialog &&
+                                                  !_isMultiSelectMode,
+                                            );
+                                            if (confirmed != true) return false;
+                                            if (!mounted ||
+                                                !widget.isEditMode ||
+                                                _isMultiSelectMode ||
+                                                _isBatchDeleting ||
+                                                _isConfirmingDeleteDialog ||
+                                                !identical(
+                                                  _activeSwipeGuardTokens[g.id],
+                                                  guardToken,
+                                                ) ||
+                                                originGeneration !=
+                                                    _deleteActionGeneration ||
+                                                widget.layerId !=
+                                                    originLayerId ||
+                                                !isSameCluster(widget.cluster,
+                                                    originCluster)) {
+                                              return false;
+                                            }
+                                            _updatePanelState(() {
+                                              _confirmingSwipeDeleteIds
+                                                  .add(g.id);
+                                            });
+                                            return true;
+                                          },
+                                          onDismissed: (_) async {
+                                            final originLayerId =
+                                                widget.layerId;
+                                            final originCluster =
+                                                widget.cluster;
+                                            final deleteGeneration =
+                                                _deleteActionGeneration;
+                                            // 同步剔除已滑出条目并登记在途滑删锁，避免并发触发多选批删
+                                            _updatePanelState(() {
+                                              _confirmingSwipeDeleteIds
+                                                  .remove(g.id);
+                                              _dismissedIds.add(g.id);
+                                              _selectedIds.remove(g.id);
+                                              _pendingSwipeDeleteIds.add(g.id);
+                                            });
+                                            try {
+                                              await widget
+                                                  .onDeleteGrenadesInBatch([g]);
+                                              if (mounted &&
+                                                  deleteGeneration ==
+                                                      _deleteActionGeneration &&
+                                                  widget.layerId ==
+                                                      originLayerId &&
+                                                  isSameCluster(
+                                                    widget.cluster,
+                                                    originCluster,
+                                                  ) &&
+                                                  _activeGrenades.isEmpty) {
+                                                _closeEmptyClusterPanel(
+                                                    originCluster,
+                                                    originLayerId);
+                                              }
+                                            } catch (e) {
+                                              if (!mounted) return;
                                               _updatePanelState(() {
                                                 // 递增重试代际重建 Dismissible，防止恢复展示时触发状态断言
                                                 _dismissRetryEpochs[g.id] =
@@ -1468,26 +1402,24 @@ class _MapClusterListPanelContentState
                                                         1;
                                                 _dismissedIds.remove(g.id);
                                               });
+                                              ScaffoldMessenger.maybeOf(
+                                                      this.context)
+                                                  ?.showSnackBar(
+                                                SnackBar(
+                                                  content: Text('删除失败: $e'),
+                                                  backgroundColor: Colors.red,
+                                                ),
+                                              );
+                                            } finally {
+                                              if (mounted) {
+                                                _updatePanelState(() =>
+                                                    _pendingSwipeDeleteIds
+                                                        .remove(g.id));
+                                              }
                                             }
-                                            ScaffoldMessenger.maybeOf(
-                                                    this.context)
-                                                ?.showSnackBar(
-                                              SnackBar(
-                                                content: Text('删除失败: $e'),
-                                                backgroundColor: Colors.red,
-                                              ),
-                                            );
-                                          } finally {
-                                            if (mounted &&
-                                                deleteGeneration ==
-                                                    _deleteActionGeneration) {
-                                              _updatePanelState(() =>
-                                                  _pendingSwipeDeleteIds
-                                                      .remove(g.id));
-                                            }
-                                          }
-                                        },
-                                        child: listItem,
+                                          },
+                                          child: listItem,
+                                        ),
                                       );
                                     }
 
@@ -1504,4 +1436,41 @@ class _MapClusterListPanelContentState
       },
     );
   }
+}
+
+class _SwipeDismissLifecycleGuard extends StatefulWidget {
+  final Widget child;
+  final void Function(Object token) onMount;
+  final void Function(Object token) onDispose;
+
+  const _SwipeDismissLifecycleGuard({
+    super.key,
+    required this.child,
+    required this.onMount,
+    required this.onDispose,
+  });
+
+  @override
+  State<_SwipeDismissLifecycleGuard> createState() =>
+      _SwipeDismissLifecycleGuardState();
+}
+
+class _SwipeDismissLifecycleGuardState
+    extends State<_SwipeDismissLifecycleGuard> {
+  final Object _token = Object();
+
+  @override
+  void initState() {
+    super.initState();
+    widget.onMount(_token);
+  }
+
+  @override
+  void dispose() {
+    widget.onDispose(_token);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }

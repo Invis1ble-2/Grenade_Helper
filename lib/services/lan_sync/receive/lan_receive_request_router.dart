@@ -12,7 +12,6 @@ import '../../data/data_package_models.dart';
 import '../../data/package_sync_helpers.dart';
 import '../../data_service.dart';
 import '../lan_sync_auth.dart';
-import '../lan_sync_local_store.dart';
 import 'lan_receive_models.dart';
 import 'lan_receive_signature_verifier.dart';
 
@@ -54,17 +53,91 @@ abstract interface class LanReceiveRouterDelegate {
 class LanReceiveRequestRouter {
   static const int _maxJsonBodyBytes = 2 * 1024 * 1024;
   static const Duration _uploadChunkTimeout = Duration(seconds: 30);
-  static const String healthPath = '/v1/health';
-  static const String pairPath = '/v1/pair/request';
-  static const String transferRequestPath = '/v1/transfer/request';
-  static const String transferRequestStatusPath = '/v1/transfer/request_status';
-  static const String transferManifestPath = '/v1/transfer/manifest';
-  static const String uploadPath = '/v1/transfer/package';
+  static const String healthPath = LanSyncProtocol.healthPath;
+  static const String pairPath = LanSyncProtocol.pairPath;
+  static const String transferRequestPath = LanSyncProtocol.transferRequestPath;
+  static const String transferRequestStatusPath =
+      LanSyncProtocol.transferRequestStatusPath;
+  static const String transferManifestPath =
+      LanSyncProtocol.transferManifestPath;
+  static const String uploadPath = LanSyncProtocol.uploadPath;
   static int _idSeq = 0;
 
   final LanReceiveRouterDelegate _delegate;
   final LanReceiveSignatureVerifier _signatureVerifier =
       LanReceiveSignatureVerifier();
+
+  static String _nextId([String prefix = '']) {
+    final body = '${DateTime.now().microsecondsSinceEpoch}_${++_idSeq}';
+    return prefix.isEmpty ? body : '${prefix}_$body';
+  }
+
+  Stream<List<int>> _timeoutStream(HttpRequest request, String message) =>
+      request.timeout(
+        _uploadChunkTimeout,
+        onTimeout: (streamSink) {
+          streamSink.addError(TimeoutException(message));
+          streamSink.close();
+        },
+      );
+
+  Future<({String? value, bool rejected})> _readSingleHeaderOrReject(
+    HttpResponse response,
+    HttpHeaders headers,
+    String name,
+  ) async {
+    final header = LanReceiveSignatureVerifier.readSingleHeader(headers, name);
+    if (header.duplicate) {
+      await _writeDuplicateHeader(response, name);
+      return (value: null, rejected: true);
+    }
+    return (value: header.value, rejected: false);
+  }
+
+  Map<String, dynamic> _buildRequestStatusPayload(
+    LanIncomingTransferRequest incoming, {
+    bool includeDetails = false,
+  }) =>
+      {
+        'ok': true,
+        'requestId': incoming.id,
+        'status': incoming.status.name,
+        if (includeDetails) 'message': incoming.message,
+        'syncMode': incoming.syncMode,
+        'scopeType': incoming.scopeType,
+        'scopeMapKeys': incoming.scopeMapKeys,
+        'syncEnvelopeId': incoming.syncEnvelopeId,
+        if (includeDetails) 'importSummary': incoming.importSummary,
+      };
+
+  Future<bool> _ensureStillUploadingOrReject(
+    HttpResponse response,
+    String incomingId, {
+    String? taskId,
+    File? file,
+  }) async {
+    final current = _delegate.findIncomingRequest(incomingId);
+    if (current != null &&
+        current.status == LanIncomingTransferRequestStatus.uploading) {
+      return true;
+    }
+    await deleteFileQuietly(file?.path);
+    if (taskId != null) {
+      _delegate.updateTask(
+        taskId,
+        status: LanReceiveTaskStatus.failed,
+        message: current?.message ?? '传输请求已取消',
+      );
+    }
+    await _writeError(
+      response,
+      HttpStatus.forbidden,
+      'request_rejected',
+      message: current?.message,
+      includeMessageField: true,
+    );
+    return false;
+  }
 
   LanReceiveRequestRouter(this._delegate);
 
@@ -120,7 +193,7 @@ class LanReceiveRequestRouter {
     // deviceId/deviceName 保留用于兼容旧版客户端健康检查解析
     await writeJson(request.response, HttpStatus.ok, {
       'ok': true,
-      'service': 'grenade_helper_lan_sync_receiver',
+      'service': LanSyncProtocol.receiverServiceName,
       'port': _delegate.port,
       'nodeId': _delegate.localNodeId,
       'displayName': _delegate.localDeviceName,
@@ -138,23 +211,13 @@ class LanReceiveRequestRouter {
   }
 
   Future<void> _handlePairRequest(HttpRequest request) async {
-    if (_delegate.isDisposed || !_delegate.isRunning) {
-      await _writeServiceUnavailable(request.response);
-      return;
-    }
-    final body = await _decodeJsonBody(request);
+    final body = await _decodeActiveJsonBody(request);
     if (body == null) return;
-    if (_delegate.isDisposed || !_delegate.isRunning) {
-      await _writeServiceUnavailable(request.response);
-      return;
-    }
 
     final pairCodeField = _readOptionalString(body['pairCode']);
     final peerIdField = _readOptionalString(body['peerId']);
     final deviceNameField = _readOptionalString(body['deviceName']);
-    if (!pairCodeField.valid ||
-        !peerIdField.valid ||
-        !deviceNameField.valid) {
+    if (!pairCodeField.valid || !peerIdField.valid || !deviceNameField.valid) {
       await _writeBadRequest(request.response);
       return;
     }
@@ -164,17 +227,19 @@ class LanReceiveRequestRouter {
     final deviceName = (deviceNameField.value ?? '').trim();
 
     if (pairCode.isEmpty || peerId.isEmpty) {
-      await writeJson(request.response, HttpStatus.badRequest, {
-        'ok': false,
-        'error': 'missing_fields',
-      });
+      await _writeError(
+        request.response,
+        HttpStatus.badRequest,
+        'missing_fields',
+      );
       return;
     }
     if (!_delegate.verifyPairCode(pairCode)) {
-      await writeJson(request.response, HttpStatus.unauthorized, {
-        'ok': false,
-        'error': 'invalid_pair_code',
-      });
+      await _writeError(
+        request.response,
+        HttpStatus.unauthorized,
+        'invalid_pair_code',
+      );
       return;
     }
 
@@ -194,16 +259,8 @@ class LanReceiveRequestRouter {
   }
 
   Future<void> _handleTransferRequest(HttpRequest request) async {
-    if (_delegate.isDisposed || !_delegate.isRunning) {
-      await _writeServiceUnavailable(request.response);
-      return;
-    }
-    final body = await _decodeJsonBody(request);
+    final body = await _decodeActiveJsonBody(request);
     if (body == null) return;
-    if (_delegate.isDisposed || !_delegate.isRunning) {
-      await _writeServiceUnavailable(request.response);
-      return;
-    }
 
     final fileNameField = _readOptionalString(body['fileName']);
     final sizeBytesField = _readOptionalInt(body['sizeBytes']);
@@ -237,17 +294,19 @@ class LanReceiveRequestRouter {
     final fileName = _normalizePackageFileName(fileNameField.value);
     final sizeBytes = sizeBytesField.value ?? 0;
     if (sizeBytes <= 0) {
-      await writeJson(request.response, HttpStatus.badRequest, {
-        'ok': false,
-        'error': 'invalid_size',
-      });
+      await _writeError(
+        request.response,
+        HttpStatus.badRequest,
+        'invalid_size',
+      );
       return;
     }
     if (sizeBytes > maxImportPackageSizeBytes) {
-      await writeJson(request.response, HttpStatus.requestEntityTooLarge, {
-        'ok': false,
-        'error': 'file_too_large',
-      });
+      await _writeError(
+        request.response,
+        HttpStatus.requestEntityTooLarge,
+        'file_too_large',
+      );
       return;
     }
 
@@ -255,7 +314,7 @@ class LanReceiveRequestRouter {
     final scopeMapKeys = scopeMapKeysField.value;
     final syncEnvelopeId = (syncEnvelopeIdField.value ?? '').trim();
     final baseMapBaselineIds = baseMapBaselineIdsField.value;
-    final id = 'req_${DateTime.now().microsecondsSinceEpoch}_${++_idSeq}';
+    final id = _nextId('req');
 
     final incoming = LanIncomingTransferRequest(
       id: id,
@@ -268,9 +327,7 @@ class LanReceiveRequestRouter {
       syncMode: syncMode,
       scopeType: (scopeTypeField.value ?? 'all').trim(),
       scopeMapKeys: scopeMapKeys,
-      syncEnvelopeId: syncEnvelopeId.isEmpty
-          ? 'env_${DateTime.now().microsecondsSinceEpoch}_${++_idSeq}'
-          : syncEnvelopeId,
+      syncEnvelopeId: syncEnvelopeId.isEmpty ? _nextId('env') : syncEnvelopeId,
       senderNodeId: (senderNodeIdField.value ?? '').trim(),
       receiverNodeId: (receiverNodeIdField.value ?? '').trim(),
       packageSchemaVersion:
@@ -280,31 +337,18 @@ class LanReceiveRequestRouter {
     );
     _delegate.prependIncomingRequest(incoming);
 
-    await writeJson(request.response, HttpStatus.ok, {
-      'ok': true,
-      'requestId': id,
-      'status': 'pending',
-      'syncMode': incoming.syncMode,
-      'scopeType': incoming.scopeType,
-      'scopeMapKeys': incoming.scopeMapKeys,
-      'syncEnvelopeId': incoming.syncEnvelopeId,
-    });
+    await writeJson(
+      request.response,
+      HttpStatus.ok,
+      _buildRequestStatusPayload(incoming),
+    );
   }
 
   Future<void> _handleTransferManifest(HttpRequest request) async {
-    if (_delegate.isDisposed || !_delegate.isRunning || !_delegate.isar.isOpen) {
-      await _writeServiceUnavailable(request.response);
-      return;
-    }
-    final body = await _decodeJsonBody(request);
+    final body = await _decodeActiveJsonBody(request, requireOpenIsar: true);
     if (body == null) return;
-    if (_delegate.isDisposed || !_delegate.isRunning || !_delegate.isar.isOpen) {
-      await _writeServiceUnavailable(request.response);
-      return;
-    }
 
-    final schemaVersionField =
-        _readOptionalInt(body['manifestSchemaVersion']);
+    final schemaVersionField = _readOptionalInt(body['manifestSchemaVersion']);
     final scopeMapKeysField = _readOptionalStringList(body['scopeMapKeys']);
     if (!schemaVersionField.valid || !scopeMapKeysField.valid) {
       await _writeBadRequest(request.response);
@@ -313,14 +357,15 @@ class LanReceiveRequestRouter {
 
     final manifestSchemaVersion = schemaVersionField.value ?? 0;
     if (manifestSchemaVersion != 1) {
-      await writeJson(request.response, HttpStatus.preconditionFailed, {
-        'ok': false,
-        'error': 'unsupported_manifest_schema',
-      });
+      await _writeError(
+        request.response,
+        HttpStatus.preconditionFailed,
+        'unsupported_manifest_schema',
+      );
       return;
     }
 
-    if (_delegate.isDisposed || !_delegate.isRunning || !_delegate.isar.isOpen) {
+    if (!_isServiceAvailable(requireOpenIsar: true)) {
       await _writeServiceUnavailable(request.response);
       return;
     }
@@ -329,42 +374,16 @@ class LanReceiveRequestRouter {
       final manifest = await DataService(_delegate.isar).buildLanSyncManifest(
         mapKeys: scopeMapKeys,
       );
-      if (_delegate.isDisposed ||
-          !_delegate.isRunning ||
-          !_delegate.isar.isOpen) {
+      if (!_isServiceAvailable(requireOpenIsar: true)) {
         await _writeServiceUnavailable(request.response);
         return;
       }
-      Map<String, dynamic> encodeEntityMap(
-        Map<String, LanSyncManifestItem> items,
-      ) {
-        return {
-          for (final entry in items.entries)
-            entry.key: {
-              ...entry.value.toManifestJson(),
-              'mapName': entry.value.mapName,
-            },
-        };
-      }
-
-      final manifestJson = manifest.toManifestJson();
-      manifestJson['entitiesByType'] = {
-        LanSyncEntityTombstoneType.tag: encodeEntityMap(manifest.tags),
-        LanSyncEntityTombstoneType.area: encodeEntityMap(manifest.areas),
-        'map': encodeEntityMap(manifest.maps),
-        LanSyncEntityTombstoneType.favoriteFolder:
-            encodeEntityMap(manifest.favoriteFolders),
-        LanSyncEntityTombstoneType.impactGroup:
-            encodeEntityMap(manifest.impactGroups),
-      };
       await writeJson(request.response, HttpStatus.ok, {
         'ok': true,
-        ...manifestJson,
+        ...manifest.toManifestJson(),
       });
     } on IsarError {
-      if (_delegate.isDisposed ||
-          !_delegate.isRunning ||
-          !_delegate.isar.isOpen) {
+      if (!_isServiceAvailable(requireOpenIsar: true)) {
         await _writeServiceUnavailable(request.response);
         return;
       }
@@ -375,73 +394,47 @@ class LanReceiveRequestRouter {
   Future<void> _handleTransferRequestStatus(HttpRequest request) async {
     final id = (request.uri.queryParameters['id'] ?? '').trim();
     if (id.isEmpty) {
-      await writeJson(request.response, HttpStatus.badRequest, {
-        'ok': false,
-        'error': 'missing_id',
-      });
+      await _writeError(request.response, HttpStatus.badRequest, 'missing_id');
       return;
     }
     final incoming = _delegate.findIncomingRequest(id);
     if (incoming == null) {
-      await writeJson(request.response, HttpStatus.notFound, {
-        'ok': false,
-        'error': 'request_not_found',
-      });
+      await _writeError(
+        request.response,
+        HttpStatus.notFound,
+        'request_not_found',
+      );
       return;
     }
-    await writeJson(request.response, HttpStatus.ok, {
-      'ok': true,
-      'requestId': incoming.id,
-      'status': incoming.status.name,
-      'message': incoming.message,
-      'syncMode': incoming.syncMode,
-      'scopeType': incoming.scopeType,
-      'scopeMapKeys': incoming.scopeMapKeys,
-      'syncEnvelopeId': incoming.syncEnvelopeId,
-      'importSummary': incoming.importSummary,
-    });
+    await writeJson(
+      request.response,
+      HttpStatus.ok,
+      _buildRequestStatusPayload(incoming, includeDetails: true),
+    );
   }
 
   Future<void> _handlePackageUpload(HttpRequest request) async {
-    final requestIdHeader = LanReceiveSignatureVerifier.readSingleHeader(
+    final requestIdHeader = await _readSingleHeaderOrReject(
+      request.response,
       request.headers,
       'x-transfer-request-id',
     );
-    if (requestIdHeader.duplicate) {
-      await _writeDuplicateHeader(request.response, 'x-transfer-request-id');
-      return;
-    }
+    if (requestIdHeader.rejected) return;
     final incomingRequestId = (requestIdHeader.value ?? '').trim();
     if (incomingRequestId.isEmpty) {
-      await writeJson(request.response, HttpStatus.preconditionFailed, {
-        'ok': false,
-        'error': 'missing_transfer_request_id',
-      });
+      await _writeError(
+        request.response,
+        HttpStatus.preconditionFailed,
+        'missing_transfer_request_id',
+      );
       return;
     }
-    final incoming = _delegate.findIncomingRequest(incomingRequestId);
-    if (incoming == null) {
-      await writeJson(request.response, HttpStatus.notFound, {
-        'ok': false,
-        'error': 'request_not_found',
-      });
-      return;
-    }
-    if (incoming.status == LanIncomingTransferRequestStatus.rejected) {
-      await writeJson(request.response, HttpStatus.forbidden, {
-        'ok': false,
-        'error': 'request_rejected',
-        'message': incoming.message,
-      });
-      return;
-    }
-    if (incoming.status != LanIncomingTransferRequestStatus.approved) {
-      await writeJson(request.response, HttpStatus.preconditionFailed, {
-        'ok': false,
-        'error': 'request_not_approved',
-      });
-      return;
-    }
+    final incoming = await _ensureApprovedForUpload(
+      request.response,
+      incomingRequestId,
+      missingAsNotFound: true,
+    );
+    if (incoming == null) return;
 
     final previousStatus = incoming.status;
     final signHeader = LanReceiveSignatureVerifier.readSingleHeader(
@@ -459,34 +452,28 @@ class LanReceiveRequestRouter {
         _delegate.trustedPeerSecrets,
       );
       if (precheck.error != null) {
-        await writeJson(request.response, HttpStatus.unauthorized, {
-          'ok': false,
-          'error': precheck.error,
-        });
+        await _writeError(
+          request.response,
+          HttpStatus.unauthorized,
+          precheck.error!,
+        );
         return;
       }
       headerVerifiedAtMs = precheck.verifiedAtMs;
     }
 
-    final fileNameHeader = LanReceiveSignatureVerifier.readSingleHeader(
+    final fileNameHeader = await _readSingleHeaderOrReject(
+      request.response,
       request.headers,
       'x-file-name',
     );
-    if (fileNameHeader.duplicate) {
-      await _writeDuplicateHeader(request.response, 'x-file-name');
-      return;
-    }
-    final contentLengthHeader = LanReceiveSignatureVerifier.readSingleHeader(
+    if (fileNameHeader.rejected) return;
+    final contentLengthHeader = await _readSingleHeaderOrReject(
+      request.response,
       request.headers,
       HttpHeaders.contentLengthHeader,
     );
-    if (contentLengthHeader.duplicate) {
-      await _writeDuplicateHeader(
-        request.response,
-        HttpHeaders.contentLengthHeader,
-      );
-      return;
-    }
+    if (contentLengthHeader.rejected) return;
 
     final queryFileName = request.uri.queryParameters['filename']?.trim();
     final rawFileName = (queryFileName != null && queryFileName.isNotEmpty)
@@ -511,36 +498,23 @@ class LanReceiveRequestRouter {
     try {
       inboxDir = await _getInboxDir();
     } catch (_) {
-      if (_delegate.isDisposed || !_delegate.isRunning) {
+      if (!_isServiceAvailable()) {
         await _writeServiceUnavailable(request.response);
         return;
       }
-      await writeJson(request.response, HttpStatus.internalServerError, {
-        'ok': false,
-        'error': 'inbox_unavailable',
-      });
+      await _writeError(
+        request.response,
+        HttpStatus.internalServerError,
+        'inbox_unavailable',
+      );
       return;
     }
 
-    if (_delegate.isDisposed || !_delegate.isRunning) {
+    if (!_isServiceAvailable()) {
       await _writeServiceUnavailable(request.response);
       return;
     }
-    final preUploadIncoming = _delegate.findIncomingRequest(incoming.id);
-    if (preUploadIncoming == null ||
-        preUploadIncoming.status == LanIncomingTransferRequestStatus.rejected) {
-      await writeJson(request.response, HttpStatus.forbidden, {
-        'ok': false,
-        'error': 'request_rejected',
-        'message': preUploadIncoming?.message,
-      });
-      return;
-    }
-    if (preUploadIncoming.status != LanIncomingTransferRequestStatus.approved) {
-      await writeJson(request.response, HttpStatus.preconditionFailed, {
-        'ok': false,
-        'error': 'request_not_approved',
-      });
+    if (await _ensureApprovedForUpload(request.response, incoming.id) == null) {
       return;
     }
 
@@ -553,29 +527,21 @@ class LanReceiveRequestRouter {
     String? taskId;
     File? file;
     try {
-      if (_delegate.isDisposed || !_delegate.isRunning) {
+      if (!_isServiceAvailable()) {
         _restoreUploadingStatusIfNeeded(incoming.id, previousStatus);
         await _writeServiceUnavailable(request.response);
         return;
       }
-      final currentIncoming = _delegate.findIncomingRequest(incoming.id);
-      if (currentIncoming == null ||
-          currentIncoming.status != LanIncomingTransferRequestStatus.uploading) {
-        await writeJson(request.response, HttpStatus.forbidden, {
-          'ok': false,
-          'error': 'request_rejected',
-          'message': currentIncoming?.message,
-        });
+      if (!await _ensureStillUploadingOrReject(request.response, incoming.id)) {
         return;
       }
 
-      final nextTaskId = '${DateTime.now().microsecondsSinceEpoch}_${++_idSeq}';
+      final nextTaskId = _nextId();
       final nextFile = File(p.join(inboxDir.path, '${nextTaskId}_$fileName'));
       taskId = nextTaskId;
       file = nextFile;
-      final expectedBytes = incoming.sizeBytes > 0
-          ? incoming.sizeBytes
-          : declaredContentLength;
+      final expectedBytes =
+          incoming.sizeBytes > 0 ? incoming.sizeBytes : declaredContentLength;
 
       _delegate.prependTask(
         LanReceivedPackageTask(
@@ -605,38 +571,30 @@ class LanReceiveRequestRouter {
         );
         return;
       }
-      if (declaredContentLength != null) {
-        if (declaredContentLength > maxImportPackageSizeBytes) {
-          await _failUpload(
-            response: request.response,
-            taskId: nextTaskId,
-            incomingId: incoming.id,
-            statusCode: HttpStatus.requestEntityTooLarge,
-            errorCode: 'file_too_large',
-            taskMessage: '文件超过大小上限',
-          );
-          return;
+      final sizeExceedsLimit = (declaredContentLength != null &&
+              declaredContentLength > maxImportPackageSizeBytes) ||
+          (expectedBytes != null && expectedBytes > maxImportPackageSizeBytes);
+      if (declaredContentLength != null &&
+          declaredContentLength <= maxImportPackageSizeBytes &&
+          incoming.sizeBytes > 0 &&
+          declaredContentLength != incoming.sizeBytes) {
+        if (declaredContentLength <= 1024 * 1024) {
+          try {
+            await request.drain<void>().timeout(const Duration(seconds: 2));
+          } catch (_) {}
         }
-        if (incoming.sizeBytes > 0 &&
-            declaredContentLength != incoming.sizeBytes) {
-          if (declaredContentLength <= 1024 * 1024) {
-            try {
-              await request.drain<void>().timeout(const Duration(seconds: 2));
-            } catch (_) {}
-          }
-          await _failUpload(
-            response: request.response,
-            taskId: nextTaskId,
-            incomingId: incoming.id,
-            statusCode: HttpStatus.badRequest,
-            errorCode: 'content_length_mismatch',
-            taskMessage:
-                '上传长度与声明大小不一致（$declaredContentLength/${incoming.sizeBytes} 字节）',
-          );
-          return;
-        }
+        await _failUpload(
+          response: request.response,
+          taskId: nextTaskId,
+          incomingId: incoming.id,
+          statusCode: HttpStatus.badRequest,
+          errorCode: 'content_length_mismatch',
+          taskMessage:
+              '上传长度与声明大小不一致（$declaredContentLength/${incoming.sizeBytes} 字节）',
+        );
+        return;
       }
-      if (expectedBytes != null && expectedBytes > maxImportPackageSizeBytes) {
+      if (sizeExceedsLimit) {
         await _failUpload(
           response: request.response,
           taskId: nextTaskId,
@@ -673,13 +631,7 @@ class LanReceiveRequestRouter {
       var size = 0;
       try {
         sink = nextFile.openWrite();
-        await for (final chunk in request.timeout(
-          _uploadChunkTimeout,
-          onTimeout: (streamSink) {
-            streamSink.addError(TimeoutException('上传数据块接收超时'));
-            streamSink.close();
-          },
-        )) {
+        await for (final chunk in _timeoutStream(request, '上传数据块接收超时')) {
           if (uploadErrorCode.isNotEmpty) {
             discardedBytesAfterError += chunk.length;
             if (discardedBytesAfterError > maxDiscardBytesOnError) {
@@ -786,42 +738,31 @@ class LanReceiveRequestRouter {
         }
       }
 
-      if (_delegate.isDisposed || !_delegate.isRunning) {
-        await _deleteFileQuietly(nextFile);
-        if (!_delegate.isDisposed) {
-          _delegate.updateTask(
-            nextTaskId,
-            status: LanReceiveTaskStatus.failed,
-            message: '接收服务已停止',
-          );
-          _restoreUploadingStatusIfNeeded(incoming.id, previousStatus);
-        }
-        await _writeServiceUnavailable(request.response);
+      if (!_isServiceAvailable()) {
+        await _abortUploadOnServiceStopped(
+          response: request.response,
+          incomingId: incoming.id,
+          previousStatus: previousStatus,
+          taskId: nextTaskId,
+          file: nextFile,
+        );
         return;
       }
 
-      final latestIncoming = _delegate.findIncomingRequest(incoming.id);
-      if (latestIncoming == null ||
-          latestIncoming.status != LanIncomingTransferRequestStatus.uploading) {
-        await _deleteFileQuietly(nextFile);
-        _delegate.updateTask(
-          nextTaskId,
-          status: LanReceiveTaskStatus.failed,
-          message: latestIncoming?.message ?? '传输请求已取消',
-        );
-        await writeJson(request.response, HttpStatus.forbidden, {
-          'ok': false,
-          'error': 'request_rejected',
-          'message': latestIncoming?.message,
-        });
+      if (!await _ensureStillUploadingOrReject(
+        request.response,
+        incoming.id,
+        taskId: nextTaskId,
+        file: nextFile,
+      )) {
         return;
       }
 
       if (uploadErrorCode.isNotEmpty) {
-        await _deleteFileQuietly(nextFile);
-        final shouldRestoreApproved = uploadErrorCode == 'upload_stream_error' ||
-            uploadErrorCode == 'upload_timeout' ||
-            uploadErrorStatus == HttpStatus.unauthorized;
+        final shouldRestoreApproved =
+            uploadErrorCode == 'upload_stream_error' ||
+                uploadErrorCode == 'upload_timeout' ||
+                uploadErrorStatus == HttpStatus.unauthorized;
         await _failUpload(
           response: request.response,
           taskId: nextTaskId,
@@ -833,12 +774,12 @@ class LanReceiveRequestRouter {
           incomingStatus: shouldRestoreApproved
               ? previousStatus
               : LanIncomingTransferRequestStatus.importFailed,
+          file: nextFile,
         );
         return;
       }
 
       if (size <= 0) {
-        await _deleteFileQuietly(nextFile);
         await _failUpload(
           response: request.response,
           taskId: nextTaskId,
@@ -846,11 +787,11 @@ class LanReceiveRequestRouter {
           statusCode: HttpStatus.badRequest,
           errorCode: 'empty_file',
           taskMessage: '空文件',
+          file: nextFile,
         );
         return;
       }
       if (expectedBytes != null && expectedBytes > 0 && size != expectedBytes) {
-        await _deleteFileQuietly(nextFile);
         await _failUpload(
           response: request.response,
           taskId: nextTaskId,
@@ -859,6 +800,7 @@ class LanReceiveRequestRouter {
           errorCode: 'incomplete_upload',
           taskMessage: '文件接收不完整（$size/$expectedBytes 字节）',
           receivedBytes: size,
+          file: nextFile,
         );
         return;
       }
@@ -887,21 +829,14 @@ class LanReceiveRequestRouter {
         'signed': signedBodyMode,
       });
     } catch (e) {
-      if (file != null) {
-        await _deleteFileQuietly(file);
-      }
-      if (_delegate.isDisposed || !_delegate.isRunning) {
-        if (!_delegate.isDisposed) {
-          if (taskId != null) {
-            _delegate.updateTask(
-              taskId,
-              status: LanReceiveTaskStatus.failed,
-              message: '接收服务已停止',
-            );
-          }
-          _restoreUploadingStatusIfNeeded(incoming.id, previousStatus);
-        }
-        await _writeServiceUnavailable(request.response);
+      if (!_isServiceAvailable()) {
+        await _abortUploadOnServiceStopped(
+          response: request.response,
+          incomingId: incoming.id,
+          previousStatus: previousStatus,
+          taskId: taskId,
+          file: file,
+        );
         return;
       }
       if (taskId != null) {
@@ -913,15 +848,116 @@ class LanReceiveRequestRouter {
           errorCode: 'upload_failed',
           taskMessage: '上传处理异常: $e',
           incomingStatus: previousStatus,
+          file: file,
         );
         return;
       }
+      await deleteFileQuietly(file?.path);
       _restoreUploadingStatusIfNeeded(incoming.id, previousStatus);
-      await writeJson(request.response, HttpStatus.internalServerError, {
-        'ok': false,
-        'error': 'upload_failed',
-      });
+      await _writeError(
+        request.response,
+        HttpStatus.internalServerError,
+        'upload_failed',
+      );
     }
+  }
+
+  bool _isServiceAvailable({bool requireOpenIsar = false}) {
+    if (_delegate.isDisposed || !_delegate.isRunning) return false;
+    return !requireOpenIsar || _delegate.isar.isOpen;
+  }
+
+  Future<Map<String, dynamic>?> _decodeActiveJsonBody(
+    HttpRequest request, {
+    bool requireOpenIsar = false,
+  }) async {
+    if (!_isServiceAvailable(requireOpenIsar: requireOpenIsar)) {
+      await _writeServiceUnavailable(request.response);
+      return null;
+    }
+    final body = await _decodeJsonBody(request);
+    if (body == null) return null;
+    if (!_isServiceAvailable(requireOpenIsar: requireOpenIsar)) {
+      await _writeServiceUnavailable(request.response);
+      return null;
+    }
+    return body;
+  }
+
+  Future<LanIncomingTransferRequest?> _ensureApprovedForUpload(
+    HttpResponse response,
+    String requestId, {
+    bool missingAsNotFound = false,
+  }) async {
+    final incoming = _delegate.findIncomingRequest(requestId);
+    if (incoming == null) {
+      if (missingAsNotFound) {
+        await _writeError(response, HttpStatus.notFound, 'request_not_found');
+      } else {
+        await _writeError(
+          response,
+          HttpStatus.forbidden,
+          'request_rejected',
+          includeMessageField: true,
+        );
+      }
+      return null;
+    }
+    if (incoming.status == LanIncomingTransferRequestStatus.rejected) {
+      await _writeError(
+        response,
+        HttpStatus.forbidden,
+        'request_rejected',
+        message: incoming.message,
+        includeMessageField: true,
+      );
+      return null;
+    }
+    if (incoming.status != LanIncomingTransferRequestStatus.approved) {
+      await _writeError(
+        response,
+        HttpStatus.preconditionFailed,
+        'request_not_approved',
+      );
+      return null;
+    }
+    return incoming;
+  }
+
+  Future<void> _abortUploadOnServiceStopped({
+    required HttpResponse response,
+    required String incomingId,
+    required LanIncomingTransferRequestStatus previousStatus,
+    String? taskId,
+    File? file,
+  }) async {
+    await deleteFileQuietly(file?.path);
+    if (!_delegate.isDisposed) {
+      if (taskId != null) {
+        _delegate.updateTask(
+          taskId,
+          status: LanReceiveTaskStatus.failed,
+          message: '接收服务已停止',
+        );
+      }
+      _restoreUploadingStatusIfNeeded(incomingId, previousStatus);
+    }
+    await _writeServiceUnavailable(response);
+  }
+
+  Future<void> _writeError(
+    HttpResponse response,
+    int statusCode,
+    String errorCode, {
+    String? message,
+    bool includeMessageField = false,
+  }) {
+    final body = <String, dynamic>{
+      'ok': false,
+      'error': errorCode,
+      if (includeMessageField || message != null) 'message': message,
+    };
+    return writeJson(response, statusCode, body);
   }
 
   void _restoreUploadingStatusIfNeeded(
@@ -962,14 +998,6 @@ class LanReceiveRequestRouter {
     }
   }
 
-  Future<void> _deleteFileQuietly(File file) async {
-    try {
-      if (await file.exists()) {
-        await file.delete();
-      }
-    } catch (_) {}
-  }
-
   Future<void> _failUpload({
     required HttpResponse response,
     required String taskId,
@@ -980,7 +1008,9 @@ class LanReceiveRequestRouter {
     int? receivedBytes,
     LanIncomingTransferRequestStatus incomingStatus =
         LanIncomingTransferRequestStatus.importFailed,
+    File? file,
   }) async {
+    await deleteFileQuietly(file?.path);
     _delegate.updateTask(
       taskId,
       status: LanReceiveTaskStatus.failed,
@@ -994,35 +1024,28 @@ class LanReceiveRequestRouter {
       message: taskMessage,
     );
     response.persistentConnection = false;
-    await writeJson(response, statusCode, {
-      'ok': false,
-      'error': errorCode,
-    });
+    await _writeError(response, statusCode, errorCode);
   }
 
   Future<Map<String, dynamic>?> _decodeJsonBody(HttpRequest request) async {
     final declaredLength = request.contentLength;
     if (declaredLength > _maxJsonBodyBytes) {
-      await writeJson(request.response, HttpStatus.requestEntityTooLarge, {
-        'ok': false,
-        'error': 'body_too_large',
-      });
+      await _writeError(
+        request.response,
+        HttpStatus.requestEntityTooLarge,
+        'body_too_large',
+      );
       return null;
     }
     final builder = BytesBuilder(copy: false);
     try {
-      await for (final chunk in request.timeout(
-        _uploadChunkTimeout,
-        onTimeout: (streamSink) {
-          streamSink.addError(TimeoutException('请求体读取超时'));
-          streamSink.close();
-        },
-      )) {
+      await for (final chunk in _timeoutStream(request, '请求体读取超时')) {
         if (builder.length + chunk.length > _maxJsonBodyBytes) {
-          await writeJson(request.response, HttpStatus.requestEntityTooLarge, {
-            'ok': false,
-            'error': 'body_too_large',
-          });
+          await _writeError(
+            request.response,
+            HttpStatus.requestEntityTooLarge,
+            'body_too_large',
+          );
           return null;
         }
         builder.add(chunk);
@@ -1034,16 +1057,14 @@ class LanReceiveRequestRouter {
       }
       return Map<String, dynamic>.from(decoded);
     } on TimeoutException {
-      await writeJson(request.response, HttpStatus.requestTimeout, {
-        'ok': false,
-        'error': 'request_timeout',
-      });
+      await _writeError(
+        request.response,
+        HttpStatus.requestTimeout,
+        'request_timeout',
+      );
       return null;
     } catch (_) {
-      await writeJson(request.response, HttpStatus.badRequest, {
-        'ok': false,
-        'error': 'bad_json',
-      });
+      await _writeError(request.response, HttpStatus.badRequest, 'bad_json');
       return null;
     }
   }
@@ -1077,7 +1098,8 @@ class LanReceiveRequestRouter {
     return (valid: true, value: List<String>.unmodifiable(result));
   }
 
-  ({bool valid, Map<String, String> value}) _readOptionalStringMap(Object? raw) {
+  ({bool valid, Map<String, String> value}) _readOptionalStringMap(
+      Object? raw) {
     if (raw == null) return (valid: true, value: const {});
     if (raw is! Map) return (valid: false, value: const {});
     final result = <String, String>{};

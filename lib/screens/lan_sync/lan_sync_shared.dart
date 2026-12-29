@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../../services/data_service.dart';
+
 /// 局域网发送范围枚举
 enum LanSendScope { all, map, grenades }
 
@@ -7,13 +9,7 @@ enum LanSendScope { all, map, grenades }
 enum LanSyncMode { full, incremental }
 
 /// 格式化传输字节数为可读文本
-String formatLanBytes(int bytes) {
-  if (bytes < 1024) return '$bytes B';
-  final kb = bytes / 1024;
-  if (kb < 1024) return '${kb.toStringAsFixed(kb >= 100 ? 0 : 1)} KB';
-  final mb = kb / 1024;
-  return '${mb.toStringAsFixed(mb >= 100 ? 0 : 1)} MB';
-}
+String formatLanBytes(int bytes) => DataService.formatBytes(bytes);
 
 /// 局域网同步页通用功能分区卡片
 class LanSectionCard extends StatelessWidget {

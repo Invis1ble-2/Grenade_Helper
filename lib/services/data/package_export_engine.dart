@@ -2,11 +2,9 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:uuid/uuid.dart';
 
@@ -14,67 +12,36 @@ import '../../models.dart';
 import '../../models/grenade_tag.dart';
 import '../../models/map_area.dart';
 import '../../models/tag.dart';
+import '../../utils/dialog_route_guards.dart';
+import '../../utils/isar_lifecycle_guards.dart';
+import '../impact_group_helper.dart';
 import 'data_package_models.dart';
 import 'package_archive_codec.dart';
 import 'package_sync_helpers.dart';
 
 enum _MobileExportAction { share, saveToFolder }
 
-// 弹窗同帧闭合防二次 pop 守卫
-class _DialogCloseGuard {
-  bool isClosing = false;
-
-  bool canClose(BuildContext dialogContext) =>
-      dialogContext.mounted &&
-      !isClosing &&
-      (ModalRoute.of(dialogContext)?.isCurrent ?? true);
-
-  bool pop(BuildContext dialogContext, [Object? result]) {
-    if (!canClose(dialogContext)) return false;
-    isClosing = true;
-    Navigator.pop(dialogContext, result);
-    return true;
-  }
-}
-
 class PackageExportEngine {
-  static int _exportTempSeq = 0;
-
   final Isar isar;
 
   PackageExportEngine(this.isar);
 
-  Future<int> ensureExportTagUuids(Iterable<int> tagIds) async {
+  Future<int> _ensureExportTagUuidsForTags(Iterable<Tag> tags) async {
     final toFix = <Tag>[];
-    final occupied = <String>{};
-    final tags = <Tag>[];
-
-    for (final tagId in tagIds) {
-      final tag = await isar.tags.get(tagId);
-      if (tag != null) {
-        tags.add(tag);
-      }
-    }
-
-    for (final tag in tags) {
-      final uuid = tag.tagUuid.trim();
-      if (uuid.isNotEmpty) {
-        occupied.add(uuid);
-      }
-    }
-
+    final occupied = <String>{
+      for (final tag in tags)
+        if (tag.tagUuid.trim().isNotEmpty) tag.tagUuid.trim(),
+    };
     const uuid = Uuid();
     for (final tag in tags) {
       if (tag.tagUuid.trim().isNotEmpty) continue;
       String value;
       do {
         value = uuid.v4();
-      } while (occupied.contains(value));
+      } while (!occupied.add(value));
       tag.tagUuid = value;
-      occupied.add(value);
       toFix.add(tag);
     }
-
     if (toFix.isEmpty) return 0;
     await isar.writeTxn(() async {
       await isar.tags.putAll(toFix);
@@ -91,11 +58,8 @@ class PackageExportEngine {
     if (mapName.isEmpty) return null;
     await map.layers.load();
     final layers = map.layers.toList(growable: false)
-      ..sort((a, b) {
-        final orderCompare = a.sortOrder.compareTo(b.sortOrder);
-        if (orderCompare != 0) return orderCompare;
-        return a.name.compareTo(b.name);
-      });
+      ..sort((a, b) =>
+          compareLayerOrderAndName(a.sortOrder, a.name, b.sortOrder, b.name));
     final allocator = archiveNameAllocator ?? PackageArchiveNameAllocator();
     String resolveMapExportPath(String rawPath) {
       final trimmed = rawPath.trim();
@@ -144,17 +108,14 @@ class PackageExportEngine {
           mapById[folder.mapId] ?? await isar.gameMaps.get(folder.mapId);
       if (map == null) continue;
       mapById[folder.mapId] = map;
-      final nameKey = folder.nameKey.trim().isEmpty
-          ? normalizeFolderNameKey(folder.name)
-          : normalizeFolderNameKey(folder.nameKey);
-      payloads.add(PackageFavoriteFolderData(
-        mapName: map.name,
-        name: folder.name,
-        nameKey: nameKey,
-        sortOrder: folder.sortOrder,
-        createdAt: folder.createdAt.millisecondsSinceEpoch,
-        updatedAt: folder.updatedAt.millisecondsSinceEpoch,
-      ).toJson());
+      final nameKey = effectiveFolderNameKey(folder.name, folder.nameKey);
+      payloads.add(
+        PackageFavoriteFolderData.fromEntity(
+          folder,
+          mapName: map.name,
+          nameKey: nameKey,
+        ).toJson(),
+      );
       refById[folder.id] = {
         'mapName': map.name,
         'nameKey': nameKey,
@@ -172,24 +133,20 @@ class PackageExportEngine {
     final payloads = <Map<String, dynamic>>[];
     final refById = <int, Map<String, dynamic>>{};
     final seenSemanticKeys = <String>{};
+    final scopeByLayerId = <int, ({String mapName, String layerName})?>{};
 
     for (final groupId in groupIds) {
       final group = await isar.impactGroups.get(groupId);
       if (group == null) continue;
-      final layer = await isar.mapLayers.get(group.layerId);
-      if (layer == null) continue;
-      await layer.map.load();
-      final map = layer.map.value;
-      if (map == null) continue;
-      final payload = PackageImpactGroupData(
-        mapName: map.name,
-        layerName: layer.name,
-        name: group.name,
-        type: group.type,
-        impactXRatio: group.impactXRatio,
-        impactYRatio: group.impactYRatio,
-        createdAt: group.createdAt.millisecondsSinceEpoch,
-        updatedAt: group.updatedAt.millisecondsSinceEpoch,
+      final scope = scopeByLayerId.containsKey(group.layerId)
+          ? scopeByLayerId[group.layerId]
+          : (scopeByLayerId[group.layerId] =
+              await loadImpactGroupLayerScope(isar, group.layerId));
+      if (scope == null) continue;
+      final payload = PackageImpactGroupData.fromEntity(
+        group,
+        mapName: scope.mapName,
+        layerName: scope.layerName,
       );
       final semanticKey = impactGroupSemanticKey(
         mapName: payload.mapName,
@@ -236,52 +193,40 @@ class PackageExportEngine {
   Future<ExportBundle> buildExportBundle(
     List<Grenade> grenades, {
     PackageArchiveNameAllocator? archiveNameAllocator,
+    bool includeAllMapFoldersAndGroups = true,
   }) async {
     final liveGrenades = <Grenade>[];
+    final mapById = <int, GameMap>{};
     for (final raw in grenades) {
       if (raw.id == Isar.autoIncrement) continue;
       final fresh = isar.grenades.getSync(raw.id);
       if (fresh == null) continue;
-      fresh.layer.loadSync();
-      final layer = fresh.layer.value;
-      if (layer == null) continue;
-      layer.map.loadSync();
-      if (layer.map.value == null) continue;
+      final scope = loadGrenadeLayerAndMapSync(fresh, isar);
+      if (scope.layer == null || scope.map == null) continue;
+      mapById[scope.map!.id] = scope.map!;
       liveGrenades.add(fresh);
     }
 
     final exportList = <Map<String, dynamic>>[];
     final filesToZip = <String>{};
     final allocator = archiveNameAllocator ?? PackageArchiveNameAllocator();
-    final usedMapIds = <int>{};
     final usedFolderIds = <int>{};
     final usedImpactGroupIds = <int>{};
 
     for (final g in liveGrenades) {
       g.steps.loadSync();
       final orderedSteps = g.steps.toList(growable: false)
-        ..sort((a, b) {
-          final indexCompare = a.stepIndex.compareTo(b.stepIndex);
-          return indexCompare != 0 ? indexCompare : a.id.compareTo(b.id);
-        });
+        ..sort(compareGrenadeSteps);
 
       final stepsData = <Map<String, dynamic>>[];
       for (final s in orderedSteps) {
         s.medias.loadSync();
         final orderedMedias = s.medias.toList(growable: false)
-          ..sort((a, b) {
-            final orderCompare = a.sortOrder.compareTo(b.sortOrder);
-            return orderCompare != 0 ? orderCompare : a.id.compareTo(b.id);
-          });
+          ..sort(compareStepMedias);
         final mediaData = <Map<String, dynamic>>[];
         for (final m in orderedMedias) {
           final localPath = m.localPath.trim();
-          final extension = p.extension(localPath).toLowerCase();
-          if (localPath.isEmpty ||
-              !trackedMediaExtensions.contains(extension) ||
-              !File(localPath).existsSync()) {
-            continue;
-          }
+          if (!isTrackedExistingMediaPath(localPath)) continue;
           final archivePath = isAssetPath(localPath)
               ? localPath
               : allocator.allocate(localPath);
@@ -300,9 +245,6 @@ class PackageExportEngine {
         });
       }
 
-      if (g.layer.value?.map.value != null) {
-        usedMapIds.add(g.layer.value!.map.value!.id);
-      }
       if (g.isFavorite && g.favoriteFolderId != null) {
         usedFolderIds.add(g.favoriteFolderId!);
       }
@@ -336,31 +278,14 @@ class PackageExportEngine {
       });
     }
 
-    final mapById = <int, GameMap>{};
-    for (final id in usedMapIds) {
-      final map = await isar.gameMaps.get(id);
-      if (map != null) {
-        mapById[id] = map;
-      }
-    }
-
-    final usedTagIds = <int>{};
+    final loadedTags = <Tag>[];
     for (final map in mapById.values) {
-      final tags = await isar.tags.filter().mapIdEqualTo(map.id).findAll();
-      for (final tag in tags) {
-        usedTagIds.add(tag.id);
-      }
+      loadedTags.addAll(
+        await isar.tags.filter().mapIdEqualTo(map.id).findAll(),
+      );
     }
-
-    await ensureExportTagUuids(usedTagIds);
-
-    final tagById = <int, Tag>{};
-    for (final id in usedTagIds) {
-      final tag = await isar.tags.get(id);
-      if (tag != null) {
-        tagById[id] = tag;
-      }
-    }
+    await _ensureExportTagUuidsForTags(loadedTags);
+    final tagById = <int, Tag>{for (final tag in loadedTags) tag.id: tag};
 
     final grenadeTagIdsByGrenadeId = <int, Set<int>>{};
     for (final g in liveGrenades) {
@@ -389,53 +314,47 @@ class PackageExportEngine {
     for (final tag in tagById.values) {
       final uuid = tag.tagUuid.trim();
       final mapUuidKey = '${tag.mapId}|$uuid';
-      if (uuid.isEmpty || usedTagUuids.contains(mapUuidKey)) continue;
-      usedTagUuids.add(mapUuidKey);
+      if (uuid.isEmpty || !usedTagUuids.add(mapUuidKey)) continue;
       final mapName = mapById[tag.mapId]?.name ?? '';
-      tagsData.add({
-        'tagUuid': uuid,
-        'mapName': mapName,
-        'name': tag.name,
-        'dimension': tag.dimension,
-        'colorValue': tag.colorValue,
-        'groupName': tag.groupName,
-        'isSystem': tag.isSystem,
-        'updatedAt': tag.updatedAt.millisecondsSinceEpoch,
-      });
+      tagsData.add(
+        PackageTagData.fromEntity(
+          tag,
+          mapName: mapName,
+          tagUuid: uuid,
+        ).toJson(),
+      );
     }
 
     final areasData = <Map<String, dynamic>>[];
     if (mapById.isNotEmpty) {
       final mapLayerNameById = <int, String>{};
-      final maps = mapById.values.toList();
-      for (final map in maps) {
+      for (final map in mapById.values) {
         await map.layers.load();
         for (final layer in map.layers) {
           mapLayerNameById[layer.id] = layer.name;
         }
       }
 
-      final areas = await isar.mapAreas.where().findAll();
-      for (final area in areas) {
-        if (!usedMapIds.contains(area.mapId)) continue;
-        final tag = tagById[area.tagId];
-        if (tag == null || tag.dimension != TagDimension.area) continue;
-        final tagUuid = tag.tagUuid.trim();
-        if (tagUuid.isEmpty) continue;
-        final mapName = mapById[area.mapId]?.name ?? '';
-        final layerName = area.layerId == null
-            ? 'Default'
-            : (mapLayerNameById[area.layerId!] ?? 'Default');
-        areasData.add({
-          'tagUuid': tagUuid,
-          'mapName': mapName,
-          'layerName': layerName,
-          'name': area.name,
-          'colorValue': area.colorValue,
-          'strokes': area.strokes,
-          'createdAt': area.createdAt.millisecondsSinceEpoch,
-          'updatedAt': area.updatedAt.millisecondsSinceEpoch,
-        });
+      for (final map in mapById.values) {
+        final areas =
+            await isar.mapAreas.filter().mapIdEqualTo(map.id).findAll();
+        for (final area in areas) {
+          final tag = tagById[area.tagId];
+          if (tag == null || tag.dimension != TagDimension.area) continue;
+          final tagUuid = tag.tagUuid.trim();
+          if (tagUuid.isEmpty) continue;
+          final layerName = area.layerId == null
+              ? 'Default'
+              : (mapLayerNameById[area.layerId!] ?? 'Default');
+          areasData.add(
+            PackageAreaData.fromEntity(
+              area,
+              tagUuid: tagUuid,
+              mapName: map.name,
+              layerName: layerName,
+            ).toJson(),
+          );
+        }
       }
     }
 
@@ -454,24 +373,30 @@ class PackageExportEngine {
     }
 
     final neededFolderIds = <int>{...usedFolderIds};
-    for (final map in mapById.values) {
-      final folders =
-          await isar.favoriteFolders.filter().mapIdEqualTo(map.id).findAll();
-      for (final folder in folders) {
-        neededFolderIds.add(folder.id);
+    if (includeAllMapFoldersAndGroups) {
+      for (final map in mapById.values) {
+        final folders =
+            await isar.favoriteFolders.filter().mapIdEqualTo(map.id).findAll();
+        for (final folder in folders) {
+          neededFolderIds.add(folder.id);
+        }
       }
     }
     final folderBundle =
         await buildFavoriteFoldersAndRefs(neededFolderIds, mapCache: mapById);
 
     final neededImpactGroupIds = <int>{...usedImpactGroupIds};
-    for (final map in mapById.values) {
-      await map.layers.load();
-      for (final layer in map.layers) {
-        final groups =
-            await isar.impactGroups.filter().layerIdEqualTo(layer.id).findAll();
-        for (final group in groups) {
-          neededImpactGroupIds.add(group.id);
+    if (includeAllMapFoldersAndGroups) {
+      for (final map in mapById.values) {
+        await map.layers.load();
+        for (final layer in map.layers) {
+          final groups = await isar.impactGroups
+              .filter()
+              .layerIdEqualTo(layer.id)
+              .findAll();
+          for (final group in groups) {
+            neededImpactGroupIds.add(group.id);
+          }
         }
       }
     }
@@ -606,28 +531,24 @@ class PackageExportEngine {
     await _exportGrenadesInternal(context, grenades);
   }
 
-  Future<void> exportData(
-    BuildContext context, {
+  List<Grenade> resolveGrenadesForScope({
     required int scopeType,
     Grenade? singleGrenade,
     GameMap? singleMap,
-  }) async {
-    final grenades = <Grenade>[];
-
-    if (scopeType == 0 && singleGrenade != null) {
-      grenades.add(singleGrenade);
-    } else if (scopeType == 1 && singleMap != null) {
+    List<Grenade>? explicitGrenades,
+  }) {
+    if (explicitGrenades != null) return explicitGrenades;
+    if (scopeType == 0 && singleGrenade != null) return [singleGrenade];
+    if (scopeType == 1 && singleMap != null) {
+      final grenades = <Grenade>[];
       singleMap.layers.loadSync();
       for (final layer in singleMap.layers) {
         layer.grenades.loadSync();
         grenades.addAll(layer.grenades);
       }
-    } else {
-      grenades.addAll(isar.grenades.where().findAllSync());
+      return grenades;
     }
-
-    if (grenades.isEmpty) return;
-    await _exportGrenadesInternal(context, grenades);
+    return isar.grenades.where().findAllSync();
   }
 
   Future<void> _exportGrenadesInternal(
@@ -643,27 +564,16 @@ class PackageExportEngine {
     );
     assertExportEstimateWithinLimit(exportEstimate);
 
-    final tempDir = await getTemporaryDirectory();
-    final exportToken =
-        '${DateTime.now().microsecondsSinceEpoch}_${++_exportTempSeq}';
-    final exportDirPath = p.join(tempDir.path, 'export_temp_$exportToken');
-    final zipPath = p.join(tempDir.path, 'share_data_$exportToken.cs2pkg');
+    final zipPath = await buildPackageArchiveToTemp(
+      bundle: exportBundle,
+      schemaVersion: exportSchemaVersion,
+      packageType: packageTypeExport,
+      tempDirPrefix: 'export_temp',
+      zipFilePrefix: 'share_data',
+    );
 
     var handedOff = false;
     try {
-      await compute(
-        packageFilesInIsolate,
-        PackageParams(
-          exportDirPath: exportDirPath,
-          zipPath: zipPath,
-          jsonData: jsonEncode(exportBundle.toJson()),
-          filesToCopy: exportBundle.filesToZip.toList(),
-          schemaVersion: exportSchemaVersion,
-          packageType: packageTypeExport,
-          archiveNameBySourcePath: exportBundle.archiveNameBySourcePath,
-        ),
-      );
-
       final exportedFile = File(zipPath);
       if (await exportedFile.exists()) {
         final actualSize = await exportedFile.length();
@@ -687,14 +597,8 @@ class PackageExportEngine {
       }
     } finally {
       if (!handedOff) {
-        final exportedFile = File(zipPath);
-        try {
-          if (await exportedFile.exists()) {
-            await exportedFile.delete();
-          }
-        } catch (_) {}
+        await deleteFileQuietly(zipPath);
       }
-      await cleanupPackageExportDir(exportDirPath);
     }
   }
 
@@ -714,7 +618,7 @@ class PackageExportEngine {
         context: context,
         builder: (_) => _ExportFileNameDialog(
           defaultFileName: defaultFileName,
-          sanitizeFileName: _sanitizeExportFileName,
+          sanitizeFileName: sanitizePackageFileStem,
         ),
       );
 
@@ -723,7 +627,7 @@ class PackageExportEngine {
     String zipPath,
   ) async {
     var delegatedCleanup = false;
-    final closeGuard = _DialogCloseGuard();
+    final closeGuard = DialogCloseGuard();
     try {
       final action = await showModalBottomSheet<_MobileExportAction>(
         context: context,
@@ -753,8 +657,8 @@ class PackageExportEngine {
                     onTap: () => closeGuard.pop(ctx, _MobileExportAction.share),
                   ),
                   ListTile(
-                    leading:
-                        const Icon(Icons.folder_open, color: Colors.orangeAccent),
+                    leading: const Icon(Icons.folder_open,
+                        color: Colors.orangeAccent),
                     title: const Text('保存到文件夹',
                         style: TextStyle(color: Colors.white)),
                     onTap: () =>
@@ -777,18 +681,10 @@ class PackageExportEngine {
       }
     } finally {
       if (!delegatedCleanup) {
-        final zipFile = File(zipPath);
-        try {
-          if (await zipFile.exists()) {
-            await zipFile.delete();
-          }
-        } catch (_) {}
+        await deleteFileQuietly(zipPath);
       }
     }
   }
-
-  String _sanitizeExportFileName(String rawName) =>
-      sanitizePackageFileStem(rawName);
 
   Future<void> _saveToFolderWithCustomName(
     BuildContext context,
@@ -803,12 +699,12 @@ class PackageExportEngine {
         context: context,
         builder: (_) => _ExportFileNameDialog(
           defaultFileName: defaultFileName,
-          sanitizeFileName: _sanitizeExportFileName,
+          sanitizeFileName: sanitizePackageFileStem,
         ),
       );
 
       final sanitizedName =
-          customFileName == null ? '' : _sanitizeExportFileName(customFileName);
+          customFileName == null ? '' : sanitizePackageFileStem(customFileName);
       if (sanitizedName.isEmpty) return;
       if (!context.mounted) return;
 
@@ -843,12 +739,7 @@ class PackageExportEngine {
       final isSameTarget = destination != null &&
           p.equals(p.normalize(sourcePath), p.normalize(destination));
       if (!isSameTarget) {
-        final sourceFile = File(sourcePath);
-        try {
-          if (await sourceFile.exists()) {
-            await sourceFile.delete();
-          }
-        } catch (_) {}
+        await deleteFileQuietly(sourcePath);
       }
     }
   }
@@ -869,7 +760,7 @@ class _ExportFileNameDialog extends StatefulWidget {
 
 class _ExportFileNameDialogState extends State<_ExportFileNameDialog> {
   late final TextEditingController _controller;
-  final _closeGuard = _DialogCloseGuard();
+  final _closeGuard = DialogCloseGuard();
   String? _errorText;
 
   @override

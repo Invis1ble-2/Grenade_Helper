@@ -10,6 +10,7 @@ import '../../services/tag_service.dart';
 import '../../theme/app_design_system.dart';
 import '../../widgets/grenade_tag_editor.dart';
 import '../../widgets/path_image_provider.dart';
+import '../../widgets/responsive_scale_box.dart';
 import 'video_player_widget.dart';
 
 /// 默认作者占位文案。
@@ -94,11 +95,8 @@ class ImpactPointSectionCard extends StatelessWidget {
         borderRadius: BorderRadius.circular(8),
         border: Border.all(color: context.appTheme.subtleBorder),
       ),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final textScale = MediaQuery.textScalerOf(context).scale(1.0);
-          final effectiveWidth =
-              constraints.maxWidth / textScale.clamp(1.0, 10.0);
+      child: EffectiveWidthBuilder(
+        builder: (context, constraints, effectiveWidth, _) {
           final isCompactLayout = effectiveWidth < 240;
           final iconContainer = Container(
             width: 36,
@@ -393,23 +391,29 @@ class StepMediaItemRow extends StatelessWidget {
       width: double.infinity,
       color: Colors.black26,
       alignment: Alignment.center,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            Icons.broken_image_outlined,
-            size: 32,
-            color: Theme.of(context).hintColor,
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Padding(
+          padding: const EdgeInsets.all(8),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.broken_image_outlined,
+                size: 32,
+                color: Theme.of(context).hintColor,
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '图片不存在或无法加载',
+                style: TextStyle(
+                  color: Theme.of(context).hintColor,
+                  fontSize: 12,
+                ),
+              ),
+            ],
           ),
-          const SizedBox(height: 6),
-          Text(
-            '图片不存在或无法加载',
-            style: TextStyle(
-              color: Theme.of(context).hintColor,
-              fontSize: 12,
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -419,6 +423,45 @@ class StepMediaItemRow extends StatelessWidget {
     final imageProvider = media.type == MediaType.image
         ? imageProviderFromPath(media.localPath)
         : null;
+    Widget buildMoveButton({
+      required IconData icon,
+      required bool enabled,
+      required String tooltip,
+      required VoidCallback? onPressed,
+    }) =>
+        IconButton(
+          icon: Icon(
+            icon,
+            size: 20,
+            color: enabled ? Colors.blueAccent : Colors.grey[600],
+          ),
+          onPressed: enabled ? onPressed : null,
+          tooltip: tooltip,
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+        );
+    Widget buildOverlayAction({
+      required double right,
+      required IconData icon,
+      required Color color,
+      required VoidCallback onTap,
+    }) =>
+        Positioned(
+          top: 5,
+          right: right,
+          child: GestureDetector(
+            onTap: onTap,
+            child: Container(
+              width: 28,
+              height: 28,
+              decoration: const BoxDecoration(
+                color: Colors.black54,
+                shape: BoxShape.circle,
+              ),
+              child: Icon(icon, size: 14, color: color),
+            ),
+          ),
+        );
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
       child: Row(
@@ -428,33 +471,17 @@ class StepMediaItemRow extends StatelessWidget {
             Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                IconButton(
-                  icon: Icon(
-                    Icons.arrow_upward,
-                    size: 20,
-                    color:
-                        mediaIndex > 0 ? Colors.blueAccent : Colors.grey[600],
-                  ),
-                  onPressed: mediaIndex > 0 ? onMoveUp : null,
+                buildMoveButton(
+                  icon: Icons.arrow_upward,
+                  enabled: mediaIndex > 0,
                   tooltip: '上移',
-                  padding: EdgeInsets.zero,
-                  constraints:
-                      const BoxConstraints(minWidth: 36, minHeight: 36),
+                  onPressed: onMoveUp,
                 ),
-                IconButton(
-                  icon: Icon(
-                    Icons.arrow_downward,
-                    size: 20,
-                    color: mediaIndex < totalMediaCount - 1
-                        ? Colors.blueAccent
-                        : Colors.grey[600],
-                  ),
-                  onPressed:
-                      mediaIndex < totalMediaCount - 1 ? onMoveDown : null,
+                buildMoveButton(
+                  icon: Icons.arrow_downward,
+                  enabled: mediaIndex < totalMediaCount - 1,
                   tooltip: '下移',
-                  padding: EdgeInsets.zero,
-                  constraints:
-                      const BoxConstraints(minWidth: 36, minHeight: 36),
+                  onPressed: onMoveDown,
                 ),
               ],
             ),
@@ -483,45 +510,17 @@ class StepMediaItemRow extends StatelessWidget {
                 ),
                 if (isEditing) ...[
                   if (media.type == MediaType.image)
-                    Positioned(
-                      top: 5,
+                    buildOverlayAction(
                       right: 40,
-                      child: GestureDetector(
-                        onTap: onEditImage,
-                        child: Container(
-                          width: 28,
-                          height: 28,
-                          decoration: const BoxDecoration(
-                            color: Colors.black54,
-                            shape: BoxShape.circle,
-                          ),
-                          child: const Icon(
-                            Icons.edit,
-                            size: 14,
-                            color: Colors.orangeAccent,
-                          ),
-                        ),
-                      ),
+                      icon: Icons.edit,
+                      color: Colors.orangeAccent,
+                      onTap: onEditImage,
                     ),
-                  Positioned(
-                    top: 5,
+                  buildOverlayAction(
                     right: 5,
-                    child: GestureDetector(
-                      onTap: onDeleteMedia,
-                      child: Container(
-                        width: 28,
-                        height: 28,
-                        decoration: const BoxDecoration(
-                          color: Colors.black54,
-                          shape: BoxShape.circle,
-                        ),
-                        child: const Icon(
-                          Icons.delete,
-                          size: 14,
-                          color: Colors.redAccent,
-                        ),
-                      ),
-                    ),
+                    icon: Icons.delete,
+                    color: Colors.redAccent,
+                    onTap: onDeleteMedia,
                   ),
                 ],
               ],
@@ -594,11 +593,8 @@ class GrenadeStepCard extends StatelessWidget {
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final textScale = MediaQuery.textScalerOf(context).scale(1.0);
-                final effectiveWidth =
-                    constraints.maxWidth / textScale.clamp(1.0, 10.0);
+            child: EffectiveWidthBuilder(
+              builder: (context, constraints, effectiveWidth, _) {
                 final useTwoLineHeader = effectiveWidth < 240;
                 final stepBadge = Container(
                   padding:
@@ -667,13 +663,9 @@ class GrenadeStepCard extends StatelessWidget {
                       Row(
                         children: [
                           Expanded(
-                            child: Align(
+                            child: ScaleDownBox(
                               alignment: Alignment.centerLeft,
-                              child: FittedBox(
-                                fit: BoxFit.scaleDown,
-                                alignment: Alignment.centerLeft,
-                                child: stepBadge,
-                              ),
+                              child: stepBadge,
                             ),
                           ),
                           ...actionButtons,
@@ -723,12 +715,14 @@ class GrenadeStepCard extends StatelessWidget {
             )
           else if (isEditing)
             Container(
-              height: 60,
+              constraints: const BoxConstraints(minHeight: 60),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               width: double.infinity,
               color: Colors.black26,
               child: const Center(
                 child: Text(
                   '暂无媒体，点击上方按钮添加',
+                  textAlign: TextAlign.center,
                   style: TextStyle(color: Colors.grey),
                 ),
               ),
@@ -781,10 +775,7 @@ class _GrenadeResponsiveStepLayoutState
     return LayoutBuilder(
       builder: (context, constraints) {
         if (constraints.maxWidth < AppBreakpoints.mobile) {
-          final textScale = MediaQuery.textScalerOf(context).scale(1.0);
-          final navBarHeight = textScale <= 1.0
-              ? 58.0
-              : 58.0 + (textScale - 1.0) * 28.0;
+          final navBarHeight = context.scaledSize(58.0, 28.0);
           return Column(
             children: [
               if (steps.isNotEmpty)
@@ -856,12 +847,15 @@ class _GrenadeResponsiveStepLayoutState
                                 .colorScheme
                                 .primary
                                 .withValues(alpha: 0.14),
-                            child: Text(
-                              '${index + 1}',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w800,
-                                color: Theme.of(context).colorScheme.primary,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text(
+                                '${index + 1}',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w800,
+                                  color: Theme.of(context).colorScheme.primary,
+                                ),
                               ),
                             ),
                           ),

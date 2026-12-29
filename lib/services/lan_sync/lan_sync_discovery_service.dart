@@ -2,6 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'lan_sync_auth.dart';
+import 'store/lan_sync_store_codec.dart';
+
 /// 局域网发现的接收端设备摘要
 class LanDiscoveryDevice {
   final String host;
@@ -26,8 +29,9 @@ class LanDiscoveryDevice {
 
 /// 局域网同网段服务探测服务
 class LanSyncDiscoveryService {
-  static const String healthPath = '/v1/health';
-  static const String _receiverServiceName = 'grenade_helper_lan_sync_receiver';
+  static const String healthPath = LanSyncProtocol.healthPath;
+  static const String _receiverServiceName =
+      LanSyncProtocol.receiverServiceName;
 
   Future<List<LanDiscoveryDevice>> scan({
     required List<String> localIps,
@@ -85,16 +89,6 @@ class LanSyncDiscoveryService {
     return candidates;
   }
 
-  static String _readTrimmedString(Object? raw) {
-    return raw is String ? raw.trim() : '';
-  }
-
-  static int? _readFiniteIntOrNull(Object? raw) {
-    if (raw is int) return raw;
-    if (raw is num && raw.isFinite) return raw.toInt();
-    return null;
-  }
-
   Future<LanDiscoveryDevice?> _probeHost(
     HttpClient client,
     String host,
@@ -110,24 +104,26 @@ class LanSyncDiscoveryService {
       final body = await utf8.decoder.bind(resp).join().timeout(timeout);
       final decoded = jsonDecode(body);
       if (decoded is! Map || decoded['ok'] != true) return null;
-      final service = _readTrimmedString(decoded['service']);
+      final service = LanSyncStoreCodec.readTrimmedString(decoded['service']);
       if (service != _receiverServiceName) return null;
 
-      final parsedPort = _readFiniteIntOrNull(decoded['port']);
+      final parsedPort = LanSyncStoreCodec.readFiniteIntOrNull(decoded['port']);
       final resolvedPort =
           (parsedPort != null && parsedPort > 0 && parsedPort <= 65535)
               ? parsedPort
               : port;
-      final primaryNodeId = _readTrimmedString(decoded['nodeId']);
+      final primaryNodeId =
+          LanSyncStoreCodec.readTrimmedString(decoded['nodeId']);
       final nodeId = primaryNodeId.isNotEmpty
           ? primaryNodeId
-          : _readTrimmedString(decoded['deviceId']);
-      final primaryDisplayName = _readTrimmedString(decoded['displayName']);
+          : LanSyncStoreCodec.readTrimmedString(decoded['deviceId']);
+      final primaryDisplayName =
+          LanSyncStoreCodec.readTrimmedString(decoded['displayName']);
       final displayName = primaryDisplayName.isNotEmpty
           ? primaryDisplayName
-          : _readTrimmedString(decoded['deviceName']);
+          : LanSyncStoreCodec.readTrimmedString(decoded['deviceName']);
       final parsedTrustedCount =
-          _readFiniteIntOrNull(decoded['trustedPeerCount']);
+          LanSyncStoreCodec.readFiniteIntOrNull(decoded['trustedPeerCount']);
 
       return LanDiscoveryDevice(
         host: host,

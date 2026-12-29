@@ -1,9 +1,6 @@
-import 'dart:math' as math;
-
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:isar_community/isar.dart';
 import 'package:photo_view/photo_view.dart';
 
 import '../main.dart' show sendOverlayCommand;
@@ -12,7 +9,11 @@ import '../models/map_area.dart';
 import '../providers.dart';
 import '../services/area/area_geometry.dart';
 import '../services/area_service.dart';
+import '../utils/dialog_route_guards.dart';
+import '../utils/isar_lifecycle_guards.dart';
+import '../utils/map_canvas_geometry.dart';
 import '../widgets/path_image_provider.dart';
+import '../widgets/responsive_scale_box.dart';
 import 'area_auto_tag/area_preview_widgets.dart';
 import 'area_auto_tag/area_scope_painter.dart';
 
@@ -115,7 +116,7 @@ class _AreaAutoTagPreviewScreenState
       });
       return true;
     } catch (e) {
-      if (e is IsarError && !isar.isOpen) return false;
+      if (isClosedIsarError(e, isar)) return false;
       if (mounted && generation == _loadGeneration) {
         setState(() {
           _selectedPreviewLayerId = _layer?.id;
@@ -157,7 +158,7 @@ class _AreaAutoTagPreviewScreenState
       ));
       await _loadData(showLoading: false);
     } catch (e) {
-      if (e is IsarError && !isar.isOpen) return;
+      if (isClosedIsarError(e, isar)) return;
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -196,7 +197,7 @@ class _AreaAutoTagPreviewScreenState
   int get _displayMatched =>
       _showImpact ? _inAreaImpactIds.length : _inAreaThrowIds.length;
 
-  bool get _isCurrentRoute => ModalRoute.of(context)?.isCurrent ?? true;
+  bool get _isCurrentRoute => mounted && context.isCurrentRoute;
 
   Future<void> _showGrenadeListForPoint(Grenade anchor) async {
     if (!mounted || _isShowingMatchedSheet || !_isCurrentRoute) return;
@@ -267,10 +268,10 @@ class _AreaAutoTagPreviewScreenState
     }
     return LayoutBuilder(
       builder: (context, constraints) {
-        final textScale = MediaQuery.textScalerOf(context).scale(1.0);
         final constrainPanels = constraints.hasBoundedHeight &&
             constraints.maxHeight.isFinite &&
-            textScale > 1.2;
+            (context.effectiveTextScale > 1.2 ||
+                MediaQuery.sizeOf(context).height < 460);
         final header = AreaPreviewHeader(
           displayMatched: _displayMatched,
           displayTotal: _displayTotal,
@@ -293,41 +294,32 @@ class _AreaAutoTagPreviewScreenState
           onRefresh: () => _loadData(showLoading: _layer == null),
           onSync: _syncAreaTag,
         );
-        if (!constrainPanels) {
-          return Column(
-            children: [
-              header,
-              diffBanner,
-              if (layerSwitcher != null) layerSwitcher,
-              Expanded(child: _buildMapPreview()),
-              bottomBar,
-            ],
+        final topColumn = Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            header,
+            diffBanner,
+            if (layerSwitcher != null) layerSwitcher,
+          ],
+        );
+        Widget wrapPanel(Widget child, double maxHeightRatio) {
+          if (!constrainPanels) return child;
+          return ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: constraints.maxHeight * maxHeightRatio,
+            ),
+            child: SingleChildScrollView(child: child),
           );
         }
+
         return Column(
           children: [
-            ConstrainedBox(
-              constraints: BoxConstraints(
-                maxHeight: constraints.maxHeight * 0.42,
-              ),
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    header,
-                    diffBanner,
-                    if (layerSwitcher != null) layerSwitcher,
-                  ],
-                ),
-              ),
+            wrapPanel(topColumn, 0.42),
+            Expanded(
+              key: const ValueKey('area_preview_viewport'),
+              child: _buildMapPreview(),
             ),
-            Expanded(child: _buildMapPreview()),
-            ConstrainedBox(
-              constraints: BoxConstraints(
-                maxHeight: constraints.maxHeight * 0.22,
-              ),
-              child: SingleChildScrollView(child: bottomBar),
-            ),
+            wrapPanel(bottomBar, 0.22),
           ],
         );
       },
@@ -393,68 +385,6 @@ class _AreaAutoTagPreviewScreenState
     );
   }
 
-  void _handleMouseWheelZoom(
-    PointerScrollEvent event,
-    BoxConstraints constraints,
-    Size childSize,
-  ) {
-    final viewportWidth = constraints.maxWidth;
-    final viewportHeight = constraints.maxHeight;
-    if (!constraints.hasBoundedWidth ||
-        !constraints.hasBoundedHeight ||
-        !viewportWidth.isFinite ||
-        !viewportHeight.isFinite ||
-        viewportWidth <= 0 ||
-        viewportHeight <= 0 ||
-        !childSize.width.isFinite ||
-        !childSize.height.isFinite ||
-        childSize.width <= 0 ||
-        childSize.height <= 0) {
-      return;
-    }
-
-    final scrollDelta = event.scrollDelta.dy;
-    if (!scrollDelta.isFinite || scrollDelta == 0) return;
-
-    final containedScale = math.min(
-      viewportWidth / childSize.width,
-      viewportHeight / childSize.height,
-    );
-    final coveredScale = math.max(
-      viewportWidth / childSize.width,
-      viewportHeight / childSize.height,
-    );
-    final minScale = containedScale * _minZoomScaleMultiplier;
-    final maxScale = math.max(minScale, coveredScale * _maxZoomScaleMultiplier);
-
-    final rawScale = _photoViewController.scale ?? containedScale;
-    final currentPosition = _photoViewController.position;
-    if (!rawScale.isFinite ||
-        rawScale <= 0 ||
-        !currentPosition.dx.isFinite ||
-        !currentPosition.dy.isFinite ||
-        !event.localPosition.dx.isFinite ||
-        !event.localPosition.dy.isFinite) {
-      return;
-    }
-
-    final zoomFactor = scrollDelta > 0 ? 0.9 : 1.1;
-    final newScale = (rawScale * zoomFactor).clamp(minScale, maxScale);
-    if (!newScale.isFinite || (newScale - rawScale).abs() < 0.0001) return;
-
-    final viewportCenter = Offset(viewportWidth / 2, viewportHeight / 2);
-    final cursorPosition = event.localPosition - viewportCenter;
-    final scaleRatio = newScale / rawScale;
-    final newPosition =
-        cursorPosition * (1 - scaleRatio) + currentPosition * scaleRatio;
-    if (!newPosition.dx.isFinite || !newPosition.dy.isFinite) return;
-
-    _photoViewController.updateMultiple(
-      scale: newScale,
-      position: newPosition,
-    );
-  }
-
   Widget _buildMapPreview() {
     return ClipRect(
       child: LayoutBuilder(
@@ -470,18 +400,13 @@ class _AreaAutoTagPreviewScreenState
           }
           final imageBounds = computeAreaPreviewImageBounds(
               constraints.maxWidth, constraints.maxHeight);
-          if (!imageBounds.width.isFinite ||
-              !imageBounds.height.isFinite ||
-              imageBounds.width <= 0 ||
-              imageBounds.height <= 0) {
+          if (!isValidSquareImageBounds(imageBounds)) {
             _photoViewDetached = true;
             return const ColoredBox(color: Colors.black);
           }
           if (_photoViewDetached) {
             _photoViewDetached = false;
-            // 重挂前复位控制器并同步 prevValue，避免 PhotoView 首帧沿用旧缩放
-            _photoViewController.reset();
-            _photoViewController.prevValue = _photoViewController.value;
+            resetPhotoViewOnReattach(_photoViewController);
           }
           final childSize = Size(imageBounds.width, imageBounds.height);
           // child 已由 PhotoView 紧约束为 childSize 并居中，内部绘制与标点零偏移对齐
@@ -494,7 +419,14 @@ class _AreaAutoTagPreviewScreenState
           return Listener(
             onPointerSignal: (event) {
               if (event is PointerScrollEvent) {
-                _handleMouseWheelZoom(event, constraints, childSize);
+                handlePhotoViewWheelZoom(
+                  _photoViewController,
+                  event,
+                  Size(constraints.maxWidth, constraints.maxHeight),
+                  minScaleMultiplier: _minZoomScaleMultiplier,
+                  maxScaleMultiplier: _maxZoomScaleMultiplier,
+                  childSize: childSize,
+                );
               }
             },
             child: PhotoView.customChild(
@@ -508,7 +440,16 @@ class _AreaAutoTagPreviewScreenState
               backgroundDecoration: const BoxDecoration(color: Colors.black),
               child: Stack(
                 children: [
-                  _buildLayerImage(childSize),
+                  ContainedLayerImage(
+                    path: _layer!.assetPath,
+                    underlayPath: resolveDualFloorUnderlayPath(
+                      enabled: ref.watch(showUpperFloorOnLowerProvider),
+                      currentLayer: _layer,
+                      knownLayers: _availableLayers,
+                    ),
+                    width: childSize.width,
+                    height: childSize.height,
+                  ),
                   ..._strokeGroups.map(
                     (strokes) => Positioned.fill(
                       child: IgnorePointer(
@@ -529,23 +470,6 @@ class _AreaAutoTagPreviewScreenState
           );
         },
       ),
-    );
-  }
-
-  Widget _buildLayerImage(Size childSize) {
-    final fallback = Container(
-      width: childSize.width,
-      height: childSize.height,
-      color: Colors.black,
-    );
-    final provider = imageProviderFromPath(_layer!.assetPath);
-    if (provider == null) return fallback;
-    return Image(
-      image: provider,
-      width: childSize.width,
-      height: childSize.height,
-      fit: BoxFit.contain,
-      errorBuilder: (_, __, ___) => fallback,
     );
   }
 
@@ -578,21 +502,10 @@ class _AreaAutoTagPreviewScreenState
       }
 
       if (_showOnlyMatched && !matched) continue;
-      if (!x.isFinite ||
-          !y.isFinite ||
-          !imageBounds.width.isFinite ||
-          !imageBounds.height.isFinite ||
-          !imageBounds.offsetX.isFinite ||
-          !imageBounds.offsetY.isFinite ||
-          imageBounds.width <= 0 ||
-          imageBounds.height <= 0) {
-        continue;
-      }
-      final safeX = x.clamp(-1.0, 2.0);
-      final safeY = y.clamp(-1.0, 2.0);
-      final left = imageBounds.offsetX + safeX * imageBounds.width - markerSize / 2;
-      final top = imageBounds.offsetY + safeY * imageBounds.height - markerSize / 2;
-      if (!left.isFinite || !top.isFinite) continue;
+      final center = resolveFiniteSquareCanvasPoint(x, y, imageBounds);
+      if (center == null) continue;
+      final left = center.dx - markerSize / 2;
+      final top = center.dy - markerSize / 2;
       final color = matched ? Colors.greenAccent : Colors.white54;
       widgets.add(Positioned(
         left: left,

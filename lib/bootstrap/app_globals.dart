@@ -17,10 +17,10 @@ void sendOverlayCommand(String command, [Map<String, dynamic>? args]) {
   globalOverlayServer?.sendCommand(command, args);
 }
 
-void setOverlayActiveMap(GameMap map, MapLayer layer) {
-  globalOverlayServer?.setActiveMap(map, layer);
+void setOverlayActiveMap(GameMap map, MapLayer layer, {Object? owner}) {
+  globalOverlayServer?.setActiveMap(map, layer, owner: owner);
 }
 
-void clearOverlayActiveMap() {
-  globalOverlayServer?.clearActiveMap();
+void clearOverlayActiveMap({Object? owner}) {
+  globalOverlayServer?.clearActiveMap(owner: owner);
 }

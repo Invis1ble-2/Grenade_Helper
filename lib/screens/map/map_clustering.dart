@@ -1,18 +1,14 @@
 import 'dart:math' as math;
 
-import 'package:flutter/widgets.dart';
+import 'package:flutter/material.dart';
 import 'package:isar_community/isar.dart';
 
 import '../../models.dart';
 import '../../spawn_point_data.dart';
+import '../../utils/map_canvas_geometry.dart';
 import '../area_draw/area_draw_models.dart';
 
-typedef MapImageBounds = ({
-  double width,
-  double height,
-  double offsetX,
-  double offsetY,
-});
+typedef MapImageBounds = SquareImageBounds;
 
 typedef MapVisibleRatioRect = ({
   double left,
@@ -63,34 +59,20 @@ class GrenadeCluster {
 
 const double _kClusterSafeCoordLimit = 10.0;
 
-// 校验地图图像容器边界是否有效且有限
-bool isValidMapImageBounds(MapImageBounds bounds) {
-  return bounds.width.isFinite &&
-      bounds.height.isFinite &&
-      bounds.offsetX.isFinite &&
-      bounds.offsetY.isFinite &&
-      bounds.width > 0 &&
-      bounds.height > 0;
-}
+Color mapTeamColor(int team) => switch (team) {
+      TeamType.ct => Colors.blueAccent,
+      TeamType.t => Colors.amber,
+      _ => Colors.white,
+    };
 
-// 将归一化比值坐标安全钳制并转换为有限画布坐标
-Offset? resolveFiniteMapCanvasPoint(
-  double xRatio,
-  double yRatio,
-  MapImageBounds imageBounds, {
-  double minRatio = -1.0,
-  double maxRatio = 2.0,
-}) {
-  if (!xRatio.isFinite || !yRatio.isFinite || !isValidMapImageBounds(imageBounds)) {
-    return null;
-  }
-  final safeX = xRatio.clamp(minRatio, maxRatio);
-  final safeY = yRatio.clamp(minRatio, maxRatio);
-  final cx = imageBounds.offsetX + safeX * imageBounds.width;
-  final cy = imageBounds.offsetY + safeY * imageBounds.height;
-  if (!cx.isFinite || !cy.isFinite) return null;
-  return Offset(cx, cy);
-}
+Color mapTypeColor(int type) => switch (type) {
+      GrenadeType.smoke => Colors.white,
+      GrenadeType.flash => Colors.yellow,
+      GrenadeType.molotov => Colors.red,
+      GrenadeType.he => Colors.green,
+      GrenadeType.wallbang => Colors.cyan,
+      _ => Colors.white,
+    };
 
 List<GrenadeCluster> _clusterGrenadesByPoint(
   List<Grenade> grenades, {
@@ -128,10 +110,8 @@ List<GrenadeCluster> _clusterGrenadesByPoint(
 
   for (var i = 0; i < points.length; i++) {
     final p = points[i];
-    final safeX =
-        p.x.clamp(-_kClusterSafeCoordLimit, _kClusterSafeCoordLimit);
-    final safeY =
-        p.y.clamp(-_kClusterSafeCoordLimit, _kClusterSafeCoordLimit);
+    final safeX = p.x.clamp(-_kClusterSafeCoordLimit, _kClusterSafeCoordLimit);
+    final safeY = p.y.clamp(-_kClusterSafeCoordLimit, _kClusterSafeCoordLimit);
     final cx = (safeX / cellSize).floor();
     final cy = (safeY / cellSize).floor();
     cellXs[i] = cx;
@@ -325,36 +305,8 @@ bool shouldUseDenseMarkerStyle({
 MapImageBounds computeMapImageBounds(
   double containerWidth,
   double containerHeight,
-) {
-  if (!containerWidth.isFinite ||
-      !containerHeight.isFinite ||
-      containerWidth <= 0 ||
-      containerHeight <= 0) {
-    return (width: 0.0, height: 0.0, offsetX: 0.0, offsetY: 0.0);
-  }
-  const double imageAspectRatio = 1.0;
-  final double containerAspectRatio = containerWidth / containerHeight;
-
-  if (containerAspectRatio > imageAspectRatio) {
-    final imageHeight = containerHeight;
-    final imageWidth = containerHeight * imageAspectRatio;
-    return (
-      width: imageWidth,
-      height: imageHeight,
-      offsetX: (containerWidth - imageWidth) / 2,
-      offsetY: 0.0,
-    );
-  } else {
-    final imageWidth = containerWidth;
-    final imageHeight = containerWidth / imageAspectRatio;
-    return (
-      width: imageWidth,
-      height: imageHeight,
-      offsetX: 0.0,
-      offsetY: (containerHeight - imageHeight) / 2,
-    );
-  }
-}
+) =>
+    computeSquareImageBounds(containerWidth, containerHeight);
 
 MapVisibleRatioRect computeVisibleImageRatioRect({
   required BoxConstraints constraints,
@@ -364,7 +316,7 @@ MapVisibleRatioRect computeVisibleImageRatioRect({
 }) {
   if (!constraints.maxWidth.isFinite ||
       !constraints.maxHeight.isFinite ||
-      !isValidMapImageBounds(imageBounds)) {
+      !isValidSquareImageBounds(imageBounds)) {
     return (left: 0.0, top: 0.0, right: 1.0, bottom: 1.0);
   }
   final safeScale = (!scale.isFinite || scale <= 0) ? 1.0 : scale;

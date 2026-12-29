@@ -54,20 +54,6 @@ List<GrenadeCluster> _excludeMovingMembers(
   return result;
 }
 
-List<GrenadeCluster> _excludeMovingImpactMembers(
-  List<GrenadeCluster> clusters,
-  GrenadeCluster activeCluster,
-) {
-  return _excludeMovingMembers(clusters, activeCluster, useImpactCoords: true);
-}
-
-List<GrenadeCluster> _excludeMovingThrowMembers(
-  List<GrenadeCluster> clusters,
-  GrenadeCluster movingCluster,
-) {
-  return _excludeMovingMembers(clusters, movingCluster, useImpactCoords: false);
-}
-
 List<Widget> buildMapMarkerOverlayWidgets({
   required BuildContext context,
   required List<Grenade> list,
@@ -119,15 +105,7 @@ List<Widget> buildMapMarkerOverlayWidgets({
   }) setBatchState,
 }) {
   bool isThrowPointVisible(Grenade g) {
-    if (hasValidImpactPoint(g) &&
-        isZeroLengthPointPair(
-          g.xRatio,
-          g.yRatio,
-          g.impactXRatio!,
-          g.impactYRatio!,
-        )) {
-      return false;
-    }
+    if (isUnsetThrowImpactPlaceholder(g)) return false;
     return isRatioPointVisible(
       g.xRatio,
       g.yRatio,
@@ -198,6 +176,46 @@ List<Widget> buildMapMarkerOverlayWidgets({
   final activeImpactCluster = draggingImpactCluster ?? joystickImpactCluster;
   final activeThrowCluster = draggingCluster ?? joystickCluster;
 
+  void addBatchedClusterLayer({
+    required List<GrenadeCluster> paintClusters,
+    required List<GrenadeCluster> tapClusters,
+    required List<GrenadeCluster> statePaintClusters,
+    required bool clustersAreImpact,
+    required bool denseStyle,
+    required GrenadeCluster? activeCluster,
+    required CustomPainter painter,
+    required Widget Function(GrenadeCluster cluster, bool denseStyle)
+        buildActiveWidget,
+  }) {
+    setBatchState(
+      tapClusters: tapClusters,
+      paintClusters: statePaintClusters,
+      enableHitTest: tapClusters.isNotEmpty,
+      clustersAreImpact: clustersAreImpact,
+    );
+    if (paintClusters.isNotEmpty) {
+      widgets.add(
+        Positioned.fill(
+          child: IgnorePointer(
+            child: RepaintBoundary(child: CustomPaint(painter: painter)),
+          ),
+        ),
+      );
+    }
+    if (activeCluster != null) {
+      widgets.add(
+        ValueListenableBuilder<int>(
+          valueListenable: batchedDragVisualTick,
+          builder: (_, __, ___) => buildActiveWidget(activeCluster, denseStyle),
+        ),
+      );
+    }
+  }
+
+  final unmodifiableTypePictures =
+      Map<int, PictureInfo>.unmodifiable(grenadeTypePictures);
+  final textDirection = Directionality.of(context);
+
   if (isImpactMode) {
     final impactClusters = getImpactClusters(
       list,
@@ -219,57 +237,37 @@ List<Widget> buildMapMarkerOverlayWidgets({
               marginY: pointCullMarginY,
             ))
         .toList(growable: false);
-    final useBatchImpactClusterPainter =
-        selectedClusterForImpact == null && isImpactMode;
 
-    if (useBatchImpactClusterPainter) {
+    if (selectedClusterForImpact == null) {
       final impactClustersForBatch = (isBatchedClusterLongPressDragActive &&
               activeImpactCluster != null &&
               frozenImpactBatchClusters != null)
           ? frozenImpactBatchClusters
           : (activeImpactCluster == null
               ? visibleImpactClusters
-              : _excludeMovingImpactMembers(
+              : _excludeMovingMembers(
                   visibleImpactClusters,
                   activeImpactCluster,
+                  useImpactCoords: true,
                 ));
-      setBatchState(
+      addBatchedClusterLayer(
+        paintClusters: impactClustersForBatch,
         tapClusters: impactClustersForBatch,
-        paintClusters: const [],
-        enableHitTest: impactClustersForBatch.isNotEmpty,
+        statePaintClusters: const [],
         clustersAreImpact: true,
+        denseStyle: denseMarkerStyle,
+        activeCluster: activeImpactCluster,
+        painter: ImpactClusterBatchPainter(
+          clusters: impactClustersForBatch,
+          imageBounds: imageBounds,
+          markerScale: markerScale,
+          denseStyle: denseMarkerStyle,
+          textDirection: textDirection,
+          typePictures: unmodifiableTypePictures,
+          useLegacy: useLegacyMarkers,
+        ),
+        buildActiveWidget: buildImpactClusterWidget,
       );
-      if (impactClustersForBatch.isNotEmpty) {
-        widgets.add(
-          Positioned.fill(
-            child: IgnorePointer(
-              child: RepaintBoundary(
-                child: CustomPaint(
-                  painter: ImpactClusterBatchPainter(
-                    clusters: impactClustersForBatch,
-                    imageBounds: imageBounds,
-                    markerScale: markerScale,
-                    denseStyle: denseMarkerStyle,
-                    textDirection: Directionality.of(context),
-                    typePictures:
-                        Map<int, PictureInfo>.unmodifiable(grenadeTypePictures),
-                    useLegacy: useLegacyMarkers,
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
-      }
-      if (activeImpactCluster != null) {
-        widgets.add(
-          ValueListenableBuilder<int>(
-            valueListenable: batchedDragVisualTick,
-            builder: (_, __, ___) =>
-                buildImpactClusterWidget(activeImpactCluster, denseMarkerStyle),
-          ),
-        );
-      }
     } else {
       widgets.addAll(visibleImpactClusters
           .map((c) => buildImpactClusterWidget(c, denseMarkerStyle)));
@@ -318,68 +316,49 @@ List<Widget> buildMapMarkerOverlayWidgets({
         .toList(growable: false);
     final visibleSpawnClusters = activeThrowCluster == null
         ? rawVisibleSpawnClusters
-        : _excludeMovingThrowMembers(
+        : _excludeMovingMembers(
             rawVisibleSpawnClusters,
             activeThrowCluster,
+            useImpactCoords: false,
           );
     final denseMarkerStyle = shouldUseDenseMarkerStyle(
       grenadeCount: list.length,
       clusterCount: cachedClusters.length,
     );
-    final useBatchClusterPainter =
-        selectedClusterForImpact == null && !isImpactMode;
 
-    if (useBatchClusterPainter) {
+    if (selectedClusterForImpact == null) {
       final throwClustersForBatch = (isBatchedClusterLongPressDragActive &&
               activeThrowCluster != null &&
               frozenThrowBatchClusters != null)
           ? frozenThrowBatchClusters
           : (activeThrowCluster == null
               ? visibleClustersInViewport
-              : _excludeMovingThrowMembers(
+              : _excludeMovingMembers(
                   visibleClustersInViewport,
                   activeThrowCluster,
+                  useImpactCoords: false,
                 ));
       final tapClusters = visibleSpawnClusters.isEmpty
           ? throwClustersForBatch
           : [...throwClustersForBatch, ...visibleSpawnClusters];
-      setBatchState(
-        tapClusters: tapClusters,
+      addBatchedClusterLayer(
         paintClusters: throwClustersForBatch,
-        enableHitTest: tapClusters.isNotEmpty,
+        tapClusters: tapClusters,
+        statePaintClusters: throwClustersForBatch,
         clustersAreImpact: false,
+        denseStyle: denseMarkerStyle,
+        activeCluster: activeThrowCluster,
+        painter: ClusterBatchPainter(
+          clusters: throwClustersForBatch,
+          imageBounds: imageBounds,
+          markerScale: markerScale,
+          denseStyle: denseMarkerStyle,
+          textDirection: textDirection,
+          typePictures: unmodifiableTypePictures,
+          useLegacy: useLegacyMarkers,
+        ),
+        buildActiveWidget: buildThrowClusterWidget,
       );
-      if (throwClustersForBatch.isNotEmpty) {
-        widgets.add(
-          Positioned.fill(
-            child: IgnorePointer(
-              child: RepaintBoundary(
-                child: CustomPaint(
-                  painter: ClusterBatchPainter(
-                    clusters: throwClustersForBatch,
-                    imageBounds: imageBounds,
-                    markerScale: markerScale,
-                    denseStyle: denseMarkerStyle,
-                    textDirection: Directionality.of(context),
-                    typePictures:
-                        Map<int, PictureInfo>.unmodifiable(grenadeTypePictures),
-                    useLegacy: useLegacyMarkers,
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
-      }
-      if (activeThrowCluster != null) {
-        widgets.add(
-          ValueListenableBuilder<int>(
-            valueListenable: batchedDragVisualTick,
-            builder: (_, __, ___) =>
-                buildThrowClusterWidget(activeThrowCluster, denseMarkerStyle),
-          ),
-        );
-      }
     } else {
       widgets.addAll(visibleClustersInViewport
           .map((c) => buildThrowClusterWidget(c, denseMarkerStyle)));

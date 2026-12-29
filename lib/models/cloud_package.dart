@@ -1,5 +1,15 @@
 import 'package:flutter/foundation.dart';
 
+// 校验并返回去首尾空白的合法 http/https URL，非法返回 null
+String? tryNormalizeHttpUrl(dynamic value) {
+  if (value is! String) return null;
+  final trimmed = value.trim();
+  if (trimmed.isEmpty) return null;
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null || uri.host.isEmpty) return null;
+  return (uri.scheme == 'http' || uri.scheme == 'https') ? trimmed : null;
+}
+
 /// 云端道具包模型
 @immutable
 class CloudPackage {
@@ -39,29 +49,26 @@ class CloudPackage {
 
   static CloudPackage? tryFromJson(dynamic raw) {
     if (raw is! Map) return null;
-    final json = Map<String, dynamic>.from(raw);
-    final id = _readNonEmptyString(json['id']);
-    final name = _readNonEmptyString(json['name']);
-    final url = _readValidHttpUrl(json['url']);
+    final id = _readNonEmptyString(raw['id']);
+    final name = _readNonEmptyString(raw['name']);
+    final url = tryNormalizeHttpUrl(raw['url']);
     if (id == null || name == null || url == null) return null;
 
     return CloudPackage(
       id: id,
       name: name,
-      description: _readStringOrDefault(json['description'], ''),
-      author: _readStringOrDefault(json['author'], '未知'),
-      map: _readTrimmedNullableString(json['map']),
-      version: _readStringOrDefault(json['version'], '1.0.0'),
-      updated: _readStringOrDefault(json['updated'], ''),
+      description: _readStringOrDefault(raw['description'], ''),
+      author: _readStringOrDefault(raw['author'], '未知'),
+      map: _readTrimmedNullableString(raw['map']),
+      version: _readStringOrDefault(raw['version'], '1.0.0'),
+      updated: _readStringOrDefault(raw['updated'], ''),
       url: url,
-      cdnUrl: _readValidHttpUrl(json['cdnUrl']),
+      cdnUrl: tryNormalizeHttpUrl(raw['cdnUrl']),
     );
   }
 
-  static String? _readNonEmptyString(dynamic value) {
-    if (value is! String) return null;
-    return value.trim().isEmpty ? null : value;
-  }
+  static String? _readNonEmptyString(dynamic value) =>
+      _readTrimmedNullableString(value) == null ? null : value as String;
 
   static String _readStringOrDefault(dynamic value, String defaultValue) {
     return value is String ? value : defaultValue;
@@ -73,26 +80,15 @@ class CloudPackage {
     return trimmed.isEmpty ? null : trimmed;
   }
 
-  static String? _readValidHttpUrl(dynamic value) {
-    if (value is! String) return null;
-    final trimmed = value.trim();
-    if (trimmed.isEmpty) return null;
-    final uri = Uri.tryParse(trimmed);
-    if (uri == null || uri.host.isEmpty) return null;
-    final scheme = uri.scheme.toLowerCase();
-    if (scheme != 'http' && scheme != 'https') return null;
-    return trimmed;
-  }
-
   /// 启用加速且存在有效 CDN 链接时优先返回加速地址
   String getDownloadUrl(bool useCDN) {
     if (useCDN) {
-      final candidate = _readValidHttpUrl(cdnUrl);
+      final candidate = tryNormalizeHttpUrl(cdnUrl);
       if (candidate != null) {
         return candidate;
       }
     }
-    return _readValidHttpUrl(url) ?? url.trim();
+    return tryNormalizeHttpUrl(url) ?? url.trim();
   }
 
   Map<String, dynamic> toJson() => {
@@ -128,26 +124,21 @@ class CloudPackageIndex {
   factory CloudPackageIndex.fromJson(Map<String, dynamic> json) {
     final rawSources = json['sources'];
     final rawPackages = json['packages'];
-    final sources = <String>[];
-    if (rawSources is List) {
-      for (final item in rawSources) {
-        if (item is String) sources.add(item);
-      }
-    }
-    final packages = <CloudPackage>[];
-    if (rawPackages is List) {
-      for (final item in rawPackages) {
-        final pkg = CloudPackage.tryFromJson(item);
-        if (pkg != null) packages.add(pkg);
-      }
-    }
     final rawVersion = json['version'];
     final rawUpdated = json['updated'];
     return CloudPackageIndex(
       version: rawVersion is num ? rawVersion.toInt() : 1,
       updated: rawUpdated is String ? rawUpdated : null,
-      sources: List<String>.unmodifiable(sources),
-      packages: List<CloudPackage>.unmodifiable(packages),
+      sources: rawSources is List
+          ? List<String>.unmodifiable(rawSources.whereType<String>())
+          : const [],
+      packages: rawPackages is List
+          ? List<CloudPackage>.unmodifiable(
+              rawPackages
+                  .map(CloudPackage.tryFromJson)
+                  .whereType<CloudPackage>(),
+            )
+          : const [],
     );
   }
 }

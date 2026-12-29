@@ -2,8 +2,37 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 
+import '../../models/overlay_snapshot.dart';
 import '../../services/settings_service.dart';
 import 'overlay_hotkey_helper.dart';
+
+/// 解析当前道具索引对应的步骤，越界时按需回退到首个步骤。
+OverlayStepItem? resolveOverlayCurrentStep(
+  OverlayGrenadeItem? grenade,
+  int currentStepIndex, {
+  bool fallbackToFirst = false,
+}) {
+  final steps = grenade?.steps;
+  if (steps == null || steps.isEmpty) return null;
+  if (currentStepIndex >= 0 && currentStepIndex < steps.length) {
+    return steps[currentStepIndex];
+  }
+  return fallbackToFirst ? steps.first : null;
+}
+
+/// 格式化当前步骤标题与序号进度文案。
+String formatOverlayStepProgress(
+  OverlayGrenadeItem? grenade,
+  int currentStepIndex,
+) {
+  final steps = grenade?.steps ?? const <OverlayStepItem>[];
+  final title =
+      (resolveOverlayCurrentStep(grenade, currentStepIndex)?.title ?? '')
+          .trim();
+  final label = title.isEmpty ? '步骤' : title;
+  final stepNumber = steps.isEmpty ? 0 : currentStepIndex + 1;
+  return '$label $stepNumber/${steps.length}';
+}
 
 /// 悬浮窗标题栏及全屏预览共享的图标按钮。
 class OverlayWindowButton extends StatelessWidget {
@@ -42,29 +71,15 @@ String buildOverlayHotkeySummaryText(
   Map<HotkeyAction, HotkeyConfig> hotkeys, {
   required bool includeFilterKeys,
 }) {
-  final navUpKey = overlayHotkeyLabel(hotkeys, HotkeyAction.navigateUp);
-  final navDownKey = overlayHotkeyLabel(hotkeys, HotkeyAction.navigateDown);
-  final navLeftKey = overlayHotkeyLabel(hotkeys, HotkeyAction.navigateLeft);
-  final navRightKey = overlayHotkeyLabel(hotkeys, HotkeyAction.navigateRight);
-  final prevGrenadeKey = overlayHotkeyLabel(hotkeys, HotkeyAction.prevGrenade);
-  final nextGrenadeKey = overlayHotkeyLabel(hotkeys, HotkeyAction.nextGrenade);
-  final prevStepKey = overlayHotkeyLabel(hotkeys, HotkeyAction.prevStep);
-  final nextStepKey = overlayHotkeyLabel(hotkeys, HotkeyAction.nextStep);
-  final scrollUpKey = overlayHotkeyLabel(hotkeys, HotkeyAction.scrollUp);
-  final scrollDownKey = overlayHotkeyLabel(hotkeys, HotkeyAction.scrollDown);
-  final fullscreenKey = overlayHotkeyLabel(
-    hotkeys,
-    HotkeyAction.toggleMediaFullscreenPreview,
-  );
-
-  if (!includeFilterKeys) {
-    return '$navUpKey$navLeftKey$navDownKey$navRightKey 导航 | $prevGrenadeKey/$nextGrenadeKey 道具 | $prevStepKey/$nextStepKey 步骤 | $scrollUpKey/$scrollDownKey 滚动 | $fullscreenKey 全屏';
-  }
-
-  final smokeKey = overlayHotkeyLabel(hotkeys, HotkeyAction.toggleSmoke);
-  final flashKey = overlayHotkeyLabel(hotkeys, HotkeyAction.toggleFlash);
-  final molotovKey = overlayHotkeyLabel(hotkeys, HotkeyAction.toggleMolotov);
-  final heKey = overlayHotkeyLabel(hotkeys, HotkeyAction.toggleHE);
-  final wallbangKey = overlayHotkeyLabel(hotkeys, HotkeyAction.toggleWallbang);
-  return '$navUpKey$navLeftKey$navDownKey$navRightKey 导航 | $smokeKey/$flashKey/$molotovKey/$heKey/$wallbangKey 过滤 | $prevGrenadeKey/$nextGrenadeKey 道具 | $prevStepKey/$nextStepKey 步骤 | $scrollUpKey/$scrollDownKey 滚动 | $fullscreenKey 全屏';
+  String label(HotkeyAction action) => overlayHotkeyLabel(hotkeys, action);
+  final navPart =
+      '${label(HotkeyAction.navigateUp)}${label(HotkeyAction.navigateLeft)}${label(HotkeyAction.navigateDown)}${label(HotkeyAction.navigateRight)} 导航';
+  final filterPart = includeFilterKeys
+      ? ' | ${label(HotkeyAction.toggleSmoke)}/${label(HotkeyAction.toggleFlash)}/${label(HotkeyAction.toggleMolotov)}/${label(HotkeyAction.toggleHE)}/${label(HotkeyAction.toggleWallbang)} 过滤'
+      : '';
+  return '$navPart$filterPart | '
+      '${label(HotkeyAction.prevGrenade)}/${label(HotkeyAction.nextGrenade)} 道具 | '
+      '${label(HotkeyAction.prevStep)}/${label(HotkeyAction.nextStep)} 步骤 | '
+      '${label(HotkeyAction.scrollUp)}/${label(HotkeyAction.scrollDown)} 滚动 | '
+      '${label(HotkeyAction.toggleMediaFullscreenPreview)} 全屏';
 }

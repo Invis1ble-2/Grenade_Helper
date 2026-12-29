@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../services/settings_service.dart';
 import '../theme/app_design_system.dart';
+import '../utils/dialog_route_guards.dart';
 import 'about_screen.dart';
 import 'data_transfer_hub_screen.dart';
 import 'home_screen.dart';
@@ -29,20 +30,15 @@ class AppShell extends StatefulWidget {
 
 class _AppShellState extends State<AppShell> {
   final GlobalKey _stackKey = GlobalKey();
+  final RouteContextLock _aboutLock = RouteContextLock();
   int _index = 0;
-  bool _isOpeningAbout = false;
 
-  Future<void> _openAboutScreen() async {
-    if (_isOpeningAbout || !mounted) return;
-    if (!(ModalRoute.of(context)?.isCurrent ?? true)) return;
-    _isOpeningAbout = true;
-    try {
+  Future<void> _openAboutScreen() {
+    return _aboutLock.run(context, () async {
       await Navigator.of(context).push(
         MaterialPageRoute(builder: (_) => const AboutScreen()),
       );
-    } finally {
-      _isOpeningAbout = false;
-    }
+    });
   }
 
   List<Widget> get _pages => [
@@ -63,47 +59,36 @@ class _AppShellState extends State<AppShell> {
     final content =
         IndexedStack(key: _stackKey, index: _index, children: _pages);
 
-    if (mobile) {
-      return Scaffold(
-        extendBody: true,
-        body: Stack(
-          fit: StackFit.expand,
-          children: [
-            const Positioned.fill(
-              child: ShellPanningBackground(),
-            ),
-            content,
-          ],
-        ),
-        bottomNavigationBar: LiquidGlassNavigationBar(
-          selectedIndex: _index,
-          onDestinationSelected: (value) => setState(() => _index = value),
-        ),
-      );
-    }
-
     return Scaffold(
+      extendBody: mobile,
       body: Stack(
         fit: StackFit.expand,
         children: [
-          const Positioned.fill(
-            child: ShellPanningBackground(),
-          ),
-          Row(
-            children: [
-              DesktopNavigationRail(
-                selectedIndex: _index,
-                expanded: expanded,
-                onDestinationSelected: (value) =>
-                    setState(() => _index = value),
-                onOpenAbout: _openAboutScreen,
-              ),
-              VerticalDivider(width: 1, color: context.appTheme.subtleBorder),
-              Expanded(child: content),
-            ],
-          ),
+          const Positioned.fill(child: ShellPanningBackground()),
+          if (mobile)
+            content
+          else
+            Row(
+              children: [
+                DesktopNavigationRail(
+                  selectedIndex: _index,
+                  expanded: expanded,
+                  onDestinationSelected: (value) =>
+                      setState(() => _index = value),
+                  onOpenAbout: _openAboutScreen,
+                ),
+                VerticalDivider(width: 1, color: context.appTheme.subtleBorder),
+                Expanded(child: content),
+              ],
+            ),
         ],
       ),
+      bottomNavigationBar: mobile
+          ? LiquidGlassNavigationBar(
+              selectedIndex: _index,
+              onDestinationSelected: (value) => setState(() => _index = value),
+            )
+          : null,
     );
   }
 }

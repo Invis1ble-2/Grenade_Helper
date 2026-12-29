@@ -7,6 +7,8 @@ import '../providers.dart';
 import '../services/cloud_package_service.dart';
 import '../services/data/package_sync_helpers.dart';
 import '../services/data_service.dart';
+import '../utils/dialog_route_guards.dart';
+import '../widgets/responsive_scale_box.dart';
 import 'import_preview_screen.dart';
 
 /// 在线云端道具库页面
@@ -28,12 +30,21 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
   final Map<String, ({String url, String taskKey, int token})>
       _activeDownloads = {};
   final Map<String, int> _latestDownloadTokenById = {};
-  int _downloadTokenSeq = 0;
+  static int _downloadTokenSeq = 0;
   final Map<String, String?> _lastImportedDates = {};
   final Map<String, double> _downloadProgress = {};
   final TextEditingController _searchController = TextEditingController();
   String _searchQuery = '';
   int _loadRequestId = 0;
+
+  bool get _hasBusyTask => _downloadingIds.isNotEmpty || _isOpeningPreview;
+
+  bool _canAct(BuildContext context) => !_hasBusyTask && context.isCurrentRoute;
+
+  void _clearDownloadState(String pkgId) {
+    _downloadingIds.remove(pkgId);
+    _downloadProgress.remove(pkgId);
+  }
 
   @override
   void initState() {
@@ -85,11 +96,7 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
   }
 
   Future<void> _downloadAndImport(CloudPackage pkg) async {
-    if (_downloadingIds.isNotEmpty ||
-        _isOpeningPreview ||
-        !(ModalRoute.of(context)?.isCurrent ?? true)) {
-      return;
-    }
+    if (!_canAct(context)) return;
     final downloadUrl = pkg.getDownloadUrl(CloudPackageService.isUsingCDN);
     final token = ++_downloadTokenSeq;
     final taskKey = '${pkg.id}#$token';
@@ -133,14 +140,17 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
         return;
       }
 
-      if (_isOpeningPreview || !(ModalRoute.of(context)?.isCurrent ?? true)) {
+      if (_isOpeningPreview || !context.isCurrentRoute) {
         await CloudPackageService.cleanupDownloadedFile(filePath);
         return;
       }
 
       String? result;
       PackagePreviewResult? postPreview;
-      setState(() => _isOpeningPreview = true);
+      setState(() {
+        _isOpeningPreview = true;
+        _clearDownloadState(pkg.id);
+      });
       try {
         result = await Navigator.push<String>(
           context,
@@ -157,12 +167,12 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
           } catch (_) {}
         }
       } finally {
+        await CloudPackageService.cleanupDownloadedFile(filePath);
         if (mounted) {
           setState(() => _isOpeningPreview = false);
         } else {
           _isOpeningPreview = false;
         }
-        await CloudPackageService.cleanupDownloadedFile(filePath);
       }
 
       if (!mounted) return;
@@ -190,9 +200,7 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
           });
         }
       }
-      if (result != null &&
-          mounted &&
-          (ModalRoute.of(context)?.isCurrent ?? true)) {
+      if (result != null && mounted && context.isCurrentRoute) {
         _showMessage(result);
       }
     } catch (e) {
@@ -206,26 +214,23 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
       if (_latestDownloadTokenById[pkg.id] == token) {
         _latestDownloadTokenById.remove(pkg.id);
         if (mounted && _downloadingIds.contains(pkg.id)) {
-          setState(() {
-            _downloadingIds.remove(pkg.id);
-            _downloadProgress.remove(pkg.id);
-          });
+          setState(() => _clearDownloadState(pkg.id));
         }
       }
     }
   }
 
   void _cancelDownload(CloudPackage pkg) {
+    if (_isOpeningPreview || !_activeDownloads.containsKey(pkg.id)) {
+      return;
+    }
     ++_downloadTokenSeq;
     _latestDownloadTokenById.remove(pkg.id);
     final active = _activeDownloads.remove(pkg.id);
     final cancelTarget =
         active?.taskKey ?? pkg.getDownloadUrl(CloudPackageService.isUsingCDN);
     CloudPackageService.cancelDownload(cancelTarget);
-    setState(() {
-      _downloadingIds.remove(pkg.id);
-      _downloadProgress.remove(pkg.id);
-    });
+    setState(() => _clearDownloadState(pkg.id));
     _showMessage('已取消下载');
   }
 
@@ -293,54 +298,60 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
             color: isSelected ? Colors.green : Colors.transparent,
           ),
           const SizedBox(width: 8),
-          Text(label),
+          Flexible(child: Text(label)),
         ],
+      ),
+    );
+  }
+
+  Widget _buildSearchBar() {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      child: TextField(
+        controller: _searchController,
+        decoration: InputDecoration(
+          hintText: '搜索道具包...',
+          prefixIcon: const Icon(Icons.search, size: 20),
+          suffixIcon: _searchQuery.isNotEmpty
+              ? IconButton(
+                  icon: const Icon(Icons.clear, size: 18),
+                  onPressed: () {
+                    _searchController.clear();
+                    setState(() => _searchQuery = '');
+                  },
+                )
+              : null,
+          isDense: true,
+          contentPadding:
+              const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(20),
+            borderSide: BorderSide.none,
+          ),
+          filled: true,
+          fillColor: Theme.of(context).colorScheme.surfaceContainerHighest,
+        ),
+        onChanged: (value) => setState(() => _searchQuery = value),
       ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    final hasBusyTask = _downloadingIds.isNotEmpty || _isOpeningPreview;
-    final textScale = MediaQuery.textScalerOf(context).scale(1.0);
-    final searchBarHeight =
-        textScale <= 1.0 ? 48.0 : 48.0 + (textScale - 1.0) * 52.0;
+    final hasBusyTask = _hasBusyTask;
+    final viewportHeight = MediaQuery.sizeOf(context).height;
+    final inlineSearchBar =
+        viewportHeight < 460 && context.effectiveTextScale > 1.2;
+    final searchBarHeight = context.scaledSize(48.0, 34.0);
     return Scaffold(
       appBar: AppBar(
         title: const Text('在线道具库'),
-        bottom: PreferredSize(
-          preferredSize: Size.fromHeight(searchBarHeight),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: TextField(
-              controller: _searchController,
-              decoration: InputDecoration(
-                hintText: '搜索道具包...',
-                prefixIcon: const Icon(Icons.search, size: 20),
-                suffixIcon: _searchQuery.isNotEmpty
-                    ? IconButton(
-                        icon: const Icon(Icons.clear, size: 18),
-                        onPressed: () {
-                          _searchController.clear();
-                          setState(() => _searchQuery = '');
-                        },
-                      )
-                    : null,
-                isDense: true,
-                contentPadding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(20),
-                  borderSide: BorderSide.none,
-                ),
-                filled: true,
-                fillColor:
-                    Theme.of(context).colorScheme.surfaceContainerHighest,
+        bottom: inlineSearchBar
+            ? null
+            : PreferredSize(
+                preferredSize: Size.fromHeight(searchBarHeight),
+                child: _buildSearchBar(),
               ),
-              onChanged: (value) => setState(() => _searchQuery = value),
-            ),
-          ),
-        ),
         actions: [
           PopupMenuButton<bool>(
             enabled: !hasBusyTask,
@@ -351,11 +362,7 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
             ),
             tooltip: '切换下载源',
             onSelected: (useCDN) {
-              if (_downloadingIds.isNotEmpty ||
-                  _isOpeningPreview ||
-                  !(ModalRoute.of(context)?.isCurrent ?? true)) {
-                return;
-              }
+              if (!_canAct(context)) return;
               CloudPackageService.switchSource(useCDN);
               _loadPackages();
             },
@@ -383,7 +390,7 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
           ? const Center(child: CircularProgressIndicator())
           : _error != null
               ? _buildErrorView()
-              : _buildPackageList(),
+              : _buildPackageList(includeSearchBar: inlineSearchBar),
     );
   }
 
@@ -409,61 +416,96 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
     );
   }
 
-  Widget _buildPackageList() {
+  Widget _buildPackageList({required bool includeSearchBar}) {
     final filtered = _filteredPackages;
-    final textScale = MediaQuery.textScalerOf(context).scale(1.0);
-    final chipBarHeight =
-        textScale <= 1.0 ? 50.0 : 50.0 + (textScale - 1.0) * 52.0;
+    final chipBarHeight = context.scaledSize(50.0, 30.0);
 
-    return Column(
-      children: [
+    return CustomScrollView(
+      slivers: [
+        if (includeSearchBar) SliverToBoxAdapter(child: _buildSearchBar()),
         if (_availableMaps.length > 1)
-          Container(
-            height: chipBarHeight,
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            child: ListView.builder(
-              scrollDirection: Axis.horizontal,
-              itemCount: _availableMaps.length,
-              itemBuilder: (ctx, i) {
-                final map = _availableMaps[i];
-                final isSelected = _selectedMap == map;
-                return Padding(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
-                  child: FilterChip(
-                    label: Text(_getMapDisplayName(map)),
-                    selected: isSelected,
-                    onSelected: (_) => setState(() => _selectedMap = map),
-                    selectedColor: Colors.orange.withValues(alpha: 0.3),
-                    checkmarkColor: Colors.orange,
-                  ),
-                );
-              },
+          SliverToBoxAdapter(
+            child: Container(
+              height: chipBarHeight,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: ListView.builder(
+                scrollDirection: Axis.horizontal,
+                itemCount: _availableMaps.length,
+                itemBuilder: (ctx, i) {
+                  final map = _availableMaps[i];
+                  final isSelected = _selectedMap == map;
+                  return Padding(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+                    child: FilterChip(
+                      label: Text(_getMapDisplayName(map)),
+                      selected: isSelected,
+                      onSelected: (_) => setState(() => _selectedMap = map),
+                      selectedColor: Colors.orange.withValues(alpha: 0.3),
+                      checkmarkColor: Colors.orange,
+                    ),
+                  );
+                },
+              ),
             ),
           ),
-        Expanded(
-          child: filtered.isEmpty
-              ? const Center(
-                  child: Text('暂无道具包', style: TextStyle(color: Colors.grey)),
-                )
-              : ListView.builder(
-                  padding: const EdgeInsets.all(8),
-                  itemCount: filtered.length,
-                  itemBuilder: (ctx, i) => _buildPackageCard(filtered[i]),
-                ),
-        ),
+        if (filtered.isEmpty)
+          const SliverFillRemaining(
+            hasScrollBody: false,
+            child: Center(
+              child: Text('暂无道具包', style: TextStyle(color: Colors.grey)),
+            ),
+          )
+        else
+          SliverPadding(
+            padding: const EdgeInsets.all(8),
+            sliver: SliverList.builder(
+              itemCount: filtered.length,
+              itemBuilder: (ctx, i) => _buildPackageCard(filtered[i]),
+            ),
+          ),
       ],
     );
   }
 
   Widget _buildPackageCard(CloudPackage pkg) {
     final isDownloading = _downloadingIds.contains(pkg.id);
-    final hasBusyTask = _downloadingIds.isNotEmpty || _isOpeningPreview;
+    final hasBusyTask = _hasBusyTask;
     final lastImportedVersion = _lastImportedDates[pkg.id];
     final isUpToDate = lastImportedVersion != null &&
         CloudPackageService.compareVersion(lastImportedVersion, pkg.version) >=
             0;
     final hasUpdate = lastImportedVersion != null && !isUpToDate;
+    final isLargeScale = context.effectiveTextScale > 1.2;
+    final compactActionStyle = IconButton.styleFrom(
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      minimumSize: const Size(36, 36),
+    );
+    final updateBadge = hasUpdate
+        ? Container(
+            padding: const EdgeInsets.symmetric(
+              horizontal: 6,
+              vertical: 2,
+            ),
+            decoration: BoxDecoration(
+              color: Colors.blue,
+              borderRadius: BorderRadius.circular(4),
+            ),
+            child: const Text(
+              '有更新',
+              style: TextStyle(fontSize: 10, color: Colors.white),
+            ),
+          )
+        : null;
+    final titleText = Text(
+      pkg.name,
+      maxLines: 2,
+      overflow: TextOverflow.ellipsis,
+      style: const TextStyle(
+        fontWeight: FontWeight.bold,
+        fontSize: 15,
+      ),
+    );
 
     return Card(
       margin: const EdgeInsets.symmetric(vertical: 6),
@@ -485,34 +527,19 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          pkg.name,
-                          style: const TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 15,
-                          ),
-                        ),
-                      ),
-                      if (hasUpdate)
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.blue,
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                          child: const Text(
-                            '有更新',
-                            style: TextStyle(fontSize: 10, color: Colors.white),
-                          ),
-                        ),
+                  if (isLargeScale) ...[
+                    titleText,
+                    if (updateBadge != null) ...[
+                      const SizedBox(height: 4),
+                      updateBadge,
                     ],
-                  ),
+                  ] else
+                    Row(
+                      children: [
+                        Expanded(child: titleText),
+                        if (updateBadge != null) updateBadge,
+                      ],
+                    ),
                   const SizedBox(height: 4),
                   Text(
                     pkg.description,
@@ -562,8 +589,11 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
                   icon: const Icon(Icons.refresh, color: Colors.grey),
                   tooltip: '重新下载',
                   iconSize: 20,
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  style: compactActionStyle,
                   constraints:
-                      const BoxConstraints(minWidth: 32, minHeight: 32),
+                      const BoxConstraints(minWidth: 36, minHeight: 36),
                 ),
               IconButton(
                 onPressed: (isUpToDate || hasBusyTask)
@@ -574,6 +604,10 @@ class _CloudPackagesScreenState extends ConsumerState<CloudPackagesScreen> {
                   color: isUpToDate ? Colors.green : Colors.orange,
                 ),
                 tooltip: isUpToDate ? '已是最新' : '下载',
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                style: compactActionStyle,
+                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
               ),
             ],
           ],

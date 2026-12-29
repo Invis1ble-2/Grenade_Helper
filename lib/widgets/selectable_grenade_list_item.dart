@@ -1,8 +1,9 @@
 import 'package:flutter/material.dart';
-import 'package:isar_community/isar.dart';
 
 import '../models.dart';
+import '../utils/isar_lifecycle_guards.dart';
 import 'grenade_type_icon.dart';
+import 'responsive_scale_box.dart';
 
 /// 可多选的道具列表项卡片，用于导出与批量删除选择。
 class SelectableGrenadeListItem extends StatelessWidget {
@@ -23,38 +24,17 @@ class SelectableGrenadeListItem extends StatelessWidget {
     this.accentColor = Colors.orange,
   });
 
-  static bool _isClosedIsarError(IsarError error) =>
-      error.message.toLowerCase().contains('closed');
-
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
-    MapLayer? layer;
-    if (grenade.layer.isLoaded) {
-      layer = grenade.layer.value;
-    } else {
-      try {
-        grenade.layer.loadSync();
-        layer = grenade.layer.isLoaded ? grenade.layer.value : null;
-      } on IsarError catch (e) {
-        if (!_isClosedIsarError(e)) rethrow;
-      }
-    }
-    if (layer != null && !layer.map.isLoaded) {
-      try {
-        layer.map.loadSync();
-      } on IsarError catch (e) {
-        if (!_isClosedIsarError(e)) rethrow;
-      }
-    }
+    final (:layer, :map) = loadGrenadeLayerAndMapSync(grenade);
     final layerName = layer?.name ?? '-';
-    final mapName = (layer != null && layer.map.isLoaded)
-        ? (layer.map.value?.name ?? '-')
-        : '-';
+    final mapName = map?.name ?? '-';
     final hasImpact = hasValidImpactPoint(grenade);
     final hasWallbang = hasValidWallbangLine(grenade);
     final showPointBadge = hasImpact || hasWallbang;
     final author = grenade.author?.trim();
+    final isLargeScale = context.effectiveTextScale > 1.2;
 
     return Card(
       margin: const EdgeInsets.symmetric(vertical: 4, horizontal: 8),
@@ -79,6 +59,8 @@ class SelectableGrenadeListItem extends StatelessWidget {
                 value: selected,
                 onChanged: (value) => onChanged(value ?? false),
                 activeColor: accentColor,
+                visualDensity: VisualDensity.compact,
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
               ),
               GrenadeTypeIcon(type: grenade.type, size: 26),
               const SizedBox(width: 12),
@@ -96,7 +78,7 @@ class SelectableGrenadeListItem extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                           ),
                         ),
-                        if (showPointBadge)
+                        if (showPointBadge && !isLargeScale)
                           _ImpactBadge(isWallbang: hasWallbang),
                       ],
                     ),
@@ -104,7 +86,10 @@ class SelectableGrenadeListItem extends StatelessWidget {
                     Wrap(
                       spacing: 10,
                       runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
+                        if (showPointBadge && isLargeScale)
+                          _ImpactBadge(isWallbang: hasWallbang),
                         _MetaText(icon: Icons.map_outlined, text: mapName),
                         _MetaText(icon: Icons.layers_outlined, text: layerName),
                         if (author != null && author.isNotEmpty)
@@ -119,6 +104,13 @@ class SelectableGrenadeListItem extends StatelessWidget {
                 onPressed: onPreview,
                 icon: Icon(Icons.visibility_outlined, color: accentColor),
                 tooltip: '预览',
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(32, 32),
+                ),
               ),
             ],
           ),

@@ -4,6 +4,7 @@ import '../../models.dart';
 import '../../models/map_area.dart';
 import '../../models/tag.dart';
 import '../lan_sync/lan_sync_local_store.dart';
+import '../tag/tag_preset_resolver.dart';
 import 'data_package_models.dart';
 import 'data_sync_and_media_models.dart';
 import 'lan_sync_package_builder.dart';
@@ -14,13 +15,6 @@ class PackageConflictCollector {
   final LanSyncPackageBuilder lanSyncBuilder;
 
   PackageConflictCollector(this.isar, this.lanSyncBuilder);
-
-  Set<String>? _resolvePartialAllowedMaps(
-    PackagePreviewResult preview,
-    Set<String> selectedUniqueIds,
-  ) {
-    return resolveImportAllowedMapNames(preview, selectedUniqueIds);
-  }
 
   Future<ImportConflictBundle> collectTagConflicts(
     PackagePreviewResult preview,
@@ -33,7 +27,7 @@ class PackageConflictCollector {
     }
 
     final allowedMapNames =
-        _resolvePartialAllowedMaps(preview, selectedUniqueIds);
+        resolveImportAllowedMapNames(preview, selectedUniqueIds);
     final usedUuids = collectImportTagUuids(
       preview,
       selectedUniqueIds,
@@ -54,17 +48,9 @@ class PackageConflictCollector {
         .toSet();
     final context = await buildLocalTagContext(isar, tagMapNames);
     final allTags = await isar.tags.where().findAll();
-    final tagMapIdsByUuid = <String, Set<int>>{};
-    final protectedRoleTagsByMapId = <int, List<Tag>>{};
-    for (final tag in allTags) {
-      final uuid = tag.tagUuid.trim();
-      if (uuid.isNotEmpty) {
-        tagMapIdsByUuid.putIfAbsent(uuid, () => <int>{}).add(tag.mapId);
-      }
-      if (isProtectedBuiltinRoleTag(tag)) {
-        protectedRoleTagsByMapId.putIfAbsent(tag.mapId, () => <Tag>[]).add(tag);
-      }
-    }
+    final indexed = indexLocalTagOwnershipAndRoles(allTags);
+    final tagMapIdsByUuid = indexed.tagMapIdsByUuid;
+    final protectedRoleTagsByMapId = indexed.protectedRoleTagsByMapId;
     final conflicts = <TagConflictItem>[];
     final localTagByUuid = <String, Tag>{};
     final claimedLocalTagIds = <int>{};
@@ -74,9 +60,10 @@ class PackageConflictCollector {
     final pendingSlotSyncs = <SimulatedTagSlotUpdate>[];
     for (final shared in scopedTags) {
       final uuid = shared.tagUuid.trim();
+      final normUuid = normalizeTagUuid(uuid);
       final map = context.mapByName[shared.mapName.trim()];
       if (map == null) continue;
-      final localByUuid = context.findByMapAndUuid(map.id, uuid);
+      final localByUuid = context.findByMapAndUuid(map.id, normUuid);
       if (localByUuid == null) {
         unmatchedTags.add(shared);
         continue;
@@ -84,8 +71,8 @@ class PackageConflictCollector {
       if (localByUuid.id != Isar.autoIncrement) {
         claimedLocalTagIds.add(localByUuid.id);
       }
-      localTagByUuid[scopedTagUuidKey(shared.mapName, uuid)] = localByUuid;
-      localTagByUuid.putIfAbsent(uuid, () => localByUuid);
+      registerScopedTagMapValue(
+          localTagByUuid, shared.mapName, uuid, localByUuid);
       if (isTamperingProtectedBuiltinRoleTag(localByUuid, shared)) {
         continue;
       }
@@ -114,21 +101,28 @@ class PackageConflictCollector {
 
     for (final shared in unmatchedTags) {
       final uuid = shared.tagUuid.trim();
+      final normUuid = normalizeTagUuid(uuid);
       final map = context.mapByName[shared.mapName.trim()]!;
       final semanticKey = semanticTagKey(map.id, shared.dimension, shared.name);
       final semanticTag = context.localBySemantic[semanticKey];
       if (semanticTag != null) {
         if (isProtectedBuiltinRoleTag(semanticTag)) {
-          localTagByUuid[scopedTagUuidKey(shared.mapName, uuid)] = semanticTag;
-          localTagByUuid.putIfAbsent(uuid, () => semanticTag);
+          registerScopedTagMapValue(
+            localTagByUuid,
+            shared.mapName,
+            uuid,
+            semanticTag,
+          );
           continue;
         }
         if (claimedLocalTagIds.contains(semanticTag.id)) continue;
-        final owners = tagMapIdsByUuid[uuid];
         final canAdoptSharedUuid =
-            !(owners != null && owners.any((id) => id != map.id));
-        final contentDifferent = isTagDifferent(semanticTag, shared) ||
-            (canAdoptSharedUuid && semanticTag.tagUuid != uuid);
+            canAdoptIncomingSharedTagUuid(tagMapIdsByUuid, normUuid, map.id);
+        final contentDifferent = isSemanticTagDifferentOrAdoptable(
+          semanticTag,
+          shared,
+          canAdoptSharedUuid: canAdoptSharedUuid,
+        );
         if (requiresManualConflictResolution(
           sharedUpdatedAtMs: shared.updatedAt,
           localUpdatedAtMs: semanticTag.updatedAt.millisecondsSinceEpoch,
@@ -147,8 +141,12 @@ class PackageConflictCollector {
         shared,
       );
       if (builtinRoleTag != null) {
-        localTagByUuid[scopedTagUuidKey(shared.mapName, uuid)] = builtinRoleTag;
-        localTagByUuid.putIfAbsent(uuid, () => builtinRoleTag);
+        registerScopedTagMapValue(
+          localTagByUuid,
+          shared.mapName,
+          uuid,
+          builtinRoleTag,
+        );
       }
     }
 
@@ -169,7 +167,7 @@ class PackageConflictCollector {
     }
 
     final allowedMapNames =
-        _resolvePartialAllowedMaps(preview, selectedUniqueIds);
+        resolveImportAllowedMapNames(preview, selectedUniqueIds);
     if (allowedMapNames != null && allowedMapNames.isEmpty) {
       return const [];
     }
@@ -182,21 +180,14 @@ class PackageConflictCollector {
       return const [];
     }
 
-    final dedupedShared = <String, PackageAreaData>{};
-    for (final area in preview.areas) {
-      final mapName = area.mapName.trim();
-      final tagUuid = area.tagUuid.trim();
-      final layerName = area.layerName.trim();
-      if (mapName.isEmpty || tagUuid.isEmpty || layerName.isEmpty) continue;
-      if (!isMapNameAllowed(allowedMapNames, mapName)) continue;
-      if (!usedUuids.contains(tagUuid)) continue;
-      final key =
-          '${scopedTagUuidKey(mapName, tagUuid)}|${layerName.toLowerCase()}';
-      final previous = dedupedShared[key];
-      if (previous == null || area.updatedAt >= previous.updatedAt) {
-        dedupedShared[key] = area;
-      }
-    }
+    final normalizedUsedUuids =
+        usedUuids.map(normalizeTagUuid).where((e) => e.isNotEmpty).toSet();
+    final dedupedShared = dedupePackageAreasByScopedLayer(
+      preview.areas,
+      allowedMapNames: allowedMapNames,
+      normalizedUsedUuids: normalizedUsedUuids,
+      requireNonEmptyFields: true,
+    );
     if (dedupedShared.isEmpty) return const [];
 
     final effectiveTags = collectEffectivePreviewTags(preview);
@@ -224,8 +215,8 @@ class PackageConflictCollector {
       if (uuid.isEmpty || map == null) continue;
       final localByUuid = context.findByMapAndUuid(map.id, uuid);
       if (localByUuid == null) continue;
-      final scopedKey = scopedTagUuidKey(shared.mapName, uuid);
-      final resolution = tagResolutions[scopedKey] ?? tagResolutions[uuid];
+      final resolution =
+          lookupScopedTagMapValue(tagResolutions, shared.mapName, uuid);
       final contentDifferent = isTagDifferent(localByUuid, shared);
       final isTamperingProtectedRole =
           isTamperingProtectedBuiltinRoleTag(localByUuid, shared);
@@ -252,20 +243,7 @@ class PackageConflictCollector {
       }
     }
     final simResult = simulateTagSlotSyncAndMerges(context, pendingSlotSyncs);
-
-    final layerIdByMapAndName = <String, int>{};
-    final layerIdByNormMapAndLowerName = <String, int>{};
-    final seenMapIds = <int>{};
-    for (final map in context.mapByName.values) {
-      if (!seenMapIds.add(map.id)) continue;
-      final normMap = normalizeMapNameKey(map.name);
-      await map.layers.load();
-      for (final layer in map.layers) {
-        layerIdByMapAndName['$normMap|${layer.name.trim()}'] = layer.id;
-        layerIdByNormMapAndLowerName[
-            '$normMap|${layer.name.trim().toLowerCase()}'] = layer.id;
-      }
-    }
+    final layerIndex = await PackageLayerIndex.build(context.mapByName.values);
 
     final mergedCandidates = <String,
         ({
@@ -286,43 +264,25 @@ class PackageConflictCollector {
 
       final scopedKey = scopedTagUuidKey(mapName, tagUuid);
       final sharedTag = sharedTagByScopedKey[scopedKey];
-      Tag? localTag = context.findByMapAndUuid(map.id, tagUuid);
-
-      if (localTag == null) {
-        Tag? semanticTag;
-        if (sharedTag != null) {
-          semanticTag = context.localBySemantic[
-              semanticTagKey(map.id, sharedTag.dimension, sharedTag.name)];
-        } else if (area.name.trim().isNotEmpty) {
-          semanticTag = context.localBySemantic[
-              semanticTagKey(map.id, TagDimension.area, area.name)];
-        }
-        if (semanticTag != null) {
-          // 无论是否存在标签冲突决议覆盖，语义匹配标签都会在导入时复用，需一并检查区域冲突
-          localTag = semanticTag;
-        }
-      }
+      final localTag =
+          resolveLocalTagForSharedArea(context, map, area, sharedTag);
       if (localTag == null) continue;
       final resolvedTag = simResult.effectiveTarget(localTag);
       final finalDim =
           finalDimensionByTagId[resolvedTag.id] ?? resolvedTag.dimension;
       if (finalDim != TagDimension.area) continue;
 
-      final normMap = normalizeMapNameKey(map.name);
       final trimmedLayer = area.layerName.trim();
-      final layerId = layerIdByMapAndName['$normMap|$trimmedLayer'] ??
-          layerIdByNormMapAndLowerName[
-              '$normMap|${trimmedLayer.toLowerCase()}'];
+      final layerId = layerIndex.resolveId(map.name, trimmedLayer);
       if (layerId == null) continue;
 
       final tripleKey = '${map.id}|${resolvedTag.id}|$layerId';
       final previous = mergedCandidates[tripleKey];
-      final shouldReplace = previous == null ||
-          area.updatedAt > previous.area.updatedAt ||
-          (area.updatedAt == previous.area.updatedAt &&
-              tagUuid == resolvedTag.tagUuid.trim() &&
-              previous.area.tagUuid.trim() != resolvedTag.tagUuid.trim());
-      if (shouldReplace) {
+      if (shouldPreferSharedAreaCandidate(
+        candidate: area,
+        previous: previous?.area,
+        targetTagUuid: resolvedTag.tagUuid,
+      )) {
         mergedCandidates[tripleKey] = (
           area: area,
           scopedKey: scopedKey,
@@ -347,34 +307,17 @@ class PackageConflictCollector {
 
     for (final candidate in mergedCandidates.values) {
       final area = candidate.area;
-      final map = candidate.map;
       final resolvedTag = candidate.resolvedTag;
-      final layerId = candidate.layerId;
-      final existingAreas = <MapArea>[];
-      for (final memberTagId in simResult.mergedGroupIds(resolvedTag.id)) {
-        final cacheKey = '${map.id}|$memberTagId';
-        final list = existingAreasByMapAndTag[cacheKey] ??
-            await isar.mapAreas
-                .filter()
-                .mapIdEqualTo(map.id)
-                .tagIdEqualTo(memberTagId)
-                .findAll();
-        existingAreasByMapAndTag[cacheKey] = list;
-        existingAreas.addAll(list);
+      final target = await findLatestLocalMergedAreaOnLayer(
+        isar,
+        mapId: candidate.map.id,
+        layerId: candidate.layerId,
+        mergedTagIds: simResult.mergedGroupIds(resolvedTag.id),
+        cache: existingAreasByMapAndTag,
+      );
+      if (target == null || isSharedAreaGeometryEquivalent(target, area)) {
+        continue;
       }
-
-      final sameLayerAreas = existingAreas
-          .where((a) => a.layerId == layerId)
-          .toList(growable: false);
-      if (sameLayerAreas.isEmpty) continue;
-
-      sameLayerAreas.sort((a, b) {
-        if (a.updatedAt.isAfter(b.updatedAt)) return -1;
-        if (a.updatedAt.isBefore(b.updatedAt)) return 1;
-        return b.id.compareTo(a.id);
-      });
-      final target = sameLayerAreas.first;
-      if (isSharedAreaGeometryEquivalent(target, area)) continue;
       if (!requiresManualConflictResolution(
         sharedUpdatedAtMs: area.updatedAt,
         localUpdatedAtMs: target.updatedAt.millisecondsSinceEpoch,
@@ -427,7 +370,7 @@ class PackageConflictCollector {
     final allowAppliedTombstones =
         mode == ImportPackageMode.lanSync && preview.canApplyTombstones;
     final allowedMapNames =
-        _resolvePartialAllowedMaps(preview, selectedUniqueIds);
+        resolveImportAllowedMapNames(preview, selectedUniqueIds);
     final newerLocalGrenades = <GrenadePreviewItem>[];
     final skipItems = <GrenadePreviewItem>[];
     for (final mapItems in preview.grenadesByMap.values) {
@@ -449,9 +392,14 @@ class PackageConflictCollector {
               .loadLocalGrenadePreviewItemsByUniqueIds(skipRealUids);
       final mapByNormName = <String, GameMap?>{};
       for (final item in skipItems) {
-        final realUid = readTrimmedJsonString(item.rawData['uniqueId']);
-        if (realUid.isNotEmpty) {
-          final local = localByUid[realUid];
+        final lookup = parseImportedGrenadeLookupFields(
+          item.rawData,
+          fallbackMapName: item.mapName,
+          fallbackLayerName: item.layerName,
+          fallbackTitle: item.title,
+        );
+        if (lookup.importedUniqueId != null) {
+          final local = localByUid[lookup.importedUniqueId!];
           if (local != null && local.updatedAt.isAfter(item.updatedAt)) {
             newerLocalGrenades.add(item);
           }
@@ -468,26 +416,15 @@ class PackageConflictCollector {
             : (mapByNormName[normMap] =
                 await findGameMapByNameIgnoreCase(isar, rawMapName));
         if (map == null) continue;
-        final rawLayerName = readJsonString(
-          item.rawData['layerName'],
-          fallback: item.layerName,
-        ).trim();
-        final layer = await resolveTargetLayerForImport(
-          map,
-          rawLayerName.isEmpty ? 'Default' : rawLayerName,
-        );
+        final layer = await resolveTargetLayerForImport(map, lookup.layerName);
         if (layer == null) continue;
-        final title =
-            readJsonString(item.rawData['title'], fallback: item.title);
-        final xRatio = readOptionalJsonDouble(item.rawData['x']) ?? 0.0;
-        final yRatio = readOptionalJsonDouble(item.rawData['y']) ?? 0.0;
         final local = await findExistingGrenadeForImport(
           isar,
           layer,
           importedUniqueId: null,
-          title: title,
-          xRatio: xRatio,
-          yRatio: yRatio,
+          title: lookup.title,
+          xRatio: lookup.xRatio,
+          yRatio: lookup.yRatio,
         );
         if (local != null && local.updatedAt.isAfter(item.updatedAt)) {
           newerLocalGrenades.add(item);
@@ -507,7 +444,6 @@ class PackageConflictCollector {
         allowedGrenadeTombstones.map((e) => e.uniqueId),
       );
       for (final tombstone in allowedGrenadeTombstones) {
-        if (!isMapNameAllowed(allowedMapNames, tombstone.mapName)) continue;
         final local = localItems[tombstone.uniqueId];
         if (local == null) continue;
         final deletedAt = readSafeDateTimeFromMs(tombstone.deletedAt);
@@ -526,16 +462,19 @@ class PackageConflictCollector {
             .toList(growable: false)
         : const <PackageEntityTombstoneData>[];
     if (favoriteFolderTombstones.isNotEmpty) {
-      final incomingGrenadeIntentByUid =
-          buildIncomingFavoriteIntentByUid(preview, selectedUniqueIds);
+      final incomingGrenadeIntentByUid = buildIncomingFavoriteIntentByUid(
+        preview,
+        selectedUniqueIds,
+        includeGrenadeTombstones: true,
+        allowedMapNames: allowedMapNames,
+      );
       final mapNames = favoriteFolderTombstones.map((e) => e.mapName).toSet();
       final mapByNormName = await buildGameMapByNormalizedName(isar, mapNames);
       final foldersByMapId = <int, List<FavoriteFolder>>{};
       for (final tombstone in favoriteFolderTombstones) {
-        if (!isMapNameAllowed(allowedMapNames, tombstone.mapName)) continue;
         final map = mapByNormName[normalizeMapNameKey(tombstone.mapName)];
-        final nameKey =
-            normalizeFolderNameKey(readJsonString(tombstone.payload['nameKey']));
+        final nameKey = normalizeFolderNameKey(
+            readJsonString(tombstone.payload['nameKey']));
         final renamedToNameKey = normalizeFolderNameKey(
             readJsonString(tombstone.payload['renamedToNameKey']));
         if (map == null || nameKey.isEmpty || renamedToNameKey.isNotEmpty) {
@@ -543,12 +482,13 @@ class PackageConflictCollector {
         }
         final folders = foldersByMapId[map.id] ??=
             await isar.favoriteFolders.filter().mapIdEqualTo(map.id).findAll();
-        final local = folders.where((folder) {
-          final localKey = folder.nameKey.trim().isEmpty
-              ? normalizeFolderNameKey(folder.name)
-              : normalizeFolderNameKey(folder.nameKey);
-          return localKey == nameKey;
-        }).firstOrNull;
+        final local = folders
+            .where(
+              (folder) =>
+                  effectiveFolderNameKey(folder.name, folder.nameKey) ==
+                  nameKey,
+            )
+            .firstOrNull;
         if (local == null) continue;
         final deletedAt = readSafeDateTimeFromMs(tombstone.deletedAt);
         var hasNewerLocalConflict = local.updatedAt.isAfter(deletedAt);
@@ -565,14 +505,11 @@ class PackageConflictCollector {
             if (!g.isFavorite || !g.updatedAt.isAfter(deletedAt)) {
               return false;
             }
-            final uid = (g.uniqueId ?? '').trim();
-            final incoming =
-                uid.isEmpty ? null : incomingGrenadeIntentByUid[uid];
-            final overriddenByPackage = incoming != null &&
-                incoming.updatedAtMs >= g.updatedAt.millisecondsSinceEpoch &&
-                (!incoming.isFavorite ||
-                    incoming.folderRefKey != currentFolderRefKey);
-            return !overriddenByPackage;
+            return !isGrenadeFavoriteOverriddenByIncoming(
+              g,
+              incomingIntentByUid: incomingGrenadeIntentByUid,
+              currentFolderRefKey: currentFolderRefKey,
+            );
           });
         }
         if (hasNewerLocalConflict) {

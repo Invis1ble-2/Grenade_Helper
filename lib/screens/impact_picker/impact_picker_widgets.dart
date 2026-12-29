@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../utils/map_canvas_geometry.dart';
 import '../../widgets/app_svg_icon.dart';
 import 'impact_picker_painters.dart';
 
@@ -68,44 +69,28 @@ class ImpactPointMarker extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (!markerScale.isFinite || markerScale <= 0) {
-      return const SizedBox.shrink();
-    }
-    const double baseHalfSize = 10.0;
-    final center = resolveFinitePickerCanvasPoint(
-      point.dx,
-      point.dy,
-      imageBounds,
-    );
-    if (center == null) return const SizedBox.shrink();
-    final left = center.dx - baseHalfSize;
-    final top = center.dy - baseHalfSize;
-
-    return Positioned(
-      left: left,
-      top: top,
-      child: IgnorePointer(
-        child: Transform.scale(
-          scale: markerScale,
-          alignment: Alignment.center,
-          child: Container(
-            width: 20,
-            height: 20,
-            decoration: BoxDecoration(
-              color: Colors.black.withValues(alpha: 0.5),
-              shape: BoxShape.circle,
-              border: Border.all(color: borderColor, width: 2),
-              boxShadow: [
-                BoxShadow(
-                  color: borderColor.withValues(alpha: shadowAlpha),
-                  blurRadius: blurRadius,
-                  spreadRadius: spreadRadius,
-                ),
-              ],
+    return ScaledMapCanvasPin(
+      xRatio: point.dx,
+      yRatio: point.dy,
+      imageBounds: imageBounds,
+      markerScale: markerScale,
+      halfSize: 10.0,
+      child: Container(
+        width: 20,
+        height: 20,
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.5),
+          shape: BoxShape.circle,
+          border: Border.all(color: borderColor, width: 2),
+          boxShadow: [
+            BoxShadow(
+              color: borderColor.withValues(alpha: shadowAlpha),
+              blurRadius: blurRadius,
+              spreadRadius: spreadRadius,
             ),
-            child: Icon(icon, size: 12, color: iconColor),
-          ),
+          ],
         ),
+        child: Icon(icon, size: 12, color: iconColor),
       ),
     );
   }
@@ -138,65 +123,79 @@ class ImpactPickerFooter extends StatelessWidget {
       color: bgColor,
       child: Column(
         children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
+          Wrap(
+            alignment: WrapAlignment.center,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 24,
+            runSpacing: 8,
             children: [
-              if (wallbangLineMode)
-                Container(
-                  width: 16,
-                  height: 16,
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.75),
-                    shape: BoxShape.circle,
-                    border: Border.all(
-                      color: theme.brightness == Brightness.dark
-                          ? Colors.white
-                          : markerColor.withValues(alpha: 0.8),
-                      width: 1.5,
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (wallbangLineMode)
+                    Container(
+                      width: 16,
+                      height: 16,
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.75),
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: theme.brightness == Brightness.dark
+                              ? Colors.white
+                              : markerColor.withValues(alpha: 0.8),
+                          width: 1.5,
+                        ),
+                      ),
+                      child: const Icon(Icons.place,
+                          size: 10, color: Colors.white),
+                    )
+                  else
+                    Container(
+                      width: 12,
+                      height: 12,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        border: Border.all(color: markerColor, width: 2),
+                      ),
                     ),
+                  const SizedBox(width: 8),
+                  Text(
+                    wallbangLineMode ? '穿点' : '投掷点',
+                    style: TextStyle(color: textColor, fontSize: 12),
                   ),
-                  child: const Icon(Icons.place, size: 10, color: Colors.white),
-                )
-              else
-                Container(
-                  width: 12,
-                  height: 12,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    border: Border.all(color: markerColor, width: 2),
-                  ),
-                ),
-              const SizedBox(width: 8),
-              Text(
-                wallbangLineMode ? '穿点' : '投掷点',
-                style: TextStyle(color: textColor, fontSize: 12),
+                ],
               ),
-              const SizedBox(width: 24),
-              if (wallbangLineMode) ...[
-                const Icon(Icons.north_east_rounded,
-                    size: 16, color: Colors.cyan),
-                const SizedBox(width: 6),
-                Text(
-                  '穿线方向',
-                  style: TextStyle(color: textColor, fontSize: 12),
-                ),
-              ] else ...[
-                Container(
-                  width: 12,
-                  height: 12,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    border: Border.all(color: Colors.purpleAccent, width: 2),
-                  ),
-                  child: const Icon(Icons.close,
-                      size: 8, color: Colors.purpleAccent),
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  '爆点',
-                  style: TextStyle(color: textColor, fontSize: 12),
-                ),
-              ],
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (wallbangLineMode) ...[
+                    const Icon(Icons.north_east_rounded,
+                        size: 16, color: Colors.cyan),
+                    const SizedBox(width: 6),
+                    Text(
+                      '穿线方向',
+                      style: TextStyle(color: textColor, fontSize: 12),
+                    ),
+                  ] else ...[
+                    Container(
+                      width: 12,
+                      height: 12,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        border:
+                            Border.all(color: Colors.purpleAccent, width: 2),
+                      ),
+                      child: const Icon(Icons.close,
+                          size: 8, color: Colors.purpleAccent),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      '爆点',
+                      style: TextStyle(color: textColor, fontSize: 12),
+                    ),
+                  ],
+                ],
+              ),
             ],
           ),
           const SizedBox(height: 8),

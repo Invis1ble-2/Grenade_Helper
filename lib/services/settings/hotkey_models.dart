@@ -30,6 +30,104 @@ LogicalKeyboardKey normalizeHotkeyPrimaryKey(LogicalKeyboardKey key) {
   return _canonicalHotkeyPrimaryKeys[key.keyId] ?? key;
 }
 
+typedef HotkeyModifierFlags = ({bool alt, bool ctrl, bool shift, bool meta});
+
+const List<LogicalKeyboardKey> _ctrlModifierKeys = [
+  LogicalKeyboardKey.control,
+  LogicalKeyboardKey.controlLeft,
+  LogicalKeyboardKey.controlRight,
+];
+const List<LogicalKeyboardKey> _altModifierKeys = [
+  LogicalKeyboardKey.alt,
+  LogicalKeyboardKey.altLeft,
+  LogicalKeyboardKey.altRight,
+];
+const List<LogicalKeyboardKey> _shiftModifierKeys = [
+  LogicalKeyboardKey.shift,
+  LogicalKeyboardKey.shiftLeft,
+  LogicalKeyboardKey.shiftRight,
+];
+const List<LogicalKeyboardKey> _metaModifierKeys = [
+  LogicalKeyboardKey.meta,
+  LogicalKeyboardKey.metaLeft,
+  LogicalKeyboardKey.metaRight,
+];
+
+final Set<int> _ctrlModifierKeyIds = {
+  for (final k in _ctrlModifierKeys) k.keyId
+};
+final Set<int> _altModifierKeyIds = {for (final k in _altModifierKeys) k.keyId};
+final Set<int> _shiftModifierKeyIds = {
+  for (final k in _shiftModifierKeys) k.keyId,
+};
+final Set<int> _metaModifierKeyIds = {
+  for (final k in _metaModifierKeys) k.keyId
+};
+
+bool isHotkeyModifierKey(LogicalKeyboardKey key) =>
+    HotkeyConfig._allowedModifierKeyIds.contains(key.keyId);
+
+HotkeyModifierFlags extractHotkeyModifierFlags(
+  Iterable<LogicalKeyboardKey> modifiers,
+) {
+  var alt = false;
+  var ctrl = false;
+  var shift = false;
+  var meta = false;
+  for (final m in modifiers) {
+    final id = m.keyId;
+    if (_altModifierKeyIds.contains(id)) {
+      alt = true;
+    } else if (_ctrlModifierKeyIds.contains(id)) {
+      ctrl = true;
+    } else if (_shiftModifierKeyIds.contains(id)) {
+      shift = true;
+    } else if (_metaModifierKeyIds.contains(id)) {
+      meta = true;
+    }
+  }
+  return (alt: alt, ctrl: ctrl, shift: shift, meta: meta);
+}
+
+bool isModifierKeyInFlags(LogicalKeyboardKey key, HotkeyModifierFlags flags) {
+  final id = key.keyId;
+  if (_altModifierKeyIds.contains(id)) return flags.alt;
+  if (_ctrlModifierKeyIds.contains(id)) return flags.ctrl;
+  if (_shiftModifierKeyIds.contains(id)) return flags.shift;
+  if (_metaModifierKeyIds.contains(id)) return flags.meta;
+  return false;
+}
+
+Map<String, dynamic> encodeHotkeyBindings(
+  Map<HotkeyAction, HotkeyConfig> hotkeys,
+) =>
+    {
+      for (final entry in hotkeys.entries) entry.key.name: entry.value.toJson(),
+    };
+
+Map<HotkeyAction, HotkeyConfig> decodeHotkeyBindings(
+  Map<dynamic, dynamic> raw,
+) {
+  final defaults = defaultHotkeyBindings();
+  return {
+    for (final action in HotkeyAction.values)
+      action: HotkeyConfig.tryFromJson(raw[action.name]) ?? defaults[action]!,
+  };
+}
+
+/// 在现有热键映射中查找与目标动作新配置冲突的其他动作。
+HotkeyAction? findConflictingHotkeyAction(
+  Map<HotkeyAction, HotkeyConfig> hotkeys,
+  HotkeyAction targetAction,
+  HotkeyConfig newConfig,
+) {
+  for (final entry in hotkeys.entries) {
+    if (entry.key == targetAction) continue;
+    if (entry.value.conflictsWith(newConfig)) return entry.key;
+  }
+  return null;
+}
+
 class HotkeyConfig {
   final LogicalKeyboardKey key;
   final Set<LogicalKeyboardKey> modifiers;
@@ -56,38 +154,10 @@ class HotkeyConfig {
 
   static final List<({String label, List<LogicalKeyboardKey> keys})>
       _modifierGroups = [
-    (
-      label: 'Ctrl',
-      keys: [
-        LogicalKeyboardKey.control,
-        LogicalKeyboardKey.controlLeft,
-        LogicalKeyboardKey.controlRight,
-      ],
-    ),
-    (
-      label: 'Alt',
-      keys: [
-        LogicalKeyboardKey.alt,
-        LogicalKeyboardKey.altLeft,
-        LogicalKeyboardKey.altRight,
-      ],
-    ),
-    (
-      label: 'Shift',
-      keys: [
-        LogicalKeyboardKey.shift,
-        LogicalKeyboardKey.shiftLeft,
-        LogicalKeyboardKey.shiftRight,
-      ],
-    ),
-    (
-      label: 'Meta',
-      keys: [
-        LogicalKeyboardKey.meta,
-        LogicalKeyboardKey.metaLeft,
-        LogicalKeyboardKey.metaRight,
-      ],
-    ),
+    (label: 'Ctrl', keys: _ctrlModifierKeys),
+    (label: 'Alt', keys: _altModifierKeys),
+    (label: 'Shift', keys: _shiftModifierKeys),
+    (label: 'Meta', keys: _metaModifierKeys),
   ];
 
   const HotkeyConfig({required this.key, this.modifiers = const {}});

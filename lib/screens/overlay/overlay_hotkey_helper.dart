@@ -2,15 +2,21 @@ import 'package:flutter/services.dart';
 
 import '../../services/overlay_state_service.dart';
 import '../../services/settings/hotkey_models.dart'
-    show normalizeHotkeyPrimaryKey;
+    show
+        HotkeyModifierFlags,
+        extractHotkeyModifierFlags,
+        isHotkeyModifierKey,
+        isModifierKeyInFlags,
+        normalizeHotkeyPrimaryKey;
 import '../../services/settings_service.dart';
 
-const List<(HotkeyAction, NavigationDirection)> _navigationActionDirections = [
-  (HotkeyAction.navigateUp, NavigationDirection.up),
-  (HotkeyAction.navigateDown, NavigationDirection.down),
-  (HotkeyAction.navigateLeft, NavigationDirection.left),
-  (HotkeyAction.navigateRight, NavigationDirection.right),
-];
+const Map<HotkeyAction, NavigationDirection> overlayNavigationActionDirections =
+    {
+  HotkeyAction.navigateUp: NavigationDirection.up,
+  HotkeyAction.navigateDown: NavigationDirection.down,
+  HotkeyAction.navigateLeft: NavigationDirection.left,
+  HotkeyAction.navigateRight: NavigationDirection.right,
+};
 
 /// 返回指定热键动作的展示文本。
 String overlayHotkeyLabel(
@@ -35,8 +41,8 @@ NavigationDirection? resolveOverlayNavigationDirection(
     hasShift: hasShift,
     hasMeta: hasMeta,
   );
-  for (final (action, direction) in _navigationActionDirections) {
-    final config = hotkeys[action];
+  for (final entry in overlayNavigationActionDirections.entries) {
+    final config = hotkeys[entry.key];
     if (config != null &&
         matchesOverlayHotkey(
           key,
@@ -46,7 +52,7 @@ NavigationDirection? resolveOverlayNavigationDirection(
           config,
           hasMeta: mods.meta,
         )) {
-      return direction;
+      return entry.value;
     }
   }
   return null;
@@ -62,7 +68,7 @@ List<NavigationDirection> resolveOverlayStopNavigationDirections(
   bool? hasShift,
   bool? hasMeta,
 }) {
-  final isModifier = isOverlayModifierKey(key);
+  final isModifier = isHotkeyModifierKey(key);
   final mods = isModifier
       ? _readCurrentModifiers(
           hasAlt: hasAlt,
@@ -73,8 +79,9 @@ List<NavigationDirection> resolveOverlayStopNavigationDirections(
       : null;
   final result = <NavigationDirection>[];
 
-  for (final (action, direction) in _navigationActionDirections) {
-    final config = hotkeys[action];
+  for (final entry in overlayNavigationActionDirections.entries) {
+    final config = hotkeys[entry.key];
+    final direction = entry.value;
     if (config == null) continue;
     if (!isModifier) {
       if (normalizeHotkeyPrimaryKey(key).keyId ==
@@ -86,43 +93,30 @@ List<NavigationDirection> resolveOverlayStopNavigationDirections(
     if (activeDirections != null && !activeDirections.contains(direction)) {
       continue;
     }
-    final req = _requiredModifiers(config);
-    final matches = mods!.alt == req.alt &&
-        mods.ctrl == req.ctrl &&
-        mods.shift == req.shift &&
-        mods.meta == req.meta;
+    final req = extractHotkeyModifierFlags(config.modifiers);
+    final matches = _sameModifierFlags(mods!, req);
     if (activeDirections != null) {
       if (!matches) result.add(direction);
       continue;
     }
-    if (_isModifierInGroup(key, req) && !matches) {
+    if (isModifierKeyInFlags(key, req) && !matches) {
       result.add(direction);
     }
   }
   return result;
 }
 
-bool isOverlayNavigationAction(HotkeyAction action) {
-  return action == HotkeyAction.navigateUp ||
-      action == HotkeyAction.navigateDown ||
-      action == HotkeyAction.navigateLeft ||
-      action == HotkeyAction.navigateRight;
-}
+bool _sameModifierFlags(HotkeyModifierFlags a, HotkeyModifierFlags b) =>
+    a.alt == b.alt &&
+    a.ctrl == b.ctrl &&
+    a.shift == b.shift &&
+    a.meta == b.meta;
 
-bool isOverlayModifierKey(LogicalKeyboardKey key) {
-  return key == LogicalKeyboardKey.alt ||
-      key == LogicalKeyboardKey.altLeft ||
-      key == LogicalKeyboardKey.altRight ||
-      key == LogicalKeyboardKey.control ||
-      key == LogicalKeyboardKey.controlLeft ||
-      key == LogicalKeyboardKey.controlRight ||
-      key == LogicalKeyboardKey.shift ||
-      key == LogicalKeyboardKey.shiftLeft ||
-      key == LogicalKeyboardKey.shiftRight ||
-      key == LogicalKeyboardKey.meta ||
-      key == LogicalKeyboardKey.metaLeft ||
-      key == LogicalKeyboardKey.metaRight;
-}
+bool _isAltOnly(HotkeyModifierFlags mods) =>
+    mods.alt && !mods.ctrl && !mods.shift && !mods.meta;
+
+bool isOverlayNavigationAction(HotkeyAction action) =>
+    overlayNavigationActionDirections.containsKey(action);
 
 bool matchesOverlayHotkey(
   LogicalKeyboardKey key,
@@ -136,11 +130,10 @@ bool matchesOverlayHotkey(
       normalizeHotkeyPrimaryKey(config.key).keyId) {
     return false;
   }
-  final req = _requiredModifiers(config);
-  return hasAlt == req.alt &&
-      hasCtrl == req.ctrl &&
-      hasShift == req.shift &&
-      hasMeta == req.meta;
+  return _sameModifierFlags(
+    (alt: hasAlt, ctrl: hasCtrl, shift: hasShift, meta: hasMeta),
+    extractHotkeyModifierFlags(config.modifiers),
+  );
 }
 
 /// 解析非方向键按下事件对应的悬浮窗动作（未配置时保留 Alt+P / Alt+Enter 备用组合）。
@@ -165,82 +158,20 @@ HotkeyAction? resolveOverlayKeyDownAction(
     }
   }
 
-  if (!hotkeys.containsKey(HotkeyAction.togglePlayPause) &&
-      mods.alt &&
-      !mods.ctrl &&
-      !mods.shift &&
-      !mods.meta &&
-      key == LogicalKeyboardKey.keyP) {
-    return HotkeyAction.togglePlayPause;
-  }
-  if (!hotkeys.containsKey(HotkeyAction.toggleMediaFullscreenPreview) &&
-      mods.alt &&
-      !mods.ctrl &&
-      !mods.shift &&
-      !mods.meta &&
-      normalizeHotkeyPrimaryKey(key) == LogicalKeyboardKey.enter) {
-    return HotkeyAction.toggleMediaFullscreenPreview;
+  if (_isAltOnly(mods)) {
+    if (!hotkeys.containsKey(HotkeyAction.togglePlayPause) &&
+        key == LogicalKeyboardKey.keyP) {
+      return HotkeyAction.togglePlayPause;
+    }
+    if (!hotkeys.containsKey(HotkeyAction.toggleMediaFullscreenPreview) &&
+        normalizeHotkeyPrimaryKey(key) == LogicalKeyboardKey.enter) {
+      return HotkeyAction.toggleMediaFullscreenPreview;
+    }
   }
   return null;
 }
 
-({bool alt, bool ctrl, bool shift, bool meta}) _requiredModifiers(
-  HotkeyConfig config,
-) {
-  var alt = false;
-  var ctrl = false;
-  var shift = false;
-  var meta = false;
-  for (final m in config.modifiers) {
-    if (m == LogicalKeyboardKey.alt ||
-        m == LogicalKeyboardKey.altLeft ||
-        m == LogicalKeyboardKey.altRight) {
-      alt = true;
-    } else if (m == LogicalKeyboardKey.control ||
-        m == LogicalKeyboardKey.controlLeft ||
-        m == LogicalKeyboardKey.controlRight) {
-      ctrl = true;
-    } else if (m == LogicalKeyboardKey.shift ||
-        m == LogicalKeyboardKey.shiftLeft ||
-        m == LogicalKeyboardKey.shiftRight) {
-      shift = true;
-    } else if (m == LogicalKeyboardKey.meta ||
-        m == LogicalKeyboardKey.metaLeft ||
-        m == LogicalKeyboardKey.metaRight) {
-      meta = true;
-    }
-  }
-  return (alt: alt, ctrl: ctrl, shift: shift, meta: meta);
-}
-
-bool _isModifierInGroup(
-  LogicalKeyboardKey key,
-  ({bool alt, bool ctrl, bool shift, bool meta}) req,
-) {
-  if (key == LogicalKeyboardKey.alt ||
-      key == LogicalKeyboardKey.altLeft ||
-      key == LogicalKeyboardKey.altRight) {
-    return req.alt;
-  }
-  if (key == LogicalKeyboardKey.control ||
-      key == LogicalKeyboardKey.controlLeft ||
-      key == LogicalKeyboardKey.controlRight) {
-    return req.ctrl;
-  }
-  if (key == LogicalKeyboardKey.shift ||
-      key == LogicalKeyboardKey.shiftLeft ||
-      key == LogicalKeyboardKey.shiftRight) {
-    return req.shift;
-  }
-  if (key == LogicalKeyboardKey.meta ||
-      key == LogicalKeyboardKey.metaLeft ||
-      key == LogicalKeyboardKey.metaRight) {
-    return req.meta;
-  }
-  return false;
-}
-
-({bool alt, bool ctrl, bool shift, bool meta}) _readCurrentModifiers({
+HotkeyModifierFlags _readCurrentModifiers({
   bool? hasAlt,
   bool? hasCtrl,
   bool? hasShift,

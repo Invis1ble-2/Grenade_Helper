@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-import '../../widgets/square_brush.dart';
+import '../../utils/map_canvas_geometry.dart';
 import 'area_draw_models.dart';
 
 /// 区域笔画与钢笔多边形画布绘制器
@@ -29,24 +29,12 @@ class AreaStrokePainter extends CustomPainter {
     required this.markerScale,
   });
 
-  bool get _hasFiniteBounds =>
-      imageBounds.width.isFinite &&
-      imageBounds.height.isFinite &&
-      imageBounds.offsetX.isFinite &&
-      imageBounds.offsetY.isFinite &&
-      imageBounds.width > 0 &&
-      imageBounds.height > 0;
-
-  Offset _toScreen(Offset ratio) => Offset(
-        imageBounds.offsetX + ratio.dx * imageBounds.width,
-        imageBounds.offsetY + ratio.dy * imageBounds.height,
-      );
-
-  List<Offset> _toValidScreenPoints(List<Offset> points) => points
-      .where((p) => p.dx.isFinite && p.dy.isFinite)
-      .map(_toScreen)
-      .where((p) => p.dx.isFinite && p.dy.isFinite)
-      .toList(growable: false);
+  List<Offset> _toValidScreenPoints(List<Offset> points) => [
+        for (final ratio in points)
+          if (resolveFiniteSquareCanvasPoint(ratio.dx, ratio.dy, imageBounds)
+              case final pt?)
+            pt,
+      ];
 
   void _drawStroke(
     Canvas canvas,
@@ -55,79 +43,22 @@ class AreaStrokePainter extends CustomPainter {
     bool isEraser,
     bool isShape, {
     bool isSquare = false,
-  }) {
-    if (points.isEmpty ||
-        !_hasFiniteBounds ||
-        !widthRatio.isFinite ||
-        widthRatio <= 0) {
-      return;
-    }
-    final screenPoints = _toValidScreenPoints(points);
-    if (screenPoints.isEmpty) return;
-
-    if (isShape) {
-      if (screenPoints.length < 3) return;
-      final polyPaint = isEraser
-          ? (Paint()
-            ..blendMode = BlendMode.clear
-            ..style = PaintingStyle.fill
-            ..isAntiAlias = true)
-          : (Paint()
-            ..color = color.withValues(alpha: 1.0)
-            ..style = PaintingStyle.fill
-            ..isAntiAlias = true);
-      final path = Path()
-        ..fillType = PathFillType.evenOdd
-        ..addPolygon(screenPoints, true);
-      canvas.drawPath(path, polyPaint);
-      return;
-    }
-
-    final diameterPx =
-        widthRatio.clamp(kMinAreaBrushRatio, kMaxAreaBrushRatio) *
-            imageBounds.width;
-    if (!diameterPx.isFinite || diameterPx <= 0) return;
-    final radiusPx = diameterPx / 2;
-
-    final fillPaint = isEraser
-        ? (Paint()
-          ..blendMode = BlendMode.clear
-          ..style = PaintingStyle.fill
-          ..isAntiAlias = true)
-        : (Paint()
-          ..color = color.withValues(alpha: 1.0)
-          ..style = PaintingStyle.fill
-          ..isAntiAlias = true);
-
-    if (isSquare) {
-      paintSquareBrush(canvas, screenPoints, diameterPx, fillPaint);
-      return;
-    }
-
-    final bridgePaint = isEraser
-        ? (Paint()
-          ..blendMode = BlendMode.clear
-          ..strokeWidth = diameterPx
-          ..style = PaintingStyle.stroke
-          ..strokeCap = StrokeCap.round
-          ..isAntiAlias = true)
-        : (Paint()
-          ..color = color.withValues(alpha: 1.0)
-          ..strokeWidth = diameterPx
-          ..style = PaintingStyle.stroke
-          ..strokeCap = StrokeCap.round
-          ..isAntiAlias = true);
-
-    for (var i = 0; i < screenPoints.length; i++) {
-      canvas.drawCircle(screenPoints[i], radiusPx, fillPaint);
-      if (i > 0) {
-        canvas.drawLine(screenPoints[i - 1], screenPoints[i], bridgePaint);
-      }
-    }
-  }
+  }) =>
+      paintAreaRegionStroke(
+        canvas,
+        points: points,
+        widthRatio: widthRatio,
+        isEraser: isEraser,
+        isShape: isShape,
+        isSquare: isSquare,
+        color: color,
+        imageBounds: imageBounds,
+        minBrushRatio: kMinAreaBrushRatio,
+        maxBrushRatio: kMaxAreaBrushRatio,
+      );
 
   void _drawActivePenOverlay(Canvas canvas) {
-    if (penPoints.isEmpty || !_hasFiniteBounds) return;
+    if (penPoints.isEmpty || !isValidSquareImageBounds(imageBounds)) return;
     final screenPts = _toValidScreenPoints(penPoints);
     if (screenPts.isEmpty) return;
     final safeScale =
@@ -171,7 +102,7 @@ class AreaStrokePainter extends CustomPainter {
         !size.height.isFinite ||
         size.width <= 0 ||
         size.height <= 0 ||
-        !_hasFiniteBounds) {
+        !isValidSquareImageBounds(imageBounds)) {
       return;
     }
     final safeOpacity = opacity.isFinite ? opacity.clamp(0.0, 1.0) : 1.0;

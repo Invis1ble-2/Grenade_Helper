@@ -255,3 +255,21 @@ bool hasValidWallbangLine(Grenade grenade) =>
       grenade.impactXRatio!,
       grenade.impactYRatio!,
     );
+
+// 双层地图中若当前处于首层(F1)，返回对应上层(F2)的有效底图路径
+String? resolveUpperFloorAssetPath(
+  MapLayer currentLayer,
+  Iterable<MapLayer> layers,
+) {
+  final list = layers.toList(growable: false);
+  if (list.length != 2) return null;
+  final sorted = List<MapLayer>.of(list)
+    ..sort((a, b) {
+      final cmp = a.sortOrder.compareTo(b.sortOrder);
+      return cmp != 0 ? cmp : a.id.compareTo(b.id);
+    });
+  if (sorted.first.id != currentLayer.id) return null;
+  final upper = sorted[1].assetPath.trim();
+  if (upper.isEmpty || upper == currentLayer.assetPath.trim()) return null;
+  return upper;
+}

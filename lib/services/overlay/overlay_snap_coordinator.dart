@@ -32,6 +32,9 @@ class OverlaySnapCoordinator {
   int? _lockedClusterAnchorId;
   VoidCallback? _onSnapConfirmed;
 
+  bool get _isConfirmTimerInactive =>
+      _snapConfirmTimer == null || !_snapConfirmTimer!.isActive;
+
   double get crosshairX => _crosshairX;
   double get crosshairY => _crosshairY;
   bool get isSnapped => _isSnapped;
@@ -161,11 +164,9 @@ class OverlaySnapCoordinator {
       _snapState = _SnapState.locked;
       _crosshairX = currentCluster.anchor.xRatio;
       _crosshairY = currentCluster.anchor.yRatio;
-      final timerInactive =
-          _snapConfirmTimer == null || !_snapConfirmTimer!.isActive;
       // 锚点变更而未确认时重建 100ms 确认定时器，防止旧锚点校验失配卡死
       if (!_isSnapConfirmed &&
-          (previousAnchorId != nextAnchorId || timerInactive)) {
+          (previousAnchorId != nextAnchorId || _isConfirmTimerInactive)) {
         _scheduleSnapConfirmTimer(nextAnchorId, onSnapConfirmed);
       }
       return;
@@ -247,7 +248,7 @@ class OverlaySnapCoordinator {
       currentGrenade,
       _lockedClusterAnchorId,
     )?.anchor.id;
-    final releaseRadiusSq = _squared(snapThreshold * _snapReleaseMultiplier);
+    final releaseRadiusSq = _releaseRadiusSq(snapThreshold);
     final nearestResult = OverlayNavigationGeometry.findNearestEligibleCluster(
       clusters,
       crosshairX: _crosshairX,
@@ -330,8 +331,7 @@ class OverlaySnapCoordinator {
     if (!wasSnapped || previousGrenadeId != targetGrenade.id) {
       _isSnapConfirmed = false;
       _scheduleSnapConfirmTimer(cluster.anchor.id, onSnapConfirmed);
-    } else if (!_isSnapConfirmed &&
-        (_snapConfirmTimer == null || !_snapConfirmTimer!.isActive)) {
+    } else if (!_isSnapConfirmed && _isConfirmTimerInactive) {
       _scheduleSnapConfirmTimer(cluster.anchor.id, onSnapConfirmed);
     }
   }
@@ -381,6 +381,9 @@ class OverlaySnapCoordinator {
     onResnapReady();
   }
 
+  double _releaseRadiusSq(double snapThreshold) =>
+      _squared(snapThreshold * _snapReleaseMultiplier);
+
   bool _isClusterSuppressed(GrenadeCluster cluster, double snapThreshold) {
     if (_suppressedSnapGrenadeId == null) return false;
     final distSq = OverlayNavigationGeometry.distanceSqToCluster(
@@ -388,9 +391,8 @@ class OverlaySnapCoordinator {
       _crosshairX,
       _crosshairY,
     );
-    final releaseRadiusSq = _squared(snapThreshold * _snapReleaseMultiplier);
     return cluster.anchor.id == _suppressedSnapGrenadeId &&
-        distSq < releaseRadiusSq;
+        distSq < _releaseRadiusSq(snapThreshold);
   }
 
   void _updateSuppressedClusterState(
@@ -407,13 +409,12 @@ class OverlaySnapCoordinator {
       return;
     }
 
-    final releaseRadiusSq = _squared(snapThreshold * _snapReleaseMultiplier);
     if (OverlayNavigationGeometry.distanceSqToCluster(
           suppressedCluster,
           _crosshairX,
           _crosshairY,
         ) >
-        releaseRadiusSq) {
+        _releaseRadiusSq(snapThreshold)) {
       _clearSuppressedTimer();
     }
   }
@@ -430,14 +431,9 @@ class OverlaySnapCoordinator {
   }
 
   void reset() {
-    _snapState = _SnapState.free;
-    _candidateClusterAnchorId = null;
-    _candidateSince = null;
     _lockedClusterAnchorId = null;
     _clearSuppressedTimer();
-    _isSnapped = false;
-    _isSnapConfirmed = false;
-    _snapConfirmTimer?.cancel();
+    _setUnsnappedState(_SnapState.free);
   }
 
   void _clearSuppressedTimer() {

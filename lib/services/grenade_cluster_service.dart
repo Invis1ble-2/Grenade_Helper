@@ -64,7 +64,6 @@ class GrenadeClusterService {
         }
       }
 
-      members.sort(compareGrenades);
       clusters.add(GrenadeCluster(List.unmodifiable(members)));
     }
 

@@ -12,7 +12,7 @@ class BuiltinMapConfig {
     required this.name,
     required this.key,
     required this.floors,
-    required this.floorNames,
+    this.floorNames = const ['Default'],
     required this.isActiveDuty,
   });
 
@@ -27,42 +27,36 @@ const List<BuiltinMapConfig> builtinMapsConfig = [
     name: 'Mirage',
     key: 'mirage',
     floors: ['mirage.png'],
-    floorNames: ['Default'],
     isActiveDuty: true,
   ),
   BuiltinMapConfig(
     name: 'Inferno',
     key: 'inferno',
     floors: ['inferno.png'],
-    floorNames: ['Default'],
     isActiveDuty: true,
   ),
   BuiltinMapConfig(
     name: 'Dust 2',
     key: 'dust2',
     floors: ['dust2.png'],
-    floorNames: ['Default'],
     isActiveDuty: true,
   ),
   BuiltinMapConfig(
     name: 'Cache',
     key: 'cache',
     floors: ['cache.png'],
-    floorNames: ['Default'],
     isActiveDuty: true,
   ),
   BuiltinMapConfig(
     name: 'Ancient',
     key: 'ancient',
     floors: ['ancient.png'],
-    floorNames: ['Default'],
     isActiveDuty: true,
   ),
   BuiltinMapConfig(
     name: 'Anubis',
     key: 'anubis',
     floors: ['anubis.png'],
-    floorNames: ['Default'],
     isActiveDuty: true,
   ),
   BuiltinMapConfig(
@@ -76,14 +70,12 @@ const List<BuiltinMapConfig> builtinMapsConfig = [
     name: 'Overpass',
     key: 'overpass',
     floors: ['overpass.png'],
-    floorNames: ['Default'],
     isActiveDuty: false,
   ),
   BuiltinMapConfig(
     name: 'Train',
     key: 'train',
     floors: ['train.png'],
-    floorNames: ['Default'],
     isActiveDuty: false,
   ),
   BuiltinMapConfig(
@@ -97,21 +89,18 @@ const List<BuiltinMapConfig> builtinMapsConfig = [
     name: 'Cobblestone',
     key: 'cbble',
     floors: ['cbble.png'],
-    floorNames: ['Default'],
     isActiveDuty: false,
   ),
   BuiltinMapConfig(
     name: 'Office',
     key: 'office',
     floors: ['office.png'],
-    floorNames: ['Default'],
     isActiveDuty: false,
   ),
   BuiltinMapConfig(
     name: 'Italy',
     key: 'italy',
     floors: ['italy.png'],
-    floorNames: ['Default'],
     isActiveDuty: false,
   ),
 ];

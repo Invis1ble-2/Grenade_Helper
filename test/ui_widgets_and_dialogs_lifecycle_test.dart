@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:ffi' show Abi;
 import 'dart:io';
 
+import 'package:archive/archive.dart';
 import 'package:chewie/chewie.dart';
 // ignore: implementation_imports
 import 'package:chewie/src/center_play_button.dart';
@@ -28,6 +29,10 @@ import 'package:grenade_helper/models/cloud_package.dart';
 import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/overlay_snapshot.dart';
+import 'package:grenade_helper/screens/overlay/overlay_footer.dart';
+import 'package:grenade_helper/screens/overlay/overlay_radar_and_prompts.dart';
+import 'package:grenade_helper/screens/overlay/overlay_title_bar.dart';
+import 'package:grenade_helper/screens/home/home_map_cards.dart';
 import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/providers.dart';
 import 'package:grenade_helper/screens/grenade_detail/detail_dialogs.dart'
@@ -43,6 +48,7 @@ import 'package:grenade_helper/screens/map/map_favorites_and_tags_sheets.dart'
 import 'package:grenade_helper/screens/map/map_impact_dialogs.dart';
 import 'package:grenade_helper/screens/map/map_providers.dart';
 import 'package:grenade_helper/screens/app_shell.dart';
+import 'package:grenade_helper/screens/area_manager_screen.dart';
 import 'package:grenade_helper/screens/cloud_packages_screen.dart';
 import 'package:grenade_helper/screens/data_transfer_hub_screen.dart';
 import 'package:grenade_helper/screens/export_select/export_bottom_action_bar.dart';
@@ -55,6 +61,7 @@ import 'package:grenade_helper/screens/grenade_select_delete_screen.dart';
 import 'package:grenade_helper/screens/import_history_detail_screen.dart';
 import 'package:grenade_helper/screens/import_preview/import_conflict_dialogs.dart';
 import 'package:grenade_helper/screens/import_preview/import_preview_items.dart';
+import 'package:grenade_helper/screens/import_preview/import_preview_map_selection_view.dart';
 import 'package:grenade_helper/screens/import_preview_screen.dart';
 import 'package:grenade_helper/screens/import_screen.dart';
 import 'package:grenade_helper/screens/lan_sync_screen.dart';
@@ -4899,9 +4906,7 @@ void main() {
   });
 
   group('第二轮 CORE-R2-02/04 跨 Tab flush 协调与迁移关库钩子回归', () {
-    testWidgets(
-        'CORE-R2-02: 首页左滑待删期间切至设置页打开删图与清道具弹窗前均先冲刷待删队列',
-        (tester) async {
+    testWidgets('CORE-R2-02: 首页左滑待删期间切至设置页打开删图与清道具弹窗前均先冲刷待删队列', (tester) async {
       SharedPreferences.setMockInitialValues({});
       tester.view.physicalSize = const Size(1440, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -5252,8 +5257,7 @@ void main() {
   });
 
   group('R3-CORE-03 导出打包期间交互阻断与 PopScope 保护回归', () {
-    testWidgets(
-        'ExportSelectScreen 在 _isExporting 期间阻断全选/单选/地图选择、预览跳转与返回',
+    testWidgets('ExportSelectScreen 在 _isExporting 期间阻断全选/单选/地图选择、预览跳转与返回',
         timeout: const Timeout(Duration(seconds: 30)), (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -5264,7 +5268,8 @@ void main() {
       const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
 
       await tester.runAsync(() async {
-        tempDir = await Directory.systemTemp.createTemp('gh_r3_core_03_export_');
+        tempDir =
+            await Directory.systemTemp.createTemp('gh_r3_core_03_export_');
         isar = await _openTestIsar(
           tempDir,
           'r3_core_03_export_${DateTime.now().microsecondsSinceEpoch}',
@@ -5621,8 +5626,7 @@ void main() {
   group('R5-UI-01 JoystickBottomSheet 窄屏长标题防溢出测试', () {
     testWidgets('R5-UI-01 窄屏下超长 clusterName 单行省略且不触发 RenderFlex 溢出',
         (tester) async {
-      const longClusterName =
-          '这是一个非常非常长的道具簇名称用于验证窄屏下标题能够正确省略而不溢出';
+      const longClusterName = '这是一个非常非常长的道具簇名称用于验证窄屏下标题能够正确省略而不溢出';
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
@@ -5653,8 +5657,7 @@ void main() {
       final speedFinder = find.text('速度: 3档');
       expect(speedFinder, findsOneWidget);
       expect(
-        tester.getTopRight(titleFinder).dx <=
-            tester.getTopLeft(speedFinder).dx,
+        tester.getTopRight(titleFinder).dx <= tester.getTopLeft(speedFinder).dx,
         isTrue,
       );
     });
@@ -5691,7 +5694,8 @@ void main() {
   });
 
   group('第八轮 PAGE-01 & PAGE-02 列表并发清理、版本解析与页面状态回归', () {
-    test('UpdateService 与 CloudPackageService.compareVersion 严格遵循 SemVer 与非法后缀拦截',
+    test(
+        'UpdateService 与 CloudPackageService.compareVersion 严格遵循 SemVer 与非法后缀拦截',
         () {
       final update = UpdateService();
       expect(update.isNewerVersion('1.2.3', '1.2.3-rc.1'), isTrue);
@@ -5879,7 +5883,8 @@ void main() {
         expect(flushCount, 2);
 
         await tester.runAsync(() async {
-          await realIsar.writeTxn(() async => realIsar.grenades.delete(gActive.id));
+          await realIsar
+              .writeTxn(() async => realIsar.grenades.delete(gActive.id));
         });
         await tester.tap(find.text('分享 (1 个道具)'));
         await tester.pump();
@@ -5975,8 +5980,8 @@ void main() {
         await tester.tap(find.text('删除选中 (1)'));
         await tester.pumpAndSettle();
         await tester.runAsync(() async {
-          await realIsar
-              .writeTxn(() async => realIsar.grenades.delete(gDeleteMissing.id));
+          await realIsar.writeTxn(
+              () async => realIsar.grenades.delete(gDeleteMissing.id));
         });
         await tester.tap(find.text('删除'));
         await tester.pump();
@@ -6095,7 +6100,8 @@ void main() {
         final downloadGate = Completer<void>();
         const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+            .setMockMethodCallHandler(
+                pathChannel, (call) async => tempDir.path);
 
         addTearDown(() async {
           if (!downloadGate.isCompleted) downloadGate.complete();
@@ -6215,9 +6221,11 @@ void main() {
 
   group('第十轮 UpdateInfo 与更新解析回归', () {
     test('UpdateInfo.fromJson 对 versionCode 执行严格类型与有限性守卫', () {
-      expect(UpdateInfo.fromJson({'versionCode': double.infinity}).versionCode, 0);
       expect(
-        UpdateInfo.fromJson({'versionCode': double.negativeInfinity}).versionCode,
+          UpdateInfo.fromJson({'versionCode': double.infinity}).versionCode, 0);
+      expect(
+        UpdateInfo.fromJson({'versionCode': double.negativeInfinity})
+            .versionCode,
         0,
       );
       expect(UpdateInfo.fromJson({'versionCode': double.nan}).versionCode, 0);
@@ -6230,11 +6238,15 @@ void main() {
       expect(UpdateInfo.fromJson({'versionCode': null}).versionCode, 0);
       expect(UpdateInfo.fromJson({'versionCode': true}).versionCode, 0);
       expect(
-        UpdateInfo.fromJson({'versionCode': const {'v': 1}}).versionCode,
+        UpdateInfo.fromJson({
+          'versionCode': const {'v': 1}
+        }).versionCode,
         0,
       );
       expect(
-        UpdateInfo.fromJson({'versionCode': const [1]}).versionCode,
+        UpdateInfo.fromJson({
+          'versionCode': const [1]
+        }).versionCode,
         0,
       );
 
@@ -6422,7 +6434,8 @@ void main() {
         late Directory tempDir;
         late Isar isar;
         await tester.runAsync(() async {
-          tempDir = await Directory.systemTemp.createTemp('gh_r12_s2_share_imp_');
+          tempDir =
+              await Directory.systemTemp.createTemp('gh_r12_s2_share_imp_');
           isar = await _openTestIsar(
             tempDir,
             'r12_s2_share_imp_${DateTime.now().microsecondsSinceEpoch}',
@@ -6463,7 +6476,8 @@ void main() {
 
         const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+            .setMockMethodCallHandler(
+                pathChannel, (call) async => tempDir.path);
 
         addTearDown(() async {
           tester.view.reset();
@@ -6650,7 +6664,8 @@ void main() {
           });
 
           previewPkgPath = p.join(tempDir.path, 'reentry_preview.cs2pkg');
-          final stageDir = Directory(p.join(tempDir.path, 'stage'))..createSync();
+          final stageDir = Directory(p.join(tempDir.path, 'stage'))
+            ..createSync();
           final nowMs = DateTime.now().millisecondsSinceEpoch;
           await packageFilesInIsolate(
             PackageParams(
@@ -6913,7 +6928,8 @@ void main() {
           });
 
           final pkgPath = p.join(tempDir.path, 'fallback_pkg.cs2pkg');
-          final stageDir = Directory(p.join(tempDir.path, 'stage'))..createSync();
+          final stageDir = Directory(p.join(tempDir.path, 'stage'))
+            ..createSync();
           final nowMs = DateTime.now().millisecondsSinceEpoch;
           await packageFilesInIsolate(
             PackageParams(
@@ -7257,7 +7273,8 @@ void main() {
 
         const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+            .setMockMethodCallHandler(
+                pathChannel, (call) async => tempDir.path);
 
         addTearDown(() async {
           tester.view.reset();
@@ -7415,8 +7432,7 @@ void main() {
             ),
             findsOneWidget,
           );
-          final normalCenterY =
-              tester.getCenter(find.text('无法连接到云端仓库')).dy;
+          final normalCenterY = tester.getCenter(find.text('无法连接到云端仓库')).dy;
           expect(normalCenterY, inInclusiveRange(220, 420));
           expect(tester.takeException(), isNull);
 
@@ -7534,7 +7550,8 @@ void main() {
         });
         const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+            .setMockMethodCallHandler(
+                pathChannel, (call) async => tempDir.path);
         final settings = SettingsService();
         await tester.runAsync(() => settings.init());
         addTearDown(() async {
@@ -7597,7 +7614,8 @@ void main() {
           ProviderScope(
             child: MaterialApp(
               theme: AppTheme.dark(),
-              home: SettingsScreen(settingsService: settings, isActiveTab: true),
+              home:
+                  SettingsScreen(settingsService: settings, isActiveTab: true),
             ),
           ),
         );
@@ -7644,7 +7662,8 @@ void main() {
         });
         const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+            .setMockMethodCallHandler(
+                pathChannel, (call) async => tempDir.path);
         final settings = SettingsService();
         await tester.runAsync(() => settings.init());
         addTearDown(() async {
@@ -7669,7 +7688,8 @@ void main() {
           ProviderScope(
             child: MaterialApp(
               theme: AppTheme.dark(),
-              home: SettingsScreen(settingsService: settings, isActiveTab: true),
+              home:
+                  SettingsScreen(settingsService: settings, isActiveTab: true),
             ),
           ),
         );
@@ -7807,7 +7827,8 @@ void main() {
 
         const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+            .setMockMethodCallHandler(
+                pathChannel, (call) async => tempDir.path);
         final settings = SettingsService();
         await tester.runAsync(() => settings.init());
         addTearDown(() async {
@@ -7826,7 +7847,8 @@ void main() {
             overrides: [isarProvider.overrideWithValue(isar)],
             child: MaterialApp(
               theme: AppTheme.dark(),
-              home: SettingsScreen(settingsService: settings, isActiveTab: true),
+              home:
+                  SettingsScreen(settingsService: settings, isActiveTab: true),
             ),
           ),
         );
@@ -8826,8 +8848,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets(
-        'C4-02-2 VideoPlayerWidget 初始化失败与播放中出错均显示原位重试并在重试后恢复正常播放',
+    testWidgets('C4-02-2 VideoPlayerWidget 初始化失败与播放中出错均显示原位重试并在重试后恢复正常播放',
         timeout: const Timeout(Duration(seconds: 30)), (tester) async {
       tester.view.physicalSize = const Size(800, 600);
       tester.view.devicePixelRatio = 1.0;
@@ -9178,7 +9199,8 @@ void main() {
         );
         final provider = imageProviderFromPath(rawPath);
         expect(provider, isA<AssetImage>());
-        expect((provider! as AssetImage).assetName, 'assets/icons/mirage_icon.svg');
+        expect((provider! as AssetImage).assetName,
+            'assets/icons/mirage_icon.svg');
       }
 
       const pngPath = r'ASSETS\maps\mirage.png';
@@ -9248,7 +9270,11 @@ void main() {
       expect(find.byIcon(Icons.map_outlined), findsNothing);
 
       // 5) 验证空路径与不存在的本地文件仍退化为 Icons.map_outlined
-      for (final invalidPath in ['', '   ', r'C:\nonexistent_r45\missing.svg']) {
+      for (final invalidPath in [
+        '',
+        '   ',
+        r'C:\nonexistent_r45\missing.svg'
+      ]) {
         await tester.pumpWidget(
           MaterialApp(
             home: Scaffold(body: MapIcon(path: invalidPath, size: 32)),
@@ -9265,10 +9291,8 @@ void main() {
   });
 
   group('R50 悬浮窗快照占位过滤与懒创建默认收藏夹回归', () {
-    test('R50-Bug6 OverlayMapSnapshot.fromIsar 跳过非穿点零长度未设投掷点占位道具',
-        () async {
-      final tempDir =
-          await Directory.systemTemp.createTemp('gh_r50_snapshot_');
+    test('R50-Bug6 OverlayMapSnapshot.fromIsar 跳过非穿点零长度未设投掷点占位道具', () async {
+      final tempDir = await Directory.systemTemp.createTemp('gh_r50_snapshot_');
       final isar = await _openTestIsar(
         tempDir,
         'r50_snapshot_${DateTime.now().microsecondsSinceEpoch}',
@@ -9435,7 +9459,8 @@ void main() {
         if (find.text('选择收藏夹').evaluate().isNotEmpty) break;
       }
       await tester.pumpAndSettle();
-      expect(find.text(FavoriteFolderService.defaultFolderName), findsOneWidget);
+      expect(
+          find.text(FavoriteFolderService.defaultFolderName), findsOneWidget);
       await tester.tap(find.text('取消'));
       await tester.pumpAndSettle();
       expect(pickedA, isNull);
@@ -9507,8 +9532,7 @@ void main() {
   });
 
   group('R53 收藏夹时间戳单调性与旧墓碑清理回归', () {
-    test(
-        'R53-C1-1: 时钟超前下 renameFolder、deleteFolder 与收藏状态变更时间戳严格单调不倒退',
+    test('R53-C1-1: 时钟超前下 renameFolder、deleteFolder 与收藏状态变更时间戳严格单调不倒退',
         () async {
       final tempDir =
           await Directory.systemTemp.createTemp('gh_r53_c1_monotonic_');
@@ -9608,7 +9632,8 @@ void main() {
       );
 
       // 删夹时若同键已存在未来旧墓碑或夹自身处于未来时间，新 deletedAt 严格大于二者
-      final futureDeleteFolderTime = DateTime.now().add(const Duration(days: 6));
+      final futureDeleteFolderTime =
+          DateTime.now().add(const Duration(days: 6));
       final futureOldTombstoneMs =
           DateTime.now().add(const Duration(days: 7)).millisecondsSinceEpoch;
       final folderToDelete = await folderService.createFolder(
@@ -9661,10 +9686,11 @@ void main() {
       });
 
       final folderService = FavoriteFolderService(isar);
-      final baseMs =
-          DateTime.now().add(const Duration(minutes: 10)).millisecondsSinceEpoch;
-      final defaultKey =
-          folderService.normalizeFolderName(FavoriteFolderService.defaultFolderName);
+      final baseMs = DateTime.now()
+          .add(const Duration(minutes: 10))
+          .millisecondsSinceEpoch;
+      final defaultKey = folderService
+          .normalizeFolderName(FavoriteFolderService.defaultFolderName);
 
       // 预置同地图旧墓碑与跨地图同名墓碑，验证仅清理本图目标键且时间戳严格大于旧墓碑
       await LanSyncLocalStore().upsertEntityTombstones([
@@ -9719,8 +9745,8 @@ void main() {
         isEmpty,
       );
       expect(
-        afterCreateTombstones.values
-            .where((e) => e.mapName == 'Inferno' && e.entityKey == 'inferno|战术夹'),
+        afterCreateTombstones.values.where(
+            (e) => e.mapName == 'Inferno' && e.entityKey == 'inferno|战术夹'),
         hasLength(1),
       );
 
@@ -9741,7 +9767,8 @@ void main() {
         (e) => e.entityKey == 'mirage|foldera',
       );
       expect(tombA.deletedAt, greaterThan(tA0.millisecondsSinceEpoch));
-      expect(atB!.updatedAt.millisecondsSinceEpoch, greaterThan(tombA.deletedAt));
+      expect(
+          atB!.updatedAt.millisecondsSinceEpoch, greaterThan(tombA.deletedAt));
 
       await folderService.renameFolder(roundTripFolder.id, 'FolderA');
       final backAtA = await isar.favoriteFolders.get(roundTripFolder.id);
@@ -9756,7 +9783,8 @@ void main() {
       final tombB = tombAfterBA.values.singleWhere(
         (e) => e.entityKey == 'mirage|folderb',
       );
-      expect(tombB.deletedAt, greaterThan(atB.updatedAt.millisecondsSinceEpoch));
+      expect(
+          tombB.deletedAt, greaterThan(atB.updatedAt.millisecondsSinceEpoch));
       expect(
         backAtA!.updatedAt.millisecondsSinceEpoch,
         greaterThan(tombB.deletedAt),
@@ -9792,7 +9820,8 @@ void main() {
 
         const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+            .setMockMethodCallHandler(
+                pathChannel, (call) async => tempDir.path);
 
         addTearDown(() async {
           tester.view.reset();
@@ -9867,9 +9896,12 @@ void main() {
           );
           await tester.pump();
 
-          expect(tester.widget<ElevatedButton>(pickButtonFinder).onPressed, isNotNull);
-          expect(tester.widget<ElevatedButton>(importButtonFinder).onPressed, isNotNull);
-          expect(tester.widget<TextField>(urlFieldFinder).onSubmitted, isNotNull);
+          expect(tester.widget<ElevatedButton>(pickButtonFinder).onPressed,
+              isNotNull);
+          expect(tester.widget<ElevatedButton>(importButtonFinder).onPressed,
+              isNotNull);
+          expect(
+              tester.widget<TextField>(urlFieldFinder).onSubmitted, isNotNull);
 
           // 1) _isNavigating 期间禁用选择文件、导入按钮与 URL onSubmitted
           await tester.tap(find.text('浏览在线道具库'));
@@ -9909,9 +9941,12 @@ void main() {
             await tester.pump(const Duration(milliseconds: 20));
           }
           expect(find.byType(CloudPackagesScreen), findsNothing);
-          expect(tester.widget<ElevatedButton>(pickButtonFinder).onPressed, isNotNull);
-          expect(tester.widget<ElevatedButton>(importButtonFinder).onPressed, isNotNull);
-          expect(tester.widget<TextField>(urlFieldFinder).onSubmitted, isNotNull);
+          expect(tester.widget<ElevatedButton>(pickButtonFinder).onPressed,
+              isNotNull);
+          expect(tester.widget<ElevatedButton>(importButtonFinder).onPressed,
+              isNotNull);
+          expect(
+              tester.widget<TextField>(urlFieldFinder).onSubmitted, isNotNull);
 
           // 2) 非栈顶(!isCurrent 且 _isNavigating==false) 时由入口守卫直接拦截
           final importContext = tester.element(find.byType(ImportScreen));
@@ -9929,7 +9964,8 @@ void main() {
           final bgUrlField = tester.widget<TextField>(urlFieldFinder);
           final bgPickBtn = tester.widget<ElevatedButton>(pickButtonFinder);
           final bgImportBtn = tester.widget<ElevatedButton>(importButtonFinder);
-          bgUrlField.onSubmitted?.call('https://example.com/r56-guard-test.cs2pkg');
+          bgUrlField.onSubmitted
+              ?.call('https://example.com/r56-guard-test.cs2pkg');
           await tester.testTextInput.receiveAction(TextInputAction.done);
           bgPickBtn.onPressed?.call();
           bgImportBtn.onPressed?.call();
@@ -10222,7 +10258,8 @@ void main() {
             yRatio: 0.7,
             uniqueId: 'r58-04-g2',
           );
-          final step = GrenadeStep(title: '步骤', description: '投掷', stepIndex: 0);
+          final step =
+              GrenadeStep(title: '步骤', description: '投掷', stepIndex: 0);
           final media = StepMedia(
             localPath: imgFile.path,
             type: MediaType.image,
@@ -10257,7 +10294,8 @@ void main() {
         const winChannel = MethodChannel('window_manager');
         const trayChannel = MethodChannel('tray_manager');
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+            .setMockMethodCallHandler(
+                pathChannel, (call) async => tempDir.path);
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
             .setMockMethodCallHandler(winChannel, (call) async => true);
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -10311,7 +10349,8 @@ void main() {
           await tester.pump(const Duration(milliseconds: 20));
           final dropdownFinder = find.byType(DropdownButton<GameMap>);
           if (dropdownFinder.evaluate().isNotEmpty &&
-              (tester.widget<DropdownButton<GameMap>>(dropdownFinder)
+              (tester
+                      .widget<DropdownButton<GameMap>>(dropdownFinder)
                       .items
                       ?.isNotEmpty ??
                   false)) {
@@ -10528,7 +10567,8 @@ void main() {
         } catch (_) {}
         const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(pathChannel, (call) async => tempDir.path);
+            .setMockMethodCallHandler(
+                pathChannel, (call) async => tempDir.path);
         final prevUsingCdn = CloudPackageService.isUsingCDN;
 
         addTearDown(() async {
@@ -10755,7 +10795,8 @@ void main() {
               bottomNavigationBar: StatefulBuilder(
                 builder: (_, setState) => LiquidGlassNavigationBar(
                   selectedIndex: selected,
-                  onDestinationSelected: (idx) => setState(() => selected = idx),
+                  onDestinationSelected: (idx) =>
+                      setState(() => selected = idx),
                 ),
               ),
             ),
@@ -10830,7 +10871,8 @@ void main() {
           ProviderScope(
             child: MaterialApp(
               theme: AppTheme.dark(),
-              home: SettingsScreen(settingsService: settings, isActiveTab: true),
+              home:
+                  SettingsScreen(settingsService: settings, isActiveTab: true),
             ),
           ),
         );
@@ -11291,7 +11333,8 @@ void main() {
           ProviderScope(
             child: MaterialApp(
               theme: AppTheme.dark(),
-              home: SettingsScreen(settingsService: settings, isActiveTab: true),
+              home:
+                  SettingsScreen(settingsService: settings, isActiveTab: true),
             ),
           ),
         );
@@ -11357,6 +11400,1597 @@ void main() {
           findsOneWidget,
         );
         expect(find.byType(GeneralAppearanceSection), findsOneWidget);
+      },
+    );
+  });
+
+  group('Goal R1 视频底栏窄屏高倍字号布局回归', () {
+    testWidgets(
+        'R1-2: DesktopVideoBottomBar 在 300x72 且 TextScaler=2.5 下无溢出并缩放时间文本',
+        (tester) async {
+      final capturedErrors = <FlutterErrorDetails>[];
+      final prevOnError = FlutterError.onError;
+      FlutterError.onError = (details) {
+        capturedErrors.add(details);
+        prevOnError?.call(details);
+      };
+      addTearDown(() => FlutterError.onError = prevOnError);
+
+      final videoController = _FakeVideoPlayerController();
+      await videoController.initialize();
+      await videoController.seekTo(const Duration(seconds: 10));
+      final chewieController = ChewieController(
+        videoPlayerController: videoController,
+        autoInitialize: false,
+        autoPlay: false,
+        showControlsOnInitialize: true,
+        customControls: const InstantHideDesktopVideoControls(),
+      );
+      addTearDown(() async {
+        chewieController.dispose();
+        await videoController.dispose();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              textScaler: const TextScaler.linear(2.5),
+            ),
+            child: child!,
+          ),
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 300,
+                height: 72,
+                child: DesktopVideoBottomBar(
+                  controller: videoController,
+                  chewieController: chewieController,
+                  hideStuff: false,
+                  latestValue: videoController.value,
+                  barHeight: 48,
+                  subtitleOn: false,
+                  onPlayPause: () {},
+                  onToggleMute: () {},
+                  onToggleSubtitle: () {},
+                  onOpenOptions: () {},
+                  onExpandCollapse: () {},
+                  onDragStart: () {},
+                  onDragUpdate: () {},
+                  onDragEnd: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final barRect = tester.getRect(find.byType(DesktopVideoBottomBar));
+      final labelText = find.textContaining('00:10');
+      expect(labelText, findsOneWidget);
+      final fittedAncestor = find.ancestor(
+        of: labelText,
+        matching: find.byWidgetPredicate(
+          (w) => w is FittedBox && w.fit == BoxFit.scaleDown,
+        ),
+      );
+      expect(fittedAncestor, findsOneWidget);
+      final fittedRect = tester.getRect(fittedAncestor);
+      expect(fittedRect.top, greaterThanOrEqualTo(barRect.top - 0.5));
+      expect(fittedRect.bottom, lessThanOrEqualTo(barRect.bottom + 0.5));
+      expect(capturedErrors, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('Goal R2 弹窗自毁、关库保护与高倍字号布局零溢出回归', () {
+    testWidgets('R2-7: showFavoriteFolderPickerDialog 新建夹后宿主中止且被遮挡时安全自毁不残留',
+        (tester) async {
+      late Directory tempDir;
+      late Isar realIsar;
+      late int mapId;
+
+      await tester.runAsync(() async {
+        tempDir =
+            await Directory.systemTemp.createTemp('gh_r2_picker_dismiss_');
+        realIsar = await _openTestIsar(
+          tempDir,
+          'r2_picker_dismiss_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        final map = GameMap(name: 'Mirage', backgroundPath: '');
+        await realIsar.writeTxn(() => realIsar.gameMaps.put(map));
+        mapId = map.id;
+      });
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        await tester.runAsync(() => _closeAndDeleteDir(tempDir, realIsar));
+      });
+
+      final folderService = FavoriteFolderService(realIsar);
+      var aborted = false;
+      int? pickedResult = -1;
+      late BuildContext hostCtx;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) {
+                hostCtx = ctx;
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      late final Future<int?> pickerFuture;
+      await tester.runAsync(() async {
+        pickerFuture = detail_dialogs
+            .showFavoriteFolderPickerDialog(
+              hostCtx,
+              folderService: folderService,
+              mapId: mapId,
+              isCancelled: () => aborted,
+            )
+            .then((v) => pickedResult = v);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('选择收藏夹'), findsOneWidget);
+
+      await tester.tap(find.text('新建收藏夹'));
+      await tester.pumpAndSettle();
+      expect(find.text('输入收藏夹名称'), findsOneWidget);
+
+      // 模拟宿主页面已中止，且上层弹出新弹窗遮挡收藏夹选择框
+      aborted = true;
+      await tester.enterText(find.byType(TextField), 'R2自毁测试夹');
+      unawaited(
+        showDialog<void>(
+          context: hostCtx,
+          builder: (_) => const AlertDialog(content: Text('遮挡上层弹窗')),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 关闭遮挡层再触发“新建收藏夹”完成，期间再次推入新弹窗确保 dismissSelf 移除自身不误关上层
+      Navigator.of(hostCtx).pop();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('创建'));
+      await tester.pump();
+      unawaited(
+        showDialog<void>(
+          context: hostCtx,
+          builder: (_) => const AlertDialog(content: Text('上层守护弹窗')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.runAsync(() => pickerFuture);
+
+      expect(pickedResult, isNull);
+      expect(find.text('选择收藏夹'), findsNothing);
+      expect(find.text('上层守护弹窗'), findsOneWidget);
+      Navigator.of(hostCtx).pop();
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('R2-8: SettingsDataActions 清空道具与删自定义地图在 Isar 已关闭态调用不抛异常',
+        (tester) async {
+      late Directory tempDir;
+      late Isar realIsar;
+      await tester.runAsync(() async {
+        tempDir =
+            await Directory.systemTemp.createTemp('gh_r2_settings_closed_');
+        realIsar = await _openTestIsar(
+          tempDir,
+          'r2_settings_closed_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        await realIsar.close();
+      });
+      addTearDown(() async {
+        await tester.runAsync(() => _closeAndDeleteDir(tempDir, realIsar));
+      });
+
+      late BuildContext hostCtx;
+      late WidgetRef hostRef;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(realIsar)],
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: Scaffold(
+              body: Consumer(
+                builder: (ctx, ref, _) {
+                  hostCtx = ctx;
+                  hostRef = ref;
+                  return const SizedBox.shrink();
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await SettingsDataActions.showDeleteMapGrenadesDialog(
+        context: hostCtx,
+        ref: hostRef,
+      );
+      await SettingsDataActions.showDeleteCustomMapsDialog(
+        context: hostCtx,
+        ref: hostRef,
+      );
+      await tester.pump();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('R2-10~13: 3.0x 高倍字号在悬浮窗、弹窗、视频 LIVE 与首页卡片下零 RenderFlex 溢出',
+        (tester) async {
+      final capturedErrors = <FlutterErrorDetails>[];
+      final prevOnError = FlutterError.onError;
+      FlutterError.onError = (details) {
+        capturedErrors.add(details);
+        prevOnError?.call(details);
+      };
+      addTearDown(() => FlutterError.onError = prevOnError);
+
+      final hotkeys = {
+        HotkeyAction.prevGrenade: HotkeyConfig(key: LogicalKeyboardKey.pageUp),
+        HotkeyAction.nextGrenade:
+            HotkeyConfig(key: LogicalKeyboardKey.pageDown),
+        HotkeyAction.prevStep: HotkeyConfig(key: LogicalKeyboardKey.arrowLeft),
+        HotkeyAction.nextStep: HotkeyConfig(key: LogicalKeyboardKey.arrowRight),
+        HotkeyAction.toggleSmoke: HotkeyConfig(key: LogicalKeyboardKey.digit1),
+        HotkeyAction.toggleFlash: HotkeyConfig(key: LogicalKeyboardKey.digit2),
+        HotkeyAction.toggleMolotov:
+            HotkeyConfig(key: LogicalKeyboardKey.digit3),
+        HotkeyAction.toggleHE: HotkeyConfig(key: LogicalKeyboardKey.digit4),
+        HotkeyAction.toggleWallbang:
+            HotkeyConfig(key: LogicalKeyboardKey.digit5),
+        HotkeyAction.increaseNavSpeed:
+            HotkeyConfig(key: LogicalKeyboardKey.equal),
+        HotkeyAction.decreaseNavSpeed:
+            HotkeyConfig(key: LogicalKeyboardKey.minus),
+      };
+      const grenade = OverlayGrenadeItem(
+        id: 1,
+        title: '长名称超视口道具测试',
+        type: GrenadeType.smoke,
+        xRatio: 0.5,
+        yRatio: 0.5,
+        steps: [
+          OverlayStepItem(
+            stepIndex: 0,
+            title: '步骤一',
+            description: '说明',
+            medias: [],
+          ),
+        ],
+      );
+
+      // 1) 悬浮窗 300x400 @ 3.0x 标题栏/底栏/提示页
+      tester.view.physicalSize = const Size(300, 400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              textScaler: const TextScaler.linear(3.0),
+            ),
+            child: child!,
+          ),
+          home: Scaffold(
+            body: Column(
+              children: [
+                OverlayTitleBar(
+                  mapName: 'Mirage',
+                  grenadeTitle: 'A包点跳投烟',
+                  navSpeedLevel: 3,
+                  hotkeys: hotkeys,
+                  activeFilters: const {0, 1},
+                  onStartDrag: () {},
+                  onToggleFilter: (_) {},
+                  onClose: () {},
+                ),
+                const Expanded(child: OverlayEmptyPrompt.noMap()),
+                OverlayFooter(
+                  hasMap: true,
+                  currentGrenade: grenade,
+                  clusterIndex: 0,
+                  clusterTotal: 3,
+                  currentStepIndex: 0,
+                  hotkeys: hotkeys,
+                  onPrevGrenade: () {},
+                  onNextGrenade: () {},
+                  onPrevStep: () {},
+                  onNextStep: () {},
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(capturedErrors, isEmpty);
+
+      // 2) 移动端 320x568 @ 3.0x 弹窗 scrollable 与首页非现役地图卡片
+      tester.view.physicalSize = const Size(320, 568);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              textScaler: const TextScaler.linear(3.0),
+            ),
+            child: child!,
+          ),
+          home: Scaffold(
+            body: SizedBox(
+              width: 288,
+              height: 220 + (3.0 - 1.0) * 48,
+              child: ReservePoolFolderCard(
+                maps: [
+                  GameMap(name: 'Mirage', backgroundPath: ''),
+                  GameMap(name: 'Office', backgroundPath: ''),
+                ],
+                index: 0,
+                totalGrenadeCount: 12,
+                onTap: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final dialogCtx = tester.element(find.byType(ReservePoolFolderCard));
+      unawaited(
+        showImportConflictNoticeDialog(
+          dialogCtx,
+          const ImportConflictNotice(
+            newerLocalGrenades: [],
+            newerLocalDeleteConflicts: [],
+            newerLocalFavoriteFolderDeletes: ['Mirage/自定义夹', 'Inferno/默认夹'],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('发现同步冲突'), findsOneWidget);
+      expect(
+        tester.widget<AlertDialog>(find.byType(AlertDialog)).scrollable,
+        isTrue,
+      );
+      expect(capturedErrors, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('Goal R4 窄视口与 3.0x 字号弹窗菜单抗溢出回归', () {
+    testWidgets(
+      'R4-10, R4-12 & R4-14b: 3.0x 大字号窄视口下 CloudPackagesScreen 排序菜单、LanSync 帮助弹框及 AreaManagerScreen 标题无溢出',
+      (tester) async {
+        final capturedErrors = <FlutterErrorDetails>[];
+        final prevOnError = FlutterError.onError;
+        FlutterError.onError = (details) {
+          capturedErrors.add(details);
+        };
+        try {
+          // 1) showLanSendModeHelpDialog (R4-12)：scrollable: true 且仅单一 SingleChildScrollView，窄屏 3.0x 无溢出
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: AppTheme.dark(),
+              builder: (context, child) => MediaQuery(
+                data: MediaQuery.of(context).copyWith(
+                  size: const Size(320, 400),
+                  textScaler: const TextScaler.linear(3.0),
+                ),
+                child: child!,
+              ),
+              home: Scaffold(
+                body: Builder(
+                  builder: (ctx) => TextButton(
+                    onPressed: () => showLanSendModeHelpDialog(ctx),
+                    child: const Text('打开帮助'),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.tap(find.text('打开帮助'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(find.text('同步模式说明'), findsOneWidget);
+          expect(
+            tester.widget<AlertDialog>(find.byType(AlertDialog)).scrollable,
+            isTrue,
+          );
+          expect(find.byType(SingleChildScrollView), findsOneWidget);
+          expect(capturedErrors, isEmpty);
+          await tester.tap(find.text('我知道了'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
+
+          // 2) AreaManagerScreen (R4-14b)：窄屏 3.0x 下区域分区标题 Flexible 折行不溢出
+          SharedPreferences.setMockInitialValues({});
+          late Directory dir;
+          late Isar isar;
+          late GameMap map;
+          late Tag customTag;
+          await tester.runAsync(() async {
+            dir = await Directory.systemTemp.createTemp('gh_r4_14b_area_');
+            isar = await _openTestIsar(
+              dir,
+              'r4_14b_${DateTime.now().microsecondsSinceEpoch}',
+            );
+            await isar.writeTxn(() async {
+              map = GameMap(name: 'Mirage', backgroundPath: '');
+              await isar.gameMaps.put(map);
+              customTag = Tag(
+                tagUuid: 'r4-14b-tag',
+                name: '超长自定义区域名测试不溢出',
+                colorValue: 0xFF4CAF50,
+                dimension: TagDimension.area,
+                mapId: map.id,
+              );
+              await isar.tags.put(customTag);
+              await isar.mapAreas.put(
+                MapArea(
+                  name: '超长自定义区域名测试不溢出',
+                  colorValue: 0xFF4CAF50,
+                  strokes: '[[[0.1,0.1],[0.2,0.2]]]',
+                  mapId: map.id,
+                  tagId: customTag.id,
+                  createdAt: DateTime.now(),
+                ),
+              );
+            });
+          });
+          addTearDown(() async {
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump();
+            await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+          });
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: MaterialApp(
+                theme: AppTheme.dark(),
+                builder: (context, child) => MediaQuery(
+                  data: MediaQuery.of(context).copyWith(
+                    size: const Size(300, 520),
+                    textScaler: const TextScaler.linear(3.0),
+                  ),
+                  child: child!,
+                ),
+                home: AreaManagerScreen(gameMap: map),
+              ),
+            ),
+          );
+          for (var i = 0; i < 40; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+            await tester.pump(const Duration(milliseconds: 30));
+            if (find.text('自定义区域').evaluate().isNotEmpty) break;
+          }
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(find.text('自定义区域'), findsOneWidget);
+          expect(capturedErrors, isEmpty);
+
+          // 3) CloudPackagesScreen (R4-10)：打开排序 PopupMenu 在 3.0x 大字号窄屏下不产生水平溢出
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: MaterialApp(
+                theme: AppTheme.dark(),
+                builder: (context, child) => MediaQuery(
+                  data: MediaQuery.of(context).copyWith(
+                    size: const Size(300, 520),
+                    textScaler: const TextScaler.linear(3.0),
+                  ),
+                  child: child!,
+                ),
+                home: const CloudPackagesScreen(),
+              ),
+            ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 100));
+          await tester.tap(find.byIcon(Icons.cloud_outlined));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(find.text('CDN 加速 (国内推荐)'), findsOneWidget);
+          expect(capturedErrors, isEmpty);
+        } finally {
+          FlutterError.onError = prevOnError;
+        }
+      },
+    );
+  });
+
+  group('Goal R5 导入预览空态与极端视口高倍字号布局回归', () {
+    testWidgets(
+      'R5-8: ImportPreviewScreen 有道具且有元数据变更但类型筛选结果为空时展示无匹配提示而非空白',
+      (tester) async {
+        tester.view.physicalSize = const Size(1200, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+        SharedPreferences.setMockInitialValues({});
+
+        late Directory tempDir;
+        late Isar isar;
+        late String pkgPath;
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_r5_8_preview_');
+          isar = await _openTestIsar(
+            tempDir,
+            'r5_8_preview_${DateTime.now().microsecondsSinceEpoch}',
+          );
+          final map = GameMap(name: 'Mirage', backgroundPath: '');
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            layer.map.value = map;
+            await layer.map.save();
+            map.layers.add(layer);
+            await map.layers.save();
+          });
+
+          pkgPath = p.join(tempDir.path, 'r5_8.cs2pkg');
+          final stageDir = Directory(p.join(tempDir.path, 'stage'))
+            ..createSync();
+          await packageFilesInIsolate(
+            PackageParams(
+              exportDirPath: stageDir.path,
+              zipPath: pkgPath,
+              jsonData: jsonEncode({
+                'schemaVersion': lanSyncSchemaVersion,
+                'packageType': packageTypeLanSync,
+                'maps': [
+                  {'mapName': 'Mirage', 'backgroundPath': '', 'iconPath': ''},
+                ],
+                'tags': [
+                  {
+                    'tagUuid': 'r5-8-tag-uuid',
+                    'mapName': 'Mirage',
+                    'name': 'R5筛选标签',
+                    'colorValue': 0xFF4CAF50,
+                    'dimension': TagDimension.custom,
+                    'isSystem': false,
+                    'sortOrder': 0,
+                    'updatedAt': DateTime.now().millisecondsSinceEpoch,
+                  },
+                ],
+                'grenades': [
+                  {
+                    'uniqueId': 'r5-8-smoke-1',
+                    'mapName': 'Mirage',
+                    'layerName': 'Default',
+                    'title': 'R5预览烟雾弹',
+                    'type': GrenadeType.smoke,
+                    'team': TeamType.t,
+                    'x': 0.5,
+                    'y': 0.5,
+                    'steps': const [],
+                  },
+                ],
+              }),
+              filesToCopy: const [],
+              schemaVersion: lanSyncSchemaVersion,
+              packageType: packageTypeLanSync,
+            ),
+          );
+        });
+        addTearDown(() async {
+          await tester.runAsync(() => _closeAndDeleteDir(tempDir, isar));
+        });
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              home: ImportPreviewScreen(filePath: pkgPath),
+            ),
+          ),
+        );
+
+        for (var i = 0; i < 80; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+          if (find.text('R5预览烟雾弹').evaluate().isNotEmpty) break;
+        }
+        expect(find.text('R5预览烟雾弹'), findsOneWidget);
+
+        // 切换到没有道具的闪光弹筛选：必须展示「无匹配的道具」而不是空白页
+        await tester.ensureVisible(find.text('闪光'));
+        await tester.tap(find.text('闪光'), warnIfMissed: false);
+        await tester.pumpAndSettle();
+        expect(find.text('无匹配的道具'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'R5-9: 弹窗与紧凑空态标签抽屉不再双重嵌套垂直 SingleChildScrollView',
+      (tester) async {
+        tester.view.physicalSize = const Size(480, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+        SharedPreferences.setMockInitialValues({});
+
+        late Directory tempDir;
+        late Isar isar;
+        late GameMap map;
+        late MapLayer layer;
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_r5_9_scroll_');
+          isar = await _openTestIsar(
+            tempDir,
+            'r5_9_scroll_${DateTime.now().microsecondsSinceEpoch}',
+          );
+          final orphanFile = File(p.join(tempDir.path, 'orphan_r5_9.jpg'))
+            ..writeAsBytesSync([1, 2, 3]);
+          expect(orphanFile.existsSync(), isTrue);
+          map = GameMap(name: 'CustomR5TestMap', backgroundPath: '');
+          layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            layer.map.value = map;
+            await layer.map.save();
+            map.layers.add(layer);
+            await map.layers.save();
+          });
+          final tagSvc = TagService(isar);
+          await tagSvc.initializeSystemTags(map.id, map.name);
+          final seededTags =
+              isar.tags.filter().mapIdEqualTo(map.id).findAllSync();
+          for (final t in seededTags) {
+            if (t.dimension != TagDimension.role) {
+              await tagSvc.deleteTag(t.id, deleteRelatedAreas: true);
+            }
+          }
+        });
+        addTearDown(() async {
+          await tester.runAsync(() => _closeAndDeleteDir(tempDir, isar));
+        });
+
+        void expectNoNestedVerticalSingleScroll() {
+          for (final elem in find.byType(SingleChildScrollView).evaluate()) {
+            final nested = find.descendant(
+              of: find.byWidget(elem.widget),
+              matching: find.byType(SingleChildScrollView),
+            );
+            expect(nested.evaluate().length, 0);
+          }
+        }
+
+        // 1) 局域网接收确认弹窗与手动 IP 输入弹窗
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (ctx) => Scaffold(
+                body: Column(
+                  children: [
+                    ElevatedButton(
+                      onPressed: () => showDialog<bool>(
+                        context: ctx,
+                        builder: (dCtx) =>
+                            buildLanIncomingTransferApprovalDialog(
+                          dCtx,
+                          LanIncomingTransferRequest(
+                            id: 'r5-9-req',
+                            fileName: 'sync.cs2pkg',
+                            sizeBytes: 1024,
+                            requestedAt: DateTime(2026, 12, 1),
+                            status: LanIncomingTransferRequestStatus.pending,
+                          ),
+                        ),
+                      ),
+                      child: const Text('打开接收弹窗'),
+                    ),
+                    ElevatedButton(
+                      onPressed: () => showLanManualSendDialog(
+                        ctx,
+                        initialHost: '192.168.1.2',
+                        initialPort: '19090',
+                      ),
+                      child: const Text('打开手动弹窗'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('打开接收弹窗'));
+        await tester.pumpAndSettle();
+        expect(find.text('收到传输请求'), findsOneWidget);
+        expectNoNestedVerticalSingleScroll();
+        await tester.tap(find.text('拒绝'));
+        await _waitDialogDismissed(tester);
+
+        await tester.tap(find.text('打开手动弹窗'));
+        await tester.pumpAndSettle();
+        expect(find.text('手动输入IP地址和端口'), findsOneWidget);
+        expectNoNestedVerticalSingleScroll();
+        await tester.tap(find.text('取消'));
+        await _waitDialogDismissed(tester);
+
+        // 2) 设置页孤儿媒体扫描清理弹窗 + 地图紧凑空态标签页
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              home: Consumer(
+                builder: (ctx, ref, _) => Scaffold(
+                  body: Column(
+                    children: [
+                      ElevatedButton(
+                        onPressed: () =>
+                            SettingsDataActions.scanAndCleanupOrphanMediaFiles(
+                          context: ctx,
+                          ref: ref,
+                        ),
+                        child: const Text('打开孤儿清理弹窗'),
+                      ),
+                      ElevatedButton(
+                        onPressed: () => map_sheets.showTagFilterSheet(
+                          hostContext: ctx,
+                          ref: ref,
+                          gameMap: map,
+                          layerId: layer.id,
+                        ),
+                        child: const Text('打开标签抽屉'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('打开孤儿清理弹窗'));
+        for (var i = 0; i < 80; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+          if (find.text('发现孤儿媒体文件').evaluate().isNotEmpty) break;
+        }
+        await tester.pump(const Duration(milliseconds: 260));
+        expect(find.text('发现孤儿媒体文件'), findsOneWidget);
+        expectNoNestedVerticalSingleScroll();
+        await tester.tap(find.text('取消'));
+        await _waitDialogDismissed(tester);
+
+        // 缩小窗口进入紧凑态，独立渲染单按钮入口防止在 360x260 下被上方控件顶出视口
+        tester.view.physicalSize = const Size(360, 260);
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: MaterialApp(
+              home: Consumer(
+                builder: (ctx, ref, _) => Scaffold(
+                  body: ElevatedButton(
+                    onPressed: () => map_sheets.showTagFilterSheet(
+                      hostContext: ctx,
+                      ref: ref,
+                      gameMap: map,
+                      layerId: layer.id,
+                    ),
+                    child: const Text('打开标签抽屉'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.tap(find.text('打开标签抽屉'));
+        for (var i = 0; i < 80; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+          if (find.text('暂无标签，点击右上角管理').evaluate().isNotEmpty) break;
+        }
+        await tester.pump(const Duration(milliseconds: 260));
+        expect(find.text('暂无标签，点击右上角管理'), findsOneWidget);
+        expectNoNestedVerticalSingleScroll();
+      },
+    );
+
+    testWidgets(
+      'R5-10 & R5-11 & R5-12: 320x568 与 3.0x 字号下导出栏、导入预览及媒体占位框零溢出',
+      (tester) async {
+        tester.view.physicalSize = const Size(320, 568);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+        SharedPreferences.setMockInitialValues({});
+
+        late Directory tempDir;
+        late Isar isar;
+        late String legacyPkgPath;
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_r5_10_12_ui_');
+          isar = await _openTestIsar(
+            tempDir,
+            'r5_10_12_ui_${DateTime.now().microsecondsSinceEpoch}',
+          );
+          final map = GameMap(name: 'Mirage', backgroundPath: '');
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            layer.map.value = map;
+            await layer.map.save();
+            map.layers.add(layer);
+            await map.layers.save();
+          });
+          legacyPkgPath = p.join(tempDir.path, 'legacy_r5_11.cs2pkg');
+          final legacyJsonBytes = utf8.encode(
+            jsonEncode({
+              'schemaVersion': 2,
+              'maps': [
+                {'mapName': 'Mirage', 'backgroundPath': '', 'iconPath': ''},
+                {'mapName': 'Inferno', 'backgroundPath': '', 'iconPath': ''},
+              ],
+              'grenades': [
+                {
+                  'uniqueId': 'r5-11-g1',
+                  'mapName': 'Mirage',
+                  'layerName': 'Default',
+                  'title': 'R5旧包道具',
+                  'type': GrenadeType.smoke,
+                  'team': TeamType.t,
+                  'x': 0.5,
+                  'y': 0.5,
+                  'steps': const [],
+                },
+                {
+                  'uniqueId': 'r5-11-g2',
+                  'mapName': 'Inferno',
+                  'layerName': 'Default',
+                  'title': 'R5旧包道具2',
+                  'type': GrenadeType.smoke,
+                  'team': TeamType.t,
+                  'x': 0.4,
+                  'y': 0.4,
+                  'steps': const [],
+                },
+              ],
+            }),
+          );
+          final legacyArchive = Archive()
+            ..addFile(
+              ArchiveFile('data.json', legacyJsonBytes.length, legacyJsonBytes),
+            );
+          await File(legacyPkgPath).writeAsBytes(
+            ZipEncoder().encode(legacyArchive),
+            flush: true,
+          );
+        });
+        addTearDown(() async {
+          await tester.runAsync(() => _closeAndDeleteDir(tempDir, isar));
+        });
+
+        final flutterErrors = <FlutterErrorDetails>[];
+        final prevOnError = FlutterError.onError;
+        FlutterError.onError = (details) {
+          flutterErrors.add(details);
+        };
+        try {
+          Widget wrapExtreme(Widget child) => MediaQuery(
+                data: const MediaQueryData(
+                  size: Size(320, 568),
+                  textScaler: TextScaler.linear(3.0),
+                ),
+                child: child,
+              );
+
+          // 1) R5-10 ExportBottomActionBar 在 320x568 @ 3.0x 不溢出
+          await tester.pumpWidget(
+            MaterialApp(
+              builder: (ctx, child) => wrapExtreme(child!),
+              home: Scaffold(
+                body: const Center(child: Text('内容区')),
+                bottomNavigationBar: ExportBottomActionBar(
+                  enabled: true,
+                  selectedCount: 12,
+                  isExporting: false,
+                  isEstimating: false,
+                  exportEstimate: const ExportPackageEstimate(
+                    grenadeCount: 12,
+                    mediaFileCount: 3,
+                    mediaBytes: 1024 * 1024,
+                    dataJsonBytes: 4096,
+                    manifestJsonBytes: 512,
+                    estimatedPackageBytes: 1024 * 1024 * 2,
+                  ),
+                  estimateError: null,
+                  onExport: () {},
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          // 2) R5-11 ImportPreviewMapSelectionView + ImportPreviewScreen(isLegacyPackage: true) 不溢出
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: MaterialApp(
+                builder: (ctx, child) => wrapExtreme(child!),
+                home: ImportPreviewScreen(filePath: legacyPkgPath),
+              ),
+            ),
+          );
+          for (var i = 0; i < 80; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 50)),
+            );
+            await tester.pump(const Duration(milliseconds: 50));
+            if (find
+                .byType(ImportPreviewMapSelectionView)
+                .evaluate()
+                .isNotEmpty) {
+              break;
+            }
+          }
+          expect(find.byType(ImportPreviewMapSelectionView), findsOneWidget);
+          expect(find.byType(LegacyPackageNoticeBanner), findsOneWidget);
+          await tester.drag(
+            find.byType(Scrollable).first,
+            const Offset(0, -320),
+          );
+          await tester.pumpAndSettle();
+          await tester.ensureVisible(find.text('Mirage'));
+          await tester.tap(find.text('Mirage'), warnIfMissed: false);
+          await tester.pumpAndSettle();
+          expect(find.byType(ImportPreviewBottomActionBar), findsOneWidget);
+
+          // 3) R5-12 GrenadePreviewScreen 缺失媒体占位框在 320x568 @ 3.0x 不溢出
+          await tester.pumpWidget(
+            MaterialApp(
+              builder: (ctx, child) => wrapExtreme(child!),
+              home: GrenadePreviewScreen(
+                grenade: GrenadePreviewItem(
+                  uniqueId: 'r5-12-g1',
+                  title: 'R5缺失媒体预览道具',
+                  type: GrenadeType.smoke,
+                  mapName: 'Mirage',
+                  layerName: 'Default',
+                  author: null,
+                  status: ImportStatus.newItem,
+                  updatedAt: DateTime(2026, 12, 1),
+                  rawData: const {
+                    'steps': [
+                      {
+                        'title': '步骤1',
+                        'description': '占位测试',
+                        'medias': [
+                          {
+                            'fileName': 'missing_media_r5_12.jpg',
+                            'type': MediaType.image,
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ),
+                memoryImages: const {},
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(find.text('无法加载媒体'), findsOneWidget);
+
+          expect(flutterErrors, isEmpty);
+          expect(tester.takeException(), isNull);
+        } finally {
+          FlutterError.onError = prevOnError;
+        }
+      },
+    );
+
+    testWidgets(
+      'R6-5: ImportHistoryDetailScreen 在 320x568 与 3.0x 字号下回读横幅与列表全页可滚不溢出',
+      (tester) async {
+        tester.view.physicalSize = const Size(320, 568);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+        SharedPreferences.setMockInitialValues({});
+
+        const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+        late Directory tempDir;
+        late Isar isar;
+        late int historyId;
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_r6_5_hist_');
+          isar = await _openTestIsar(
+            tempDir,
+            'r6_5_hist_${DateTime.now().microsecondsSinceEpoch}',
+          );
+          final pkgPath = p.join(tempDir.path, 'r6_5_fallback.cs2pkg');
+          final stageDir = Directory(p.join(tempDir.path, 'stage'))
+            ..createSync();
+          await packageFilesInIsolate(
+            PackageParams(
+              exportDirPath: stageDir.path,
+              zipPath: pkgPath,
+              jsonData: jsonEncode({
+                'schemaVersion': exportSchemaVersion,
+                'packageType': packageTypeExport,
+                'maps': [
+                  {'mapName': 'Mirage', 'backgroundPath': '', 'iconPath': ''},
+                ],
+                'grenades': [
+                  {
+                    'uniqueId': 'r6-5-g1',
+                    'mapName': 'Mirage',
+                    'layerName': 'Default',
+                    'title': 'R6历史详情回读测试道具',
+                    'type': GrenadeType.smoke,
+                    'team': TeamType.t,
+                    'x': 0.5,
+                    'y': 0.5,
+                    'steps': const [],
+                  },
+                ],
+              }),
+              filesToCopy: const [],
+              schemaVersion: exportSchemaVersion,
+              packageType: packageTypeExport,
+            ),
+          );
+          final history = ImportHistory(
+            fileName: 'r6_5_fallback.cs2pkg',
+            importedAt: DateTime(2026, 12, 3, 9, 0),
+            newCount: 1,
+            updatedCount: 0,
+            skippedCount: 0,
+          );
+          await isar.writeTxn(() async {
+            historyId = await isar.importHistorys.put(history);
+          });
+        });
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathChannel, (_) async => tempDir.path);
+        addTearDown(() async {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(pathChannel, null);
+          await tester.runAsync(() => _closeAndDeleteDir(tempDir, isar));
+        });
+
+        final flutterErrors = <FlutterErrorDetails>[];
+        final prevOnError = FlutterError.onError;
+        FlutterError.onError = (details) {
+          flutterErrors.add(details);
+        };
+        try {
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: MaterialApp(
+                builder: (ctx, child) => MediaQuery(
+                  data: MediaQuery.of(ctx).copyWith(
+                    size: const Size(320, 568),
+                    textScaler: const TextScaler.linear(3.0),
+                  ),
+                  child: child!,
+                ),
+                home: ImportHistoryDetailScreen(historyId: historyId),
+              ),
+            ),
+          );
+          for (var i = 0; i < 60; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+            await tester.pump(const Duration(milliseconds: 30));
+            if (find.byType(CustomScrollView).evaluate().isNotEmpty) break;
+          }
+          expect(find.byType(CustomScrollView), findsOneWidget);
+          expect(find.text('历史关联记录缺失，当前列表已从原始同步包回读。'), findsOneWidget);
+          await tester.drag(
+            find.byType(CustomScrollView),
+            const Offset(0, -240),
+          );
+          await tester.pumpAndSettle();
+          expect(flutterErrors, isEmpty);
+          expect(tester.takeException(), isNull);
+        } finally {
+          FlutterError.onError = prevOnError;
+        }
+      },
+    );
+
+    testWidgets(
+      'R6-7: showTagFilterSheet 在 320x568 与 3.0x 字号下自动切换紧凑模式且无溢出',
+      (tester) async {
+        tester.view.physicalSize = const Size(320, 568);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        late Directory tempDir;
+        late Isar isar;
+        late GameMap map;
+        late MapLayer layer;
+        late Tag t1;
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_r6_7_sheet_');
+          isar = await _openTestIsar(
+            tempDir,
+            'r6_7_sheet_${DateTime.now().microsecondsSinceEpoch}',
+          );
+          map = GameMap(name: 'Mirage', backgroundPath: '');
+          layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            layer.map.value = map;
+            await layer.map.save();
+            map.layers.add(layer);
+            await map.layers.save();
+            t1 = Tag(
+              name: '中路一线烟',
+              colorValue: 0xFF4CAF50,
+              dimension: TagDimension.purpose,
+              mapId: map.id,
+              tagUuid: 'r6-7-tag-1',
+            );
+            final t2 = Tag(
+              name: '快速配合闪',
+              colorValue: 0xFFFF9800,
+              dimension: TagDimension.custom,
+              mapId: map.id,
+              tagUuid: 'r6-7-tag-2',
+            );
+            await isar.tags.putAll([t1, t2]);
+          });
+        });
+        addTearDown(() async {
+          await tester.runAsync(() => _closeAndDeleteDir(tempDir, isar));
+        });
+
+        final flutterErrors = <FlutterErrorDetails>[];
+        final prevOnError = FlutterError.onError;
+        FlutterError.onError = (details) {
+          flutterErrors.add(details);
+        };
+        try {
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                isarProvider.overrideWithValue(isar),
+                selectedTagIdsProvider.overrideWith((ref) => {t1.id}),
+              ],
+              child: MaterialApp(
+                builder: (ctx, child) => MediaQuery(
+                  data: MediaQuery.of(ctx).copyWith(
+                    size: const Size(320, 568),
+                    textScaler: const TextScaler.linear(3.0),
+                  ),
+                  child: child!,
+                ),
+                home: Consumer(
+                  builder: (ctx, ref, _) => Scaffold(
+                    body: ElevatedButton(
+                      onPressed: () => map_sheets.showTagFilterSheet(
+                        hostContext: ctx,
+                        ref: ref,
+                        gameMap: map,
+                        layerId: layer.id,
+                      ),
+                      child: const Text('打开标签筛选'),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          await tester.tap(find.text('打开标签筛选'));
+          for (var i = 0; i < 40; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+            await tester.pump(const Duration(milliseconds: 30));
+            if (find.text('标签筛选').evaluate().isNotEmpty) break;
+          }
+          await tester.pumpAndSettle();
+          expect(find.text('标签筛选'), findsOneWidget);
+          expect(flutterErrors, isEmpty);
+          expect(tester.takeException(), isNull);
+        } finally {
+          FlutterError.onError = prevOnError;
+        }
+      },
+    );
+
+    testWidgets(
+      'R18-3 ExportSelectScreen 在 900x425 @ 3.0x 选中道具估算体积态下主列表保留充足视口高度且无溢出',
+      (tester) async {
+        tester.view.physicalSize = const Size(900, 425);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        late Directory tempDir;
+        late Isar isar;
+        late GameMap mirage;
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_r18_3_export_');
+          isar = await _openTestIsar(
+            tempDir,
+            'r18_3_${DateTime.now().microsecondsSinceEpoch}',
+          );
+          mirage = GameMap(name: 'Mirage', backgroundPath: '');
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(mirage);
+            await isar.mapLayers.put(layer);
+            layer.map.value = mirage;
+            await layer.map.save();
+            mirage.layers.add(layer);
+            await mirage.layers.save();
+            for (var i = 1; i <= 4; i++) {
+              final g = Grenade(
+                title: 'R18矮屏测试烟雾弹$i',
+                type: GrenadeType.smoke,
+                team: TeamType.t,
+                xRatio: 0.2 * i,
+                yRatio: 0.4,
+                uniqueId: 'r18-3-g-$i',
+              );
+              await isar.grenades.put(g);
+              g.layer.value = layer;
+              await g.layer.save();
+              layer.grenades.add(g);
+            }
+            await layer.grenades.save();
+          });
+        });
+        addTearDown(() async {
+          await tester.runAsync(() => _closeAndDeleteDir(tempDir, isar));
+        });
+
+        final flutterErrors = <FlutterErrorDetails>[];
+        final prevOnError = FlutterError.onError;
+        FlutterError.onError = (details) {
+          flutterErrors.add(details);
+        };
+        try {
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: MaterialApp(
+                builder: (ctx, child) => MediaQuery(
+                  data: MediaQuery.of(ctx).copyWith(
+                    size: const Size(900, 425),
+                    textScaler: const TextScaler.linear(3.0),
+                  ),
+                  child: child!,
+                ),
+                home: ExportSelectScreen(mode: 2, singleMap: mirage),
+              ),
+            ),
+          );
+
+          for (var i = 0; i < 60; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+            await tester.pump(const Duration(milliseconds: 30));
+            if (find.text('R18矮屏测试烟雾弹1').evaluate().isNotEmpty) break;
+          }
+          expect(find.text('R18矮屏测试烟雾弹1'), findsOneWidget);
+
+          // 验证默认全选含体积估算态及取消勾选交互后的估算态均维持充足主列表视口
+          for (var i = 0; i < 40; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+            await tester.pump(const Duration(milliseconds: 30));
+            if (find.textContaining('分享 (4 个道具)').evaluate().isNotEmpty &&
+                find.textContaining('预计导出包体').evaluate().isNotEmpty) {
+              break;
+            }
+          }
+          expect(find.textContaining('分享 (4 个道具)'), findsOneWidget);
+
+          final scrollRect = tester.getRect(find.byType(CustomScrollView));
+          final bottomBarRect =
+              tester.getRect(find.byType(ExportBottomActionBar));
+          expect(scrollRect.height, greaterThanOrEqualTo(200.0));
+          expect(scrollRect.bottom, lessThanOrEqualTo(bottomBarRect.top + 1.0));
+
+          await tester.drag(
+            find.byType(CustomScrollView),
+            const Offset(0, -180),
+          );
+          await tester.pump();
+          expect(find.text('R18矮屏测试烟雾弹1'), findsOneWidget);
+          await tester.tap(find.text('R18矮屏测试烟雾弹1'));
+          for (var i = 0; i < 40; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+            await tester.pump(const Duration(milliseconds: 30));
+            if (find.textContaining('分享 (3 个道具)').evaluate().isNotEmpty &&
+                find.textContaining('预计导出包体').evaluate().isNotEmpty) {
+              break;
+            }
+          }
+          expect(find.textContaining('分享 (3 个道具)'), findsOneWidget);
+
+          await tester.drag(
+            find.byType(CustomScrollView),
+            const Offset(0, -180),
+          );
+          await tester.pump();
+          expect(find.text('R18矮屏测试烟雾弹4'), findsOneWidget);
+          expect(flutterErrors, isEmpty);
+          expect(tester.takeException(), isNull);
+        } finally {
+          FlutterError.onError = prevOnError;
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+        }
+      },
+    );
+
+    testWidgets(
+      'R19-2 ImportPreviewScreen 在 900x425 @ 3.0x 下主列表保留充足视口高度且无溢出',
+      (tester) async {
+        tester.view.physicalSize = const Size(900, 425);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        late Directory tempDir;
+        late Isar isar;
+        late String pkgPath;
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_r19_2_preview_');
+          isar = await _openTestIsar(
+            tempDir,
+            'r19_2_${DateTime.now().microsecondsSinceEpoch}',
+          );
+          final map = GameMap(name: 'Mirage', backgroundPath: '');
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            layer.map.value = map;
+            await layer.map.save();
+            map.layers.add(layer);
+            await map.layers.save();
+          });
+
+          pkgPath = p.join(tempDir.path, 'r19_2_preview.cs2pkg');
+          await packageFilesInIsolate(
+            PackageParams(
+              exportDirPath: p.join(tempDir.path, 'stage'),
+              zipPath: pkgPath,
+              jsonData: jsonEncode({
+                'schemaVersion': exportSchemaVersion,
+                'packageType': packageTypeExport,
+                'grenades': [
+                  for (var i = 1; i <= 4; i++)
+                    {
+                      'uniqueId': 'r19-2-g-$i',
+                      'title': 'R19预览道具$i',
+                      'type': GrenadeType.smoke,
+                      'team': TeamType.t,
+                      'mapName': 'Mirage',
+                      'layerName': 'Default',
+                      'x': 0.2 * i,
+                      'y': 0.4,
+                      'steps': const [],
+                    },
+                ],
+              }),
+              filesToCopy: const [],
+              schemaVersion: exportSchemaVersion,
+              packageType: packageTypeExport,
+            ),
+          );
+        });
+        addTearDown(() async {
+          await tester.runAsync(() => _closeAndDeleteDir(tempDir, isar));
+        });
+
+        final flutterErrors = <FlutterErrorDetails>[];
+        final prevOnError = FlutterError.onError;
+        FlutterError.onError = (details) {
+          flutterErrors.add(details);
+        };
+        try {
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: MaterialApp(
+                builder: (ctx, child) => MediaQuery(
+                  data: MediaQuery.of(ctx).copyWith(
+                    size: const Size(900, 425),
+                    textScaler: const TextScaler.linear(3.0),
+                  ),
+                  child: child!,
+                ),
+                home: ImportPreviewScreen(filePath: pkgPath),
+              ),
+            ),
+          );
+
+          for (var i = 0; i < 80; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 25)),
+            );
+            await tester.pump(const Duration(milliseconds: 30));
+            if (find.byType(ImportPreviewTypeFilterBar).evaluate().isNotEmpty) {
+              break;
+            }
+          }
+
+          expect(find.byType(ImportPreviewTypeFilterBar), findsOneWidget);
+          expect(find.byType(ImportPreviewBottomActionBar), findsOneWidget);
+
+          final scrollRect = tester.getRect(find.byType(CustomScrollView));
+          final bottomBarRect =
+              tester.getRect(find.byType(ImportPreviewBottomActionBar));
+          expect(scrollRect.height, greaterThanOrEqualTo(220.0));
+          expect(bottomBarRect.height, lessThanOrEqualTo(120.0));
+          expect(scrollRect.bottom, lessThanOrEqualTo(bottomBarRect.top + 1.0));
+
+          await tester.drag(
+            find.byType(CustomScrollView),
+            const Offset(0, -200),
+          );
+          await tester.pump();
+          expect(find.text('R19预览道具1'), findsOneWidget);
+          expect(flutterErrors, isEmpty);
+          expect(tester.takeException(), isNull);
+        } finally {
+          FlutterError.onError = prevOnError;
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+        }
+      },
+    );
+
+    testWidgets(
+      'R19-3 CloudPackagesScreen 在 900x425 @ 3.0x 下主列表视口充足且无溢出',
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        tester.view.physicalSize = const Size(900, 425);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        late Directory tempDir;
+        late Isar isar;
+        late HttpServer server;
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_r19_3_cloud_');
+          final dbDir = Directory(p.join(tempDir.path, 'db'))..createSync();
+          isar = await _openTestIsar(
+            dbDir,
+            'r19_3_${DateTime.now().microsecondsSinceEpoch}',
+          );
+          server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          server.listen((req) async {
+            final indexBytes = utf8.encode(
+              jsonEncode({
+                'version': 1,
+                'packages': [
+                  {
+                    'id': 'r19-pkg-mirage',
+                    'name': 'Mirage 矮屏高字号包',
+                    'description': 'Mirage package description',
+                    'author': 'Tester',
+                    'version': '1.0.0',
+                    'updated': '2026-12-03',
+                    'map': 'mirage',
+                    'url': 'http://127.0.0.1:${server.port}/a.cs2pkg',
+                  },
+                  {
+                    'id': 'r19-pkg-dust2',
+                    'name': 'Dust2 矮屏高字号包',
+                    'description': 'Dust2 package description',
+                    'author': 'Tester',
+                    'version': '1.0.0',
+                    'updated': '2026-12-03',
+                    'map': 'dust2',
+                    'url': 'http://127.0.0.1:${server.port}/b.cs2pkg',
+                  },
+                ],
+              }),
+            );
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.json;
+            req.response.contentLength = indexBytes.length;
+            req.response.add(indexBytes);
+            await req.response.close();
+          });
+        });
+
+        final prevBaseUrl = CloudPackageService.kIndexBaseUrl;
+        CloudPackageService.kIndexBaseUrl = 'http://127.0.0.1:${server.port}/';
+        addTearDown(() async {
+          CloudPackageService.kIndexBaseUrl = prevBaseUrl;
+          await tester.runAsync(() async {
+            await server.close(force: true);
+            await _closeAndDeleteDir(tempDir, isar);
+          });
+        });
+
+        final flutterErrors = <FlutterErrorDetails>[];
+        final prevOnError = FlutterError.onError;
+        FlutterError.onError = (details) {
+          flutterErrors.add(details);
+        };
+        try {
+          await HttpOverrides.runWithHttpOverrides(() async {
+            await tester.pumpWidget(
+              ProviderScope(
+                overrides: [isarProvider.overrideWithValue(isar)],
+                child: MaterialApp(
+                  builder: (ctx, child) => MediaQuery(
+                    data: MediaQuery.of(ctx).copyWith(
+                      size: const Size(900, 425),
+                      textScaler: const TextScaler.linear(3.0),
+                    ),
+                    child: child!,
+                  ),
+                  home: const CloudPackagesScreen(),
+                ),
+              ),
+            );
+            for (var i = 0; i < 60; i++) {
+              await tester.runAsync(
+                () => Future<void>.delayed(const Duration(milliseconds: 20)),
+              );
+              await tester.pump(const Duration(milliseconds: 25));
+              if (find.text('Mirage 矮屏高字号包').evaluate().isNotEmpty) break;
+            }
+            expect(find.text('Mirage 矮屏高字号包'), findsOneWidget);
+            expect(find.byType(TextField), findsOneWidget);
+            expect(find.byType(FilterChip), findsWidgets);
+
+            final scrollRect = tester.getRect(find.byType(CustomScrollView));
+            expect(scrollRect.height, greaterThanOrEqualTo(300.0));
+
+            await tester.drag(
+              find.byType(CustomScrollView),
+              const Offset(0, -320),
+            );
+            await tester.pump();
+            expect(find.text('Dust2 矮屏高字号包'), findsOneWidget);
+            expect(flutterErrors, isEmpty);
+            expect(tester.takeException(), isNull);
+          }, _R19DirectHttpOverrides());
+        } finally {
+          FlutterError.onError = prevOnError;
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+        }
       },
     );
   });
@@ -12259,3 +13893,5 @@ class _FakeR63ReceiveController extends LanSyncReceiveController {
   @override
   List<LanReceivedPackageTask> get tasks => _fakeTasks;
 }
+
+class _R19DirectHttpOverrides extends HttpOverrides {}

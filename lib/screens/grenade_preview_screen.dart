@@ -8,6 +8,7 @@ import '../services/data/package_archive_codec.dart';
 import '../services/data/package_sync_helpers.dart';
 import '../services/data_service.dart';
 import '../widgets/grenade_type_icon.dart';
+import 'import_preview/import_preview_items.dart' show ImportStatusBadge;
 
 /// 道具导入预览页面。
 class GrenadePreviewScreen extends StatefulWidget {
@@ -76,48 +77,44 @@ class _GrenadePreviewScreenState extends State<GrenadePreviewScreen> {
     return null;
   }
 
-  List<Map<String, dynamic>> _sortSteps(List<dynamic> rawSteps) {
+  List<Map<String, dynamic>> _sortIndexedMaps(
+    List<dynamic> rawItems,
+    String sortField,
+  ) {
+    final maps = rawItems.whereType<Map>().toList(growable: false);
     final indexed =
-        <({int originalIndex, int sortKey, Map<String, dynamic> step})>[];
-    final maps = rawSteps.whereType<Map>().toList(growable: false);
-    for (var i = 0; i < maps.length; i++) {
-      final step = Map<String, dynamic>.from(maps[i]);
-      final sortKey = _readInt(step['index']) ?? i;
-      indexed.add((originalIndex: i, sortKey: sortKey, step: step));
-    }
-    indexed.sort((a, b) {
-      final c = a.sortKey.compareTo(b.sortKey);
-      return c != 0 ? c : a.originalIndex.compareTo(b.originalIndex);
-    });
-    return indexed.map((e) => e.step).toList(growable: false);
-  }
-
-  List<Map<String, dynamic>> _sortMedias(List<dynamic> rawMedias) {
-    final indexed =
-        <({int originalIndex, int sortKey, Map<String, dynamic> media})>[];
-    final maps = rawMedias.whereType<Map>().toList(growable: false);
-    for (var i = 0; i < maps.length; i++) {
-      final media = Map<String, dynamic>.from(maps[i]);
-      final sortKey = _readInt(media['sortOrder']) ?? i;
-      indexed.add((originalIndex: i, sortKey: sortKey, media: media));
-    }
-    indexed.sort((a, b) {
-      final c = a.sortKey.compareTo(b.sortKey);
-      return c != 0 ? c : a.originalIndex.compareTo(b.originalIndex);
-    });
-    return indexed.map((e) => e.media).toList(growable: false);
+        <({int originalIndex, int sortKey, Map<String, dynamic> item})>[
+      for (var i = 0; i < maps.length; i++)
+        () {
+          final item = Map<String, dynamic>.from(maps[i]);
+          return (
+            originalIndex: i,
+            sortKey: _readInt(item[sortField]) ?? i,
+            item: item,
+          );
+        }(),
+    ]..sort((a, b) {
+            final c = a.sortKey.compareTo(b.sortKey);
+            return c != 0 ? c : a.originalIndex.compareTo(b.originalIndex);
+          });
+    return indexed.map((e) => e.item).toList(growable: false);
   }
 
   @override
   Widget build(BuildContext context) {
     final rawSteps = widget.grenade.rawData['steps'];
-    final steps = _sortSteps(rawSteps is List ? rawSteps : const []);
+    final steps =
+        _sortIndexedMaps(rawSteps is List ? rawSteps : const [], 'index');
 
     return Scaffold(
       appBar: AppBar(
         title: Text(widget.grenade.title),
         actions: [
-          _buildStatusBadge(widget.grenade.status),
+          ImportStatusBadge(
+            status: widget.grenade.status,
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            fontSize: 12,
+          ),
           const SizedBox(width: 16),
         ],
       ),
@@ -185,7 +182,8 @@ class _GrenadePreviewScreenState extends State<GrenadePreviewScreen> {
     final title = _readString(stepData['title']);
     final description = _readString(stepData['description']);
     final rawMedias = stepData['medias'];
-    final medias = _sortMedias(rawMedias is List ? rawMedias : const []);
+    final medias =
+        _sortIndexedMaps(rawMedias is List ? rawMedias : const [], 'sortOrder');
 
     return Card(
       margin: const EdgeInsets.only(bottom: 16),
@@ -312,14 +310,7 @@ class _GrenadePreviewScreenState extends State<GrenadePreviewScreen> {
             builder: (context, snapshot) {
               final packageImageBytes = snapshot.data;
               if (packageImageBytes != null && packageImageBytes.isNotEmpty) {
-                return _buildImageContainer(
-                  Image.memory(
-                    packageImageBytes,
-                    fit: BoxFit.contain,
-                    width: double.infinity,
-                    errorBuilder: _buildBrokenImageError,
-                  ),
-                );
+                return _buildMemoryImage(packageImageBytes);
               }
               if (snapshot.connectionState == ConnectionState.waiting) {
                 return _buildMediaBox(
@@ -335,15 +326,17 @@ class _GrenadePreviewScreenState extends State<GrenadePreviewScreen> {
       return _buildUnavailableMediaPlaceholder();
     }
 
-    return _buildImageContainer(
-      Image.memory(
-        Uint8List.fromList(imageBytes),
-        fit: BoxFit.contain,
-        width: double.infinity,
-        errorBuilder: _buildBrokenImageError,
-      ),
-    );
+    return _buildMemoryImage(Uint8List.fromList(imageBytes));
   }
+
+  Widget _buildMemoryImage(Uint8List bytes) => _buildImageContainer(
+        Image.memory(
+          bytes,
+          fit: BoxFit.contain,
+          width: double.infinity,
+          errorBuilder: _buildBrokenImageError,
+        ),
+      );
 
   Widget _buildImageContainer(Widget image) {
     return Container(
@@ -385,13 +378,21 @@ class _GrenadePreviewScreenState extends State<GrenadePreviewScreen> {
     return _buildMediaBox(
       backgroundColor: Colors.grey[800],
       child: Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(icon, size: 48, color: iconColor),
-            const SizedBox(height: 8),
-            Text(text, style: const TextStyle(color: Colors.grey)),
-          ],
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(icon, size: 48, color: iconColor),
+              const SizedBox(height: 8),
+              Text(
+                text,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.grey),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -402,7 +403,7 @@ class _GrenadePreviewScreenState extends State<GrenadePreviewScreen> {
     required Widget child,
   }) {
     return Container(
-      height: 200,
+      constraints: const BoxConstraints(minHeight: 200),
       margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       decoration: BoxDecoration(
         color: backgroundColor,
@@ -440,23 +441,6 @@ class _GrenadePreviewScreenState extends State<GrenadePreviewScreen> {
           ),
         ],
       ),
-    );
-  }
-
-  Widget _buildStatusBadge(ImportStatus status) {
-    final (color, text) = switch (status) {
-      ImportStatus.newItem => (Colors.green, "新增"),
-      ImportStatus.update => (Colors.orange, "更新"),
-      ImportStatus.skip => (Colors.grey, "跳过"),
-    };
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.2),
-        borderRadius: BorderRadius.circular(4),
-      ),
-      child: Text(text, style: TextStyle(fontSize: 12, color: color)),
     );
   }
 

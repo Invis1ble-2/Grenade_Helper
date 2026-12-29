@@ -1,11 +1,10 @@
-// ignore_for_file: unnecessary_getters_setters
-
 import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:tray_manager/tray_manager.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../utils/async_serial_locks.dart';
 import 'hotkey_service.dart';
 import 'settings_service.dart';
 
@@ -21,7 +20,7 @@ class WindowService with TrayListener, WindowListener {
   bool _isExiting = false;
   bool _isDisposed = false;
   int _overlayOpEpoch = 0;
-  Future<void> _overlaySyncQueue = Future<void>.value();
+  final _overlaySyncQueue = SerialActionQueue();
   Future<void>? _exitFuture;
   final Set<Future<void> Function()> _beforeCloseDatabaseHooks =
       <Future<void> Function()>{};
@@ -201,9 +200,7 @@ class WindowService with TrayListener, WindowListener {
       return;
     }
     if (_settings.getCloseToTray()) {
-      await windowManager.hide();
-      _isMainWindowVisible = false;
-      _setMainWindowFocused(false);
+      await hideMainWindow();
     } else {
       await forceExitApp();
     }
@@ -250,34 +247,27 @@ class WindowService with TrayListener, WindowListener {
     return showOverlay();
   }
 
-  Future<void> _enqueueOverlayTransition(Future<void> Function() task) {
-    final next = _overlaySyncQueue.then((_) => task());
-    _overlaySyncQueue = next.catchError((Object _) {});
-    return next;
-  }
+  Future<void> _enqueueOverlayTransition(Future<void> Function() task) =>
+      _overlaySyncQueue.run(task);
 
   Future<void> _applyOverlayVisibility({
     required bool expectedVisible,
     required int epoch,
   }) async {
+    bool isStale() =>
+        _targetOverlayVisible != expectedVisible || _overlayOpEpoch != epoch;
+    bool isExiting() => _isExiting || _exitFuture != null;
+
     // 每次异步节点后重检目标态与代次，防止过期显示/隐藏操作覆盖最新意图
-    if (_targetOverlayVisible != expectedVisible || _overlayOpEpoch != epoch) {
-      return;
-    }
-    if (expectedVisible && (_isExiting || _exitFuture != null)) return;
+    if (isStale() || (expectedVisible && isExiting())) return;
     _isOverlayVisible = expectedVisible;
     await _updateTrayMenu();
-    if (_targetOverlayVisible != expectedVisible || _overlayOpEpoch != epoch) {
-      return;
-    }
+    if (isStale()) return;
     if (expectedVisible) {
-      if (_isExiting || _exitFuture != null) return;
+      if (isExiting()) return;
       await _hotkeyService?.registerOverlayHotkeys();
-      if (_targetOverlayVisible != expectedVisible ||
-          _overlayOpEpoch != epoch ||
-          _isExiting ||
-          _exitFuture != null) {
-        if (!_targetOverlayVisible || _isExiting || _exitFuture != null) {
+      if (isStale() || isExiting()) {
+        if (!_targetOverlayVisible || isExiting()) {
           await _hotkeyService?.unregisterOverlayHotkeys();
           await _updateTrayMenu();
         }
@@ -297,10 +287,7 @@ class WindowService with TrayListener, WindowListener {
       }
     } else {
       await _hotkeyService?.unregisterOverlayHotkeys();
-      if (_targetOverlayVisible != expectedVisible ||
-          _overlayOpEpoch != epoch) {
-        return;
-      }
+      if (isStale()) return;
       try {
         await onHideOverlay?.call();
       } catch (e) {
@@ -320,30 +307,25 @@ class WindowService with TrayListener, WindowListener {
 
   Future<void> _performForceExit() async {
     _isExiting = true;
-    try {
-      await onExitApp?.call();
-    } catch (e) {
-      debugPrint('[WindowService] Error in onExitApp: $e');
-    }
-    try {
-      await trayManager.destroy();
-    } catch (e) {
-      debugPrint('[WindowService] Error destroying tray: $e');
-    }
-    for (final hook
-        in List<Future<void> Function()>.of(_beforeCloseDatabaseHooks)) {
+    Future<void> runStep(String label, FutureOr<void> Function()? step) async {
+      if (step == null) return;
       try {
-        await hook();
+        await step();
       } catch (e) {
-        debugPrint('[WindowService] Error in beforeCloseDatabaseHook: $e');
+        debugPrint('[WindowService] Error $label: $e');
       }
     }
-    try {
+
+    await runStep('in onExitApp', onExitApp);
+    await runStep('destroying tray', trayManager.destroy);
+    for (final hook
+        in List<Future<void> Function()>.of(_beforeCloseDatabaseHooks)) {
+      await runStep('in beforeCloseDatabaseHook', hook);
+    }
+    await runStep('closing database', () async {
       await onCloseDatabase?.call();
       debugPrint('[WindowService] Database closed successfully.');
-    } catch (e) {
-      debugPrint('[WindowService] Error closing database: $e');
-    }
+    });
     try {
       await windowManager.setPreventClose(false);
       await windowManager.close();

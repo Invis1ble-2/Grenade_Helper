@@ -1,13 +1,14 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/cloud_package.dart';
+import '../utils/semver_utils.dart';
 import 'data/package_sync_helpers.dart';
 
 /// 云端道具包下载与索引服务
@@ -100,25 +101,13 @@ class CloudPackageService {
     }
   }
 
-  static Future<String?> downloadPackage(
-    String url, {
-    void Function(int received, int total)? onProgress,
-    String? taskKey,
-  }) {
-    return _downloadFromUrl(
-      url,
-      onProgress: onProgress,
-      taskKey: taskKey,
-    );
-  }
-
   static Future<String?> downloadFromUrl(
     String url, {
     String? taskKey,
   }) =>
-      _downloadFromUrl(url, taskKey: taskKey);
+      downloadPackage(url, taskKey: taskKey);
 
-  static Future<String?> _downloadFromUrl(
+  static Future<String?> downloadPackage(
     String url, {
     void Function(int received, int total)? onProgress,
     String? taskKey,
@@ -177,12 +166,8 @@ class CloudPackageService {
       final uniqueDirName =
           '.dl_${DateTime.now().microsecondsSinceEpoch}_${++_downloadSeq}';
       workDir = Directory(p.join(tempDir.path, uniqueDirName));
-      final workDirExists = await workDir.exists();
+      await workDir.create(recursive: true);
       if (isCancelled()) return null;
-      if (!workDirExists) {
-        await workDir.create(recursive: true);
-        if (isCancelled()) return null;
-      }
       tempPartFile = File(p.join(workDir.path, '$fileName.part'));
       sink = tempPartFile.openWrite();
       var received = 0;
@@ -232,13 +217,7 @@ class CloudPackageService {
         } catch (_) {}
       }
       if (!succeeded) {
-        if (tempPartFile != null) {
-          try {
-            if (await tempPartFile.exists()) {
-              await tempPartFile.delete();
-            }
-          } catch (_) {}
-        }
+        await deleteFileQuietly(tempPartFile?.path);
         if (workDir != null) {
           try {
             if (await workDir.exists()) {
@@ -263,14 +242,9 @@ class CloudPackageService {
   static Future<void> cleanupDownloadedFile(String? filePath) async {
     final trimmed = filePath?.trim() ?? '';
     if (trimmed.isEmpty) return;
-    final file = File(trimmed);
+    await deleteFileQuietly(trimmed);
     try {
-      if (await file.exists()) {
-        await file.delete();
-      }
-    } catch (_) {}
-    try {
-      final parentDir = file.parent;
+      final parentDir = File(trimmed).parent;
       if (p.basename(parentDir.path).startsWith('.dl_') &&
           await parentDir.exists() &&
           await parentDir.list().isEmpty) {
@@ -288,87 +262,8 @@ class CloudPackageService {
     return compareVersion(lastImportedVersion, version) >= 0;
   }
 
-  static final RegExp _digitsOnlyRegex = RegExp(r'^\d+$');
-
-  static int compareVersion(String v1, String v2) {
-    final parsed1 = _parseVersion(v1);
-    final parsed2 = _parseVersion(v2);
-    if (parsed1 == null && parsed2 == null) return 0;
-    if (parsed1 == null) return -1;
-    if (parsed2 == null) return 1;
-
-    final maxCoreLen = parsed1.coreParts.length > parsed2.coreParts.length
-        ? parsed1.coreParts.length
-        : parsed2.coreParts.length;
-    for (var i = 0; i < maxCoreLen; i++) {
-      final p1 = i < parsed1.coreParts.length ? parsed1.coreParts[i] : 0;
-      final p2 = i < parsed2.coreParts.length ? parsed2.coreParts[i] : 0;
-      if (p1 != p2) return p1 > p2 ? 1 : -1;
-    }
-
-    final pre1 = parsed1.prereleaseParts;
-    final pre2 = parsed2.prereleaseParts;
-    if (pre1.isEmpty && pre2.isEmpty) return 0;
-    if (pre1.isEmpty) return 1;
-    if (pre2.isEmpty) return -1;
-
-    final minPreLen = pre1.length < pre2.length ? pre1.length : pre2.length;
-    for (var i = 0; i < minPreLen; i++) {
-      final seg1 = pre1[i];
-      final seg2 = pre2[i];
-      final isNum1 = _digitsOnlyRegex.hasMatch(seg1);
-      final isNum2 = _digitsOnlyRegex.hasMatch(seg2);
-      if (isNum1 && isNum2) {
-        final cmp = BigInt.parse(seg1).compareTo(BigInt.parse(seg2));
-        if (cmp != 0) return cmp > 0 ? 1 : -1;
-      } else if (isNum1 != isNum2) {
-        return isNum1 ? -1 : 1;
-      } else {
-        final cmp = seg1.compareTo(seg2);
-        if (cmp != 0) return cmp > 0 ? 1 : -1;
-      }
-    }
-    return pre1.length.compareTo(pre2.length).sign;
-  }
-
-  static ({List<int> coreParts, List<String> prereleaseParts})? _parseVersion(
-    String version,
-  ) {
-    var normalized = version.trim();
-    if (normalized.isEmpty) return null;
-    if (normalized.startsWith('v') || normalized.startsWith('V')) {
-      normalized = normalized.substring(1).trim();
-    }
-    final buildIndex = normalized.indexOf('+');
-    if (buildIndex != -1) {
-      normalized = normalized.substring(0, buildIndex);
-    }
-    if (normalized.isEmpty) return null;
-
-    final dashIndex = normalized.indexOf('-');
-    final String coreRaw;
-    final List<String> prereleaseParts;
-    if (dashIndex != -1) {
-      coreRaw = normalized.substring(0, dashIndex);
-      final preRaw = normalized.substring(dashIndex + 1);
-      if (preRaw.isEmpty) return null;
-      prereleaseParts = preRaw.split('.');
-      if (prereleaseParts.any((part) => part.isEmpty)) return null;
-    } else {
-      coreRaw = normalized;
-      prereleaseParts = const [];
-    }
-
-    if (coreRaw.isEmpty) return null;
-    final coreParts = <int>[];
-    for (final part in coreRaw.split('.')) {
-      if (!_digitsOnlyRegex.hasMatch(part)) return null;
-      final parsed = int.tryParse(part);
-      if (parsed == null) return null;
-      coreParts.add(parsed);
-    }
-    return (coreParts: coreParts, prereleaseParts: prereleaseParts);
-  }
+  static int compareVersion(String v1, String v2) =>
+      compareSemVerStrings(v1, v2);
 
   static Future<void> markPackageImported(
     String packageId,

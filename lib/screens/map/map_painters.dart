@@ -3,42 +3,13 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
-import '../../models.dart';
 import '../../spawn_point_data.dart';
+import '../../utils/map_canvas_geometry.dart';
 import '../../widgets/grenade_type_icon.dart';
-import '../../widgets/square_brush.dart';
-import '../area_draw/area_draw_models.dart';
 import 'map_clustering.dart';
 
 export '../../widgets/dashed_line_painter.dart' show DashedLinePainter;
-
-void _paintMapMarkerLegacyIcon(
-  Canvas canvas,
-  int type, {
-  required Offset center,
-  required double size,
-  required Color color,
-  required TextDirection textDirection,
-}) {
-  final icon = GrenadeTypeIcon.legacyIconForType(type);
-  final painter = TextPainter(
-    text: TextSpan(
-      text: String.fromCharCode(icon.codePoint),
-      style: TextStyle(
-        color: color,
-        fontSize: size,
-        fontFamily: icon.fontFamily,
-        package: icon.fontPackage,
-      ),
-    ),
-    textDirection: textDirection,
-    maxLines: 1,
-  )..layout();
-  painter.paint(
-    canvas,
-    Offset(center.dx - painter.width / 2, center.dy - painter.height / 2),
-  );
-}
+export '../impact_picker/impact_picker_painters.dart' show ImpactAreaPainter;
 
 void _drawPainterIconGlyph(
   Canvas canvas,
@@ -60,6 +31,7 @@ void _drawPainterIconGlyph(
       ),
     ),
     textDirection: textDirection,
+    maxLines: 1,
   )..layout();
   painter.paint(
     canvas,
@@ -86,34 +58,6 @@ void _drawPainterTypePicture(
   canvas.restore();
 }
 
-Color _painterTeamColor(int team) {
-  switch (team) {
-    case TeamType.ct:
-      return Colors.blueAccent;
-    case TeamType.t:
-      return Colors.amber;
-    default:
-      return Colors.white;
-  }
-}
-
-Color _painterTypeColor(int type) {
-  switch (type) {
-    case GrenadeType.smoke:
-      return Colors.white;
-    case GrenadeType.flash:
-      return Colors.yellow;
-    case GrenadeType.molotov:
-      return Colors.red;
-    case GrenadeType.he:
-      return Colors.green;
-    case GrenadeType.wallbang:
-      return Colors.cyan;
-    default:
-      return Colors.white;
-  }
-}
-
 bool _sameTypePictureMap(
   Map<int, PictureInfo> left,
   Map<int, PictureInfo> right,
@@ -125,7 +69,7 @@ bool _sameTypePictureMap(
   return true;
 }
 
-class ImpactClusterBatchPainter extends CustomPainter {
+abstract class _BaseClusterBatchPainter extends CustomPainter {
   final List<GrenadeCluster> clusters;
   final MapImageBounds imageBounds;
   final double markerScale;
@@ -134,7 +78,7 @@ class ImpactClusterBatchPainter extends CustomPainter {
   final Map<int, PictureInfo> typePictures;
   final bool useLegacy;
 
-  ImpactClusterBatchPainter({
+  _BaseClusterBatchPainter({
     required this.clusters,
     required this.imageBounds,
     required this.markerScale,
@@ -149,12 +93,12 @@ class ImpactClusterBatchPainter extends CustomPainter {
     if (clusters.isEmpty ||
         !markerScale.isFinite ||
         markerScale <= 0 ||
-        !isValidMapImageBounds(imageBounds)) {
+        !isValidSquareImageBounds(imageBounds)) {
       return;
     }
 
     for (final cluster in clusters) {
-      final center = resolveFiniteMapCanvasPoint(
+      final center = resolveFiniteSquareCanvasPoint(
         cluster.xRatio,
         cluster.yRatio,
         imageBounds,
@@ -164,15 +108,41 @@ class ImpactClusterBatchPainter extends CustomPainter {
       canvas.save();
       canvas.translate(center.dx, center.dy);
       canvas.scale(markerScale, markerScale);
-      _paintCluster(canvas, cluster);
+      paintCluster(canvas, cluster);
       canvas.restore();
     }
   }
 
-  void _paintCluster(Canvas canvas, GrenadeCluster cluster) {
+  void paintCluster(Canvas canvas, GrenadeCluster cluster);
+
+  @override
+  bool shouldRepaint(covariant _BaseClusterBatchPainter oldDelegate) {
+    return oldDelegate.clusters != clusters ||
+        oldDelegate.markerScale != markerScale ||
+        oldDelegate.denseStyle != denseStyle ||
+        oldDelegate.textDirection != textDirection ||
+        oldDelegate.useLegacy != useLegacy ||
+        !_sameTypePictureMap(oldDelegate.typePictures, typePictures) ||
+        oldDelegate.imageBounds != imageBounds;
+  }
+}
+
+class ImpactClusterBatchPainter extends _BaseClusterBatchPainter {
+  ImpactClusterBatchPainter({
+    required super.clusters,
+    required super.imageBounds,
+    required super.markerScale,
+    required super.denseStyle,
+    required super.textDirection,
+    required super.typePictures,
+    required super.useLegacy,
+  });
+
+  @override
+  void paintCluster(Canvas canvas, GrenadeCluster cluster) {
     final impactColor = cluster.grenades.length > 1
         ? Colors.purpleAccent
-        : _painterTypeColor(cluster.primaryType);
+        : mapTypeColor(cluster.primaryType);
 
     const baseRadius = 10.0;
     final fillPaint = Paint()
@@ -188,12 +158,12 @@ class ImpactClusterBatchPainter extends CustomPainter {
 
     final typePicture = typePictures[cluster.primaryType];
     if (useLegacy && cluster.grenades.length == 1) {
-      _paintMapMarkerLegacyIcon(
+      _drawPainterIconGlyph(
         canvas,
-        cluster.primaryType,
+        GrenadeTypeIcon.legacyIconForType(cluster.primaryType),
+        impactColor,
         center: Offset.zero,
         size: 11,
-        color: impactColor,
         textDirection: textDirection,
       );
     } else if (typePicture != null && cluster.grenades.length == 1) {
@@ -214,20 +184,6 @@ class ImpactClusterBatchPainter extends CustomPainter {
       );
     }
   }
-
-  @override
-  bool shouldRepaint(covariant ImpactClusterBatchPainter oldDelegate) {
-    return oldDelegate.clusters != clusters ||
-        oldDelegate.markerScale != markerScale ||
-        oldDelegate.denseStyle != denseStyle ||
-        oldDelegate.textDirection != textDirection ||
-        oldDelegate.useLegacy != useLegacy ||
-        !_sameTypePictureMap(oldDelegate.typePictures, typePictures) ||
-        oldDelegate.imageBounds.width != imageBounds.width ||
-        oldDelegate.imageBounds.height != imageBounds.height ||
-        oldDelegate.imageBounds.offsetX != imageBounds.offsetX ||
-        oldDelegate.imageBounds.offsetY != imageBounds.offsetY;
-  }
 }
 
 class SolidSvgColorMapper extends ColorMapper {
@@ -246,57 +202,25 @@ class SolidSvgColorMapper extends ColorMapper {
   }
 }
 
-class ClusterBatchPainter extends CustomPainter {
-  final List<GrenadeCluster> clusters;
-  final MapImageBounds imageBounds;
-  final double markerScale;
-  final bool denseStyle;
-  final TextDirection textDirection;
-  final Map<int, PictureInfo> typePictures;
-  final bool useLegacy;
-
+class ClusterBatchPainter extends _BaseClusterBatchPainter {
   ClusterBatchPainter({
-    required this.clusters,
-    required this.imageBounds,
-    required this.markerScale,
-    required this.denseStyle,
-    required this.textDirection,
-    required this.typePictures,
-    required this.useLegacy,
+    required super.clusters,
+    required super.imageBounds,
+    required super.markerScale,
+    required super.denseStyle,
+    required super.textDirection,
+    required super.typePictures,
+    required super.useLegacy,
   });
 
   @override
-  void paint(Canvas canvas, Size size) {
-    if (clusters.isEmpty ||
-        !markerScale.isFinite ||
-        markerScale <= 0 ||
-        !isValidMapImageBounds(imageBounds)) {
-      return;
-    }
-
-    for (final cluster in clusters) {
-      final center = resolveFiniteMapCanvasPoint(
-        cluster.xRatio,
-        cluster.yRatio,
-        imageBounds,
-      );
-      if (center == null) continue;
-
-      canvas.save();
-      canvas.translate(center.dx, center.dy);
-      canvas.scale(markerScale, markerScale);
-      _paintCluster(canvas, cluster);
-      canvas.restore();
-    }
-  }
-
-  void _paintCluster(Canvas canvas, GrenadeCluster cluster) {
+  void paintCluster(Canvas canvas, GrenadeCluster cluster) {
     final borderColor =
-        _painterTeamColor(cluster.primaryTeam).withValues(alpha: 0.5);
+        mapTeamColor(cluster.primaryTeam).withValues(alpha: 0.5);
     final count = cluster.grenades.length;
     final iconColor = cluster.hasMultipleTypes
         ? Colors.purpleAccent.withValues(alpha: 0.9)
-        : _painterTypeColor(cluster.primaryType);
+        : mapTypeColor(cluster.primaryType);
 
     const baseRadius = 10.0;
     final fillPaint = Paint()
@@ -312,12 +236,12 @@ class ClusterBatchPainter extends CustomPainter {
 
     final typePicture = typePictures[cluster.primaryType];
     if (!cluster.hasMultipleTypes && useLegacy) {
-      _paintMapMarkerLegacyIcon(
+      _drawPainterIconGlyph(
         canvas,
-        cluster.primaryType,
+        GrenadeTypeIcon.legacyIconForType(cluster.primaryType),
+        iconColor,
         center: Offset.zero,
         size: 11,
-        color: iconColor,
         textDirection: textDirection,
       );
     } else if (!cluster.hasMultipleTypes && typePicture != null) {
@@ -391,173 +315,6 @@ class ClusterBatchPainter extends CustomPainter {
       Offset(center.dx - painter.width / 2, center.dy - painter.height / 2),
     );
   }
-
-  @override
-  bool shouldRepaint(covariant ClusterBatchPainter oldDelegate) {
-    return oldDelegate.clusters != clusters ||
-        oldDelegate.markerScale != markerScale ||
-        oldDelegate.denseStyle != denseStyle ||
-        oldDelegate.textDirection != textDirection ||
-        oldDelegate.useLegacy != useLegacy ||
-        !_sameTypePictureMap(oldDelegate.typePictures, typePictures) ||
-        oldDelegate.imageBounds.width != imageBounds.width ||
-        oldDelegate.imageBounds.height != imageBounds.height ||
-        oldDelegate.imageBounds.offsetX != imageBounds.offsetX ||
-        oldDelegate.imageBounds.offsetY != imageBounds.offsetY;
-  }
-}
-
-class ImpactAreaPainter extends CustomPainter {
-  final List<DrawStroke> strokes;
-  final List<Offset> currentStroke;
-  final double currentStrokeWidth;
-  final bool isCurrentEraser;
-  final Color color;
-  final double opacity;
-  final MapImageBounds imageBounds;
-
-  ImpactAreaPainter({
-    required this.strokes,
-    required this.currentStroke,
-    required this.currentStrokeWidth,
-    required this.isCurrentEraser,
-    required this.color,
-    required this.imageBounds,
-    required this.opacity,
-  });
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (!size.width.isFinite ||
-        !size.height.isFinite ||
-        size.width <= 0 ||
-        size.height <= 0 ||
-        !opacity.isFinite ||
-        !isValidMapImageBounds(imageBounds)) {
-      return;
-    }
-
-    // 使用 saveLayer 创建整体透明度图层，避免笔画叠加导致透明度累积
-    canvas.saveLayer(
-      Rect.fromLTWH(0, 0, size.width, size.height),
-      Paint()..color = Colors.white.withValues(alpha: opacity.clamp(0.0, 1.0)),
-    );
-
-    for (final stroke in strokes) {
-      if (stroke.points.isEmpty ||
-          !stroke.widthRatio.isFinite ||
-          stroke.widthRatio <= 0) {
-        continue;
-      }
-      final canvasPoints = _toCanvasPoints(stroke.points);
-      if (canvasPoints.isEmpty) continue;
-      final width = (stroke.widthRatio * imageBounds.width).clamp(3.0, 120.0);
-      if (!stroke.isShape && stroke.isSquare) {
-        final paint = Paint()
-          ..color = stroke.isEraser
-              ? Colors.transparent
-              : color.withValues(alpha: 1.0)
-          ..blendMode = stroke.isEraser ? BlendMode.clear : BlendMode.srcOver;
-        paintSquareBrush(canvas, canvasPoints, width, paint);
-        continue;
-      }
-      _drawStroke(
-        canvas,
-        canvasPoints,
-        width,
-        stroke.isEraser,
-        isShape: stroke.isShape,
-      );
-    }
-
-    if (currentStroke.isNotEmpty &&
-        currentStrokeWidth.isFinite &&
-        currentStrokeWidth > 0) {
-      final canvasPoints = _toCanvasPoints(currentStroke);
-      if (canvasPoints.isNotEmpty) {
-        _drawStroke(
-          canvas,
-          canvasPoints,
-          currentStrokeWidth,
-          isCurrentEraser,
-        );
-      }
-    }
-
-    canvas.restore();
-  }
-
-  List<Offset> _toCanvasPoints(List<Offset> points) {
-    final result = <Offset>[];
-    for (final pt in points) {
-      final mapped = _limitPoint(pt);
-      if (mapped != null) result.add(mapped);
-    }
-    return result;
-  }
-
-  void _drawStroke(
-    Canvas canvas,
-    List<Offset> canvasPoints,
-    double width,
-    bool isEraser, {
-    bool isShape = false,
-  }) {
-    if (canvasPoints.isEmpty) return;
-    if (isShape && canvasPoints.length < 3) return;
-
-    final paint = Paint()
-      ..color = isEraser ? Colors.transparent : color.withValues(alpha: 1.0)
-      ..strokeWidth = width
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round
-      ..style = isShape ? PaintingStyle.fill : PaintingStyle.stroke;
-
-    if (isEraser) {
-      paint.blendMode = BlendMode.clear;
-    }
-
-    final path = Path();
-    final start = canvasPoints[0];
-    path.moveTo(start.dx, start.dy);
-
-    if (canvasPoints.length == 1) {
-      path.lineTo(start.dx, start.dy);
-    }
-
-    for (int i = 1; i < canvasPoints.length; i++) {
-      final p = canvasPoints[i];
-      path.lineTo(p.dx, p.dy);
-    }
-
-    if (isShape) {
-      path.close();
-    }
-
-    canvas.drawPath(path, paint);
-  }
-
-  // 将相对坐标转换为画布坐标，并限制在图片区域内
-  Offset? _limitPoint(Offset ratio) {
-    return resolveFiniteMapCanvasPoint(
-      ratio.dx,
-      ratio.dy,
-      imageBounds,
-      minRatio: 0.0,
-      maxRatio: 1.0,
-    );
-  }
-
-  @override
-  bool shouldRepaint(covariant ImpactAreaPainter oldDelegate) {
-    return oldDelegate.strokes != strokes ||
-        oldDelegate.currentStroke != currentStroke ||
-        oldDelegate.currentStrokeWidth != currentStrokeWidth ||
-        oldDelegate.isCurrentEraser != isCurrentEraser ||
-        oldDelegate.opacity != opacity ||
-        oldDelegate.color != color ||
-        oldDelegate.imageBounds != imageBounds;
-  }
 }
 
 class SpawnPointOverlayPainter extends CustomPainter {
@@ -598,12 +355,13 @@ class SpawnPointOverlayPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (!isValidMapImageBounds(imageBounds) ||
+    if (!isValidSquareImageBounds(imageBounds) ||
         !markerScale.isFinite ||
         markerScale <= 0) {
       return;
     }
-    final safeScale = (!photoScale.isFinite || photoScale <= 0) ? 1.0 : photoScale;
+    final safeScale =
+        (!photoScale.isFinite || photoScale <= 0) ? 1.0 : photoScale;
     final mapSpan = math.min(imageBounds.width, imageBounds.height);
     final minSpacingPx =
         config.minSpacingRatio(includeCasual: showSpawns && showCasual) *
@@ -681,7 +439,7 @@ class SpawnPointOverlayPainter extends CustomPainter {
       final shapeAlpha = hasGrenade ? 1.0 : 0.36;
       final labelAlpha = hasGrenade ? 1.0 : 0.50;
 
-      final center = resolveFiniteMapCanvasPoint(p.x, p.y, imageBounds);
+      final center = resolveFiniteSquareCanvasPoint(p.x, p.y, imageBounds);
       if (center == null) return;
 
       canvas.save();
@@ -824,7 +582,7 @@ class SpawnPointOverlayPainter extends CustomPainter {
 
     final hovered = hoveredItem;
     if (hovered != null) {
-      final center = resolveFiniteMapCanvasPoint(
+      final center = resolveFiniteSquareCanvasPoint(
         hovered.point.x,
         hovered.point.y,
         imageBounds,

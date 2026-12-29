@@ -8,11 +8,21 @@ import '../../models/overlay_snapshot.dart';
 import '../../services/overlay_state_service.dart';
 import '../../services/settings_service.dart';
 import '../../widgets/path_image_provider.dart';
+import '../../widgets/responsive_scale_box.dart';
 import '../grenade_detail_screen.dart'
     show VideoPlayerWidget, VideoPlayerWidgetState;
 import 'overlay_hotkey_helper.dart';
 import 'overlay_radar_and_prompts.dart';
 import 'overlay_window_shared.dart';
+
+final BoxDecoration _mediaContainerDecoration = BoxDecoration(
+  color: Colors.black.withValues(alpha: 0.3),
+  borderRadius: BorderRadius.circular(12),
+);
+
+const Widget _brokenImagePlaceholder = Center(
+  child: Icon(Icons.broken_image, size: 48, color: Colors.grey),
+);
 
 /// 悬浮窗当前步骤媒体列表展示区。
 class OverlayMediaArea extends StatelessWidget {
@@ -32,10 +42,7 @@ class OverlayMediaArea extends StatelessWidget {
     if (medias == null) {
       return Container(
         height: 200,
-        decoration: BoxDecoration(
-          color: Colors.black.withValues(alpha: 0.3),
-          borderRadius: BorderRadius.circular(12),
-        ),
+        decoration: _mediaContainerDecoration,
         child: const Center(
           child: Text('该道具暂无步骤', style: TextStyle(color: Colors.grey)),
         ),
@@ -45,10 +52,7 @@ class OverlayMediaArea extends StatelessWidget {
     if (medias!.isEmpty) {
       return Container(
         height: 350,
-        decoration: BoxDecoration(
-          color: Colors.black.withValues(alpha: 0.3),
-          borderRadius: BorderRadius.circular(12),
-        ),
+        decoration: _mediaContainerDecoration,
         child: const Center(
           child: Icon(Icons.image_not_supported, size: 48, color: Colors.grey),
         ),
@@ -158,8 +162,6 @@ class _OverlaySingleMediaItemState extends State<OverlaySingleMediaItem> {
 
   @override
   Widget build(BuildContext context) {
-    final loadingHeight =
-        widget.preferredHeight ?? (widget.isFullscreenPreview ? 560.0 : 400.0);
     final defaultHeight =
         widget.preferredHeight ?? (widget.isFullscreenPreview ? 560.0 : 400.0);
     final portraitHeight =
@@ -171,11 +173,8 @@ class _OverlaySingleMediaItemState extends State<OverlaySingleMediaItem> {
         builder: (context, snapshot) {
           if (snapshot.connectionState == ConnectionState.waiting) {
             return Container(
-              height: loadingHeight,
-              decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: 0.3),
-                borderRadius: BorderRadius.circular(12),
-              ),
+              height: defaultHeight,
+              decoration: _mediaContainerDecoration,
               child: const Center(
                 child: CircularProgressIndicator(
                   color: Colors.orange,
@@ -207,10 +206,7 @@ class _OverlaySingleMediaItemState extends State<OverlaySingleMediaItem> {
 
           return Container(
             height: height,
-            decoration: BoxDecoration(
-              color: Colors.black.withValues(alpha: 0.3),
-              borderRadius: BorderRadius.circular(12),
-            ),
+            decoration: _mediaContainerDecoration,
             child: _buildMediaContent(imageType: imageType),
           );
         },
@@ -219,10 +215,7 @@ class _OverlaySingleMediaItemState extends State<OverlaySingleMediaItem> {
 
     return Container(
       height: defaultHeight,
-      decoration: BoxDecoration(
-        color: Colors.black.withValues(alpha: 0.3),
-        borderRadius: BorderRadius.circular(12),
-      ),
+      decoration: _mediaContainerDecoration,
       child: _buildMediaContent(),
     );
   }
@@ -230,11 +223,7 @@ class _OverlaySingleMediaItemState extends State<OverlaySingleMediaItem> {
   Widget _buildMediaContent({int imageType = 0}) {
     if (widget.media.type == MediaType.image) {
       final provider = _imageProvider;
-      if (provider == null) {
-        return const Center(
-          child: Icon(Icons.broken_image, size: 48, color: Colors.grey),
-        );
-      }
+      if (provider == null) return _brokenImagePlaceholder;
 
       final needsScale = !widget.isFullscreenPreview && imageType != 0;
 
@@ -243,9 +232,7 @@ class _OverlaySingleMediaItemState extends State<OverlaySingleMediaItem> {
         fit: BoxFit.contain,
         width: double.infinity,
         height: double.infinity,
-        errorBuilder: (_, __, ___) => const Center(
-          child: Icon(Icons.broken_image, size: 48, color: Colors.grey),
-        ),
+        errorBuilder: (_, __, ___) => _brokenImagePlaceholder,
       );
 
       if (needsScale) {
@@ -263,11 +250,7 @@ class _OverlaySingleMediaItemState extends State<OverlaySingleMediaItem> {
     }
 
     final file = File(widget.media.localPath);
-    if (!file.existsSync()) {
-      return const Center(
-        child: Icon(Icons.broken_image, size: 48, color: Colors.grey),
-      );
-    }
+    if (!file.existsSync()) return _brokenImagePlaceholder;
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(12),
@@ -346,50 +329,77 @@ class OverlayFullscreenPreview extends StatelessWidget {
                 ),
                 child: Padding(
                   padding: const EdgeInsets.all(20),
-                  child: Column(
-                    children: [
-                      Row(
-                        children: [
-                          const Icon(
-                            Icons.fullscreen,
-                            color: Colors.orange,
-                            size: 18,
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Text(
-                              title,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 16,
-                                fontWeight: FontWeight.w600,
-                              ),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          Text(
-                            '$fullscreenKey 退出全屏',
-                            style: TextStyle(
-                              color: Colors.grey[400],
-                              fontSize: 12,
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          OverlayWindowButton(
-                            icon: Icons.fullscreen_exit,
-                            onTap: onToggleFullscreen,
-                            color: Colors.orange,
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 16),
-                      Expanded(child: _buildContent()),
-                      const SizedBox(height: 12),
-                      _FullscreenHintBar(
+                  child: LayoutBuilder(
+                    builder: (context, innerConstraints) {
+                      final isCompactHint = context.effectiveTextScale > 1.2 ||
+                          (innerConstraints.hasBoundedHeight &&
+                              innerConstraints.maxHeight < 360);
+                      final maxHintHeight = innerConstraints.hasBoundedHeight
+                          ? (innerConstraints.maxHeight * 0.30).clamp(
+                              0.0,
+                              220.0,
+                            )
+                          : 220.0;
+                      final hintWidget = _FullscreenHintBar(
                         overlayState: overlayState,
                         hotkeys: hotkeys,
-                      ),
-                    ],
+                      );
+                      return Column(
+                        children: [
+                          Row(
+                            children: [
+                              const Icon(
+                                Icons.fullscreen,
+                                color: Colors.orange,
+                                size: 18,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  title,
+                                  maxLines: 1,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              Flexible(
+                                child: ScaleDownBox(
+                                  alignment: Alignment.centerRight,
+                                  child: Text(
+                                    '$fullscreenKey 退出全屏',
+                                    style: TextStyle(
+                                      color: Colors.grey[400],
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              OverlayWindowButton(
+                                icon: Icons.fullscreen_exit,
+                                onTap: onToggleFullscreen,
+                                color: Colors.orange,
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 16),
+                          Expanded(child: _buildContent()),
+                          const SizedBox(height: 12),
+                          if (isCompactHint)
+                            ConstrainedBox(
+                              constraints:
+                                  BoxConstraints(maxHeight: maxHintHeight),
+                              child: SingleChildScrollView(child: hintWidget),
+                            )
+                          else
+                            hintWidget,
+                        ],
+                      );
+                    },
                   ),
                 ),
               ),
@@ -475,15 +485,10 @@ class _FullscreenHintBar extends StatelessWidget {
     final grenadeTotal = overlayState.currentClusterGrenades.length;
     final grenadeIndex =
         grenade == null ? 0 : overlayState.currentClusterIndex + 1;
-    final steps = grenade?.steps ?? const <OverlayStepItem>[];
-    final stepTotal = steps.isEmpty ? 0 : steps.length;
-    final stepIndex = steps.isEmpty ? 0 : overlayState.currentStepIndex + 1;
-    final currentStep =
-        steps.isNotEmpty && overlayState.currentStepIndex < steps.length
-            ? steps[overlayState.currentStepIndex]
-            : null;
-    final stepTitle = (currentStep?.title ?? '').trim();
-    final stepDisplayTitle = stepTitle.isEmpty ? '步骤' : stepTitle;
+    final stepProgressText = formatOverlayStepProgress(
+      grenade,
+      overlayState.currentStepIndex,
+    );
 
     final prevGrenadeKey =
         overlayHotkeyLabel(hotkeys, HotkeyAction.prevGrenade);
@@ -530,7 +535,7 @@ class _FullscreenHintBar extends StatelessWidget {
                 ),
               ),
               Text(
-                '$stepDisplayTitle $stepIndex/$stepTotal',
+                stepProgressText,
                 style: const TextStyle(
                   color: Colors.white,
                   fontSize: 12,

@@ -1,4 +1,5 @@
 import '../../models.dart';
+import '../../models/map_area.dart';
 import '../../models/tag.dart';
 import 'package_sync_helpers.dart';
 
@@ -36,12 +37,10 @@ class PackageManifestFileEntry {
 
   factory PackageManifestFileEntry.fromJson(Map<String, dynamic> json) {
     return PackageManifestFileEntry(
-      path: (json['path'] is String ? json['path'] as String : '').trim(),
-      kind: (json['kind'] is String ? json['kind'] as String : '').trim(),
+      path: readTrimmedJsonString(json['path']),
+      kind: readTrimmedJsonString(json['kind']),
       sizeBytes: readJsonInt(json['sizeBytes']),
-      sha256: (json['sha256'] is String ? json['sha256'] as String : '')
-          .trim()
-          .toLowerCase(),
+      sha256: readTrimmedJsonString(json['sha256']).toLowerCase(),
     );
   }
 
@@ -84,18 +83,13 @@ class PackageManifestData {
     return PackageManifestData(
       manifestVersion: readJsonInt(json['manifestVersion']),
       schemaVersion: readJsonInt(json['schemaVersion'], fallback: 1),
-      packageType:
-          (json['packageType'] is String ? json['packageType'] as String : '')
-              .trim(),
+      packageType: readTrimmedJsonString(json['packageType']),
       createdAt: readJsonInt(
         json['createdAt'],
         fallback: DateTime.now().millisecondsSinceEpoch,
       ),
       files: files,
-      contentHmac:
-          (json['contentHmac'] is String ? json['contentHmac'] as String : '')
-              .trim()
-              .toLowerCase(),
+      contentHmac: readTrimmedJsonString(json['contentHmac']).toLowerCase(),
     );
   }
 
@@ -286,11 +280,9 @@ class PackageGrenadeTombstoneData {
 
   factory PackageGrenadeTombstoneData.fromJson(Map<String, dynamic> json) {
     return PackageGrenadeTombstoneData(
-      uniqueId:
-          (json['uniqueId'] is String ? json['uniqueId'] as String : '').trim(),
-      mapName:
-          (json['mapName'] is String ? json['mapName'] as String : '').trim(),
-      deletedAt: readJsonInt(json['deletedAt']),
+      uniqueId: readTrimmedJsonString(json['uniqueId']),
+      mapName: readTrimmedJsonString(json['mapName']),
+      deletedAt: readComparableTimestampMs(json['deletedAt']),
     );
   }
 
@@ -319,15 +311,10 @@ class PackageEntityTombstoneData {
   factory PackageEntityTombstoneData.fromJson(Map<String, dynamic> json) {
     final rawPayload = json['payload'];
     return PackageEntityTombstoneData(
-      entityType:
-          (json['entityType'] is String ? json['entityType'] as String : '')
-              .trim(),
-      entityKey:
-          (json['entityKey'] is String ? json['entityKey'] as String : '')
-              .trim(),
-      mapName:
-          (json['mapName'] is String ? json['mapName'] as String : '').trim(),
-      deletedAt: readJsonInt(json['deletedAt']),
+      entityType: readTrimmedJsonString(json['entityType']),
+      entityKey: readTrimmedJsonString(json['entityKey']),
+      mapName: readTrimmedJsonString(json['mapName']),
+      deletedAt: readComparableTimestampMs(json['deletedAt']),
       payload: rawPayload is Map
           ? Map<String, dynamic>.from(rawPayload)
           : const <String, dynamic>{},
@@ -364,19 +351,33 @@ class PackageTagData {
     required this.updatedAt,
   });
 
+  factory PackageTagData.fromEntity(
+    Tag tag, {
+    required String mapName,
+    String? tagUuid,
+  }) =>
+      PackageTagData(
+        tagUuid: (tagUuid ?? tag.tagUuid).trim(),
+        mapName: mapName,
+        name: tag.name,
+        dimension: tag.dimension,
+        colorValue: tag.colorValue,
+        groupName: tag.groupName,
+        isSystem: tag.isSystem,
+        updatedAt: tag.updatedAt.millisecondsSinceEpoch,
+      );
+
   factory PackageTagData.fromJson(Map<String, dynamic> json) {
     return PackageTagData(
-      tagUuid:
-          (json['tagUuid'] is String ? json['tagUuid'] as String : '').trim(),
-      mapName:
-          (json['mapName'] is String ? json['mapName'] as String : '').trim(),
-      name: (json['name'] is String ? json['name'] as String : '').trim(),
+      tagUuid: readTrimmedJsonString(json['tagUuid']),
+      mapName: readTrimmedJsonString(json['mapName']),
+      name: readTrimmedJsonString(json['name']),
       dimension: readJsonInt(json['dimension'], fallback: TagDimension.custom),
       colorValue: readJsonInt(json['colorValue'], fallback: 0xFF607D8B),
       groupName:
           json['groupName'] is String ? json['groupName'] as String : null,
       isSystem: json['isSystem'] == true,
-      updatedAt: readJsonInt(json['updatedAt']),
+      updatedAt: readComparableTimestampMs(json['updatedAt']),
     );
   }
 
@@ -413,21 +414,37 @@ class PackageAreaData {
     required this.updatedAt,
   });
 
+  factory PackageAreaData.fromEntity(
+    MapArea area, {
+    required String tagUuid,
+    required String mapName,
+    required String layerName,
+  }) =>
+      PackageAreaData(
+        tagUuid: tagUuid,
+        mapName: mapName,
+        layerName: layerName,
+        name: area.name,
+        colorValue: area.colorValue,
+        strokes: area.strokes,
+        createdAt: area.createdAt.millisecondsSinceEpoch,
+        updatedAt: area.updatedAt.millisecondsSinceEpoch,
+      );
+
   factory PackageAreaData.fromJson(Map<String, dynamic> json) {
-    final createdAt = readJsonInt(json['createdAt']);
+    final createdAt = readComparableTimestampMs(json['createdAt']);
+    final updatedAt = json['updatedAt'] == null
+        ? createdAt
+        : readComparableTimestampMs(json['updatedAt']);
     return PackageAreaData(
-      tagUuid:
-          (json['tagUuid'] is String ? json['tagUuid'] as String : '').trim(),
-      mapName:
-          (json['mapName'] is String ? json['mapName'] as String : '').trim(),
-      layerName:
-          (json['layerName'] is String ? json['layerName'] as String : '')
-              .trim(),
-      name: (json['name'] is String ? json['name'] as String : '').trim(),
+      tagUuid: readTrimmedJsonString(json['tagUuid']),
+      mapName: readTrimmedJsonString(json['mapName']),
+      layerName: readTrimmedJsonString(json['layerName']),
+      name: readTrimmedJsonString(json['name']),
       colorValue: readJsonInt(json['colorValue'], fallback: 0xFF4CAF50),
-      strokes: json['strokes'] is String ? json['strokes'] as String : '[]',
+      strokes: readJsonString(json['strokes'], fallback: '[]'),
       createdAt: createdAt,
-      updatedAt: readJsonInt(json['updatedAt'], fallback: createdAt),
+      updatedAt: updatedAt,
     );
   }
 
@@ -460,16 +477,28 @@ class PackageFavoriteFolderData {
     required this.updatedAt,
   });
 
+  factory PackageFavoriteFolderData.fromEntity(
+    FavoriteFolder folder, {
+    required String mapName,
+    required String nameKey,
+  }) =>
+      PackageFavoriteFolderData(
+        mapName: mapName,
+        name: folder.name,
+        nameKey: nameKey,
+        sortOrder: folder.sortOrder,
+        createdAt: folder.createdAt.millisecondsSinceEpoch,
+        updatedAt: folder.updatedAt.millisecondsSinceEpoch,
+      );
+
   factory PackageFavoriteFolderData.fromJson(Map<String, dynamic> json) {
     return PackageFavoriteFolderData(
-      mapName:
-          (json['mapName'] is String ? json['mapName'] as String : '').trim(),
-      name: (json['name'] is String ? json['name'] as String : '').trim(),
-      nameKey:
-          (json['nameKey'] is String ? json['nameKey'] as String : '').trim(),
+      mapName: readTrimmedJsonString(json['mapName']),
+      name: readTrimmedJsonString(json['name']),
+      nameKey: readTrimmedJsonString(json['nameKey']),
       sortOrder: readJsonInt(json['sortOrder']),
-      createdAt: readJsonInt(json['createdAt']),
-      updatedAt: readJsonInt(json['updatedAt']),
+      createdAt: readComparableTimestampMs(json['createdAt']),
+      updatedAt: readComparableTimestampMs(json['updatedAt']),
     );
   }
 
@@ -504,20 +533,36 @@ class PackageImpactGroupData {
     required this.updatedAt,
   });
 
+  factory PackageImpactGroupData.fromEntity(
+    ImpactGroup group, {
+    required String mapName,
+    required String layerName,
+  }) =>
+      PackageImpactGroupData(
+        mapName: mapName,
+        layerName: layerName,
+        name: group.name,
+        type: group.type,
+        impactXRatio: group.impactXRatio,
+        impactYRatio: group.impactYRatio,
+        createdAt: group.createdAt.millisecondsSinceEpoch,
+        updatedAt: group.updatedAt.millisecondsSinceEpoch,
+      );
+
   factory PackageImpactGroupData.fromJson(Map<String, dynamic> json) {
-    final createdAt = readJsonInt(json['createdAt']);
+    final createdAt = readComparableTimestampMs(json['createdAt']);
+    final updatedAt = json['updatedAt'] == null
+        ? createdAt
+        : readComparableTimestampMs(json['updatedAt']);
     return PackageImpactGroupData(
-      mapName:
-          (json['mapName'] is String ? json['mapName'] as String : '').trim(),
-      layerName:
-          (json['layerName'] is String ? json['layerName'] as String : '')
-              .trim(),
-      name: (json['name'] is String ? json['name'] as String : '').trim(),
+      mapName: readTrimmedJsonString(json['mapName']),
+      layerName: readTrimmedJsonString(json['layerName']),
+      name: readTrimmedJsonString(json['name']),
       type: readJsonInt(json['type'], fallback: GrenadeType.smoke),
       impactXRatio: readJsonDouble(json['impactXRatio']),
       impactYRatio: readJsonDouble(json['impactYRatio']),
       createdAt: createdAt,
-      updatedAt: readJsonInt(json['updatedAt'], fallback: createdAt),
+      updatedAt: updatedAt,
     );
   }
 
@@ -546,10 +591,8 @@ class PackageMapLayerData {
 
   factory PackageMapLayerData.fromJson(Map<String, dynamic> json) {
     return PackageMapLayerData(
-      name: (json['name'] is String ? json['name'] as String : '').trim(),
-      assetPath:
-          (json['assetPath'] is String ? json['assetPath'] as String : '')
-              .trim(),
+      name: readTrimmedJsonString(json['name']),
+      assetPath: readTrimmedJsonString(json['assetPath']),
       sortOrder: readJsonInt(json['sortOrder']),
     );
   }
@@ -588,14 +631,9 @@ class PackageMapData {
       }
     }
     return PackageMapData(
-      mapName:
-          (json['mapName'] is String ? json['mapName'] as String : '').trim(),
-      backgroundPath: (json['backgroundPath'] is String
-              ? json['backgroundPath'] as String
-              : '')
-          .trim(),
-      iconPath:
-          (json['iconPath'] is String ? json['iconPath'] as String : '').trim(),
+      mapName: readTrimmedJsonString(json['mapName']),
+      backgroundPath: readTrimmedJsonString(json['backgroundPath']),
+      iconPath: readTrimmedJsonString(json['iconPath']),
       layers: layers,
     );
   }
@@ -689,39 +727,37 @@ class PackageImpactGroupRef {
   });
 }
 
-class LanSyncExportBundle {
-  final List<Map<String, dynamic>> grenades;
-  final List<Map<String, dynamic>> tags;
-  final List<Map<String, dynamic>> areas;
-  final List<Map<String, dynamic>> maps;
-  final List<Map<String, dynamic>> favoriteFolders;
-  final List<Map<String, dynamic>> impactGroups;
+class LanSyncExportBundle extends ExportBundle {
   final List<Map<String, dynamic>> grenadeTombstones;
   final List<Map<String, dynamic>> entityTombstones;
-  final Set<String> filesToZip;
-  final Map<String, String> archiveNameBySourcePath;
 
   const LanSyncExportBundle({
-    required this.grenades,
-    required this.tags,
-    required this.areas,
-    required this.maps,
-    required this.favoriteFolders,
-    required this.impactGroups,
+    required super.grenades,
+    required super.tags,
+    required super.areas,
+    required super.maps,
+    required super.favoriteFolders,
+    required super.impactGroups,
     required this.grenadeTombstones,
     required this.entityTombstones,
-    required this.filesToZip,
-    this.archiveNameBySourcePath = const {},
+    required super.filesToZip,
+    super.archiveNameBySourcePath = const {},
   });
 
+  bool get isEmpty =>
+      grenades.isEmpty &&
+      tags.isEmpty &&
+      areas.isEmpty &&
+      maps.isEmpty &&
+      favoriteFolders.isEmpty &&
+      impactGroups.isEmpty &&
+      grenadeTombstones.isEmpty &&
+      entityTombstones.isEmpty;
+
+  @override
   Map<String, dynamic> toJson() => {
+        ...super.toJson(),
         'schemaVersion': lanSyncSchemaVersion,
-        'grenades': grenades,
-        'tags': tags,
-        'areas': areas,
-        'maps': maps,
-        'favoriteFolders': favoriteFolders,
-        'impactGroups': impactGroups,
         'grenadeTombstones': grenadeTombstones,
         'entityTombstones': entityTombstones,
       };
@@ -759,8 +795,9 @@ class LocalTagContext {
   });
 
   Tag? findByMapAndUuid(int mapId, String uuid) {
-    final normalized = uuid.trim();
-    if (normalized.isEmpty) return null;
-    return localByMapAndUuid['$mapId|$normalized'];
+    final trimmed = uuid.trim();
+    if (trimmed.isEmpty) return null;
+    return localByMapAndUuid['$mapId|${trimmed.toLowerCase()}'] ??
+        localByMapAndUuid['$mapId|$trimmed'];
   }
 }

@@ -1,4 +1,6 @@
-import 'package:flutter/material.dart';
+import 'dart:ui' show Size;
+
+import 'package:flutter/foundation.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../models.dart';
@@ -39,6 +41,7 @@ class OverlayStateService extends ChangeNotifier {
   bool _disposed = false;
   double _overlayOpacity = 0.9;
   int _overlaySizeIndex = 1;
+  bool _showUpperFloorOnLower = false;
   VoidCallback? _videoTogglePlayPauseCallback;
 
   int get navSpeedLevel => _navSpeedLevel;
@@ -48,9 +51,12 @@ class OverlayStateService extends ChangeNotifier {
       Set<NavigationDirection>.unmodifiable(_navigationRunner.activeDirections);
   double get overlayOpacity => _overlayOpacity;
   int get overlaySizeIndex => _overlaySizeIndex;
+  bool get showUpperFloorOnLower => _showUpperFloorOnLower;
 
   String? get mapName => _snapshot?.mapName;
   String? get layerAssetPath => _snapshot?.layerAssetPath;
+  String? get upperLayerAssetPath =>
+      _showUpperFloorOnLower ? _snapshot?.upperLayerAssetPath : null;
   List<OverlayGrenadeItem> get filteredGrenades => _filteredGrenades;
   List<OverlayGrenadeItem> get allGrenades => _allGrenades;
   int get currentGrenadeIndex => _currentGrenadeIndex;
@@ -138,10 +144,16 @@ class OverlayStateService extends ChangeNotifier {
   }
 
   static double normalizeOpacity(double value) =>
-      value.isFinite ? value.clamp(0.3, 1.0) : 0.9;
+      normalizeOverlayOpacity(value);
 
   void setOpacity(double value) {
     _overlayOpacity = normalizeOpacity(value);
+    notifyListeners();
+  }
+
+  void setShowUpperFloorOnLower(bool value) {
+    if (_showUpperFloorOnLower == value) return;
+    _showUpperFloorOnLower = value;
     notifyListeners();
   }
 
@@ -351,22 +363,19 @@ class OverlayStateService extends ChangeNotifier {
       _currentStepIndex = 0;
     }
 
-    if (previousGrenadeFound || fallbackClusterMemberFound) {
+    if (!previousGrenadeFound &&
+        !fallbackClusterMemberFound &&
+        currentGrenade != null &&
+        (wasSnapped || wasEmpty)) {
+      _snapCoordinator.initForGrenade(_clusters, currentGrenade);
+    } else if (previousGrenadeFound ||
+        fallbackClusterMemberFound ||
+        currentGrenade != null) {
       _snapCoordinator.syncWithClusters(
         _clusters,
         currentGrenade,
         onSnapConfirmed: notifyListeners,
       );
-    } else if (currentGrenade != null) {
-      if (wasSnapped || wasEmpty) {
-        _snapCoordinator.initForGrenade(_clusters, currentGrenade);
-      } else {
-        _snapCoordinator.syncWithClusters(
-          _clusters,
-          currentGrenade,
-          onSnapConfirmed: notifyListeners,
-        );
-      }
     }
     if (!_snapCoordinator.isSnapped && !_navigationRunner.isActive) {
       _evaluateSnap(ignoreCurrent: false);

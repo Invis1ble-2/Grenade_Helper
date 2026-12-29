@@ -15,7 +15,9 @@ import 'package:grenade_helper/models/overlay_snapshot.dart';
 import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/providers.dart';
 import 'package:grenade_helper/screens/map/map_providers.dart';
+import 'package:grenade_helper/services/overlay_state_service.dart';
 import 'package:grenade_helper/services/settings_service.dart';
+import 'package:grenade_helper/widgets/path_image_provider.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 
@@ -1204,6 +1206,149 @@ void main() {
           await closedDataCompleter.future.timeout(const Duration(seconds: 2));
       expect(degraded, isEmpty);
       expect(closedStates.any((s) => s.hasError), isFalse);
+    });
+  });
+
+  group('Dual-floor F1 underlay resolution & overlay state gating', () {
+    test('resolveDualFloorUnderlayPath returns F2 asset only for F1 when enabled',
+        () async {
+      final tempDir =
+          await Directory.systemTemp.createTemp('gh_dual_floor_underlay_');
+      final isar = await _openTestIsar(tempDir, 'dual_floor_underlay_test');
+      addTearDown(() async {
+        if (isar.isOpen) await isar.close(deleteFromDisk: true);
+        if (await tempDir.exists()) await tempDir.delete(recursive: true);
+      });
+
+      late GameMap dualMap;
+      late MapLayer lowerLayer;
+      late MapLayer upperLayer;
+      late GameMap singleMap;
+      late MapLayer singleLayer;
+
+      await isar.writeTxn(() async {
+        dualMap = GameMap(name: 'Vertigo');
+        lowerLayer = MapLayer(
+          name: 'Level 50 (Lower)',
+          assetPath: 'assets/maps/vertigo_lower.png',
+          sortOrder: 0,
+        );
+        upperLayer = MapLayer(
+          name: 'Level 51 (Upper)',
+          assetPath: 'assets/maps/vertigo_upper.png',
+          sortOrder: 1,
+        );
+        await isar.gameMaps.put(dualMap);
+        await isar.mapLayers.putAll([lowerLayer, upperLayer]);
+        dualMap.layers.addAll([lowerLayer, upperLayer]);
+        await dualMap.layers.save();
+
+        singleMap = GameMap(name: 'Mirage');
+        singleLayer = MapLayer(
+          name: 'Default',
+          assetPath: 'assets/maps/mirage.png',
+          sortOrder: 0,
+        );
+        await isar.gameMaps.put(singleMap);
+        await isar.mapLayers.put(singleLayer);
+        singleMap.layers.add(singleLayer);
+        await singleMap.layers.save();
+      });
+
+      expect(
+        resolveDualFloorUnderlayPath(
+          enabled: false,
+          currentLayer: lowerLayer,
+          knownLayers: [lowerLayer, upperLayer],
+        ),
+        isNull,
+      );
+      expect(
+        resolveDualFloorUnderlayPath(
+          enabled: true,
+          currentLayer: lowerLayer,
+          knownLayers: [upperLayer, lowerLayer],
+        ),
+        'assets/maps/vertigo_upper.png',
+      );
+      // 未传 knownLayers 时通过 Isar 关联自动反查双层结构
+      expect(
+        resolveDualFloorUnderlayPath(
+          enabled: true,
+          currentLayer: lowerLayer,
+        ),
+        'assets/maps/vertigo_upper.png',
+      );
+      expect(
+        resolveDualFloorUnderlayPath(
+          enabled: true,
+          currentLayer: upperLayer,
+          knownLayers: [lowerLayer, upperLayer],
+        ),
+        isNull,
+      );
+      expect(
+        resolveDualFloorUnderlayPath(
+          enabled: true,
+          currentLayer: singleLayer,
+        ),
+        isNull,
+      );
+
+      final f1Snap = OverlayMapSnapshot.fromIsar(dualMap, lowerLayer);
+      final f2Snap = OverlayMapSnapshot.fromIsar(dualMap, upperLayer);
+      expect(f1Snap.upperLayerAssetPath, 'assets/maps/vertigo_upper.png');
+      expect(f2Snap.upperLayerAssetPath, isNull);
+
+      final roundTripSnap = OverlayMapSnapshot.fromJson(f1Snap.toJson());
+      expect(
+        roundTripSnap.upperLayerAssetPath,
+        'assets/maps/vertigo_upper.png',
+      );
+
+      final overlayState = OverlayStateService();
+      addTearDown(overlayState.dispose);
+      overlayState.applyMapSnapshot(f1Snap);
+      expect(overlayState.upperLayerAssetPath, isNull);
+      overlayState.setShowUpperFloorOnLower(true);
+      expect(
+        overlayState.upperLayerAssetPath,
+        'assets/maps/vertigo_upper.png',
+      );
+      overlayState.applyMapSnapshot(f2Snap);
+      expect(overlayState.upperLayerAssetPath, isNull);
+    });
+
+    testWidgets('ContainedLayerImage stacks underlay only when underlayPath set',
+        (tester) async {
+      await tester.pumpWidget(
+        const Directionality(
+          textDirection: TextDirection.ltr,
+          child: ContainedLayerImage(
+            path: 'assets/maps/vertigo_lower.png',
+            width: 200,
+            height: 200,
+          ),
+        ),
+      );
+      expect(find.byType(Image), findsOneWidget);
+      expect(find.byType(Opacity), findsNothing);
+
+      await tester.pumpWidget(
+        const Directionality(
+          textDirection: TextDirection.ltr,
+          child: ContainedLayerImage(
+            path: 'assets/maps/vertigo_lower.png',
+            underlayPath: 'assets/maps/vertigo_upper.png',
+            underlayOpacity: 0.55,
+            width: 200,
+            height: 200,
+          ),
+        ),
+      );
+      expect(find.byType(Image), findsNWidgets(2));
+      final opacityWidget = tester.widget<Opacity>(find.byType(Opacity));
+      expect(opacityWidget.opacity, closeTo(0.55, 1e-6));
     });
   });
 }

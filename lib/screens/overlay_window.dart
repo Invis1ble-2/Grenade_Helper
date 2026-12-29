@@ -11,10 +11,12 @@ import '../bootstrap/overlay_process_bootstrap.dart'
         currentOverlayWindowDpr,
         enumerateWindowsDisplayMonitors,
         normalizeOverlayPositionForStorage,
+        recalibrateOverlayDprIfNeeded,
         resolveOverlayPlacement;
 import '../models.dart';
 import '../models/overlay_snapshot.dart';
 import '../services/overlay_state_service.dart';
+import '../services/settings/hotkey_models.dart' show isHotkeyModifierKey;
 import '../services/settings_service.dart';
 import 'grenade_detail_screen.dart' show VideoPlayerWidgetState;
 import 'overlay/overlay_footer.dart';
@@ -22,6 +24,7 @@ import 'overlay/overlay_hotkey_helper.dart';
 import 'overlay/overlay_media_preview.dart';
 import 'overlay/overlay_radar_and_prompts.dart';
 import 'overlay/overlay_title_bar.dart';
+import 'overlay/overlay_window_shared.dart';
 
 /// 悬浮窗主组件。
 class OverlayWindow extends StatefulWidget {
@@ -141,21 +144,15 @@ class OverlayWindowState extends State<OverlayWindow> {
     super.dispose();
   }
 
-  Offset? get persistedWindowPosition {
-    if ((_isMediaFullscreenPreview || _fullscreenTransitionFuture != null) &&
-        _normalWindowBoundsBeforePreview != null) {
-      return _normalWindowBoundsBeforePreview!.topLeft;
-    }
-    return null;
-  }
+  bool get _hasSavedNormalBounds =>
+      (_isMediaFullscreenPreview || _fullscreenTransitionFuture != null) &&
+      _normalWindowBoundsBeforePreview != null;
 
-  double? get persistedWindowDpr {
-    if ((_isMediaFullscreenPreview || _fullscreenTransitionFuture != null) &&
-        _normalWindowBoundsBeforePreview != null) {
-      return _normalWindowBoundsDprBeforePreview;
-    }
-    return null;
-  }
+  Offset? get persistedWindowPosition =>
+      _hasSavedNormalBounds ? _normalWindowBoundsBeforePreview!.topLeft : null;
+
+  double? get persistedWindowDpr =>
+      _hasSavedNormalBounds ? _normalWindowBoundsDprBeforePreview : null;
 
   bool get blocksDirectionalNavigation => _isMediaFullscreenPreview;
 
@@ -163,12 +160,24 @@ class OverlayWindowState extends State<OverlayWindow> {
     await _videoPlayerKey.currentState?.pauseIfPlaying();
   }
 
-  Future<void> exitFullscreenPreviewIfNeeded() async {
+  static const Map<HotkeyAction, int> _actionFilterTypes = {
+    HotkeyAction.toggleSmoke: GrenadeType.smoke,
+    HotkeyAction.toggleFlash: GrenadeType.flash,
+    HotkeyAction.toggleMolotov: GrenadeType.molotov,
+    HotkeyAction.toggleHE: GrenadeType.he,
+    HotkeyAction.toggleWallbang: GrenadeType.wallbang,
+  };
+
+  Future<void> _awaitFullscreenTransition() async {
     while (_fullscreenTransitionFuture != null) {
       try {
         await _fullscreenTransitionFuture;
       } catch (_) {}
     }
+  }
+
+  Future<void> exitFullscreenPreviewIfNeeded() async {
+    await _awaitFullscreenTransition();
     if (!mounted) return;
     if (_isMediaFullscreenPreview) {
       await toggleMediaFullscreenPreview();
@@ -198,65 +207,65 @@ class OverlayWindowState extends State<OverlayWindow> {
           _handleKeyEvent(event);
         },
         child: Material(
-        color: Colors.transparent,
-        child: _isMediaFullscreenPreview
-            ? OverlayFullscreenPreview(
-                overlayState: state,
-                hotkeys: _hotkeys,
-                medias: _getCurrentStepMedias(),
-                videoPlayerKey: _videoPlayerKey,
-                scrollController: _scrollController,
-                onToggleFullscreen: () =>
-                    unawaited(exitFullscreenPreviewIfNeeded()),
-              )
-            : Opacity(
-                opacity:
-                    OverlayStateService.normalizeOpacity(state.overlayOpacity),
-                child: Container(
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF1B1E23),
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(
-                      color: Colors.orange.withValues(alpha: 0.5),
-                      width: 2,
+          color: Colors.transparent,
+          child: _isMediaFullscreenPreview
+              ? OverlayFullscreenPreview(
+                  overlayState: state,
+                  hotkeys: _hotkeys,
+                  medias: _getCurrentStepMedias(),
+                  videoPlayerKey: _videoPlayerKey,
+                  scrollController: _scrollController,
+                  onToggleFullscreen: () =>
+                      unawaited(exitFullscreenPreviewIfNeeded()),
+                )
+              : Opacity(
+                  opacity: OverlayStateService.normalizeOpacity(
+                      state.overlayOpacity),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF1B1E23),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(
+                        color: Colors.orange.withValues(alpha: 0.5),
+                        width: 2,
+                      ),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.5),
+                          blurRadius: 30,
+                          spreadRadius: 5,
+                        ),
+                      ],
                     ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.5),
-                        blurRadius: 30,
-                        spreadRadius: 5,
-                      ),
-                    ],
-                  ),
-                  child: Column(
-                    children: [
-                      OverlayTitleBar(
-                        mapName: state.mapName ?? '未选择地图',
-                        grenadeTitle: state.currentGrenade?.title ?? '',
-                        navSpeedLevel: state.navSpeedLevel,
-                        activeFilters: state.activeFilters,
-                        hotkeys: _hotkeys,
-                        onStartDrag: widget.onStartDrag,
-                        onClose: () => unawaited(widget.onClose()),
-                        onToggleFilter: state.toggleFilter,
-                      ),
-                      Expanded(child: _buildContent()),
-                      OverlayFooter(
-                        hasMap: state.hasMap,
-                        currentGrenade: state.currentGrenade,
-                        clusterIndex: state.currentClusterIndex,
-                        clusterTotal: state.currentClusterGrenades.length,
-                        currentStepIndex: state.currentStepIndex,
-                        hotkeys: _hotkeys,
-                        onPrevGrenade: state.prevGrenade,
-                        onNextGrenade: state.nextGrenade,
-                        onPrevStep: state.prevStep,
-                        onNextStep: state.nextStep,
-                      ),
-                    ],
+                    child: Column(
+                      children: [
+                        OverlayTitleBar(
+                          mapName: state.mapName ?? '未选择地图',
+                          grenadeTitle: state.currentGrenade?.title ?? '',
+                          navSpeedLevel: state.navSpeedLevel,
+                          activeFilters: state.activeFilters,
+                          hotkeys: _hotkeys,
+                          onStartDrag: widget.onStartDrag,
+                          onClose: () => unawaited(widget.onClose()),
+                          onToggleFilter: state.toggleFilter,
+                        ),
+                        Expanded(child: _buildContent()),
+                        OverlayFooter(
+                          hasMap: state.hasMap,
+                          currentGrenade: state.currentGrenade,
+                          clusterIndex: state.currentClusterIndex,
+                          clusterTotal: state.currentClusterGrenades.length,
+                          currentStepIndex: state.currentStepIndex,
+                          hotkeys: _hotkeys,
+                          onPrevGrenade: state.prevGrenade,
+                          onNextGrenade: state.nextGrenade,
+                          onPrevStep: state.prevStep,
+                          onNextStep: state.nextStep,
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-              ),
         ),
       ),
     );
@@ -321,7 +330,7 @@ class OverlayWindowState extends State<OverlayWindow> {
     }
 
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) return;
-    if (isOverlayModifierKey(key)) return;
+    if (isHotkeyModifierKey(key)) return;
 
     final navDirection = resolveOverlayNavigationDirection(
       _hotkeys,
@@ -350,27 +359,21 @@ class OverlayWindowState extends State<OverlayWindow> {
 
   void _executeAction(HotkeyAction action) {
     final state = widget.overlayState;
+    final direction = overlayNavigationActionDirections[action];
+    if (direction != null) {
+      if (!_isMediaFullscreenPreview) state.navigateDirection(direction);
+      return;
+    }
+    final filterType = _actionFilterTypes[action];
+    if (filterType != null) {
+      state.toggleFilter(filterType);
+      return;
+    }
 
     switch (action) {
       case HotkeyAction.hideOverlay:
       case HotkeyAction.toggleOverlay:
         unawaited(widget.onClose());
-      case HotkeyAction.navigateUp:
-        if (!_isMediaFullscreenPreview) {
-          state.navigateDirection(NavigationDirection.up);
-        }
-      case HotkeyAction.navigateDown:
-        if (!_isMediaFullscreenPreview) {
-          state.navigateDirection(NavigationDirection.down);
-        }
-      case HotkeyAction.navigateLeft:
-        if (!_isMediaFullscreenPreview) {
-          state.navigateDirection(NavigationDirection.left);
-        }
-      case HotkeyAction.navigateRight:
-        if (!_isMediaFullscreenPreview) {
-          state.navigateDirection(NavigationDirection.right);
-        }
       case HotkeyAction.prevGrenade:
         state.prevGrenade();
       case HotkeyAction.nextGrenade:
@@ -379,16 +382,6 @@ class OverlayWindowState extends State<OverlayWindow> {
         state.prevStep();
       case HotkeyAction.nextStep:
         state.nextStep();
-      case HotkeyAction.toggleSmoke:
-        state.toggleFilter(GrenadeType.smoke);
-      case HotkeyAction.toggleFlash:
-        state.toggleFilter(GrenadeType.flash);
-      case HotkeyAction.toggleMolotov:
-        state.toggleFilter(GrenadeType.molotov);
-      case HotkeyAction.toggleHE:
-        state.toggleFilter(GrenadeType.he);
-      case HotkeyAction.toggleWallbang:
-        state.toggleFilter(GrenadeType.wallbang);
       case HotkeyAction.togglePlayPause:
         _handleVideoToggle();
       case HotkeyAction.toggleMediaFullscreenPreview:
@@ -403,6 +396,8 @@ class OverlayWindowState extends State<OverlayWindow> {
         scrollContent(-300);
       case HotkeyAction.scrollDown:
         scrollContent(300);
+      default:
+        break;
     }
   }
 
@@ -422,17 +417,11 @@ class OverlayWindowState extends State<OverlayWindow> {
 
   List<OverlayMediaItem>? _getCurrentStepMedias() {
     final state = widget.overlayState;
-    final grenade = state.currentGrenade;
-    if (grenade == null) return null;
-
-    final steps = grenade.steps;
-    if (steps.isEmpty) return null;
-
-    final currentStep = state.currentStepIndex < steps.length
-        ? steps[state.currentStepIndex]
-        : steps.first;
-
-    return currentStep.medias;
+    return resolveOverlayCurrentStep(
+      state.currentGrenade,
+      state.currentStepIndex,
+      fallbackToFirst: true,
+    )?.medias;
   }
 
   bool get _canShowFullscreenPreview {
@@ -443,11 +432,7 @@ class OverlayWindowState extends State<OverlayWindow> {
   }
 
   Future<void> toggleMediaFullscreenPreview() async {
-    while (_fullscreenTransitionFuture != null) {
-      try {
-        await _fullscreenTransitionFuture;
-      } catch (_) {}
-    }
+    await _awaitFullscreenTransition();
     if (!mounted) return;
     if (!_isMediaFullscreenPreview &&
         (!widget.isVisible || !_canShowFullscreenPreview)) {
@@ -473,18 +458,33 @@ class OverlayWindowState extends State<OverlayWindow> {
     }
   }
 
+  Future<bool> _exitFullscreenAndRestoreBounds({
+    required Rect? boundsToRestore,
+    required double? recordedDpr,
+    required int? expectedSizeIndex,
+    required bool abortOnExitFailure,
+    required String errorLogLabel,
+    bool updateUi = false,
+  }) async {
+    try {
+      await windowManager.setFullScreen(false);
+    } catch (e) {
+      debugPrint('[OverlayWindow] $errorLogLabel: $e');
+      if (abortOnExitFailure) return false;
+    }
+    if (boundsToRestore != null) {
+      await _restoreWindowBoundsSafely(boundsToRestore, recordedDpr);
+    }
+    _resetFullscreenPreviewState();
+    if (updateUi && mounted) {
+      setState(() {});
+    }
+    await _compensateOverlaySizeIfNeeded(expectedSizeIndex);
+    return true;
+  }
+
   Future<bool> _performToggleMediaFullscreenPreview() async {
     if (_isMediaFullscreenPreview) {
-      try {
-        await windowManager.setFullScreen(false);
-      } catch (e) {
-        // 退出全屏失败时保留状态并返回 false，由外层中止重复递归
-        debugPrint(
-          '[OverlayWindow] Failed to exit media fullscreen preview: $e',
-        );
-        return false;
-      }
-
       final prevBounds = _normalWindowBoundsBeforePreview;
       final prevBoundsDpr = _normalWindowBoundsDprBeforePreview;
       final prevSizeIndex = _sizeIndexBeforePreview;
@@ -501,25 +501,17 @@ class OverlayWindowState extends State<OverlayWindow> {
           nextSize.$2,
         );
       }
-      if (restoreBounds != null) {
-        await _restoreWindowBoundsSafely(restoreBounds, prevBoundsDpr);
-      }
-      widget.overlayState.setFullscreenPreviewActive(false);
-      widget.overlayState.setNavigationLocked(false);
-      _normalWindowBoundsBeforePreview = null;
-      _normalWindowBoundsDprBeforePreview = null;
-      _sizeIndexBeforePreview = null;
-      if (mounted) {
-        setState(() {
-          _isMediaFullscreenPreview = false;
-        });
-      } else {
-        _isMediaFullscreenPreview = false;
-      }
       final appliedSizeIndex =
           restoreBounds != null ? currentSizeIndex : prevSizeIndex;
-      await _compensateOverlaySizeIfNeeded(appliedSizeIndex);
-      return true;
+      // 退出全屏失败时保留状态并返回 false，由外层中止重复递归
+      return _exitFullscreenAndRestoreBounds(
+        boundsToRestore: restoreBounds,
+        recordedDpr: prevBoundsDpr,
+        expectedSizeIndex: appliedSizeIndex,
+        abortOnExitFailure: true,
+        errorLogLabel: 'Failed to exit media fullscreen preview',
+        updateUi: true,
+      );
     }
 
     // 隐藏态直接拦截进入全屏，避免不可见窗口抢占原生全屏状态
@@ -543,23 +535,13 @@ class OverlayWindowState extends State<OverlayWindow> {
 
       if (!mounted || !widget.isVisible) {
         // 异步等待原生全屏期间组件已卸载或不可见，回退全屏并恢复原窗口 bounds
-        final savedNormalBounds = _normalWindowBoundsBeforePreview;
-        final savedNormalBoundsDpr = _normalWindowBoundsDprBeforePreview;
-        try {
-          await windowManager.setFullScreen(false);
-        } catch (e) {
-          debugPrint(
-            '[OverlayWindow] Failed to revert media fullscreen preview: $e',
-          );
-        }
-        if (savedNormalBounds != null) {
-          await _restoreWindowBoundsSafely(
-            savedNormalBounds,
-            savedNormalBoundsDpr,
-          );
-        }
-        _resetFullscreenPreviewState();
-        await _compensateOverlaySizeIfNeeded(entrySizeIndex);
+        await _exitFullscreenAndRestoreBounds(
+          boundsToRestore: _normalWindowBoundsBeforePreview,
+          recordedDpr: _normalWindowBoundsDprBeforePreview,
+          expectedSizeIndex: entrySizeIndex,
+          abortOnExitFailure: false,
+          errorLogLabel: 'Failed to revert media fullscreen preview',
+        );
         return false;
       }
       setState(() {
@@ -572,9 +554,7 @@ class OverlayWindowState extends State<OverlayWindow> {
       );
       _resetFullscreenPreviewState();
       if (mounted) {
-        setState(() {
-          _isMediaFullscreenPreview = false;
-        });
+        setState(() {});
       }
       await _compensateOverlaySizeIfNeeded(entrySizeIndex);
       return false;
@@ -618,19 +598,14 @@ class OverlayWindowState extends State<OverlayWindow> {
         restoreBounds.height,
       );
       await windowManager.setBounds(safeBounds);
-      if ((placement.targetDpr - currentDpr).abs() > 0.001) {
-        await Future<void>.delayed(Duration.zero);
-        final postMoveDpr = currentOverlayWindowDpr();
-        final scaleFactor = placement.targetDpr / postMoveDpr;
-        await windowManager.setSize(Size(
-          restoreBounds.width * scaleFactor,
-          restoreBounds.height * scaleFactor,
-        ));
-        await windowManager.setPosition(Offset(
-          placement.physicalPosition.dx / postMoveDpr,
-          placement.physicalPosition.dy / postMoveDpr,
-        ));
-      }
+      await recalibrateOverlayDprIfNeeded(
+        placement: placement,
+        initialWindowDpr: currentDpr,
+        logicalSize: restoreBounds.size,
+        readCurrentWindowDpr: currentOverlayWindowDpr,
+        setSize: windowManager.setSize,
+        setPosition: windowManager.setPosition,
+      );
     } catch (e) {
       debugPrint('[OverlayWindow] Failed to restore window bounds: $e');
     }

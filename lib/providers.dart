@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
 import 'package:isar_community/isar.dart';
 import 'models.dart';
+import 'services/settings_service.dart';
+import 'widgets/grenade_type_icon.dart';
 
 /// 全局 Isar 实例，须在根 ProviderScope 中覆盖注入
 final isarProvider = Provider<Isar>((ref) => throw UnimplementedError());
@@ -36,6 +39,37 @@ final showHostagePointsProvider =
 final mapLineColorProvider = StateProvider<int>((ref) => 0xFFE040FB);
 final mapLineOpacityProvider = StateProvider<double>((ref) => 0.6);
 final impactAreaOpacityProvider = StateProvider<double>((ref) => 0.4);
+final showUpperFloorOnLowerProvider = StateProvider<bool>((ref) => false);
+
+/// 将持久化视觉配置同步到全局状态与图标模式，build 阶段自动延后至帧末
+void syncVisualSettingsToProviders({
+  required WidgetRef ref,
+  required SettingsService service,
+  required bool Function() isMounted,
+}) {
+  GrenadeTypeIcon.useLegacy = service.getMapMarkerUseEmoji();
+  void applyProviders() {
+    if (!isMounted()) return;
+    void sync<T>(StateProvider<T> provider, T next) {
+      if (ref.read(provider) != next) {
+        ref.read(provider.notifier).state = next;
+      }
+    }
+
+    sync(themeModeProvider, service.getThemeMode());
+    sync(mapLineColorProvider, service.getMapLineColor());
+    sync(mapLineOpacityProvider, service.getMapLineOpacity());
+    sync(impactAreaOpacityProvider, service.getImpactAreaOpacity());
+    sync(showUpperFloorOnLowerProvider, service.getShowUpperFloorOnLower());
+  }
+
+  if (SchedulerBinding.instance.schedulerPhase ==
+      SchedulerPhase.persistentCallbacks) {
+    WidgetsBinding.instance.addPostFrameCallback((_) => applyProviders());
+  } else {
+    applyProviders();
+  }
+}
 
 /// 监听指定楼层的原始道具列表数据流
 final _rawLayerGrenadesProvider =

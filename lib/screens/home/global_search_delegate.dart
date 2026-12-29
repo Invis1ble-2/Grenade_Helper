@@ -4,6 +4,7 @@ import 'package:isar_community/isar.dart';
 
 import '../../models.dart';
 import '../../providers.dart';
+import '../../utils/isar_lifecycle_guards.dart';
 import '../../widgets/grenade_type_icon.dart';
 import '../grenade_detail_screen.dart';
 
@@ -91,10 +92,7 @@ class GlobalSearchDelegate extends SearchDelegate {
           final isMultiLayerByMapId = <int, bool>{};
           for (final grenade in rawResults) {
             if (!isar.isOpen) return const SizedBox.shrink();
-            grenade.layer.loadSync();
-            final layer = grenade.layer.value;
-            layer?.map.loadSync();
-            final map = layer?.map.value;
+            final (:layer, :map) = loadGrenadeLayerAndMapSync(grenade, isar);
             if (map == null || excludedMapIds.contains(map.id)) {
               continue;
             }
@@ -107,8 +105,8 @@ class GlobalSearchDelegate extends SearchDelegate {
                 : map.name;
             entries.add((grenade: grenade, subtitle: subtitle));
           }
-        } on IsarError {
-          if (!isar.isOpen) return const SizedBox.shrink();
+        } on IsarError catch (e) {
+          if (isClosedIsarError(e, isar)) return const SizedBox.shrink();
           rethrow;
         }
 
@@ -131,9 +129,7 @@ class GlobalSearchDelegate extends SearchDelegate {
                   _triggerRefresh(context);
                   return;
                 }
-                latest.layer.loadSync();
-                latest.layer.value?.map.loadSync();
-                final latestMap = latest.layer.value?.map.value;
+                final latestMap = loadGrenadeLayerAndMapSync(latest, isar).map;
                 if (latestMap == null ||
                     excludedMapIds.contains(latestMap.id)) {
                   _triggerRefresh(context);

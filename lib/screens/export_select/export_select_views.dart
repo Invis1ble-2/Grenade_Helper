@@ -1,109 +1,61 @@
 import 'package:flutter/material.dart';
 
 import '../../models.dart';
+import '../../widgets/grenade_selection_bars.dart';
 import '../../widgets/grenade_type_icon.dart';
 import '../../widgets/map_icon.dart';
 
 /// 通用全选控制栏
-class ExportSelectAllBar extends StatelessWidget {
-  final bool? value;
+typedef ExportSelectAllBar = GrenadeSelectAllBar;
+
+class _ExportMapSelectCard extends StatelessWidget {
+  final GameMap map;
+  final bool? checkboxValue;
   final bool tristate;
-  final String label;
-  final VoidCallback onToggle;
+  final ValueChanged<bool?> onCheckboxChanged;
+  final String subtitleText;
   final Widget? trailing;
+  final VoidCallback onTap;
 
-  const ExportSelectAllBar({
-    super.key,
-    required this.value,
-    required this.tristate,
-    required this.label,
-    required this.onToggle,
+  const _ExportMapSelectCard({
+    required this.map,
+    required this.checkboxValue,
+    this.tristate = false,
+    required this.onCheckboxChanged,
+    required this.subtitleText,
     this.trailing,
+    required this.onTap,
   });
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-      color: Theme.of(context).colorScheme.surfaceContainerHighest,
-      child: Row(
-        children: [
-          Checkbox(
-            value: value,
-            tristate: tristate,
-            onChanged: (_) => onToggle(),
-            activeColor: Colors.orange,
-          ),
-          Expanded(
-            child: Text(
-              label,
-              style: const TextStyle(fontWeight: FontWeight.bold),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-          if (trailing != null) ...[
-            const SizedBox(width: 8),
-            Flexible(child: trailing!),
-          ],
-        ],
-      ),
-    );
-  }
-}
-
-/// 导出道具类型筛选栏
-class ExportTypeFilterBar extends StatelessWidget {
-  final int? selectedType;
-  final ValueChanged<int?> onTypeChanged;
-
-  const ExportTypeFilterBar({
-    super.key,
-    required this.selectedType,
-    required this.onTypeChanged,
-  });
-
-  static const _types = [
-    (null, '全部'),
-    (GrenadeType.smoke, '烟雾'),
-    (GrenadeType.flash, '闪光'),
-    (GrenadeType.molotov, '燃烧'),
-    (GrenadeType.he, '手雷'),
-    (GrenadeType.wallbang, '穿点'),
-  ];
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 16),
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: Row(
-          children: _types.map((t) {
-            final isSelected = selectedType == t.$1;
-            return Padding(
-              padding: const EdgeInsets.only(right: 8),
-              child: FilterChip(
-                label: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    GrenadeFilterIcon(
-                      type: t.$1,
-                      size: 16,
-                      color: isSelected ? Colors.white : Colors.grey,
-                    ),
-                    const SizedBox(width: 4),
-                    Text(t.$2),
-                  ],
-                ),
-                selected: isSelected,
-                onSelected: (_) => onTypeChanged(t.$1),
-                selectedColor: Colors.orange,
-                checkmarkColor: Colors.white,
-              ),
-            );
-          }).toList(),
+    return Card(
+      margin: const EdgeInsets.only(bottom: 12),
+      child: ListTile(
+        leading: Checkbox(
+          value: checkboxValue,
+          tristate: tristate,
+          onChanged: onCheckboxChanged,
+          activeColor: Colors.orange,
         ),
+        title: Row(
+          children: [
+            MapIcon(path: map.iconPath, size: 32),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                map.name,
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+            ),
+          ],
+        ),
+        subtitle: Padding(
+          padding: const EdgeInsets.only(left: 44),
+          child: Text(subtitleText),
+        ),
+        trailing: trailing,
+        onTap: onTap,
       ),
     );
   }
@@ -154,32 +106,13 @@ class ExportMapSelectView extends StatelessWidget {
                 final count = grenadesByMap[map.name]?.length ?? 0;
                 final isSelected = selectedMapNames.contains(map.name);
 
-                return Card(
-                  margin: const EdgeInsets.only(bottom: 12),
-                  child: ListTile(
-                    leading: Checkbox(
-                      value: isSelected,
-                      onChanged: (val) => onToggleMap(map.name, val == true),
-                      activeColor: Colors.orange,
-                    ),
-                    title: Row(
-                      children: [
-                        MapIcon(path: map.iconPath, size: 32),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Text(
-                            map.name,
-                            style: const TextStyle(fontWeight: FontWeight.bold),
-                          ),
-                        ),
-                      ],
-                    ),
-                    subtitle: Padding(
-                      padding: const EdgeInsets.only(left: 44),
-                      child: Text('$count 个道具'),
-                    ),
-                    onTap: () => onToggleMap(map.name, !isSelected),
-                  ),
+                return _ExportMapSelectCard(
+                  map: map,
+                  checkboxValue: isSelected,
+                  onCheckboxChanged: (val) =>
+                      onToggleMap(map.name, val == true),
+                  subtitleText: '$count 个道具',
+                  onTap: () => onToggleMap(map.name, !isSelected),
                 );
               },
             ),
@@ -247,35 +180,15 @@ class ExportMapListForGrenadeView extends StatelessWidget {
                     grenades.isNotEmpty && selectedInMap == grenades.length;
                 final isMapPartial = selectedInMap > 0 && !allInMapSelected;
 
-                return Card(
-                  margin: const EdgeInsets.only(bottom: 12),
-                  child: ListTile(
-                    leading: Checkbox(
-                      value: isMapPartial ? null : allInMapSelected,
-                      tristate: isMapPartial,
-                      onChanged: (_) =>
-                          onToggleMapGrenades(grenades, !allInMapSelected),
-                      activeColor: Colors.orange,
-                    ),
-                    title: Row(
-                      children: [
-                        MapIcon(path: map.iconPath, size: 32),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Text(
-                            map.name,
-                            style: const TextStyle(fontWeight: FontWeight.bold),
-                          ),
-                        ),
-                      ],
-                    ),
-                    subtitle: Padding(
-                      padding: const EdgeInsets.only(left: 44),
-                      child: Text('已选 $selectedInMap / ${grenades.length} 个道具'),
-                    ),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => onOpenMap(map.name),
-                  ),
+                return _ExportMapSelectCard(
+                  map: map,
+                  checkboxValue: isMapPartial ? null : allInMapSelected,
+                  tristate: isMapPartial,
+                  onCheckboxChanged: (_) =>
+                      onToggleMapGrenades(grenades, !allInMapSelected),
+                  subtitleText: '已选 $selectedInMap / ${grenades.length} 个道具',
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => onOpenMap(map.name),
                 );
               },
             ),

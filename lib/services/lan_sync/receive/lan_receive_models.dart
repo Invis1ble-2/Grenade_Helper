@@ -1,5 +1,13 @@
 /// 局域网接收任务状态
-enum LanReceiveTaskStatus { receiving, pending, importing, imported, failed }
+enum LanReceiveTaskStatus {
+  receiving,
+  pending,
+  importing,
+  imported,
+  failed;
+
+  bool get isTerminal => this == imported || this == failed;
+}
 
 /// 局域网传入传输请求状态
 enum LanIncomingTransferRequestStatus {
@@ -12,7 +20,17 @@ enum LanIncomingTransferRequestStatus {
   imported,
   importFailed,
   importCancelled,
-  expired
+  expired;
+
+  bool get canReject =>
+      this == pending || this == approved || this == uploading;
+
+  bool get isTerminal =>
+      this == rejected ||
+      this == imported ||
+      this == importFailed ||
+      this == importCancelled ||
+      this == expired;
 }
 
 /// 局域网传入传输请求
@@ -21,6 +39,7 @@ class LanIncomingTransferRequest {
   final String fileName;
   final int sizeBytes;
   final DateTime requestedAt;
+  final DateTime? approvedAt;
   final String? remoteAddress;
   final String senderName;
   final String scopeSummary;
@@ -41,6 +60,7 @@ class LanIncomingTransferRequest {
     required this.fileName,
     required this.sizeBytes,
     required this.requestedAt,
+    this.approvedAt,
     required this.status,
     this.remoteAddress,
     this.senderName = '',
@@ -59,6 +79,7 @@ class LanIncomingTransferRequest {
 
   LanIncomingTransferRequest copyWith({
     LanIncomingTransferRequestStatus? status,
+    DateTime? approvedAt,
     String? message,
     bool clearMessage = false,
     Map<String, dynamic>? importSummary,
@@ -69,6 +90,7 @@ class LanIncomingTransferRequest {
       fileName: fileName,
       sizeBytes: sizeBytes,
       requestedAt: requestedAt,
+      approvedAt: approvedAt ?? this.approvedAt,
       remoteAddress: remoteAddress,
       senderName: senderName,
       scopeSummary: scopeSummary,

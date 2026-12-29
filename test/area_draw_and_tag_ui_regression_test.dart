@@ -23,6 +23,7 @@ import 'package:grenade_helper/screens/area_draw/area_stroke_painter.dart';
 import 'package:grenade_helper/screens/area_draw_screen.dart';
 import 'package:grenade_helper/screens/area_manager_screen.dart';
 import 'package:grenade_helper/screens/default_area_tag_dev_editor_screen.dart';
+import 'package:grenade_helper/screens/impact_point_picker_screen.dart';
 import 'package:grenade_helper/screens/tag_manager/tag_group_list.dart';
 import 'package:grenade_helper/screens/tag_manager/tag_manager_dialogs.dart';
 import 'package:grenade_helper/screens/tag_manager_screen.dart';
@@ -3224,7 +3225,8 @@ void main() {
       late MapLayer layer2;
 
       await tester.runAsync(() async {
-        tempDir = await Directory.systemTemp.createTemp('gh_ui05_draw_dispose_');
+        tempDir =
+            await Directory.systemTemp.createTemp('gh_ui05_draw_dispose_');
         realIsar = await _openTestIsar(
           tempDir,
           'ui05_draw_dispose_${DateTime.now().microsecondsSinceEpoch}',
@@ -3433,7 +3435,8 @@ void main() {
   });
 
   group('R4-CORE-08/09/10 系统标签并发锁、防重入与防复活回归', () {
-    test('SystemTagEnsurer 并发读写黑名单 prefs 不丢失，且 _ensureForMap 与 BuiltinAreaImporter 不复活已删记录',
+    test(
+        'SystemTagEnsurer 并发读写黑名单 prefs 不丢失，且 _ensureForMap 与 BuiltinAreaImporter 不复活已删记录',
         () async {
       final tempDir = await Directory.systemTemp.createTemp('gh_r4_core08_');
       final realIsar = await _openTestIsar(
@@ -3469,7 +3472,8 @@ void main() {
             ),
         ]);
         final deletedTagUuids = await ensurer.loadDeletedSystemTagUuids(map.id);
-        final deletedAreaKeys = await ensurer.loadDeletedBuiltinAreaKeys(map.id);
+        final deletedAreaKeys =
+            await ensurer.loadDeletedBuiltinAreaKeys(map.id);
         expect(deletedTagUuids.length, 8);
         expect(deletedAreaKeys.length, 8);
 
@@ -3505,10 +3509,8 @@ void main() {
         // 3) BuiltinAreaImporter._reimportAreaDataForMap 进入 writeTxn 前并发删除待更新区域，不应复活
         await BuiltinAreaImporter(realIsar)
             .initializeForAllMaps(forceOverwrite: true);
-        final builtinAreas = realIsar.mapAreas
-            .filter()
-            .mapIdEqualTo(map.id)
-            .findAllSync();
+        final builtinAreas =
+            realIsar.mapAreas.filter().mapIdEqualTo(map.id).findAllSync();
         expect(builtinAreas, isNotEmpty);
         final targetArea = builtinAreas.first;
         await realIsar.writeTxn(() async {
@@ -3537,7 +3539,8 @@ void main() {
       }
     });
 
-    test('TagService.updateTag 与 AreaService.updateArea 在并发删库时不复活且不写黑名单，_syncTagLinksInTxn 防孤儿关联',
+    test(
+        'TagService.updateTag 与 AreaService.updateArea 在并发删库时不复活且不写黑名单，_syncTagLinksInTxn 防孤儿关联',
         () async {
       final tempDir = await Directory.systemTemp.createTemp('gh_r4_service_');
       final realIsar = await _openTestIsar(
@@ -3703,8 +3706,8 @@ void main() {
             return run();
           },
         );
-        final syncRes =
-            await AreaService(grenadeSyncInterceptIsar).syncAreaTag(areaForSync);
+        final syncRes = await AreaService(grenadeSyncInterceptIsar)
+            .syncAreaTag(areaForSync);
         expect(syncRes.addedLinks, 1);
         final links = realIsar.grenadeTags
             .filter()
@@ -3746,8 +3749,7 @@ void main() {
       }
     });
 
-    testWidgets('TagManagerScreen 加载中禁用新建，编辑/删除互斥不叠放且编辑转删除不自锁',
-        (tester) async {
+    testWidgets('TagManagerScreen 加载中禁用新建，编辑/删除互斥不叠放且编辑转删除不自锁', (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -3860,8 +3862,7 @@ void main() {
       }
     });
 
-    testWidgets('AreaManagerScreen 全图打标期间禁用操作入口且弹窗互斥不叠放',
-        (tester) async {
+    testWidgets('AreaManagerScreen 全图打标期间禁用操作入口且弹窗互斥不叠放', (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -4023,8 +4024,7 @@ void main() {
   });
 
   group('R8 AREA-01/02/03 多楼层绘制、渲染与标签服务回归', () {
-    testWidgets(
-        'AREA-01 全楼层编辑保存保留其余楼层覆盖与道具标签，多楼层新建按层隔离并复用 tagId，单区域切层计入脏状态',
+    testWidgets('AREA-01 全楼层编辑保存保留其余楼层覆盖与道具标签，多楼层新建按层隔离并复用 tagId，单区域切层计入脏状态',
         (tester) async {
       tester.view.physicalSize = const Size(1600, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -4324,7 +4324,8 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Lower'));
       await tester.pumpAndSettle();
-      unawaited(Navigator.maybePop(tester.element(find.byType(AreaDrawScreen))));
+      unawaited(
+          Navigator.maybePop(tester.element(find.byType(AreaDrawScreen))));
       await tester.pumpAndSettle();
       expect(find.text('放弃未保存的更改？'), findsOneWidget);
       await tester.tap(find.text('继续编辑'));
@@ -4334,7 +4335,8 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Upper'));
       await tester.pumpAndSettle();
-      unawaited(Navigator.maybePop(tester.element(find.byType(AreaDrawScreen))));
+      unawaited(
+          Navigator.maybePop(tester.element(find.byType(AreaDrawScreen))));
       await tester.pumpAndSettle();
       expect(find.byType(AreaDrawScreen), findsNothing);
     });
@@ -4616,10 +4618,8 @@ void main() {
         });
         await BuiltinAreaImporter(isar).importMissingAreasForMap(mapA);
       });
-      final afterNonOverwrite = isar.mapAreas
-          .filter()
-          .tagIdEqualTo(sysAreaTag.id)
-          .findAllSync();
+      final afterNonOverwrite =
+          isar.mapAreas.filter().tagIdEqualTo(sysAreaTag.id).findAllSync();
       expect(
         afterNonOverwrite.where((a) => a.layerId == null).length,
         1,
@@ -4706,7 +4706,8 @@ void main() {
           gA.id,
           {otherMapTag.id, 999999, liveMapATag.id},
         );
-        expect(await tagService.getGrenadeTagIds(gA.id), equals({liveMapATag.id}));
+        expect(
+            await tagService.getGrenadeTagIds(gA.id), equals({liveMapATag.id}));
       });
 
       // 5) resolveDisplayedTagIds 过滤孤儿 ID，GrenadeTagEditor 订阅 tags/grenadeTags 实时刷新
@@ -4721,7 +4722,8 @@ void main() {
 
       await tester.runAsync(() async {
         await isar.writeTxn(() async {
-          await isar.grenadeTags.put(GrenadeTag(grenadeId: gA.id, tagId: 888888));
+          await isar.grenadeTags
+              .put(GrenadeTag(grenadeId: gA.id, tagId: 888888));
         });
       });
 
@@ -4749,7 +4751,8 @@ void main() {
       expect(find.text('同图有效标'), findsOneWidget);
 
       await tester.runAsync(() async {
-        final extraTag = await tagService.createTag(mapA.id, '外部新增标', 0xFF009688);
+        final extraTag =
+            await tagService.createTag(mapA.id, '外部新增标', 0xFF009688);
         await tagService.addTagToGrenade(gA.id, extraTag.id);
       });
       await _pumpUntilSettledSafely(
@@ -4995,9 +4998,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets(
-        'TagManagerScreen 加载异常不永久转圈、退页关库安全且删改异常不吞原错',
-        (tester) async {
+    testWidgets('TagManagerScreen 加载异常不永久转圈、退页关库安全且删改异常不吞原错', (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -5137,7 +5138,8 @@ void main() {
       await tester.runAsync(() => _closeAndDeleteDir(tempDir, realIsar));
       isarClosedInTest = true;
       await tester.tap(find.text('删除').last);
-      await _pumpUntilSettledSafely(tester, frames: 8, extraFramesAfterMatch: 4);
+      await _pumpUntilSettledSafely(tester,
+          frames: 8, extraFramesAfterMatch: 4);
       expect(tester.takeException(), isNull);
     });
 
@@ -5186,12 +5188,12 @@ void main() {
       await tester.pump();
       await tester.runAsync(() => _closeAndDeleteDir(tempDir, realIsar));
       gate.complete();
-      await _pumpUntilSettledSafely(tester, frames: 8, extraFramesAfterMatch: 4);
+      await _pumpUntilSettledSafely(tester,
+          frames: 8, extraFramesAfterMatch: 4);
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('TagManagerScreen 重命名分组持有弹窗互斥锁且取消后恢复可操作',
-        (tester) async {
+    testWidgets('TagManagerScreen 重命名分组持有弹窗互斥锁且取消后恢复可操作', (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -5262,8 +5264,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets(
-        'QuickCreateTagDialog 与三处 _selectLayer 在矮视口与多楼层下可滚动不溢出',
+    testWidgets('QuickCreateTagDialog 与三处 _selectLayer 在矮视口与多楼层下可滚动不溢出',
         (tester) async {
       tester.view.physicalSize = const Size(360, 260);
       tester.view.devicePixelRatio = 1.0;
@@ -5733,8 +5734,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('R15-S5-02 _loadTagBoundAreas 关库与异常恢复安全且不永久转圈',
-        (tester) async {
+    testWidgets('R15-S5-02 _loadTagBoundAreas 关库与异常恢复安全且不永久转圈', (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -5862,7 +5862,8 @@ void main() {
       await tester.runAsync(() => _closeAndDeleteDir(tempDir, realIsar));
       isarClosed = true;
       queryGate.complete();
-      await _pumpUntilSettledSafely(tester, frames: 8, extraFramesAfterMatch: 4);
+      await _pumpUntilSettledSafely(tester,
+          frames: 8, extraFramesAfterMatch: 4);
       expect(find.byType(CircularProgressIndicator), findsNothing);
       expect(tester.takeException(), isNull);
     });
@@ -5945,8 +5946,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets(
-        'R16-S5-01 showAreaMatchedGrenadesSheet 矮视口下命中6个道具完整展示且0溢出异常',
+    testWidgets('R16-S5-01 showAreaMatchedGrenadesSheet 矮视口下命中6个道具完整展示且0溢出异常',
         (tester) async {
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -6016,8 +6016,7 @@ void main() {
   });
 
   group('R19-S5-01/02 同帧连点防叠开与防穿透退页回归', () {
-    testWidgets(
-        'R19-S5-01 AreaDrawScreen 爆点保存、选层与放弃更改弹窗同帧连点不穿透宿主页',
+    testWidgets('R19-S5-01 AreaDrawScreen 爆点保存、选层与放弃更改弹窗同帧连点不穿透宿主页',
         (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -6068,8 +6067,7 @@ void main() {
                     const Text('宿主页-DrawHost'),
                     ElevatedButton(
                       onPressed: () async {
-                        final res =
-                            await Navigator.push<Map<String, dynamic>>(
+                        final res = await Navigator.push<Map<String, dynamic>>(
                           ctx,
                           MaterialPageRoute(
                             builder: (_) =>
@@ -6353,7 +6351,8 @@ void main() {
       await tester.tap(find.text('打开标签管理'));
       await _pumpUntilSettledSafely(
         tester,
-        until: () => find.byTooltip('新建标签').evaluate().isNotEmpty &&
+        until: () =>
+            find.byTooltip('新建标签').evaluate().isNotEmpty &&
             find.byType(CircularProgressIndicator).evaluate().isEmpty,
       );
 
@@ -6533,8 +6532,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets(
-        'R19-S5-02 DefaultAreaTagDevEditorScreen 选层、删除与导出弹窗同帧连点不穿透宿主页',
+    testWidgets('R19-S5-02 DefaultAreaTagDevEditorScreen 选层、删除与导出弹窗同帧连点不穿透宿主页',
         (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -6942,7 +6940,8 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('DefaultAreaTagDevEditorScreen 删除弹窗前关库及 AreaAutoTagPreviewScreen 同步间隙关库安全返回',
+    testWidgets(
+        'DefaultAreaTagDevEditorScreen 删除弹窗前关库及 AreaAutoTagPreviewScreen 同步间隙关库安全返回',
         (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -7365,8 +7364,7 @@ void main() {
   });
 
   group('R33-C2 事务原子性、内存保护与关联标签校验回归', () {
-    testWidgets('C2-01 多楼层新建区域 writeTxn 失败原子回滚，无半成品且可无重名冲突重试',
-        (tester) async {
+    testWidgets('C2-01 多楼层新建区域 writeTxn 失败原子回滚，无半成品且可无重名冲突重试', (tester) async {
       tester.view.physicalSize = const Size(1800, 900);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -7453,7 +7451,8 @@ void main() {
         (w) => w is CustomPaint && w.painter is AreaStrokePainter,
       );
       final center = tester.getCenter(canvasFinder);
-      await tester.dragFrom(center - const Offset(30, 30), const Offset(60, 60));
+      await tester.dragFrom(
+          center - const Offset(30, 30), const Offset(60, 60));
       await tester.pump();
 
       await tester.tap(find.byTooltip('切换所属楼层'));
@@ -7466,7 +7465,8 @@ void main() {
         tester,
         until: () => find.text('绘制区域 - Lower').evaluate().isNotEmpty,
       );
-      await tester.dragFrom(center + const Offset(10, 10), const Offset(50, 50));
+      await tester.dragFrom(
+          center + const Offset(10, 10), const Offset(50, 50));
       await tester.pump();
 
       await tester.ensureVisible(find.text('保存'));
@@ -7485,7 +7485,8 @@ void main() {
       // 关闭底部错误提示条，避免遮挡第二次点击保存按钮
       ScaffoldMessenger.of(tester.element(find.byType(AreaDrawScreen)))
           .clearSnackBars();
-      await _pumpUntilSettledSafely(tester, frames: 6, extraFramesAfterMatch: 2);
+      await _pumpUntilSettledSafely(tester,
+          frames: 6, extraFramesAfterMatch: 2);
 
       // 故障恢复后不改名直接重试保存，应无重名死锁并成功落库两层
       await tester.tap(find.text('保存'));
@@ -7506,8 +7507,7 @@ void main() {
       );
     });
 
-    testWidgets('C2-02 多楼层编辑失败时不破坏旧绑定与黑名单/墓碑，恢复后可正常重试',
-        (tester) async {
+    testWidgets('C2-02 多楼层编辑失败时不破坏旧绑定与黑名单/墓碑，恢复后可正常重试', (tester) async {
       tester.view.physicalSize = const Size(1800, 900);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -7663,7 +7663,8 @@ void main() {
       // 关闭底部错误提示条，避免遮挡第二次点击保存按钮
       ScaffoldMessenger.of(tester.element(find.byType(AreaDrawScreen)))
           .clearSnackBars();
-      await _pumpUntilSettledSafely(tester, frames: 6, extraFramesAfterMatch: 2);
+      await _pumpUntilSettledSafely(tester,
+          frames: 6, extraFramesAfterMatch: 2);
 
       // 重试保存应成功清除 Upper、降级标签并记录原系统 UUID 黑名单
       await tester.tap(find.text('保存'));
@@ -7920,7 +7921,8 @@ void main() {
       expect(find.text('已配置楼层：Upper'), findsNothing);
     });
 
-    testWidgets('C2-04 校验关联 Tag 存在并阻止假成功，syncAreaTag/autoTagAllGrenades 单事务更新时间戳',
+    testWidgets(
+        'C2-04 校验关联 Tag 存在并阻止假成功，syncAreaTag/autoTagAllGrenades 单事务更新时间戳',
         (tester) async {
       tester.view.physicalSize = const Size(1400, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -8063,8 +8065,7 @@ void main() {
       expect(find.textContaining('同步：处理'), findsNothing);
     });
 
-    testWidgets(
-        'R35-C2-01 AreaAutoTagPreviewScreen 支持滚轮锚定缩放及 childSize 双击缩放协同',
+    testWidgets('R35-C2-01 AreaAutoTagPreviewScreen 支持滚轮锚定缩放及 childSize 双击缩放协同',
         (tester) async {
       tester.view.physicalSize = const Size(1400, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -8264,7 +8265,8 @@ void main() {
   group('R41-C2 saveTagBoundMultiLayerAreas 全局区域迁移与清除 Default 墓碑/黑名单回归', () {
     test('系统标签未改名迁移全局区域时，补齐 Default 层防复活黑名单与 area 墓碑', () async {
       SharedPreferences.setMockInitialValues({});
-      final dir = await Directory.systemTemp.createTemp('gh_r41_c2_sys_migrate_');
+      final dir =
+          await Directory.systemTemp.createTemp('gh_r41_c2_sys_migrate_');
       final isar = await _openTestIsar(
         dir,
         'r41_c2_sys_migrate_${DateTime.now().microsecondsSinceEpoch}',
@@ -8339,7 +8341,8 @@ void main() {
         expect(migrated!.layerId, layerUp.id);
 
         final ensurer = SystemTagEnsurer(isar);
-        final deletedAreaKeys = await ensurer.loadDeletedBuiltinAreaKeys(map.id);
+        final deletedAreaKeys =
+            await ensurer.loadDeletedBuiltinAreaKeys(map.id);
         expect(deletedAreaKeys, contains('$sysUuid|default'));
         expect(deletedAreaKeys, isNot(contains('$sysUuid|upper')));
 
@@ -8362,7 +8365,8 @@ void main() {
 
     test('普通标签清除全局区域与楼层区域时，生成 Default 与被清空楼层的 area 墓碑', () async {
       SharedPreferences.setMockInitialValues({});
-      final dir = await Directory.systemTemp.createTemp('gh_r41_c2_custom_clear_');
+      final dir =
+          await Directory.systemTemp.createTemp('gh_r41_c2_custom_clear_');
       final isar = await _openTestIsar(
         dir,
         'r41_c2_custom_clear_${DateTime.now().microsecondsSinceEpoch}',
@@ -8431,10 +8435,8 @@ void main() {
         );
 
         expect(result, isNotNull);
-        final remainingAreas = await isar.mapAreas
-            .filter()
-            .tagIdEqualTo(customTag.id)
-            .findAll();
+        final remainingAreas =
+            await isar.mapAreas.filter().tagIdEqualTo(customTag.id).findAll();
         expect(remainingAreas, isEmpty);
 
         final deletedAreaKeys =
@@ -8571,8 +8573,7 @@ void main() {
       }
     });
 
-    testWidgets(
-        'R50-G4 Bug#12 空白橡皮擦不触发未保存拦截、切层保留重做栈、撤销重做与活动形状工具对齐',
+    testWidgets('R50-G4 Bug#12 空白橡皮擦不触发未保存拦截、切层保留重做栈、撤销重做与活动形状工具对齐',
         (tester) async {
       tester.view.physicalSize = const Size(1600, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -8657,7 +8658,8 @@ void main() {
       await tester.pump();
       expect(currentPainter().strokes, isEmpty);
 
-      unawaited(Navigator.maybePop(tester.element(find.byType(AreaDrawScreen))));
+      unawaited(
+          Navigator.maybePop(tester.element(find.byType(AreaDrawScreen))));
       await _pumpUntilSettledSafely(
         tester,
         until: () => find.byType(AreaDrawScreen).evaluate().isEmpty,
@@ -8682,7 +8684,9 @@ void main() {
       await tester.pump();
       expect(currentPainter().strokes, isEmpty);
       expect(
-        tester.widget<IconButton>(find.widgetWithIcon(IconButton, Icons.redo)).onPressed,
+        tester
+            .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.redo))
+            .onPressed,
         isNotNull,
       );
 
@@ -8713,7 +8717,9 @@ void main() {
       );
       expect(currentPainter().strokes, isEmpty);
       expect(
-        tester.widget<IconButton>(find.widgetWithIcon(IconButton, Icons.redo)).onPressed,
+        tester
+            .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.redo))
+            .onPressed,
         isNotNull,
       );
       await tester.tap(find.byIcon(Icons.redo));
@@ -8839,7 +8845,8 @@ void main() {
       ]);
       final reDecoded = AreaDrawCodec.decodeStrokes(encodedJson);
       expect(reDecoded, hasLength(1));
-      expect(reDecoded.first.points, [const Offset(0.2, 0.2), const Offset(0.6, 0.6)]);
+      expect(reDecoded.first.points,
+          [const Offset(0.2, 0.2), const Offset(0.6, 0.6)]);
       expect(reDecoded.first.widthRatio, closeTo(kDefaultAreaBrushRatio, 1e-6));
       expect(reDecoded.first.center, isNull);
     });
@@ -8859,7 +8866,10 @@ void main() {
 
       const allNanSquareStroke = [
         AreaStrokeData(
-          points: [Offset(double.nan, double.nan), Offset(double.infinity, 0.5)],
+          points: [
+            Offset(double.nan, double.nan),
+            Offset(double.infinity, 0.5)
+          ],
           widthRatio: 0.02,
           isEraser: false,
           isSquare: true,
@@ -8901,7 +8911,11 @@ void main() {
             isEraser: false,
           ),
           DrawStroke(
-            points: [Offset(0.2, 0.2), Offset(double.nan, 0.3), Offset(0.4, 0.4)],
+            points: [
+              Offset(0.2, 0.2),
+              Offset(double.nan, 0.3),
+              Offset(0.4, 0.4)
+            ],
             widthRatio: 0.02,
             isEraser: false,
             isSquare: true,
@@ -8933,7 +8947,11 @@ void main() {
             isSquare: true,
           ),
           AreaStrokeData(
-            points: [Offset(0.1, 0.1), Offset(double.nan, 0.2), Offset(0.3, 0.3)],
+            points: [
+              Offset(0.1, 0.1),
+              Offset(double.nan, 0.2),
+              Offset(0.3, 0.3)
+            ],
             widthRatio: 0.02,
             isEraser: false,
             isSquare: true,
@@ -8948,7 +8966,8 @@ void main() {
       picture.dispose();
     });
 
-    test('R53-D1-2: hasEffectiveAreaStrokes 过滤退化零面积多边形与全非有限点并保留 thinSlantedPoly',
+    test(
+        'R53-D1-2: hasEffectiveAreaStrokes 过滤退化零面积多边形与全非有限点并保留 thinSlantedPoly',
         () {
       // 3 点重合零面积多边形
       expect(
@@ -9212,8 +9231,8 @@ void main() {
       );
       AreaStrokePainter currentPainter() =>
           tester.widget<CustomPaint>(paintFinder).painter! as AreaStrokePainter;
-      IconButton redoButton() =>
-          tester.widget<IconButton>(find.widgetWithIcon(IconButton, Icons.redo));
+      IconButton redoButton() => tester
+          .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.redo));
       IconButton newShapeButton() => tester.widget<IconButton>(
             find.widgetWithIcon(IconButton, Icons.add_circle_outline_rounded),
           );
@@ -9546,7 +9565,8 @@ void main() {
       expect(find.text('外部占位页'), findsOneWidget);
 
       deleteGate.complete();
-      await _pumpUntilSettledSafely(tester, frames: 6, extraFramesAfterMatch: 2);
+      await _pumpUntilSettledSafely(tester,
+          frames: 6, extraFramesAfterMatch: 2);
       expect(find.text('删除区域'), findsNothing);
       expect(find.text('外部占位页'), findsOneWidget);
 
@@ -9555,7 +9575,8 @@ void main() {
       quickAutoTagTap?.call();
       previewTap?.call();
       editTap?.call();
-      await _pumpUntilSettledSafely(tester, frames: 6, extraFramesAfterMatch: 2);
+      await _pumpUntilSettledSafely(tester,
+          frames: 6, extraFramesAfterMatch: 2);
       expect(find.text('选择楼层'), findsNothing);
       expect(find.text('全图自动添加区域标签'), findsNothing);
       expect(find.byType(AreaDrawScreen), findsNothing);
@@ -9681,7 +9702,8 @@ void main() {
       expect(find.text('标签占位页'), findsOneWidget);
 
       templateGate.complete();
-      await _pumpUntilSettledSafely(tester, frames: 6, extraFramesAfterMatch: 2);
+      await _pumpUntilSettledSafely(tester,
+          frames: 6, extraFramesAfterMatch: 2);
       expect(find.byType(TagEditDialog), findsNothing);
       expect(find.text('标签占位页'), findsOneWidget);
 
@@ -9690,7 +9712,8 @@ void main() {
       renameTap?.call();
       tagTileTap?.call();
       tagDeleteLongPress?.call();
-      await _pumpUntilSettledSafely(tester, frames: 6, extraFramesAfterMatch: 2);
+      await _pumpUntilSettledSafely(tester,
+          frames: 6, extraFramesAfterMatch: 2);
       expect(find.byType(TagEditDialog), findsNothing);
       expect(find.text('重命名分组'), findsNothing);
       expect(find.text('删除标签'), findsNothing);
@@ -9844,7 +9867,8 @@ void main() {
       expect(find.text('开发编辑器占位页'), findsOneWidget);
 
       exportGate.complete();
-      await _pumpUntilSettledSafely(tester, frames: 6, extraFramesAfterMatch: 2);
+      await _pumpUntilSettledSafely(tester,
+          frames: 6, extraFramesAfterMatch: 2);
       expect(find.text('导出当前地图默认区域常量'), findsNothing);
       expect(find.text('开发编辑器占位页'), findsOneWidget);
 
@@ -9853,7 +9877,8 @@ void main() {
       previewTap?.call();
       editTap?.call();
       deleteTap?.call();
-      await _pumpUntilSettledSafely(tester, frames: 6, extraFramesAfterMatch: 2);
+      await _pumpUntilSettledSafely(tester,
+          frames: 6, extraFramesAfterMatch: 2);
       expect(find.text('选择要预览标注的楼层区域'), findsNothing);
       expect(find.text('选择要删除的楼层区域'), findsNothing);
       expect(find.byType(AreaDrawScreen), findsNothing);
@@ -9912,8 +9937,8 @@ void main() {
       );
       AreaStrokePainter currentPainter() =>
           tester.widget<CustomPaint>(paintFinder).painter! as AreaStrokePainter;
-      IconButton redoButton() =>
-          tester.widget<IconButton>(find.widgetWithIcon(IconButton, Icons.redo));
+      IconButton redoButton() => tester
+          .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.redo));
 
       Future<void> sendCtrlKey(LogicalKeyboardKey key) async {
         await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
@@ -9941,9 +9966,11 @@ void main() {
       await tester.pump();
 
       // 先正常画两笔，确保可撤销
-      await tester.dragFrom(rect.center + const Offset(-100, -40), const Offset(50, 0));
+      await tester.dragFrom(
+          rect.center + const Offset(-100, -40), const Offset(50, 0));
       await tester.pump();
-      await tester.dragFrom(rect.center + const Offset(-100, 20), const Offset(50, 0));
+      await tester.dragFrom(
+          rect.center + const Offset(-100, 20), const Offset(50, 0));
       await tester.pump();
       expect(currentPainter().strokes.length, 2);
 
@@ -10011,15 +10038,15 @@ void main() {
       // 4) 验证之后正常 Ctrl+Y 与正常手绘完全不受影响
       await sendCtrlKey(LogicalKeyboardKey.keyY);
       expect(currentPainter().strokes.length, 2);
-      await tester.dragFrom(rect.center + const Offset(40, -60), const Offset(50, 0));
+      await tester.dragFrom(
+          rect.center + const Offset(40, -60), const Offset(50, 0));
       await tester.pump(const Duration(milliseconds: 400));
       expect(currentPainter().strokes.length, 3);
       expect(currentPainter().currentStroke, isEmpty);
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('R61-2: 多楼层拖拽中撤销后切层与保存不提交半成品幽灵笔画且保留重做栈',
-        (tester) async {
+    testWidgets('R61-2: 多楼层拖拽中撤销后切层与保存不提交半成品幽灵笔画且保留重做栈', (tester) async {
       tester.view.physicalSize = const Size(1600, 900);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -10094,8 +10121,8 @@ void main() {
       );
       AreaStrokePainter currentPainter() =>
           tester.widget<CustomPaint>(paintFinder).painter! as AreaStrokePainter;
-      IconButton redoButton() =>
-          tester.widget<IconButton>(find.widgetWithIcon(IconButton, Icons.redo));
+      IconButton redoButton() => tester
+          .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.redo));
 
       await tester.enterText(find.byType(TextField).first, 'R61测试区域');
       await tester.pump();
@@ -10103,9 +10130,11 @@ void main() {
       await tester.pump();
 
       final rect = tester.getRect(paintFinder);
-      await tester.dragFrom(rect.center + const Offset(-90, -30), const Offset(40, 0));
+      await tester.dragFrom(
+          rect.center + const Offset(-90, -30), const Offset(40, 0));
       await tester.pump();
-      await tester.dragFrom(rect.center + const Offset(-90, 30), const Offset(40, 0));
+      await tester.dragFrom(
+          rect.center + const Offset(-90, 30), const Offset(40, 0));
       await tester.pump();
       expect(currentPainter().strokes.length, 2);
 
@@ -10166,12 +10195,14 @@ void main() {
         await tester.pump(const Duration(milliseconds: 25));
       }
       expect(saveFinished, isTrue);
-      await _pumpUntilSettledSafely(tester, frames: 4, extraFramesAfterMatch: 6);
+      await _pumpUntilSettledSafely(tester,
+          frames: 4, extraFramesAfterMatch: 6);
 
       final savedAreas =
           await tester.runAsync(() => isar.mapAreas.where().findAll()) ?? [];
       expect(savedAreas.length, 1);
-      final savedStrokes = AreaDrawCodec.decodeStrokes(savedAreas.single.strokes);
+      final savedStrokes =
+          AreaDrawCodec.decodeStrokes(savedAreas.single.strokes);
       expect(savedStrokes.length, 1);
       expect(tester.takeException(), isNull);
     });
@@ -10712,6 +10743,882 @@ void main() {
       },
     );
   });
+
+  group('Goal R1 区域绘制单击点绘与撤销抑制回归', () {
+    testWidgets('R1-1: 画笔按下超过 150ms 后松手单点点绘可正常落盘，按住期间撤销松手不绘脏点', (tester) async {
+      tester.view.physicalSize = const Size(1600, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory dir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layer;
+
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_goal_r1_tap_');
+        isar = await _openTestIsar(
+          dir,
+          'goal_r1_tap_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        map = GameMap(name: 'Mirage', backgroundPath: '');
+        layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.put(layer);
+          layer.map.value = map;
+          await layer.map.save();
+          map.layers.add(layer);
+          await map.layers.save();
+        });
+      });
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+      });
+
+      final paintFinder = find.byWidgetPredicate(
+        (w) => w is CustomPaint && w.painter is AreaStrokePainter,
+      );
+      AreaStrokePainter currentPainter() =>
+          tester.widget<CustomPaint>(paintFinder).painter! as AreaStrokePainter;
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            home: AreaDrawScreen(gameMap: map, layer: layer),
+          ),
+        ),
+      );
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.text('画笔').evaluate().isNotEmpty,
+      );
+
+      final rect = tester.getRect(paintFinder);
+      await tester.tap(find.text('画笔'));
+      await tester.pump();
+
+      // 1) 先正常画一笔以启用撤销，再按住 >= 150ms 后松手点绘提交第 2 笔
+      await tester.dragFrom(
+          rect.center + const Offset(-100, -40), const Offset(50, 0));
+      await tester.pump();
+      expect(currentPainter().strokes, hasLength(1));
+
+      final holdTap = await tester.startGesture(rect.center);
+      await tester.pump(const Duration(milliseconds: 160));
+      expect(currentPainter().currentStroke, hasLength(1));
+      await holdTap.up();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(currentPainter().strokes, hasLength(2));
+      expect(currentPainter().currentStroke, isEmpty);
+
+      // 2) 按住期间按 Ctrl+Z 撤销后再松手，验证撤销第 2 笔且不误清抑制标记导致额外绘出脏点
+      final suppressedHold =
+          await tester.startGesture(rect.center + const Offset(40, 20));
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyZ);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyZ);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+      expect(currentPainter().strokes, hasLength(1));
+
+      await suppressedHold.up();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(currentPainter().strokes, hasLength(1));
+      expect(currentPainter().currentStroke, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('Goal R3 区域绘制跨层钢笔重做栈保护回归', () {
+    testWidgets('R3-1: 多楼层模式下钢笔全部撤销后切层切换为画笔再切回重做不生成幽灵锚点', (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      late Directory dir;
+      late Isar isar;
+      late GameMap map;
+      late MapLayer layerA;
+      late MapLayer layerB;
+      late Tag areaTag;
+
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('gh_r3_pen_redo_');
+        isar = await _openTestIsar(
+          dir,
+          'r3_pen_redo_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        map = GameMap(name: 'NukeR3', backgroundPath: '');
+        layerA = MapLayer(name: 'A层', assetPath: '', sortOrder: 0);
+        layerB = MapLayer(name: 'B层', assetPath: '', sortOrder: 1);
+        areaTag = Tag(
+          tagUuid: 'r3-pen-tag-1',
+          name: '钢笔多楼层测试区',
+          colorValue: 0xFF4CAF50,
+          dimension: TagDimension.area,
+          mapId: 1,
+        );
+        await isar.writeTxn(() async {
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.putAll([layerA, layerB]);
+          layerA.map.value = map;
+          layerB.map.value = map;
+          await layerA.map.save();
+          await layerB.map.save();
+          map.layers.addAll([layerA, layerB]);
+          await map.layers.save();
+          areaTag.mapId = map.id;
+          await isar.tags.put(areaTag);
+        });
+      });
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+      });
+
+      final paintFinder = find.byWidgetPredicate(
+        (w) => w is CustomPaint && w.painter is AreaStrokePainter,
+      );
+      AreaStrokePainter currentPainter() =>
+          tester.widget<CustomPaint>(paintFinder).painter! as AreaStrokePainter;
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [isarProvider.overrideWithValue(isar)],
+          child: MaterialApp(
+            home: AreaDrawScreen(
+              gameMap: map,
+              layer: layerA,
+              existingTagId: areaTag.id,
+            ),
+          ),
+        ),
+      );
+      await _pumpUntilSettledSafely(
+        tester,
+        until: () => find.text('钢笔').evaluate().isNotEmpty,
+      );
+
+      // 1) 在 A 层切换钢笔并点击落点，再撤销清空
+      await tester.tap(find.text('钢笔'));
+      await tester.pump();
+      final rect = tester.getRect(paintFinder);
+      await tester.tapAt(rect.center);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(currentPainter().penPoints, hasLength(1));
+
+      await tester.tap(find.byTooltip('撤销 (Ctrl+Z)'));
+      await tester.pump();
+      expect(currentPainter().penPoints, isEmpty);
+
+      // 2) 切换至 B 层后切为画笔，再切回 A 层点击重做
+      await tester.tap(find.byTooltip('切换所属楼层'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('B层'));
+      await _pumpUntilSettledSafely(tester);
+      await tester.tap(find.text('画笔'));
+      await tester.pump();
+
+      await tester.tap(find.byTooltip('切换所属楼层'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('A层'));
+      await _pumpUntilSettledSafely(tester);
+
+      final redoBtn = find.byTooltip('重做 (Ctrl+Y)');
+      if (redoBtn.evaluate().isNotEmpty) {
+        await tester.tap(redoBtn);
+        await tester.pump();
+      }
+      expect(currentPainter().penPoints, isEmpty);
+      expect(find.text('闭合填充'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+      'R10-2: AreaManagerScreen 在 1.0x 与 3.0x 字号下滚至底部时末项卡片露出在扩展 FAB 上方且删除按钮可点击',
+      (tester) async {
+        addTearDown(tester.view.reset);
+
+        late Directory dir;
+        late Isar isar;
+        late GameMap map;
+        await tester.runAsync(() async {
+          dir = await Directory.systemTemp.createTemp('gh_r10_2_fab_');
+          isar = await _openTestIsar(
+            dir,
+            'r10_2_fab_${DateTime.now().microsecondsSinceEpoch}',
+          );
+          map = GameMap(name: 'Mirage', backgroundPath: '');
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            layer.map.value = map;
+            await layer.map.save();
+            map.layers.add(layer);
+            await map.layers.save();
+            for (var i = 0; i < 10; i++) {
+              final tag = Tag(
+                tagUuid: 'r10-2-tag-$i',
+                name: 'R10区域_$i',
+                colorValue: 0xFF4CAF50,
+                dimension: TagDimension.area,
+                isSystem: false,
+                mapId: map.id,
+              );
+              await isar.tags.put(tag);
+              await isar.mapAreas.put(
+                MapArea(
+                  name: 'R10区域_$i',
+                  colorValue: 0xFF4CAF50,
+                  strokes:
+                      '[{"isShape":true,"points":[{"x":0.1,"y":0.1},{"x":0.2,"y":0.1},{"x":0.2,"y":0.2}]}]',
+                  mapId: map.id,
+                  layerId: layer.id,
+                  tagId: tag.id,
+                  createdAt: DateTime(2026, 12, 1, 10, i),
+                ),
+              );
+            }
+          });
+        });
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+        });
+
+        for (final entry in const [
+          (size: Size(360, 568), scale: 1.0),
+          (size: Size(320, 568), scale: 3.0),
+        ]) {
+          tester.view.physicalSize = entry.size;
+          tester.view.devicePixelRatio = 1.0;
+
+          final flutterErrors = <FlutterErrorDetails>[];
+          final prevOnError = FlutterError.onError;
+          FlutterError.onError = (details) {
+            flutterErrors.add(details);
+          };
+          try {
+            await tester.pumpWidget(
+              ProviderScope(
+                key: UniqueKey(),
+                overrides: [isarProvider.overrideWithValue(isar)],
+                child: MaterialApp(
+                  builder: (ctx, child) => MediaQuery(
+                    data: MediaQuery.of(ctx).copyWith(
+                      size: entry.size,
+                      textScaler: TextScaler.linear(entry.scale),
+                    ),
+                    child: child!,
+                  ),
+                  home: AreaManagerScreen(gameMap: map),
+                ),
+              ),
+            );
+            await _pumpUntilSettledSafely(
+              tester,
+              until: () => find.byType(ListView).evaluate().isNotEmpty,
+            );
+
+            // 多步滚至实际 maxScrollExtent，确保懒布局完成后真正触底
+            final scrollable = tester.state<ScrollableState>(
+              find.descendant(
+                of: find.byType(ListView),
+                matching: find.byType(Scrollable),
+              ),
+            );
+            for (var k = 0; k < 6; k++) {
+              final target = scrollable.position.maxScrollExtent;
+              scrollable.position.jumpTo(target);
+              await tester.pump();
+              if ((scrollable.position.maxScrollExtent - target).abs() <= 0.5 &&
+                  k > 0) {
+                break;
+              }
+            }
+            await tester.pumpAndSettle();
+
+            final lastCard = find.byType(Card).last;
+            final fabFinder = find.byType(FloatingActionButton);
+            expect(lastCard, findsOneWidget);
+            expect(fabFinder, findsOneWidget);
+            expect(
+              tester.getRect(lastCard).bottom,
+              lessThanOrEqualTo(tester.getRect(fabFinder).top),
+            );
+
+            // 若 3.0x 下末项卡片高于视口，将删除按钮滚入可视区后点击验证不被 FAB 遮挡
+            final delBtn = find.descendant(
+              of: lastCard,
+              matching: find.byIcon(Icons.delete_outline),
+            );
+            await tester.ensureVisible(delBtn);
+            await tester.pumpAndSettle();
+            await tester.tap(delBtn);
+            await tester.pump();
+            await _pumpUntilSettledSafely(
+              tester,
+              until: () => find.byType(AlertDialog).evaluate().isNotEmpty,
+            );
+            expect(find.byType(AlertDialog), findsOneWidget);
+            expect(find.byType(AreaDrawScreen), findsNothing);
+            await tester.tap(find.text('取消'));
+            await _pumpUntilSettledSafely(
+              tester,
+              until: () => find.byType(AlertDialog).evaluate().isEmpty,
+            );
+
+            expect(flutterErrors, isEmpty);
+            expect(tester.takeException(), isNull);
+          } finally {
+            FlutterError.onError = prevOnError;
+          }
+        }
+      },
+    );
+
+    testWidgets(
+      'R13-1 AreaManagerScreen 在 320x568 padded 1.0x 与 3.0x 下尾部 3 按钮紧凑排版且区域标题宽度充足',
+      (tester) async {
+        addTearDown(tester.view.reset);
+
+        late Directory dir;
+        late Isar isar;
+        late GameMap map;
+        await tester.runAsync(() async {
+          dir = await Directory.systemTemp.createTemp('gh_r13_1_');
+          isar = await _openTestIsar(
+            dir,
+            'r13_1_${DateTime.now().microsecondsSinceEpoch}',
+          );
+          map = GameMap(name: 'Mirage', backgroundPath: '');
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            layer.map.value = map;
+            await layer.map.save();
+            map.layers.add(layer);
+            await map.layers.save();
+            final tag = Tag(
+              tagUuid: 'r13-1-tag',
+              name: 'A点中路控制区测试长标题',
+              colorValue: 0xFF4CAF50,
+              dimension: TagDimension.area,
+              isSystem: false,
+              mapId: map.id,
+            );
+            await isar.tags.put(tag);
+            await isar.mapAreas.put(
+              MapArea(
+                name: 'A点中路控制区测试长标题',
+                colorValue: 0xFF4CAF50,
+                strokes:
+                    '[{"isShape":true,"points":[{"x":0.1,"y":0.1},{"x":0.2,"y":0.1},{"x":0.2,"y":0.2}]}]',
+                mapId: map.id,
+                layerId: layer.id,
+                tagId: tag.id,
+                createdAt: DateTime(2026, 12, 1),
+              ),
+            );
+          });
+        });
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+        });
+
+        for (final scale in const [1.0, 3.0]) {
+          tester.view.physicalSize = const Size(320, 568);
+          tester.view.devicePixelRatio = 1.0;
+
+          final flutterErrors = <FlutterErrorDetails>[];
+          final prevOnError = FlutterError.onError;
+          FlutterError.onError = (details) {
+            flutterErrors.add(details);
+          };
+          try {
+            await tester.pumpWidget(
+              ProviderScope(
+                key: UniqueKey(),
+                overrides: [isarProvider.overrideWithValue(isar)],
+                child: MaterialApp(
+                  theme: ThemeData.dark(useMaterial3: true).copyWith(
+                    materialTapTargetSize: MaterialTapTargetSize.padded,
+                  ),
+                  builder: (ctx, child) => MediaQuery(
+                    data: MediaQuery.of(ctx).copyWith(
+                      size: const Size(320, 568),
+                      textScaler: TextScaler.linear(scale),
+                    ),
+                    child: child!,
+                  ),
+                  home: AreaManagerScreen(gameMap: map),
+                ),
+              ),
+            );
+            await _pumpUntilSettledSafely(
+              tester,
+              until: () => find.text('A点中路控制区测试长标题').evaluate().isNotEmpty,
+            );
+
+            expect(find.byIcon(Icons.auto_awesome), findsOneWidget);
+            expect(find.byIcon(Icons.edit_outlined), findsOneWidget);
+            expect(find.byIcon(Icons.delete_outline), findsOneWidget);
+
+            final titleRect = tester.getRect(find.text('A点中路控制区测试长标题'));
+            expect(
+              titleRect.width,
+              greaterThanOrEqualTo(60.0),
+              reason: '${scale}x 下区域标题不应被尾部 3 个按钮挤窄至 30px',
+            );
+            expect(flutterErrors, isEmpty);
+            expect(tester.takeException(), isNull);
+          } finally {
+            FlutterError.onError = prevOnError;
+          }
+        }
+      },
+    );
+
+    testWidgets(
+      'R13-2 AreaDrawScreen 多楼层模式在 320x568 padded 1.0x 与 3.0x 下 AppBar 标题宽度充足且 4 个按钮共存无溢出',
+      (tester) async {
+        addTearDown(tester.view.reset);
+
+        late Directory dir;
+        late Isar isar;
+        late GameMap map;
+        late MapLayer layer1;
+        await tester.runAsync(() async {
+          dir = await Directory.systemTemp.createTemp('gh_r13_2_');
+          isar = await _openTestIsar(
+            dir,
+            'r13_2_${DateTime.now().microsecondsSinceEpoch}',
+          );
+          map = GameMap(name: 'Nuke', backgroundPath: '');
+          layer1 = MapLayer(name: 'B1层', assetPath: '', sortOrder: 0);
+          final layer2 = MapLayer(name: 'F2层', assetPath: '', sortOrder: 1);
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.putAll([layer1, layer2]);
+            layer1.map.value = map;
+            layer2.map.value = map;
+            await layer1.map.save();
+            await layer2.map.save();
+            map.layers.addAll([layer1, layer2]);
+            await map.layers.save();
+          });
+        });
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+        });
+
+        for (final scale in const [1.0, 3.0]) {
+          tester.view.physicalSize = const Size(320, 568);
+          tester.view.devicePixelRatio = 1.0;
+
+          final flutterErrors = <FlutterErrorDetails>[];
+          final prevOnError = FlutterError.onError;
+          FlutterError.onError = (details) {
+            flutterErrors.add(details);
+          };
+          try {
+            await tester.pumpWidget(
+              ProviderScope(
+                key: UniqueKey(),
+                overrides: [isarProvider.overrideWithValue(isar)],
+                child: MaterialApp(
+                  theme: ThemeData.dark(useMaterial3: true).copyWith(
+                    materialTapTargetSize: MaterialTapTargetSize.padded,
+                  ),
+                  builder: (ctx, child) => MediaQuery(
+                    data: MediaQuery.of(ctx).copyWith(
+                      size: const Size(320, 568),
+                      textScaler: TextScaler.linear(scale),
+                    ),
+                    child: child!,
+                  ),
+                  home: AreaDrawScreen(gameMap: map, layer: layer1),
+                ),
+              ),
+            );
+            await _pumpUntilSettledSafely(
+              tester,
+              until: () => find.byTooltip('切换所属楼层').evaluate().isNotEmpty,
+            );
+
+            expect(find.byTooltip('切换所属楼层'), findsOneWidget);
+            expect(find.byTooltip('撤销 (Ctrl+Z)'), findsOneWidget);
+            expect(find.byTooltip('重做 (Ctrl+Y)'), findsOneWidget);
+            expect(find.byTooltip('清除'), findsOneWidget);
+
+            final titleRect = tester.getRect(find.textContaining('绘制区域'));
+            expect(
+              titleRect.width,
+              greaterThanOrEqualTo(72.0),
+              reason: '${scale}x 下多楼层 AppBar 标题不应被 4 个 actions 按钮挤爆',
+            );
+            expect(flutterErrors, isEmpty);
+            expect(tester.takeException(), isNull);
+          } finally {
+            FlutterError.onError = prevOnError;
+          }
+        }
+      },
+    );
+
+    testWidgets(
+      'R20-1 AreaAutoTagPreviewScreen 在 900x425 padded 1.0x 多楼层全楼层区域下启用面板限高，地图预览区高度充足且无溢出',
+      (tester) async {
+        addTearDown(tester.view.reset);
+        tester.view.physicalSize = const Size(900, 425);
+        tester.view.devicePixelRatio = 1.0;
+
+        late Directory dir;
+        late Isar isar;
+        late GameMap map;
+        late MapArea area;
+        await tester.runAsync(() async {
+          dir = await Directory.systemTemp.createTemp('gh_r20_1_');
+          isar = await _openTestIsar(
+            dir,
+            'r20_1_${DateTime.now().microsecondsSinceEpoch}',
+          );
+          map = GameMap(name: 'Nuke', backgroundPath: '');
+          final layer1 = MapLayer(name: '楼层A', assetPath: '', sortOrder: 0);
+          final layer2 = MapLayer(name: '楼层B', assetPath: '', sortOrder: 1);
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.putAll([layer1, layer2]);
+            layer1.map.value = map;
+            layer2.map.value = map;
+            await layer1.map.save();
+            await layer2.map.save();
+            map.layers.addAll([layer1, layer2]);
+            await map.layers.save();
+            final tag = Tag(
+              tagUuid: 'r20-1-area-tag',
+              name: '全楼层测试区',
+              colorValue: 0xFF4CAF50,
+              dimension: TagDimension.area,
+              mapId: map.id,
+            );
+            await isar.tags.put(tag);
+            area = MapArea(
+              name: '全楼层测试区',
+              colorValue: 0xFF4CAF50,
+              strokes:
+                  '[{"isShape":true,"points":[{"x":0.2,"y":0.2},{"x":0.4,"y":0.2},{"x":0.3,"y":0.4}]}]',
+              mapId: map.id,
+              layerId: null,
+              tagId: tag.id,
+              createdAt: DateTime.now(),
+            );
+            await isar.mapAreas.put(area);
+          });
+        });
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+        });
+
+        final flutterErrors = <FlutterErrorDetails>[];
+        final prevOnError = FlutterError.onError;
+        FlutterError.onError = (details) {
+          flutterErrors.add(details);
+        };
+        try {
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: MaterialApp(
+                theme: ThemeData.dark(useMaterial3: true).copyWith(
+                  materialTapTargetSize: MaterialTapTargetSize.padded,
+                ),
+                builder: (ctx, child) => MediaQuery(
+                  data: MediaQuery.of(ctx).copyWith(
+                    size: const Size(900, 425),
+                    textScaler: const TextScaler.linear(1.0),
+                  ),
+                  child: child!,
+                ),
+                home: AreaAutoTagPreviewScreen(gameMap: map, area: area),
+              ),
+            ),
+          );
+          await _pumpUntilSettledSafely(
+            tester,
+            until: () =>
+                find.byType(AreaPreviewHeader).evaluate().isNotEmpty &&
+                find.byType(PhotoView).evaluate().isNotEmpty,
+          );
+
+          final photoRect = tester.getRect(find.byType(PhotoView));
+          expect(photoRect.height, greaterThanOrEqualTo(130.0));
+          expect(flutterErrors, isEmpty);
+          expect(tester.takeException(), isNull);
+        } finally {
+          FlutterError.onError = prevOnError;
+        }
+      },
+    );
+
+    testWidgets(
+      'R21-1 AreaAutoTagPreviewScreen 窗口高度跨过 460px 切换面板限高时复用 PhotoView 不丢失缩放与位置',
+      (tester) async {
+        addTearDown(tester.view.reset);
+        tester.view.physicalSize = const Size(900, 720);
+        tester.view.devicePixelRatio = 1.0;
+
+        late Directory dir;
+        late Isar isar;
+        late GameMap map;
+        late MapArea area;
+        await tester.runAsync(() async {
+          dir = await Directory.systemTemp.createTemp('gh_r21_1_');
+          isar = await _openTestIsar(
+            dir,
+            'r21_1_${DateTime.now().microsecondsSinceEpoch}',
+          );
+          map = GameMap(name: 'Mirage', backgroundPath: '');
+          final layer1 = MapLayer(name: '楼层A', assetPath: '', sortOrder: 0);
+          final layer2 = MapLayer(name: '楼层B', assetPath: '', sortOrder: 1);
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.putAll([layer1, layer2]);
+            layer1.map.value = map;
+            layer2.map.value = map;
+            await layer1.map.save();
+            await layer2.map.save();
+            map.layers.addAll([layer1, layer2]);
+            await map.layers.save();
+            final tag = Tag(
+              tagUuid: 'r21-1-area-tag',
+              name: '跨阈值预览区',
+              colorValue: 0xFF4CAF50,
+              dimension: TagDimension.area,
+              mapId: map.id,
+            );
+            await isar.tags.put(tag);
+            area = MapArea(
+              name: '跨阈值预览区',
+              colorValue: 0xFF4CAF50,
+              strokes:
+                  '[{"isShape":true,"points":[{"x":0.2,"y":0.2},{"x":0.4,"y":0.2},{"x":0.3,"y":0.4}]}]',
+              mapId: map.id,
+              layerId: null,
+              tagId: tag.id,
+              createdAt: DateTime.now(),
+            );
+            await isar.mapAreas.put(area);
+          });
+        });
+
+        final sizeNotifier = ValueNotifier<Size>(const Size(900, 720));
+        addTearDown(() async {
+          sizeNotifier.dispose();
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+        });
+
+        final flutterErrors = <FlutterErrorDetails>[];
+        final prevOnError = FlutterError.onError;
+        FlutterError.onError = (details) {
+          flutterErrors.add(details);
+        };
+        try {
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: ValueListenableBuilder<Size>(
+                valueListenable: sizeNotifier,
+                builder: (context, viewportSize, child) => MaterialApp(
+                  builder: (ctx, appChild) => MediaQuery(
+                    data: MediaQuery.of(ctx).copyWith(
+                      size: viewportSize,
+                      textScaler: const TextScaler.linear(1.0),
+                    ),
+                    child: appChild!,
+                  ),
+                  home: child,
+                ),
+                child: AreaAutoTagPreviewScreen(gameMap: map, area: area),
+              ),
+            ),
+          );
+          await _pumpUntilSettledSafely(
+            tester,
+            until: () => find.byType(PhotoView).evaluate().isNotEmpty,
+          );
+
+          final photoElementBefore = tester.element(find.byType(PhotoView));
+          final photoViewBefore =
+              tester.widget<PhotoView>(find.byType(PhotoView));
+          final controller = photoViewBefore.controller! as PhotoViewController;
+          final previewRect = tester.getRect(find.byType(PhotoView));
+
+          // 非中心点滚轮连续放大，产生明确的高缩放比与非零平移偏移
+          final zoomAnchor = previewRect.topLeft +
+              Offset(previewRect.width * 0.72, previewRect.height * 0.28);
+          for (var i = 0; i < 4; i++) {
+            await tester.sendEventToBinding(
+              PointerScrollEvent(
+                position: zoomAnchor,
+                scrollDelta: const Offset(0, -120),
+              ),
+            );
+            await tester.pump();
+          }
+          final scaleBefore = controller.scale!;
+          final positionBefore = controller.position;
+          expect(scaleBefore, greaterThan(1.3));
+          expect(positionBefore.distance, greaterThan(1.0));
+
+          // 窗口高度缩小跨越 460px 进入 constrainPanels 限高分支，验证 PhotoView 不被卸载重建
+          tester.view.physicalSize = const Size(900, 425);
+          sizeNotifier.value = const Size(900, 425);
+          await tester.pump();
+
+          expect(
+            identical(
+                tester.element(find.byType(PhotoView)), photoElementBefore),
+            isTrue,
+          );
+          expect(controller.scale!, closeTo(scaleBefore, 1e-4));
+
+          // 再恢复至 900x720 退出限高分支，仍复用同一 Element 且无异常
+          tester.view.physicalSize = const Size(900, 720);
+          sizeNotifier.value = const Size(900, 720);
+          await tester.pump();
+
+          expect(
+            identical(
+                tester.element(find.byType(PhotoView)), photoElementBefore),
+            isTrue,
+          );
+          expect(controller.scale!, closeTo(scaleBefore, 1e-4));
+          expect(flutterErrors, isEmpty);
+          expect(tester.takeException(), isNull);
+        } finally {
+          FlutterError.onError = prevOnError;
+        }
+      },
+    );
+
+    testWidgets(
+      'R22-2 AreaDrawScreen 与 ImpactPointPickerScreen 非中心滚轮缩小后改变窗口尺寸不被重置回 1.0x',
+      (tester) async {
+        addTearDown(tester.view.reset);
+        tester.view.devicePixelRatio = 1.0;
+
+        late Directory dir;
+        late Isar isar;
+        late GameMap map;
+        late MapLayer layer;
+        await tester.runAsync(() async {
+          dir = await Directory.systemTemp.createTemp('gh_r22_2_');
+          isar = await _openTestIsar(
+            dir,
+            'r22_2_${DateTime.now().microsecondsSinceEpoch}',
+          );
+          map = GameMap(name: 'Mirage', backgroundPath: '');
+          layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            layer.map.value = map;
+            await layer.map.save();
+            map.layers.add(layer);
+            await map.layers.save();
+          });
+        });
+
+        final sizeNotifier = ValueNotifier<Size>(const Size(900, 520));
+        addTearDown(() async {
+          sizeNotifier.dispose();
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          await tester.runAsync(() => _closeAndDeleteDir(dir, isar));
+        });
+
+        Future<void> verifyWheelZoomOutPersistsOnResize(Widget page) async {
+          tester.view.physicalSize = const Size(900, 520);
+          sizeNotifier.value = const Size(900, 520);
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: ValueListenableBuilder<Size>(
+                valueListenable: sizeNotifier,
+                builder: (context, viewportSize, child) => MaterialApp(
+                  builder: (ctx, appChild) => MediaQuery(
+                    data: MediaQuery.of(ctx).copyWith(
+                      size: viewportSize,
+                      textScaler: const TextScaler.linear(1.0),
+                    ),
+                    child: appChild!,
+                  ),
+                  home: child,
+                ),
+                child: page,
+              ),
+            ),
+          );
+          await _pumpUntilSettledSafely(
+            tester,
+            until: () => find.byType(PhotoView).evaluate().isNotEmpty,
+          );
+
+          final photoView = tester.widget<PhotoView>(find.byType(PhotoView));
+          final controller = photoView.controller! as PhotoViewController;
+          final rect = tester.getRect(find.byType(PhotoView));
+          final offCenterAnchor =
+              rect.topLeft + Offset(rect.width * 0.25, rect.height * 0.25);
+
+          await tester.sendEventToBinding(
+            PointerScrollEvent(
+              position: offCenterAnchor,
+              scrollDelta: const Offset(0, 120),
+            ),
+          );
+          await tester.pump();
+          expect(controller.scale!, lessThan(0.95));
+
+          // 缩小窗口触发 PhotoView 边界重算，缩放倍率应保持缩小状态而不重置回 1.0
+          tester.view.physicalSize = const Size(820, 440);
+          sizeNotifier.value = const Size(820, 440);
+          await tester.pump();
+          expect(controller.scale!, lessThan(0.95));
+        }
+
+        await verifyWheelZoomOutPersistsOnResize(
+          AreaDrawScreen(gameMap: map, layer: layer),
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+
+        await verifyWheelZoomOutPersistsOnResize(
+          ImpactPointPickerScreen(
+            grenadeId: 1,
+            throwX: 0.4,
+            throwY: 0.4,
+            layerId: layer.id,
+          ),
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
 }
 
 class _AreaPreviewInterceptIsar implements Isar {
@@ -10835,7 +11742,8 @@ mixin _InterceptingCollectionMixin<E> implements IsarCollection<E> {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-class _InterceptingMapAreaCollection with _InterceptingCollectionMixin<MapArea> {
+class _InterceptingMapAreaCollection
+    with _InterceptingCollectionMixin<MapArea> {
   @override
   final IsarCollection<MapArea> _real;
   @override

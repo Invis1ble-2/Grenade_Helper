@@ -14,7 +14,9 @@ import 'package:pro_image_editor/pro_image_editor.dart';
 
 import '../../models.dart';
 import '../../services/data_service.dart';
+import '../../services/impact_group_helper.dart';
 import '../../services/settings_service.dart';
+import '../../utils/dialog_route_guards.dart';
 import '../../widgets/path_image_provider.dart';
 
 /// 媒体导入来源选项。
@@ -25,14 +27,9 @@ Future<DetailMediaSource?> showDetailMediaSourcePicker(
   BuildContext context,
   bool isImage,
 ) {
-  var isClosing = false;
-  void selectSource(BuildContext ctx, DetailMediaSource source) {
-    if (isClosing || !ctx.mounted) return;
-    final route = ModalRoute.of(ctx);
-    if (route != null && (!route.isActive || !route.isCurrent)) return;
-    isClosing = true;
-    Navigator.pop(ctx, source);
-  }
+  final closeGuard = DialogCloseGuard();
+  void selectSource(BuildContext ctx, DetailMediaSource source) =>
+      closeGuard.pop(ctx, source);
 
   return showModalBottomSheet<DetailMediaSource>(
     context: context,
@@ -319,9 +316,20 @@ bool _canOpenDetailImageEditor(
   BuildContext context, {
   bool Function()? isCancelled,
 }) {
-  if (!context.mounted) return false;
   if (isCancelled?.call() == true) return false;
-  return ModalRoute.of(context)?.isCurrent ?? true;
+  return context.isCurrentRoute;
+}
+
+void _showDetailMediaSnackBar(
+  BuildContext context,
+  String message, {
+  bool Function()? isCancelled,
+}) {
+  if (context.mounted && isCancelled?.call() != true) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
+  }
 }
 
 /// 打开图片涂鸦编辑器并在确认后触发回调与关闭编辑器路由。
@@ -333,7 +341,7 @@ Future<void> openDetailImageEditor(
 }) async {
   if (!_canOpenDetailImageEditor(context, isCancelled: isCancelled)) return;
   var isSaving = false;
-  var isClosing = false;
+  final closeGuard = DialogCloseGuard();
   var suppressNextMainClose = false;
   var isDoneEditingFlow = false;
   await Navigator.push<void>(
@@ -341,15 +349,7 @@ Future<void> openDetailImageEditor(
     MaterialPageRoute(
       builder: (editorContext) {
         final editorRoute = ModalRoute.of(editorContext);
-        void closeEditorRoute() {
-          if (isClosing || !editorContext.mounted) return;
-          final isCurrentRoute = editorRoute == null
-              ? (ModalRoute.of(editorContext)?.isCurrent ?? true)
-              : (editorRoute.isActive && editorRoute.isCurrent);
-          if (!isCurrentRoute) return;
-          isClosing = true;
-          Navigator.pop(editorContext);
-        }
+        void closeEditorRoute() => closeGuard.pop(editorContext);
 
         return ProImageEditor.file(
           file,
@@ -364,7 +364,7 @@ Future<void> openDetailImageEditor(
               },
             ),
             onImageEditingComplete: (Uint8List bytes) async {
-              if (isSaving || isClosing) return;
+              if (isSaving || closeGuard.isClosing) return;
               isSaving = true;
               suppressNextMainClose = false;
               try {
@@ -384,7 +384,7 @@ Future<void> openDetailImageEditor(
                   SnackBar(content: Text('保存失败: $e')),
                 );
               } finally {
-                // 复位流程标志与保存锁以兼容重试，成功关闭时已由 isClosing 锁住后续闭合
+                // 复位流程标志与保存锁以兼容重试，成功关闭时已由 closeGuard 锁住后续闭合
                 isDoneEditingFlow = false;
                 isSaving = false;
               }
@@ -399,8 +399,8 @@ Future<void> openDetailImageEditor(
                 closeEditorRoute();
                 return;
               }
-              // 子编辑器独立路由退场不置位 isClosing，且主路由恢复顶层后阻断同帧连点穿透
-              if (isClosing || !editorContext.mounted) return;
+              // 子编辑器独立路由退场不置位 closeGuard，且主路由恢复顶层后阻断同帧连点穿透
+              if (closeGuard.isClosing || !editorContext.mounted) return;
               final hasSubEditorOnTop = editorRoute == null ||
                   (editorRoute.isActive && !editorRoute.isCurrent);
               if (!hasSubEditorOnTop) return;
@@ -457,23 +457,74 @@ String _formatDetailMediaError(String prefix, Object error) {
   return '$prefix: $detail';
 }
 
+Future<bool> _prepareEditableImage(
+  BuildContext context,
+  File file, {
+  bool Function()? isCancelled,
+}) async {
+  if (!_canOpenDetailImageEditor(context, isCancelled: isCancelled)) {
+    return false;
+  }
+  final isValid = await _validateEditableImageFile(
+    context,
+    file,
+    isCancelled: isCancelled,
+  );
+  return isValid &&
+      context.mounted &&
+      _canOpenDetailImageEditor(context, isCancelled: isCancelled);
+}
+
+Future<String?> _copyVideoToDataDir(
+  BuildContext context, {
+  required String sourcePath,
+  required String dataPath,
+  bool Function()? isCancelled,
+  bool showErrorSnackBar = false,
+}) async {
+  String? savePath;
+  try {
+    savePath = buildUniqueDetailMediaPath(
+      dataPath,
+      extension: p.extension(sourcePath),
+    );
+    await File(sourcePath).copy(savePath);
+    if (isCancelled?.call() == true || !context.mounted) {
+      await DataService.deleteMediaFile(savePath);
+      return null;
+    }
+    return savePath;
+  } catch (e) {
+    if (savePath != null) {
+      await DataService.deleteMediaFile(savePath);
+    }
+    if (showErrorSnackBar && context.mounted) {
+      _showDetailMediaSnackBar(
+        context,
+        _formatDetailMediaError('复制视频失败', e),
+        isCancelled: isCancelled,
+      );
+    } else if (!showErrorSnackBar) {
+      debugPrint('Video copy error: $e');
+    }
+    return null;
+  }
+}
+
 Future<String?> _editAndSaveNewImage(
   BuildContext context,
   File sourceFile,
   String dataPath, {
   bool Function()? isCancelled,
 }) async {
-  if (!_canOpenDetailImageEditor(context, isCancelled: isCancelled)) return null;
-  final isValid = await _validateEditableImageFile(
+  if (!await _prepareEditableImage(
     context,
     sourceFile,
     isCancelled: isCancelled,
-  );
-  if (!isValid ||
-      !context.mounted ||
-      !_canOpenDetailImageEditor(context, isCancelled: isCancelled)) {
+  )) {
     return null;
   }
+  if (!context.mounted) return null;
   String? resultPath;
   await openDetailImageEditor(
     context,
@@ -536,9 +587,11 @@ Future<String?> processImageFromClipboard(
     }
 
     if (tempFile == null || !await tempFile.exists()) {
-      if (context.mounted && isCancelled?.call() != true) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('剪切板中没有找到图片')),
+      if (context.mounted) {
+        _showDetailMediaSnackBar(
+          context,
+          '剪切板中没有找到图片',
+          isCancelled: isCancelled,
         );
       }
       return null;
@@ -553,9 +606,12 @@ Future<String?> processImageFromClipboard(
     );
   } catch (e) {
     if (e is! PlatformException && e is! FileSystemException) rethrow;
-    final msg = _formatDetailMediaError('读取剪切板图片失败', e);
-    if (context.mounted && isCancelled?.call() != true) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    if (context.mounted) {
+      _showDetailMediaSnackBar(
+        context,
+        _formatDetailMediaError('读取剪切板图片失败', e),
+        isCancelled: isCancelled,
+      );
     }
     return null;
   } finally {
@@ -577,19 +633,18 @@ Future<String?> processVideoFromClipboard(
     files = await Pasteboard.files();
   } catch (e) {
     if (e is! PlatformException && e is! FileSystemException) rethrow;
-    final msg = _formatDetailMediaError('读取剪切板视频失败', e);
-    if (context.mounted && isCancelled?.call() != true) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    if (context.mounted) {
+      _showDetailMediaSnackBar(
+        context,
+        _formatDetailMediaError('读取剪切板视频失败', e),
+        isCancelled: isCancelled,
+      );
     }
     return null;
   }
   if (isCancelled?.call() == true || !context.mounted) return null;
   if (files.isEmpty) {
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('剪切板中没有找到文件')),
-      );
-    }
+    _showDetailMediaSnackBar(context, '剪切板中没有找到文件');
     return null;
   }
 
@@ -603,36 +658,17 @@ Future<String?> processVideoFromClipboard(
   }
 
   if (videoPath == null) {
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('剪切板中没有找到视频文件')),
-      );
-    }
+    _showDetailMediaSnackBar(context, '剪切板中没有找到视频文件');
     return null;
   }
 
-  String? savePath;
-  try {
-    savePath = buildUniqueDetailMediaPath(
-      dataPath,
-      extension: p.extension(videoPath),
-    );
-    await File(videoPath).copy(savePath);
-    if (isCancelled?.call() == true || !context.mounted) {
-      await DataService.deleteMediaFile(savePath);
-      return null;
-    }
-    return savePath;
-  } catch (e) {
-    if (savePath != null) {
-      await DataService.deleteMediaFile(savePath);
-    }
-    final msg = _formatDetailMediaError('复制视频失败', e);
-    if (context.mounted && isCancelled?.call() != true) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
-    }
-    return null;
-  }
+  return _copyVideoToDataDir(
+    context,
+    sourcePath: videoPath,
+    dataPath: dataPath,
+    isCancelled: isCancelled,
+    showErrorSnackBar: true,
+  );
 }
 
 /// 拾取并处理新媒体文件（桌面端支持图库或剪贴板）。
@@ -683,25 +719,12 @@ Future<String?> pickAndProcessDetailMedia(
   if (xFile == null || isCancelled?.call() == true || !context.mounted) {
     return null;
   }
-  String? savePath;
-  try {
-    savePath = buildUniqueDetailMediaPath(
-      dataPath,
-      extension: p.extension(xFile.path),
-    );
-    await File(xFile.path).copy(savePath);
-    if (isCancelled?.call() == true || !context.mounted) {
-      await DataService.deleteMediaFile(savePath);
-      return null;
-    }
-    return savePath;
-  } catch (e) {
-    if (savePath != null) {
-      await DataService.deleteMediaFile(savePath);
-    }
-    debugPrint('Video copy error: $e');
-    return null;
-  }
+  return _copyVideoToDataDir(
+    context,
+    sourcePath: xFile.path,
+    dataPath: dataPath,
+    isCancelled: isCancelled,
+  );
 }
 
 /// 重新编辑步骤图片，写库失败时自动回滚并清理临时文件。
@@ -718,20 +741,15 @@ Future<bool> editDetailStepImage(
   bool isSaveAborted() =>
       !isar.isOpen || ((isCommitCancelled ?? isCancelled)?.call() ?? false);
   if (media.type != MediaType.image) return false;
-  if (!_canOpenDetailImageEditor(context, isCancelled: isPrePushAborted)) {
-    return false;
-  }
   final file = File(media.localPath);
-  final isValid = await _validateEditableImageFile(
+  if (!await _prepareEditableImage(
     context,
     file,
     isCancelled: isPrePushAborted,
-  );
-  if (!isValid ||
-      !context.mounted ||
-      !_canOpenDetailImageEditor(context, isCancelled: isPrePushAborted)) {
+  )) {
     return false;
   }
+  if (!context.mounted) return false;
 
   final dataService = DataService(isar);
   final dataPath = isar.directory ?? '';
@@ -752,6 +770,7 @@ Future<bool> editDetailStepImage(
 
         media.localPath = savePath;
         final now = DateTime.now();
+        DateTime? savedUpdatedAt;
         var saved = false;
         await isar.writeTxn(() async {
           if (isSaveAborted()) return;
@@ -760,14 +779,19 @@ Future<bool> editDetailStepImage(
           if (freshMedia == null || latest == null) return;
           freshMedia.localPath = savePath;
           await isar.stepMedias.put(freshMedia);
-          latest.updatedAt = now;
+          final nextUpdatedAt = resolveMonotonicImpactGroupTimestamp(
+            candidate: now,
+            strictlyAfterMs: [latest.updatedAt.millisecondsSinceEpoch],
+          );
+          latest.updatedAt = nextUpdatedAt;
           latest.hasLocalEdits = true;
           await isar.grenades.put(latest);
+          savedUpdatedAt = nextUpdatedAt;
           saved = true;
         });
         if (!saved) return;
         committedToDb = true;
-        grenade.updatedAt = now;
+        grenade.updatedAt = savedUpdatedAt ?? now;
         grenade.hasLocalEdits = true;
       } catch (_) {
         if (!isar.isOpen) return;
@@ -810,9 +834,9 @@ Widget _buildFullscreenImagePlaceholder() {
 
 /// 打开全屏可缩放图片查看页。
 void showFullscreenDetailImage(BuildContext context, String imagePath) {
-  if (!context.mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
+  if (!context.isCurrentRoute) return;
   final imageProvider = imageProviderFromPath(imagePath);
-  var isClosing = false;
+  final closeGuard = DialogCloseGuard();
   Navigator.push(
     context,
     MaterialPageRoute(
@@ -823,15 +847,7 @@ void showFullscreenDetailImage(BuildContext context, String imagePath) {
           elevation: 0,
           leading: IconButton(
             icon: const Icon(Icons.close, color: Colors.white),
-            onPressed: () {
-              if (isClosing || !pageContext.mounted) return;
-              final route = ModalRoute.of(pageContext);
-              if (route != null && (!route.isActive || !route.isCurrent)) {
-                return;
-              }
-              isClosing = true;
-              Navigator.pop(pageContext);
-            },
+            onPressed: () => closeGuard.pop<void>(pageContext),
           ),
         ),
         extendBodyBehindAppBar: true,

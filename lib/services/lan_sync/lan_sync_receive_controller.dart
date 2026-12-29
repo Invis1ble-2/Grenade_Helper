@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:isar_community/isar.dart';
 
+import '../data/package_sync_helpers.dart';
 import 'lan_sync_auth.dart';
 import 'receive/lan_receive_models.dart';
 import 'receive/lan_receive_request_router.dart';
@@ -241,9 +242,7 @@ class LanSyncReceiveController extends ChangeNotifier {
     }
     for (var i = 0; i < _incomingRequests.length; i++) {
       final req = _incomingRequests[i];
-      if (req.status == LanIncomingTransferRequestStatus.pending ||
-          req.status == LanIncomingTransferRequestStatus.approved ||
-          req.status == LanIncomingTransferRequestStatus.uploading) {
+      if (req.status.canReject) {
         _incomingRequests[i] = req.copyWith(
           status: LanIncomingTransferRequestStatus.rejected,
           message: '接收方已关闭接收模式',
@@ -260,16 +259,7 @@ class LanSyncReceiveController extends ChangeNotifier {
       return shouldRemove;
     });
     for (final task in removedTasks) {
-      final path = task.filePath.trim();
-      if (path.isEmpty) continue;
-      try {
-        final file = File(path);
-        if (await file.exists()) {
-          await file.delete();
-        }
-      } catch (e) {
-        debugPrint('[LanSync] Failed to delete stopped task file: $e');
-      }
+      await deleteFileQuietly(task.filePath);
     }
     notifyListeners();
   }
@@ -323,6 +313,7 @@ class LanSyncReceiveController extends ChangeNotifier {
     await markIncomingRequestStatus(
       requestId,
       LanIncomingTransferRequestStatus.approved,
+      approvedAt: DateTime.now(),
       clearMessage: true,
     );
   }
@@ -333,12 +324,7 @@ class LanSyncReceiveController extends ChangeNotifier {
   }) async {
     if (!isRunning || _disposed) return;
     final current = _findIncomingRequest(requestId);
-    if (current == null) return;
-    final canReject =
-        current.status == LanIncomingTransferRequestStatus.pending ||
-            current.status == LanIncomingTransferRequestStatus.approved ||
-            current.status == LanIncomingTransferRequestStatus.uploading;
-    if (!canReject) return;
+    if (current == null || !current.status.canReject) return;
     await markIncomingRequestStatus(
       requestId,
       LanIncomingTransferRequestStatus.rejected,
@@ -363,6 +349,7 @@ class LanSyncReceiveController extends ChangeNotifier {
   Future<void> markIncomingRequestStatus(
     String requestId,
     LanIncomingTransferRequestStatus status, {
+    DateTime? approvedAt,
     String? message,
     Map<String, dynamic>? importSummary,
     bool clearMessage = false,
@@ -370,8 +357,16 @@ class LanSyncReceiveController extends ChangeNotifier {
   }) async {
     final index = _incomingRequests.indexWhere((e) => e.id == requestId);
     if (index < 0) return;
-    _incomingRequests[index] = _incomingRequests[index].copyWith(
+    final existing = _incomingRequests[index];
+    final nextApprovedAt = approvedAt ??
+        (status == LanIncomingTransferRequestStatus.approved
+            ? (existing.status == LanIncomingTransferRequestStatus.approved
+                ? (existing.approvedAt ?? DateTime.now())
+                : DateTime.now())
+            : null);
+    _incomingRequests[index] = existing.copyWith(
       status: status,
+      approvedAt: nextApprovedAt,
       message: message,
       clearMessage: clearMessage,
       importSummary: importSummary,
@@ -385,17 +380,7 @@ class LanSyncReceiveController extends ChangeNotifier {
     if (index < 0) return;
     final task = _tasks.removeAt(index);
     if (deleteFile) {
-      final path = task.filePath.trim();
-      if (path.isNotEmpty) {
-        try {
-          final file = File(path);
-          if (await file.exists()) {
-            await file.delete();
-          }
-        } catch (e) {
-          debugPrint('[LanSync] Failed to delete task file: $e');
-        }
-      }
+      await deleteFileQuietly(task.filePath);
     }
     notifyListeners();
   }
@@ -491,31 +476,33 @@ class _ControllerRouterDelegate implements LanReceiveRouterDelegate {
 
   static const int _maxRetainedItems = 100;
 
-  static bool _isTerminalIncomingStatus(LanIncomingTransferRequestStatus status) {
-    return status == LanIncomingTransferRequestStatus.rejected ||
-        status == LanIncomingTransferRequestStatus.imported ||
-        status == LanIncomingTransferRequestStatus.importFailed ||
-        status == LanIncomingTransferRequestStatus.importCancelled ||
-        status == LanIncomingTransferRequestStatus.expired;
-  }
-
-  static bool _isTerminalTaskStatus(LanReceiveTaskStatus status) {
-    return status == LanReceiveTaskStatus.imported ||
-        status == LanReceiveTaskStatus.failed;
+  static void _prependWithCap<T>(
+    List<T> list,
+    T item, {
+    required bool Function(T entry) isTerminal,
+    required bool evictLastWhenNoTerminal,
+  }) {
+    list.insert(0, item);
+    while (list.length > _maxRetainedItems) {
+      final terminalIdx = list.lastIndexWhere(isTerminal);
+      if (terminalIdx >= 0) {
+        list.removeAt(terminalIdx);
+      } else if (evictLastWhenNoTerminal) {
+        list.removeLast();
+      } else {
+        break;
+      }
+    }
   }
 
   @override
   void prependIncomingRequest(LanIncomingTransferRequest incoming) {
-    _controller._incomingRequests.insert(0, incoming);
-    while (_controller._incomingRequests.length > _maxRetainedItems) {
-      final terminalIdx = _controller._incomingRequests
-          .lastIndexWhere((req) => _isTerminalIncomingStatus(req.status));
-      if (terminalIdx >= 0) {
-        _controller._incomingRequests.removeAt(terminalIdx);
-      } else {
-        _controller._incomingRequests.removeLast();
-      }
-    }
+    _prependWithCap(
+      _controller._incomingRequests,
+      incoming,
+      isTerminal: (req) => req.status.isTerminal,
+      evictLastWhenNoTerminal: true,
+    );
     _controller.notifyListeners();
   }
 
@@ -538,13 +525,12 @@ class _ControllerRouterDelegate implements LanReceiveRouterDelegate {
 
   @override
   void prependTask(LanReceivedPackageTask task) {
-    _controller._tasks.insert(0, task);
-    while (_controller._tasks.length > _maxRetainedItems) {
-      final terminalIdx = _controller._tasks
-          .lastIndexWhere((item) => _isTerminalTaskStatus(item.status));
-      if (terminalIdx < 0) break;
-      _controller._tasks.removeAt(terminalIdx);
-    }
+    _prependWithCap(
+      _controller._tasks,
+      task,
+      isTerminal: (item) => item.status.isTerminal,
+      evictLastWhenNoTerminal: false,
+    );
     _controller.notifyListeners();
   }
 

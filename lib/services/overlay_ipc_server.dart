@@ -8,9 +8,14 @@ import 'package:flutter/foundation.dart';
 import 'package:isar_community/isar.dart';
 
 import '../bootstrap/overlay_process_bootstrap.dart'
-    show enumerateWindowsDisplayMonitors, resolveOverlayPlacement;
+    show
+        ResolvedOverlayPlacement,
+        enumerateWindowsDisplayMonitors,
+        resolveOverlayPlacement;
 import '../models.dart';
 import '../models/overlay_snapshot.dart';
+import '../utils/async_serial_locks.dart';
+import '../utils/isar_lifecycle_guards.dart';
 import 'settings_service.dart';
 
 // 主进程侧悬浮窗独立子进程 WebSocket IPC 服务端
@@ -31,7 +36,7 @@ class OverlayIpcServer {
   Completer<void>? _readyCompleter;
   Future<void>? _startingFuture;
   Future<void>? _disposingFuture;
-  Future<void> _pendingPersistence = Future<void>.value();
+  final SerialActionQueue _persistenceQueue = SerialActionQueue();
   bool _disposed = false;
   int _nextRequestId = 0;
   int _socketGeneration = 0;
@@ -39,6 +44,7 @@ class OverlayIpcServer {
 
   GameMap? _activeMap;
   MapLayer? _activeLayer;
+  Object? _activeMapOwner;
   StreamSubscription<void>? _grenadeWatcher;
   Timer? _snapshotDebounce;
 
@@ -51,21 +57,28 @@ class OverlayIpcServer {
   bool get isConnected =>
       _socket != null && _socket!.readyState == WebSocket.open;
 
-  void setActiveMap(GameMap map, MapLayer layer) {
+  void setActiveMap(GameMap map, MapLayer layer, {Object? owner}) {
     if (_disposed) return;
     _activeMap = map;
     _activeLayer = layer;
+    _activeMapOwner = owner;
     _rebindGrenadeWatcher();
     if (isConnected) {
       _pushCurrentMapSnapshot();
     }
   }
 
-  void clearActiveMap() {
+  void _clearActiveMapState() {
     _cancelGrenadeWatcher();
     _snapshotDebounce?.cancel();
     _activeMap = null;
     _activeLayer = null;
+    _activeMapOwner = null;
+  }
+
+  void clearActiveMap({Object? owner}) {
+    if (owner != null && !identical(_activeMapOwner, owner)) return;
+    _clearActiveMapState();
     if (isConnected) {
       _sendRaw({'cmd': 'clear_map'});
     }
@@ -172,8 +185,7 @@ class OverlayIpcServer {
   Future<void> _performDispose() async {
     _disposed = true;
     _completePendingReleaseAcks();
-    _cancelGrenadeWatcher();
-    _snapshotDebounce?.cancel();
+    _clearActiveMapState();
 
     final ready = _readyCompleter;
     _readyCompleter = null;
@@ -199,9 +211,7 @@ class OverlayIpcServer {
     }
 
     if (process != null) {
-      try {
-        process.kill();
-      } catch (_) {}
+      _killProcessQuietly(process);
       _process = null;
     }
 
@@ -272,14 +282,18 @@ class OverlayIpcServer {
     if (oldProcess != null) {
       // 先清空引用再清理旧进程，避免退出回调误判为当前进程
       _process = null;
-      try {
-        oldProcess.kill();
-      } catch (_) {}
+      _killProcessQuietly(oldProcess);
     }
     final ready = Completer<void>();
     // 防止在 Process.start 挂起或销毁早退时触发未捕获异步错误
     ready.future.ignore();
     _readyCompleter = ready;
+
+    void clearReadyIfCurrent() {
+      if (identical(_readyCompleter, ready)) {
+        _readyCompleter = null;
+      }
+    }
 
     final Process process;
     try {
@@ -294,18 +308,12 @@ class OverlayIpcServer {
         ],
       );
     } catch (_) {
-      if (identical(_readyCompleter, ready)) {
-        _readyCompleter = null;
-      }
+      clearReadyIfCurrent();
       rethrow;
     }
     if (_disposed) {
-      if (identical(_readyCompleter, ready)) {
-        _readyCompleter = null;
-      }
-      try {
-        process.kill();
-      } catch (_) {}
+      clearReadyIfCurrent();
+      _killProcessQuietly(process);
       return;
     }
 
@@ -332,21 +340,15 @@ class OverlayIpcServer {
     try {
       await ready.future.timeout(_processReadyTimeout);
     } catch (_) {
-      if (identical(_readyCompleter, ready)) {
-        _readyCompleter = null;
-      }
       if (identical(_process, process)) {
         _process = null;
       }
-      try {
-        process.kill();
-      } catch (_) {}
+      _killProcessQuietly(process);
       await _closeSocketQuietly();
       _token = _generateToken();
       rethrow;
-    }
-    if (identical(_readyCompleter, ready)) {
-      _readyCompleter = null;
+    } finally {
+      clearReadyIfCurrent();
     }
   }
 
@@ -356,20 +358,29 @@ class OverlayIpcServer {
       unawaited(process.stderr.drain<void>());
       return;
     }
-    process.stdout
+    _pipeLogStream(process.stdout, '[Overlay]');
+    _pipeLogStream(process.stderr, '[Overlay:err]');
+  }
+
+  void _pipeLogStream(Stream<List<int>> stream, String tag) {
+    stream
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
-        .listen(
-          (line) => debugPrint('[Overlay] $line'),
-          onError: (_) {},
-        );
-    process.stderr
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .transform(const LineSplitter())
-        .listen(
-          (line) => debugPrint('[Overlay:err] $line'),
-          onError: (_) {},
-        );
+        .listen((line) => debugPrint('$tag $line'), onError: (_) {});
+  }
+
+  void _killProcessQuietly(Process? process) {
+    if (process == null) return;
+    try {
+      process.kill();
+    } catch (_) {}
+  }
+
+  void _clearConnectionResources() {
+    _completePendingReleaseAcks();
+    _cancelGrenadeWatcher();
+    _snapshotDebounce?.cancel();
+    _snapshotDebounce = null;
   }
 
   void _handleClientMessage(dynamic raw) {
@@ -431,10 +442,7 @@ class OverlayIpcServer {
     if (_socket != closedSocket) return;
     final wasReady = _readyCompleter == null;
     _socket = null;
-    _completePendingReleaseAcks();
-    _cancelGrenadeWatcher();
-    _snapshotDebounce?.cancel();
-    _snapshotDebounce = null;
+    _clearConnectionResources();
     if (_readyCompleter != null && !_readyCompleter!.isCompleted) {
       _readyCompleter!.completeError(StateError('Overlay socket closed'));
     }
@@ -442,11 +450,7 @@ class OverlayIpcServer {
     if (!_disposed && wasReady) {
       final proc = _process;
       _process = null;
-      if (proc != null) {
-        try {
-          proc.kill();
-        } catch (_) {}
-      }
+      _killProcessQuietly(proc);
       onOverlayHidden?.call();
     }
   }
@@ -458,38 +462,30 @@ class OverlayIpcServer {
     }
 
     final layerId = _activeLayer!.id;
-    final callerZone = Zone.current;
-    Zone.root.run(() {
-      _grenadeWatcher = isar.grenades
+    _grenadeWatcher = watchLazyInRootZone(
+      () => isar.grenades
           .filter()
           .layer((q) => q.idEqualTo(layerId))
-          .watch(fireImmediately: false)
-          .listen(
-            (_) {
-              callerZone.run(() {
-                if (_disposed || !isConnected || !isar.isOpen) return;
-                _snapshotDebounce?.cancel();
-                _snapshotDebounce = Timer(
-                  _snapshotDebounceDuration,
-                  _pushCurrentMapSnapshot,
-                );
-              });
-            },
-            onError: (Object error, StackTrace stackTrace) {
-              if (!isar.isOpen || _disposed) return;
-              debugPrint('[OverlayIpcServer] Grenade watcher error: $error');
-            },
-          );
-    });
+          .watch(fireImmediately: false),
+      () {
+        if (!isConnected) return;
+        _snapshotDebounce?.cancel();
+        _snapshotDebounce = Timer(
+          _snapshotDebounceDuration,
+          _pushCurrentMapSnapshot,
+        );
+      },
+      isAlive: () => isar.isOpen && !_disposed,
+      onError: (Object error, StackTrace stackTrace) {
+        debugPrint('[OverlayIpcServer] Grenade watcher error: $error');
+      },
+    );
   }
 
   void _cancelGrenadeWatcher() {
     final sub = _grenadeWatcher;
     _grenadeWatcher = null;
-    if (sub == null) return;
-    Zone.root.run(() {
-      unawaited(sub.cancel().catchError((_) {}));
-    });
+    cancelSubscriptionsInRootZone([sub]);
   }
 
   void _completePendingReleaseAcks() {
@@ -505,10 +501,7 @@ class OverlayIpcServer {
     final socket = _socket;
     if (socket == null) return;
     _socket = null;
-    _completePendingReleaseAcks();
-    _cancelGrenadeWatcher();
-    _snapshotDebounce?.cancel();
-    _snapshotDebounce = null;
+    _clearConnectionResources();
     await _closeWebSocketQuietly(socket);
   }
 
@@ -540,36 +533,46 @@ class OverlayIpcServer {
   }
 
   void _enqueuePersistence(Future<void> Function() task) {
-    final next = _pendingPersistence
-        .catchError((Object _) {})
-        .then((_) => task())
-        .catchError((Object e) {
-      debugPrint('[OverlayIpcServer] Failed to persist overlay setting: $e');
-    });
-    _pendingPersistence = next;
+    unawaited(
+      _persistenceQueue.run(() async {
+        try {
+          await task();
+        } catch (e) {
+          debugPrint(
+              '[OverlayIpcServer] Failed to persist overlay setting: $e');
+        }
+      }),
+    );
   }
 
   Future<void> _waitForPendingPersistence() async {
     while (true) {
-      final pending = _pendingPersistence;
+      final pending = _persistenceQueue.currentTail;
       await pending.timeout(const Duration(seconds: 2), onTimeout: () {});
-      if (identical(pending, _pendingPersistence)) break;
+      if (identical(pending, _persistenceQueue.currentTail)) break;
     }
   }
 
-  Offset _sanitizeNormalizedPosition(double x, double y) {
+  ResolvedOverlayPlacement? _resolvePlacementForSaved(
+    double x,
+    double y, {
+    int? sizeIndex,
+  }) {
     final monitors = enumerateWindowsDisplayMonitors();
-    if (monitors.isEmpty) return Offset(x, y);
+    if (monitors.isEmpty) return null;
     // 钳位尺寸索引以匹配子进程实际创建的窗口宽高
-    final clampedSizeIndex = settingsService.getOverlaySize().clamp(0, 2);
+    final clampedSizeIndex =
+        sizeIndex ?? settingsService.getOverlaySize().clamp(0, 2);
     final size = SettingsService.calculateSizePixels(clampedSizeIndex);
-    final placement = resolveOverlayPlacement(
+    return resolveOverlayPlacement(
       normalizedPosition: Offset(x, y),
       logicalSize: Size(size.$1, size.$2),
       monitors: monitors,
     );
-    return placement.normalizedPosition;
   }
+
+  Offset _sanitizeNormalizedPosition(double x, double y) =>
+      _resolvePlacementForSaved(x, y)?.normalizedPosition ?? Offset(x, y);
 
   OverlayInitConfig _buildInitConfig() {
     final clampedSizeIndex = settingsService.getOverlaySize().clamp(0, 2);
@@ -586,13 +589,12 @@ class OverlayIpcServer {
     var resolvedX = (!hasValidSaved || legacyParked) ? 100.0 : savedX;
     var resolvedY = (!hasValidSaved || legacyParked) ? 100.0 : savedY;
 
-    final monitors = enumerateWindowsDisplayMonitors();
-    if (monitors.isNotEmpty) {
-      final placement = resolveOverlayPlacement(
-        normalizedPosition: Offset(resolvedX, resolvedY),
-        logicalSize: Size(size.$1, size.$2),
-        monitors: monitors,
-      );
+    final placement = _resolvePlacementForSaved(
+      resolvedX,
+      resolvedY,
+      sizeIndex: clampedSizeIndex,
+    );
+    if (placement != null) {
       resolvedX = placement.normalizedPosition.dx;
       resolvedY = placement.normalizedPosition.dy;
       if (hasValidSaved && !legacyParked && placement.wasClamped) {
@@ -609,6 +611,7 @@ class OverlayIpcServer {
       opacity: settingsService.getOverlayOpacity(),
       navSpeedLevel: settingsService.getOverlayNavSpeed(),
       useLegacyIcons: settingsService.getMapMarkerUseEmoji(),
+      showUpperFloorOnLower: settingsService.getShowUpperFloorOnLower(),
       hotkeys: settingsService.getHotkeys(),
       mapSnapshot: _buildCurrentMapSnapshot(),
     );

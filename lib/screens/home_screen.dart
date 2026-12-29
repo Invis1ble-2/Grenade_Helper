@@ -21,10 +21,13 @@ import '../services/map_management_service.dart';
 import '../services/tag_service.dart';
 import '../services/window_service.dart';
 import '../theme/app_design_system.dart';
+import '../utils/async_serial_locks.dart';
+import '../utils/dialog_route_guards.dart';
+import '../utils/isar_lifecycle_guards.dart';
+import '../widgets/responsive_scale_box.dart';
 import 'home/global_search_delegate.dart';
 import 'home/home_map_cards.dart';
 import 'map_screen.dart';
-import 'settings/settings_data_dialogs.dart' show DialogCloseGuard;
 
 export 'home/global_search_delegate.dart' show GlobalSearchDelegate;
 
@@ -50,11 +53,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   ScaffoldFeatureController<SnackBar, SnackBarClosedReason>?
       _activeUndoSnackBar;
   int _undoGeneration = 0;
-  Future<void> _deleteFlushQueue = Future<void>.value();
+  final SerialActionQueue _deleteFlushQueue = SerialActionQueue();
   bool _inReservePool = false;
   bool _isSubmittingCustomMap = false;
-  bool _isOpeningGlobalSearch = false;
-  bool _isShowingAddCustomMapDialog = false;
+  bool _isAwaitingFlushBeforeAction = false;
   bool _isNavigatingOrShowingDialog = false;
   final Set<GlobalSearchDelegate> _pendingDisposeSearchDelegates =
       <GlobalSearchDelegate>{};
@@ -80,25 +82,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     _subscribeWatchChanges();
   }
 
-  void _onWatchedCollectionChanged(Zone callerZone) {
-    callerZone.run(() {
-      if (!mounted || !_isar.isOpen) return;
-      setState(() {});
-    });
-  }
-
   void _subscribeWatchChanges() {
     _cancelWatchSubscriptions();
     if (!_isar.isOpen) return;
-    final callerZone = Zone.current;
-    Zone.root.run(() {
-      _mapsWatchSub = _isar.gameMaps
-          .watchLazy()
-          .listen((_) => _onWatchedCollectionChanged(callerZone));
-      _grenadesWatchSub = _isar.grenades
-          .watchLazy()
-          .listen((_) => _onWatchedCollectionChanged(callerZone));
-    });
+    _mapsWatchSub = watchLazyInRootZone(
+      () => _isar.gameMaps.watchLazy(),
+      () => setState(() {}),
+      isAlive: () => mounted && _isar.isOpen,
+    );
+    _grenadesWatchSub = watchLazyInRootZone(
+      () => _isar.grenades.watchLazy(),
+      () => setState(() {}),
+      isAlive: () => mounted && _isar.isOpen,
+    );
   }
 
   void _cancelWatchSubscriptions() {
@@ -106,25 +102,22 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final grenadesSub = _grenadesWatchSub;
     _mapsWatchSub = null;
     _grenadesWatchSub = null;
-    if (mapsSub == null && grenadesSub == null) return;
-    // 在根 Zone 取消监听，避免 FakeAsync 下阻塞 isar.close()
-    Zone.root.run(() {
-      if (mapsSub != null) unawaited(mapsSub.cancel().catchError((_) {}));
-      if (grenadesSub != null) {
-        unawaited(grenadesSub.cancel().catchError((_) {}));
-      }
-    });
+    cancelSubscriptionsInRootZone([mapsSub, grenadesSub]);
   }
 
-  Future<void> _onBeforeCloseDatabase() async {
+  void _cancelUndoTimerAndBumpGeneration() {
     _activeUndoTimer?.cancel();
     _activeUndoTimer = null;
     _undoGeneration++;
+  }
+
+  Future<void> _onBeforeCloseDatabase() async {
+    _cancelUndoTimerAndBumpGeneration();
     _closeActiveUndoSnackBar();
     _cancelWatchSubscriptions();
     if (!_isar.isOpen) return;
     await _flushPendingDeletes(_isar);
-    await _deleteFlushQueue;
+    await _deleteFlushQueue.currentTail;
   }
 
   @override
@@ -133,9 +126,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (oldWidget.isActiveTab &&
         !widget.isActiveTab &&
         _pendingDeleteMapIds.isNotEmpty) {
-      _activeUndoTimer?.cancel();
-      _activeUndoTimer = null;
-      _undoGeneration++;
+      _cancelUndoTimerAndBumpGeneration();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         unawaited(_flushPendingDeletes(_isar));
@@ -151,9 +142,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
     _boundWindowService?.removeBeforeCloseDatabaseHook(_onBeforeCloseDatabase);
     _boundWindowService = null;
-    _activeUndoTimer?.cancel();
-    _activeUndoTimer = null;
-    _undoGeneration++;
+    _cancelUndoTimerAndBumpGeneration();
     _closeActiveUndoSnackBar();
     _cancelWatchSubscriptions();
     for (final delegate
@@ -165,15 +154,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     _activeUndoMap = null;
     if (pendingUndo != null) {
       _pendingDeleteMapIds.remove(pendingUndo.id);
-      _deleteFlushQueue = _deleteFlushQueue.then((_) async {
-        try {
-          if (!_isar.isOpen) return;
-          final fresh = await _isar.gameMaps.get(pendingUndo.id);
-          if (fresh != null) {
-            await MapManagementService(_isar).deleteCustomMaps([fresh]);
-          }
-        } catch (_) {}
-      });
+      unawaited(
+        _commitPendingMapDelete(_isar, pendingUndo, showFeedback: false)
+            .catchError((_) {}),
+      );
     }
     super.dispose();
   }
@@ -203,16 +187,32 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     GameMap map, {
     required bool showFeedback,
   }) {
-    final task = _deleteFlushQueue.then((_) async {
+    return _deleteFlushQueue.run(() async {
       try {
-        final fresh = await isar.gameMaps.get(map.id);
-        if (fresh != null) {
+        await runWithBeforeCloseDatabaseHook(() async {
+          if (!isar.isOpen) return;
+          final fresh = await isar.gameMaps.get(map.id);
+          if (!isar.isOpen || fresh == null) return;
           if (showFeedback && _activeUndoMap == null && mounted) {
-            await _deleteCustomMapQuick(isar, fresh);
+            if (!MapManagementService.isCustomMap(fresh)) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('仅支持删除自定义地图')),
+              );
+              return;
+            }
+            final deleted =
+                await MapManagementService(isar).deleteCustomMaps([fresh]);
+            if (deleted > 0 && mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text('已删除自定义地图：${fresh.name}')),
+              );
+            }
           } else {
             await MapManagementService(isar).deleteCustomMaps([fresh]);
           }
-        }
+        });
+      } on IsarError catch (e) {
+        if (!isClosedIsarError(e, isar)) rethrow;
       } catch (e) {
         if (showFeedback && _activeUndoMap == null && mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -227,14 +227,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         }
       }
     });
-    _deleteFlushQueue = task.catchError((_) {});
-    return task;
   }
 
   Future<void> _flushPendingDeletes(Isar isar) async {
-    _activeUndoTimer?.cancel();
-    _activeUndoTimer = null;
-    _undoGeneration++;
+    _cancelUndoTimerAndBumpGeneration();
     _closeActiveUndoSnackBar();
     final pendingUndo = _activeUndoMap;
     _activeUndoMap = null;
@@ -242,35 +238,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (pendingUndo != null) {
       await _commitPendingMapDelete(isar, pendingUndo, showFeedback: false);
     }
-    await _deleteFlushQueue;
-  }
-
-  Future<bool> _deleteCustomMapQuick(Isar isar, GameMap map) async {
-    if (!MapManagementService.isCustomMap(map)) {
-      if (!mounted) return false;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('仅支持删除自定义地图')),
-      );
-      return false;
-    }
-
-    try {
-      final deleted = await MapManagementService(isar).deleteCustomMaps([map]);
-      if (!mounted) return deleted > 0;
-      if (deleted > 0) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已删除自定义地图：${map.name}')),
-        );
-        return true;
-      }
-    } catch (e) {
-      if (!mounted) return false;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('删除失败: $e'), backgroundColor: Colors.red),
-      );
-      return false;
-    }
-    return false;
+    await _deleteFlushQueue.currentTail;
   }
 
   Future<void> _queueCustomMapDelete(Isar isar, GameMap map) async {
@@ -295,23 +263,26 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final messenger = ScaffoldMessenger.of(context);
     late final ScaffoldFeatureController<SnackBar, SnackBarClosedReason>
         controller;
+    bool clearActiveUndo() {
+      if (!mounted || gen != _undoGeneration || _activeUndoMap?.id != map.id) {
+        return false;
+      }
+      _activeUndoTimer?.cancel();
+      _activeUndoTimer = null;
+      _activeUndoMap = null;
+      if (identical(_activeUndoSnackBar, controller)) {
+        _activeUndoSnackBar = null;
+      }
+      return true;
+    }
+
     controller = messenger.showSnackBar(
       SnackBar(
         content: Text('已移除「${map.name}」'),
         action: SnackBarAction(
           label: '撤销',
           onPressed: () {
-            if (!mounted ||
-                gen != _undoGeneration ||
-                _activeUndoMap?.id != map.id) {
-              return;
-            }
-            _activeUndoTimer?.cancel();
-            _activeUndoTimer = null;
-            _activeUndoMap = null;
-            if (identical(_activeUndoSnackBar, controller)) {
-              _activeUndoSnackBar = null;
-            }
+            if (!clearActiveUndo()) return;
             setState(() {
               _pendingDeleteMapIds.remove(map.id);
             });
@@ -322,14 +293,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
     _activeUndoSnackBar = controller;
     _activeUndoTimer = Timer(const Duration(seconds: 4), () {
-      if (!mounted || gen != _undoGeneration || _activeUndoMap?.id != map.id) {
-        return;
-      }
-      _activeUndoTimer = null;
-      _activeUndoMap = null;
-      if (identical(_activeUndoSnackBar, controller)) {
-        _activeUndoSnackBar = null;
-      }
+      if (!clearActiveUndo()) return;
       try {
         controller.close();
       } catch (_) {}
@@ -404,8 +368,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     required String? selectedPath,
     required VoidCallback onPressed,
   }) {
-    final textScale =
-        math.max(1.0, MediaQuery.textScalerOf(context).scale(1.0));
+    final textScale = context.effectiveTextScale;
     final availableWidth =
         math.max(0.0, MediaQuery.sizeOf(context).width - 128.0);
     final isNarrowScaled = availableWidth / textScale < 180.0;
@@ -506,28 +469,23 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         }
 
         final tagService = TagService(isar);
-        final copiedRadarPath =
-            await _copyCustomMapFileToDataDir(isar, radarPath);
-        if (copiedRadarPath.isNotEmpty &&
-            !copiedRadarPath.startsWith('assets/')) {
-          copiedFiles.add(copiedRadarPath);
+        Future<String> copyTracked(String? rawPath,
+            {String fallback = ''}) async {
+          final trimmed = rawPath?.trim() ?? '';
+          if (trimmed.isEmpty) return fallback;
+          final copied = await _copyCustomMapFileToDataDir(isar, trimmed);
+          if (copied.isNotEmpty && !copied.startsWith('assets/')) {
+            copiedFiles.add(copied);
+          }
+          return copied;
         }
-        final copiedBackgroundPath =
-            (backgroundPath?.trim().isNotEmpty ?? false)
-                ? await _copyCustomMapFileToDataDir(isar, backgroundPath!)
-                : copiedRadarPath;
-        if (copiedBackgroundPath != copiedRadarPath &&
-            copiedBackgroundPath.isNotEmpty &&
-            !copiedBackgroundPath.startsWith('assets/')) {
-          copiedFiles.add(copiedBackgroundPath);
-        }
-        final copiedIconPath = (iconPath?.trim().isNotEmpty ?? false)
-            ? await _copyCustomMapFileToDataDir(isar, iconPath!)
-            : '';
-        if (copiedIconPath.isNotEmpty &&
-            !copiedIconPath.startsWith('assets/')) {
-          copiedFiles.add(copiedIconPath);
-        }
+
+        final copiedRadarPath = await copyTracked(radarPath);
+        final copiedBackgroundPath = await copyTracked(
+          backgroundPath,
+          fallback: copiedRadarPath,
+        );
+        final copiedIconPath = await copyTracked(iconPath);
 
         await isar.writeTxn(() async {
           final newMap = GameMap(
@@ -604,38 +562,75 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }
   }
 
+  Future<void> _runExclusiveHomeAction(
+    BuildContext hostContext,
+    Isar isar, {
+    required bool requireActiveTab,
+    required bool awaitFlush,
+    bool flushOnlyWhenPending = false,
+    required Future<void> Function() action,
+  }) async {
+    if (_isNavigatingOrShowingDialog ||
+        (awaitFlush && _isAwaitingFlushBeforeAction)) {
+      return;
+    }
+    if (!mounted ||
+        (requireActiveTab && !_isHomeTabActive) ||
+        !hostContext.isCurrentRoute) {
+      return;
+    }
+    if (awaitFlush) {
+      if (!flushOnlyWhenPending || _pendingDeleteMapIds.isNotEmpty) {
+        _isAwaitingFlushBeforeAction = true;
+        try {
+          await _flushPendingDeletes(isar);
+        } finally {
+          _isAwaitingFlushBeforeAction = false;
+        }
+        if (!mounted ||
+            !hostContext.mounted ||
+            (requireActiveTab && !_isHomeTabActive) ||
+            _isNavigatingOrShowingDialog ||
+            !hostContext.isCurrentRoute) {
+          return;
+        }
+      }
+    } else if (_pendingDeleteMapIds.isNotEmpty) {
+      _cancelUndoTimerAndBumpGeneration();
+      unawaited(_flushPendingDeletes(isar));
+    }
+    _isNavigatingOrShowingDialog = true;
+    try {
+      await action();
+    } finally {
+      _isNavigatingOrShowingDialog = false;
+    }
+  }
+
   Future<void> _openGlobalSearch(BuildContext context, Isar isar) async {
-    if (_isOpeningGlobalSearch || _isNavigatingOrShowingDialog) return;
-    if (!mounted || !context.mounted || !_isHomeTabActive) return;
-    if (!(ModalRoute.of(context)?.isCurrent ?? true)) return;
-    _isOpeningGlobalSearch = true;
     GlobalSearchDelegate? delegate;
     try {
-      await _flushPendingDeletes(isar);
-      if (!mounted || !context.mounted || !_isHomeTabActive) return;
-      if (_isNavigatingOrShowingDialog ||
-          !(ModalRoute.of(context)?.isCurrent ?? true)) {
-        return;
-      }
-      final excludedIds = Set<int>.of(_pendingDeleteMapIds);
-      delegate = GlobalSearchDelegate(
-        ref,
-        excludedMapIds: excludedIds,
+      await _runExclusiveHomeAction(
+        context,
+        isar,
+        requireActiveTab: true,
+        awaitFlush: true,
+        action: () async {
+          final excludedIds = Set<int>.of(_pendingDeleteMapIds);
+          delegate = GlobalSearchDelegate(
+            ref,
+            excludedMapIds: excludedIds,
+          );
+          await showSearch(
+            context: context,
+            delegate: delegate!,
+          );
+        },
       );
-      _isNavigatingOrShowingDialog = true;
-      try {
-        await showSearch(
-          context: context,
-          delegate: delegate,
-        );
-      } finally {
-        _isNavigatingOrShowingDialog = false;
-      }
     } finally {
       if (delegate != null) {
-        _disposeSearchDelegateAfterTransition(delegate);
+        _disposeSearchDelegateAfterTransition(delegate!);
       }
-      _isOpeningGlobalSearch = false;
     }
   }
 
@@ -655,188 +650,184 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         }
       });
     }
+
     anim.addStatusListener(onStatusChanged);
   }
 
-  Future<void> _showAddCustomMapDialog(
-      BuildContext parentContext, Isar isar) async {
-    if (_isShowingAddCustomMapDialog || _isNavigatingOrShowingDialog) return;
-    if (!mounted || !parentContext.mounted || !_isHomeTabActive) return;
-    if (!(ModalRoute.of(parentContext)?.isCurrent ?? true)) return;
-    _isShowingAddCustomMapDialog = true;
-    try {
-      if (_pendingDeleteMapIds.isNotEmpty) {
-        await _flushPendingDeletes(isar);
-        if (!mounted || !parentContext.mounted || !_isHomeTabActive) return;
-        if (_isNavigatingOrShowingDialog ||
-            !(ModalRoute.of(parentContext)?.isCurrent ?? true)) {
-          return;
-        }
-      }
-      var mapNameInput = '';
-      String? radarPath;
-      String? backgroundPath;
-      String? iconPath;
-      var isSubmitting = false;
-      var isPickingAsset = false;
-      final closeGuard = DialogCloseGuard();
+  Future<void> _showAddCustomMapDialog(BuildContext parentContext, Isar isar) {
+    return _runExclusiveHomeAction(
+      parentContext,
+      isar,
+      requireActiveTab: true,
+      awaitFlush: true,
+      flushOnlyWhenPending: true,
+      action: () async {
+        var mapNameInput = '';
+        String? radarPath;
+        String? backgroundPath;
+        String? iconPath;
+        var isSubmitting = false;
+        var isPickingAsset = false;
+        final closeGuard = DialogCloseGuard();
 
-      _isNavigatingOrShowingDialog = true;
-      try {
         await showDialog<void>(
-        context: parentContext,
-        builder: (dialogContext) {
-          return StatefulBuilder(
-            builder: (context, setDialogState) {
-              // 串行化单次选图请求并确保异常或取消关闭弹窗后状态必复位
-              Future<void> pickAsset({
-                required String dialogTitle,
-                List<String> allowedExtensions = _defaultAllowedImageExtensions,
-                required void Function(String path) onSelected,
-              }) async {
-                if (isSubmitting || isPickingAsset) return;
-                setDialogState(() => isPickingAsset = true);
-                String? selected;
-                try {
-                  selected = await _pickCustomMapAsset(
-                    dialogTitle: dialogTitle,
-                    allowedExtensions: allowedExtensions,
-                  );
-                } finally {
-                  isPickingAsset = false;
-                  if (context.mounted) {
-                    setDialogState(() {
-                      if (selected != null) onSelected(selected);
-                    });
+          context: parentContext,
+          builder: (dialogContext) {
+            return StatefulBuilder(
+              builder: (context, setDialogState) {
+                // 串行化单次选图请求并确保异常或取消关闭弹窗后状态必复位
+                Future<void> pickAsset({
+                  required String dialogTitle,
+                  List<String> allowedExtensions =
+                      _defaultAllowedImageExtensions,
+                  required void Function(String path) onSelected,
+                }) async {
+                  if (isSubmitting || isPickingAsset) return;
+                  setDialogState(() => isPickingAsset = true);
+                  String? selected;
+                  try {
+                    selected = await _pickCustomMapAsset(
+                      dialogTitle: dialogTitle,
+                      allowedExtensions: allowedExtensions,
+                    );
+                  } finally {
+                    isPickingAsset = false;
+                    if (context.mounted) {
+                      setDialogState(() {
+                        if (selected != null) onSelected(selected);
+                      });
+                    }
                   }
                 }
-              }
 
-              return PopScope(
-                canPop: !isSubmitting,
-                child: AlertDialog(
-                  scrollable: true,
-                  title: const Text('添加自定义地图'),
-                  content: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      TextField(
-                        autofocus: true,
-                        enabled: !isSubmitting,
-                        onChanged: (value) {
-                          mapNameInput = value;
-                        },
-                        decoration: const InputDecoration(
-                          labelText: '地图名称',
-                          hintText: '例如：Cache',
+                return PopScope(
+                  canPop: !isSubmitting,
+                  child: AlertDialog(
+                    scrollable: true,
+                    title: const Text('添加自定义地图'),
+                    content: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        TextField(
+                          autofocus: true,
+                          enabled: !isSubmitting,
+                          onChanged: (value) {
+                            mapNameInput = value;
+                          },
+                          decoration: const InputDecoration(
+                            labelText: '地图名称',
+                            hintText: '例如：Cache',
+                          ),
                         ),
+                        const SizedBox(height: 16),
+                        _buildFilePickerRow(
+                          label: '雷达图（必选）',
+                          buttonText: '选择图片',
+                          selectedPath: radarPath,
+                          onPressed: () => pickAsset(
+                            dialogTitle: '选择雷达图',
+                            onSelected: (path) => radarPath = path,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        _buildFilePickerRow(
+                          label: '背景图（可选）',
+                          buttonText: '选择背景',
+                          selectedPath: backgroundPath,
+                          onPressed: () => pickAsset(
+                            dialogTitle: '选择地图背景图（可选）',
+                            onSelected: (path) => backgroundPath = path,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        _buildFilePickerRow(
+                          label: '地图图标（可选）',
+                          buttonText: '选择图标',
+                          selectedPath: iconPath,
+                          onPressed: () => pickAsset(
+                            dialogTitle: '选择地图图标（可选）',
+                            allowedExtensions: const [
+                              'png',
+                              'jpg',
+                              'jpeg',
+                              'webp',
+                              'bmp',
+                              'gif',
+                              'svg',
+                            ],
+                            onSelected: (path) => iconPath = path,
+                          ),
+                        ),
+                      ],
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: isSubmitting
+                            ? null
+                            : () {
+                                if (_isSubmittingCustomMap) return;
+                                closeGuard.pop(dialogContext);
+                              },
+                        child: const Text('取消'),
                       ),
-                      const SizedBox(height: 16),
-                      _buildFilePickerRow(
-                        label: '雷达图（必选）',
-                        buttonText: '选择图片',
-                        selectedPath: radarPath,
-                        onPressed: () => pickAsset(
-                          dialogTitle: '选择雷达图',
-                          onSelected: (path) => radarPath = path,
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      _buildFilePickerRow(
-                        label: '背景图（可选）',
-                        buttonText: '选择背景',
-                        selectedPath: backgroundPath,
-                        onPressed: () => pickAsset(
-                          dialogTitle: '选择地图背景图（可选）',
-                          onSelected: (path) => backgroundPath = path,
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      _buildFilePickerRow(
-                        label: '地图图标（可选）',
-                        buttonText: '选择图标',
-                        selectedPath: iconPath,
-                        onPressed: () => pickAsset(
-                          dialogTitle: '选择地图图标（可选）',
-                          allowedExtensions: const [
-                            'png',
-                            'jpg',
-                            'jpeg',
-                            'webp',
-                            'bmp',
-                            'gif',
-                            'svg',
-                          ],
-                          onSelected: (path) => iconPath = path,
-                        ),
+                      FilledButton(
+                        onPressed: isSubmitting
+                            ? null
+                            : () async {
+                                if (isSubmitting ||
+                                    isPickingAsset ||
+                                    _isSubmittingCustomMap ||
+                                    !closeGuard.canClose(dialogContext)) {
+                                  return;
+                                }
+                                setDialogState(() => isSubmitting = true);
+                                var closed = false;
+                                try {
+                                  closed = await _submitAddCustomMap(
+                                    parentContext: parentContext,
+                                    dialogContext: dialogContext,
+                                    closeGuard: closeGuard,
+                                    isar: isar,
+                                    mapNameInput: mapNameInput,
+                                    radarPath: radarPath,
+                                    backgroundPath: backgroundPath,
+                                    iconPath: iconPath,
+                                  );
+                                } finally {
+                                  if (!closed && context.mounted) {
+                                    setDialogState(() => isSubmitting = false);
+                                  }
+                                }
+                              },
+                        child: const Text('添加'),
                       ),
                     ],
                   ),
-                  actions: [
-                    TextButton(
-                      onPressed: isSubmitting
-                          ? null
-                          : () {
-                              if (_isSubmittingCustomMap) return;
-                              closeGuard.pop(dialogContext);
-                            },
-                      child: const Text('取消'),
-                    ),
-                    FilledButton(
-                      onPressed: isSubmitting
-                          ? null
-                          : () async {
-                              if (isSubmitting ||
-                                  isPickingAsset ||
-                                  _isSubmittingCustomMap ||
-                                  !closeGuard.canClose(dialogContext)) {
-                                return;
-                              }
-                              setDialogState(() => isSubmitting = true);
-                              var closed = false;
-                              try {
-                                closed = await _submitAddCustomMap(
-                                  parentContext: parentContext,
-                                  dialogContext: dialogContext,
-                                  closeGuard: closeGuard,
-                                  isar: isar,
-                                  mapNameInput: mapNameInput,
-                                  radarPath: radarPath,
-                                  backgroundPath: backgroundPath,
-                                  iconPath: iconPath,
-                                );
-                              } finally {
-                                if (!closed && context.mounted) {
-                                  setDialogState(() => isSubmitting = false);
-                                }
-                              }
-                            },
-                      child: const Text('添加'),
-                    ),
-                  ],
-                ),
-              );
-            },
-          );
-        },
+                );
+              },
+            );
+          },
         );
-      } finally {
-        _isNavigatingOrShowingDialog = false;
-      }
-    } finally {
-      _isShowingAddCustomMapDialog = false;
-    }
+      },
+    );
   }
 
   int _mapGrenadeCount(GameMap map) {
-    map.layers.loadSync();
-    var grenades = 0;
-    for (final layer in map.layers) {
-      layer.grenades.loadSync();
-      grenades += layer.grenades.length;
+    if (!_isar.isOpen) return 0;
+    try {
+      map.layers.loadSync();
+      var grenades = 0;
+      for (final layer in map.layers) {
+        if (!_isar.isOpen) return grenades;
+        layer.grenades.loadSync();
+        grenades += layer.grenades.length;
+      }
+      return grenades;
+    } on IsarError catch (e) {
+      if (isClosedIsarError(e, _isar)) return 0;
+      rethrow;
     }
-    return grenades;
   }
 
   Widget _buildMapCard(
@@ -849,27 +840,21 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       index: index,
       grenadeCount: grenadeCount,
       isCustomMap: isCustomMap,
-      onTap: () async {
-        if (_isNavigatingOrShowingDialog) return;
+      onTap: () {
         if (_pendingDeleteMapIds.contains(map.id)) return;
-        if (!mounted || !context.mounted) return;
-        if (!(ModalRoute.of(context)?.isCurrent ?? true)) return;
-        _isNavigatingOrShowingDialog = true;
-        try {
-          if (_pendingDeleteMapIds.isNotEmpty) {
-            _activeUndoTimer?.cancel();
-            _activeUndoTimer = null;
-            _undoGeneration++;
-            unawaited(_flushPendingDeletes(isar));
-          }
-          await Navigator.push(
-            context,
-            MaterialPageRoute(builder: (_) => MapScreen(gameMap: map)),
-          );
-          if (mounted) setState(() {});
-        } finally {
-          _isNavigatingOrShowingDialog = false;
-        }
+        _runExclusiveHomeAction(
+          context,
+          isar,
+          requireActiveTab: false,
+          awaitFlush: false,
+          action: () async {
+            await Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => MapScreen(gameMap: map)),
+            );
+            if (mounted) setState(() {});
+          },
+        );
       },
     );
 
@@ -932,7 +917,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               : gridPadding,
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: columns,
-            mainAxisExtent: 220,
+            mainAxisExtent: context.scaledSize(220, 48),
             crossAxisSpacing: 16,
             mainAxisSpacing: 16,
           ),
@@ -976,10 +961,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
     final showingReserve = _inReservePool && reserveMaps.isNotEmpty;
     final hasReserveFolder = reserveMaps.isNotEmpty;
-    final reserveGrenadeCount = reserveMaps.fold<int>(
-      0,
-      (sum, map) => sum + _mapGrenadeCount(map),
-    );
+    final reserveGrenadeCount = (!showingReserve && hasReserveFolder)
+        ? reserveMaps.fold<int>(0, (sum, map) => sum + _mapGrenadeCount(map))
+        : 0;
     final homeItemCount = activeDutyMaps.length +
         (hasReserveFolder ? 1 : 0) +
         customMaps.length +
@@ -1054,7 +1038,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                                 style: Theme.of(context)
                                     .textTheme
                                     .bodySmall
-                                    ?.copyWith(color: context.appTheme.mutedText),
+                                    ?.copyWith(
+                                        color: context.appTheme.mutedText),
                               ),
                             ],
                           ),

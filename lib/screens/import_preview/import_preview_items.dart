@@ -1,28 +1,30 @@
 import 'package:flutter/material.dart';
 
-import '../../models.dart';
 import '../../models/tag.dart';
 import '../../services/data/package_sync_helpers.dart';
 import '../../services/data_service.dart';
 import '../../services/lan_sync/lan_sync_local_store.dart';
+import '../../widgets/grenade_selection_bars.dart';
 import '../../widgets/grenade_type_icon.dart';
+import '../../widgets/responsive_scale_box.dart';
 
 String _formatDeletedAt(int? millis) {
   if (millis == null) return '-';
   final fallback = DateTime.fromMillisecondsSinceEpoch(0);
   final deletedAt = readSafeDateTimeFromMs(millis, fallback: fallback);
   if (millis != 0 && deletedAt == fallback) return '-';
-  return '${deletedAt.year}-${deletedAt.month.toString().padLeft(2, '0')}-${deletedAt.day.toString().padLeft(2, '0')} '
-      '${deletedAt.hour.toString().padLeft(2, '0')}:${deletedAt.minute.toString().padLeft(2, '0')}';
+  return formatDateTimeMinute(deletedAt);
 }
 
 /// 旧版道具包提示横幅
 class LegacyPackageNoticeBanner extends StatelessWidget {
   final bool visible;
+  final EdgeInsetsGeometry margin;
 
   const LegacyPackageNoticeBanner({
     super.key,
     required this.visible,
+    this.margin = const EdgeInsets.fromLTRB(16, 12, 16, 0),
   });
 
   @override
@@ -32,7 +34,7 @@ class LegacyPackageNoticeBanner extends StatelessWidget {
     }
     return Container(
       width: double.infinity,
-      margin: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+      margin: margin,
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: Colors.orange.withValues(alpha: 0.12),
@@ -56,64 +58,21 @@ class LegacyPackageNoticeBanner extends StatelessWidget {
   }
 }
 
-/// 道具类型筛选栏
-class ImportPreviewTypeFilterBar extends StatelessWidget {
-  final int? selectedType;
-  final bool enabled;
-  final ValueChanged<int?> onTypeChanged;
-
-  const ImportPreviewTypeFilterBar({
-    super.key,
-    required this.selectedType,
-    this.enabled = true,
-    required this.onTypeChanged,
-  });
-
-  static const _types = [
-    (null, '全部'),
-    (GrenadeType.smoke, '烟雾'),
-    (GrenadeType.flash, '闪光'),
-    (GrenadeType.molotov, '燃烧'),
-    (GrenadeType.he, '手雷'),
-    (GrenadeType.wallbang, '穿点'),
+// 按归一化地图名聚合预览包内该地图的全部道具
+List<GrenadePreviewItem> grenadesForNormalizedMap(
+  PackagePreviewResult preview,
+  String mapName,
+) {
+  final targetKey = normalizeMapNameKey(mapName);
+  if (targetKey.isEmpty) return const [];
+  return [
+    for (final entry in preview.grenadesByMap.entries)
+      if (normalizeMapNameKey(entry.key) == targetKey) ...entry.value,
   ];
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 16),
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: Row(
-          children: _types.map((t) {
-            final isSelected = selectedType == t.$1;
-            return Padding(
-              padding: const EdgeInsets.only(right: 8),
-              child: FilterChip(
-                label: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    GrenadeFilterIcon(
-                      type: t.$1,
-                      size: 16,
-                      color: isSelected ? Colors.white : Colors.grey,
-                    ),
-                    const SizedBox(width: 4),
-                    Text(t.$2),
-                  ],
-                ),
-                selected: isSelected,
-                onSelected: enabled ? (_) => onTypeChanged(t.$1) : null,
-                selectedColor: Colors.orange,
-                checkmarkColor: Colors.white,
-              ),
-            );
-          }).toList(),
-        ),
-      ),
-    );
-  }
 }
+
+/// 道具类型筛选栏
+typedef ImportPreviewTypeFilterBar = GrenadeTypeFilterBar;
 
 /// 道具全选控制栏
 class ImportPreviewSelectAllBar extends StatelessWidget {
@@ -136,37 +95,17 @@ class ImportPreviewSelectAllBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final allSelected = currentTotal > 0 && selectedInCurrent == currentTotal;
     final isPartial = selectedInCurrent > 0 && selectedInCurrent < currentTotal;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-      decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surfaceContainerHighest,
-      ),
-      child: Row(
-        children: [
-          Checkbox(
-            value: isPartial ? null : allSelected,
-            tristate: isPartial,
-            onChanged: enabled ? (_) => onToggleSelectAll() : null,
-            activeColor: Colors.orange,
-          ),
-          Expanded(
-            child: Text(
-              '全选 ($selectedInCurrent/$currentTotal)',
-              style: const TextStyle(fontWeight: FontWeight.bold),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-          const SizedBox(width: 8),
-          Flexible(
-            child: Text(
-              '已选 $totalSelectedCount 个',
-              style: TextStyle(color: Colors.grey[600], fontSize: 12),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-        ],
+    return GrenadeSelectAllBar(
+      value: isPartial ? null : allSelected,
+      tristate: isPartial,
+      label: '全选 ($selectedInCurrent/$currentTotal)',
+      enabled: enabled,
+      onToggle: onToggleSelectAll,
+      trailing: Text(
+        '已选 $totalSelectedCount 个',
+        style: TextStyle(color: Colors.grey[600], fontSize: 12),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
       ),
     );
   }
@@ -191,14 +130,19 @@ class ImportPreviewGrenadeTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isLargeScale = context.effectiveTextScale > 1.2;
     return Card(
       margin: const EdgeInsets.only(bottom: 8),
       child: ListTile(
         enabled: enabled,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+        horizontalTitleGap: 8,
         leading: Checkbox(
           value: isSelected,
           onChanged: enabled ? (val) => onChanged(val == true) : null,
           activeColor: Colors.orange,
+          visualDensity: VisualDensity.compact,
+          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
         ),
         title: Row(
           children: [
@@ -211,18 +155,42 @@ class ImportPreviewGrenadeTile extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
               ),
             ),
-            _ImportStatusBadge(status: grenade.status),
+            if (!isLargeScale) ImportStatusBadge(status: grenade.status),
           ],
         ),
-        subtitle: grenade.author != null
-            ? Text(
-                'by: ${grenade.author}',
-                style: TextStyle(fontSize: 12, color: Colors.grey[600]),
+        subtitle: isLargeScale
+            ? Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    ImportStatusBadge(status: grenade.status),
+                    if (grenade.author != null)
+                      Text(
+                        'by: ${grenade.author}',
+                        style: TextStyle(fontSize: 12, color: Colors.grey[600]),
+                      ),
+                  ],
+                ),
               )
-            : null,
+            : (grenade.author != null
+                ? Text(
+                    'by: ${grenade.author}',
+                    style: TextStyle(fontSize: 12, color: Colors.grey[600]),
+                  )
+                : null),
         trailing: IconButton(
           icon: const Icon(Icons.visibility, color: Colors.blueAccent),
           tooltip: '预览道具',
+          visualDensity: VisualDensity.compact,
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+          style: IconButton.styleFrom(
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            minimumSize: const Size(32, 32),
+          ),
           onPressed: enabled ? onPreview : null,
         ),
         dense: true,
@@ -232,10 +200,18 @@ class ImportPreviewGrenadeTile extends StatelessWidget {
   }
 }
 
-class _ImportStatusBadge extends StatelessWidget {
+// 导入状态标签徽章，供导入预览列表与单道具预览页复用
+class ImportStatusBadge extends StatelessWidget {
   final ImportStatus status;
+  final EdgeInsetsGeometry padding;
+  final double fontSize;
 
-  const _ImportStatusBadge({required this.status});
+  const ImportStatusBadge({
+    super.key,
+    required this.status,
+    this.padding = const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+    this.fontSize = 10,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -245,14 +221,14 @@ class _ImportStatusBadge extends StatelessWidget {
       ImportStatus.skip => ('跳过', Colors.grey),
     };
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      padding: padding,
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.2),
         borderRadius: BorderRadius.circular(4),
       ),
       child: Text(
         label,
-        style: TextStyle(fontSize: 10, color: color),
+        style: TextStyle(fontSize: fontSize, color: color),
       ),
     );
   }
@@ -395,18 +371,8 @@ class ImportPreviewBottomActionBar extends StatelessWidget {
         ? '确认导入 (${labelParts.join(' + ')})'
         : (allowEmptyConfirm ? '确认同步（数据已是最新）' : '确认导入');
 
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surface,
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.1),
-            blurRadius: 4,
-            offset: const Offset(0, -2),
-          ),
-        ],
-      ),
+    return ResponsiveBottomActionBar(
+      maxHeightFraction: 0.28,
       child: SizedBox(
         width: double.infinity,
         child: ElevatedButton(

@@ -10,6 +10,8 @@ import 'package:chewie/src/material/material_progress_bar.dart';
 import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
 
+import '../responsive_scale_box.dart';
+
 /// 桌面视频播放器底部控制栏。
 class DesktopVideoBottomBar extends StatelessWidget {
   final double barHeight;
@@ -64,167 +66,77 @@ class DesktopVideoBottomBar extends StatelessWidget {
         behavior: HitTestBehavior.opaque,
         onTap: () {},
         child: LayoutBuilder(
-          builder: (context, constraints) {
-            final maxWidth = constraints.maxWidth;
-            final maxHeight = constraints.maxHeight;
-            final isNarrow = maxWidth.isFinite && maxWidth < _narrowBreakpoint;
-            final isShort = maxHeight.isFinite && maxHeight < targetHeight;
-            if (!isNarrow && !isShort) {
-              return _buildStandardBar(context, isFullScreen, hasSubtitles);
-            }
-            return _buildCompactBar(
-              context,
-              maxWidth: maxWidth,
-              maxHeight: maxHeight,
-              targetHeight: targetHeight,
-              isFullScreen: isFullScreen,
-              hasSubtitles: hasSubtitles,
-              isNarrow: isNarrow,
-              isShort: isShort,
-            );
-          },
+          builder: (context, constraints) => _buildBarLayout(
+            context,
+            maxWidth: constraints.maxWidth,
+            maxHeight: constraints.maxHeight,
+            targetHeight: targetHeight,
+            isFullScreen: isFullScreen,
+            hasSubtitles: hasSubtitles,
+          ),
         ),
       ),
     );
   }
 
-  Widget _buildStandardBar(
-    BuildContext context,
-    bool isFullScreen,
-    bool hasSubtitles,
-  ) {
+  Widget _buildProgressBar(
+    BuildContext context, {
+    required double horizontalPad,
+    required double bottomPad,
+  }) {
     return Container(
-      height: barHeight + (isFullScreen ? 20.0 : 0),
-      padding: EdgeInsets.only(bottom: isFullScreen ? 10.0 : 15),
-      child: SafeArea(
-        bottom: isFullScreen,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          mainAxisAlignment: MainAxisAlignment.center,
-          verticalDirection: VerticalDirection.up,
-          children: [
-            Flexible(
-              child: Row(
-                children: <Widget>[
-                  _PlayPauseButton(
-                    barHeight: barHeight,
-                    isPlaying: latestValue.isPlaying,
-                    onTap: onPlayPause,
-                  ),
-                  if (chewieController.allowMuting)
-                    _MuteButton(
-                      barHeight: barHeight,
-                      hideStuff: hideStuff,
-                      isMuted: latestValue.volume == 0,
-                      onTap: onToggleMute,
+      padding: EdgeInsets.only(
+        right: horizontalPad,
+        left: horizontalPad,
+        bottom: bottomPad,
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Listener(
+              onPointerCancel: (_) => onDragCancel?.call(),
+              child: MaterialVideoProgressBar(
+                controller,
+                onDragStart: onDragStart,
+                onDragUpdate: onDragUpdate,
+                onDragEnd: onDragEnd,
+                colors: chewieController.materialProgressColors ??
+                    ChewieProgressColors(
+                      playedColor: Theme.of(context).colorScheme.secondary,
+                      handleColor: Theme.of(context).colorScheme.secondary,
+                      bufferedColor: Theme.of(context)
+                          .colorScheme
+                          .surface
+                          .withValues(alpha: 0.5),
+                      backgroundColor: Theme.of(context)
+                          .disabledColor
+                          .withValues(alpha: 0.5),
                     ),
-                  if (chewieController.isLive) ...[
-                    const Expanded(child: Text('LIVE')),
-                    const Spacer(),
-                  ] else
-                    Expanded(
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          alignment: Alignment.centerLeft,
-                          child: _PositionLabel(
-                            position: latestValue.position,
-                            duration: latestValue.duration,
-                          ),
-                        ),
-                      ),
-                    ),
-                  if (hasSubtitles)
-                    IconButton(
-                      padding: EdgeInsets.zero,
-                      icon: Icon(
-                        Icons.subtitles,
-                        color: subtitleOn ? Colors.white : Colors.grey[700],
-                      ),
-                      onPressed: onToggleSubtitle,
-                    ),
-                  if (chewieController.showOptions)
-                    AnimatedOpacity(
-                      opacity: hideStuff ? 0.0 : 1.0,
-                      duration: const Duration(milliseconds: 250),
-                      child: IconButton(
-                        padding: EdgeInsets.zero,
-                        onPressed: onOpenOptions,
-                        icon: const Icon(Icons.settings, color: Colors.white),
-                      ),
-                    ),
-                  if (chewieController.allowFullScreen)
-                    _ExpandButton(
-                      barHeight: barHeight,
-                      hideStuff: hideStuff,
-                      isFullScreen: isFullScreen,
-                      onTap: onExpandCollapse,
-                    ),
-                ],
+                draggableProgressBar: chewieController.draggableProgressBar,
               ),
             ),
-            if (!chewieController.isLive &&
-                latestValue.duration > Duration.zero)
-              Expanded(
-                child: Container(
-                  padding: EdgeInsets.only(
-                    right: 20,
-                    left: 20,
-                    bottom: isFullScreen ? 5.0 : 0,
-                  ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Listener(
-                          onPointerCancel: (_) => onDragCancel?.call(),
-                          child: MaterialVideoProgressBar(
-                            controller,
-                            onDragStart: onDragStart,
-                            onDragUpdate: onDragUpdate,
-                            onDragEnd: onDragEnd,
-                            colors: chewieController.materialProgressColors ??
-                                ChewieProgressColors(
-                                  playedColor:
-                                      Theme.of(context).colorScheme.secondary,
-                                  handleColor:
-                                      Theme.of(context).colorScheme.secondary,
-                                  bufferedColor: Theme.of(context)
-                                      .colorScheme
-                                      .surface
-                                      .withValues(alpha: 0.5),
-                                  backgroundColor: Theme.of(context)
-                                      .disabledColor
-                                      .withValues(alpha: 0.5),
-                                ),
-                            draggableProgressBar:
-                                chewieController.draggableProgressBar,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
 
-  Widget _buildCompactBar(
+  Widget _buildBarLayout(
     BuildContext context, {
     required double maxWidth,
     required double maxHeight,
     required double targetHeight,
     required bool isFullScreen,
     required bool hasSubtitles,
-    required bool isNarrow,
-    required bool isShort,
   }) {
-    final effectiveHeight =
-        maxHeight.isFinite ? math.min(targetHeight, maxHeight) : targetHeight;
-    if ((maxWidth.isFinite && maxWidth <= 0) || effectiveHeight <= 0) {
+    final isNarrow = maxWidth.isFinite && maxWidth < _narrowBreakpoint;
+    final isShort = maxHeight.isFinite && maxHeight < targetHeight;
+    final isCompact = isNarrow || isShort;
+    final effectiveHeight = isCompact && maxHeight.isFinite
+        ? math.min(targetHeight, maxHeight)
+        : targetHeight;
+    if (isCompact &&
+        ((maxWidth.isFinite && maxWidth <= 0) || effectiveHeight <= 0)) {
       return SizedBox(
         width: maxWidth.isFinite ? math.max(0.0, maxWidth) : 0.0,
         height: effectiveHeight > 0 ? effectiveHeight : 0.0,
@@ -233,10 +145,9 @@ class DesktopVideoBottomBar extends StatelessWidget {
 
     final showProgress =
         !chewieController.isLive && latestValue.duration > Duration.zero;
-    final horizontalPad = !maxWidth.isFinite || maxWidth >= 60
+    final horizontalPad = !isCompact || !maxWidth.isFinite || maxWidth >= 60
         ? 20.0
         : (maxWidth < 16 ? 0.0 : 4.0);
-
     // 极矮时优先保证控制行和进度条各自高度不触发 RenderFlex 溢出
     final bottomPadding = isShort ? 0.0 : (isFullScreen ? 10.0 : 15.0);
     final contentHeight = math.max(0.0, effectiveHeight - bottomPadding);
@@ -250,7 +161,7 @@ class DesktopVideoBottomBar extends StatelessWidget {
     final rowHeight =
         isShort ? math.max(0.0, contentHeight - progressHeight) : barHeight;
 
-    final controlsRow = _buildCompactControlsRow(
+    final controlsRow = _buildControlsRow(
       rowHeight: rowHeight,
       hasSubtitles: hasSubtitles,
       isFullScreen: isFullScreen,
@@ -263,85 +174,50 @@ class DesktopVideoBottomBar extends StatelessWidget {
             child: controlsRow,
           )
         : controlsRow;
-
     final progressBar = !showProgress
         ? null
-        : Container(
-            padding: EdgeInsets.only(
-              right: horizontalPad,
-              left: horizontalPad,
-              bottom: isFullScreen && !isShort ? 5.0 : 0.0,
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Listener(
-                    onPointerCancel: (_) => onDragCancel?.call(),
-                    child: MaterialVideoProgressBar(
-                      controller,
-                      onDragStart: onDragStart,
-                      onDragUpdate: onDragUpdate,
-                      onDragEnd: onDragEnd,
-                      colors: chewieController.materialProgressColors ??
-                          ChewieProgressColors(
-                            playedColor:
-                                Theme.of(context).colorScheme.secondary,
-                            handleColor:
-                                Theme.of(context).colorScheme.secondary,
-                            bufferedColor: Theme.of(context)
-                                .colorScheme
-                                .surface
-                                .withValues(alpha: 0.5),
-                            backgroundColor: Theme.of(context)
-                                .disabledColor
-                                .withValues(alpha: 0.5),
-                          ),
-                      draggableProgressBar:
-                          chewieController.draggableProgressBar,
-                    ),
-                  ),
-                ),
-              ],
-            ),
+        : _buildProgressBar(
+            context,
+            horizontalPad: horizontalPad,
+            bottomPad: isFullScreen && !isShort ? 5.0 : 0.0,
           );
 
-    return ClipRect(
-      child: Container(
-        width: maxWidth.isFinite ? maxWidth : null,
-        height: effectiveHeight,
-        padding: EdgeInsets.only(bottom: bottomPadding),
-        child: SafeArea(
-          bottom: isFullScreen && !isShort,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            mainAxisAlignment: MainAxisAlignment.center,
-            verticalDirection: VerticalDirection.up,
-            children: [
+    final container = Container(
+      width: isCompact && maxWidth.isFinite ? maxWidth : null,
+      height: effectiveHeight,
+      padding: EdgeInsets.only(bottom: bottomPadding),
+      child: SafeArea(
+        bottom: isFullScreen && !isShort,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
+          verticalDirection: VerticalDirection.up,
+          children: [
+            if (isShort)
+              SizedBox(height: rowHeight, child: rowWidget)
+            else
+              Flexible(child: rowWidget),
+            if (progressBar != null)
               if (isShort)
-                SizedBox(height: rowHeight, child: rowWidget)
+                SizedBox(height: progressHeight, child: progressBar)
               else
-                Flexible(child: rowWidget),
-              if (progressBar != null)
-                if (isShort)
-                  SizedBox(height: progressHeight, child: progressBar)
-                else
-                  Expanded(child: progressBar),
-            ],
-          ),
+                Expanded(child: progressBar),
+          ],
         ),
       ),
     );
+    return isCompact ? ClipRect(child: container) : container;
   }
 
-  Widget _buildCompactControlsRow({
+  Widget _buildControlsRow({
     required double rowHeight,
     required bool hasSubtitles,
     required bool isFullScreen,
     required bool scrollable,
     required bool compactHeight,
   }) {
-    final iconSize =
-        compactHeight ? math.min(24.0, math.max(10.0, rowHeight * 0.7)) : 24.0;
+    final double? iconSize =
+        compactHeight ? math.min(24.0, math.max(10.0, rowHeight * 0.7)) : null;
     final iconBtnSize =
         compactHeight ? math.min(48.0, math.max(16.0, rowHeight)) : 48.0;
     final iconConstraints = compactHeight
@@ -358,41 +234,45 @@ class DesktopVideoBottomBar extends StatelessWidget {
             duration: latestValue.duration,
             fontSize: compactHeight && rowHeight < 24 ? 10.0 : 14.0,
           );
-    final labelWidget = (!chewieController.isLive && !scrollable)
-        ? Expanded(
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: Alignment.centerLeft,
-                child: label,
-              ),
-            ),
+    final labelWidget = scrollable
+        ? FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: label,
           )
-        : (compactHeight && rowHeight < 20
-            ? FittedBox(fit: BoxFit.scaleDown, child: label)
-            : (chewieController.isLive && !scrollable
-                ? Expanded(child: label)
-                : label));
+        : Expanded(child: ScaleDownBox(child: label));
 
     return Row(
       mainAxisSize: scrollable ? MainAxisSize.min : MainAxisSize.max,
       children: <Widget>[
-        _PlayPauseButton(
-          barHeight: rowHeight,
-          isPlaying: latestValue.isPlaying,
+        _BarActionButton(
           onTap: onPlayPause,
-          compact: compactHeight,
-          iconSize: iconSize,
+          height: rowHeight,
+          color: Colors.transparent,
+          margin: compactHeight
+              ? const EdgeInsets.only(left: 4.0, right: 2.0)
+              : const EdgeInsets.only(left: 8.0, right: 4.0),
+          padding: compactHeight
+              ? const EdgeInsets.symmetric(horizontal: 6.0)
+              : const EdgeInsets.symmetric(horizontal: 12.0),
+          child: AnimatedPlayPause(
+            playing: latestValue.isPlaying,
+            color: Colors.white,
+            size: iconSize,
+          ),
         ),
         if (chewieController.allowMuting)
-          _MuteButton(
-            barHeight: rowHeight,
-            hideStuff: hideStuff,
-            isMuted: latestValue.volume == 0,
+          _BarActionButton(
             onTap: onToggleMute,
-            compact: compactHeight,
-            iconSize: iconSize,
+            height: rowHeight,
+            fadeWhenHidden: hideStuff,
+            clipRect: true,
+            padding: EdgeInsets.only(right: compactHeight ? 8.0 : 15.0),
+            child: Icon(
+              latestValue.volume == 0 ? Icons.volume_off : Icons.volume_up,
+              color: Colors.white,
+              size: iconSize,
+            ),
           ),
         labelWidget,
         if (!scrollable && chewieController.isLive) const Spacer(),
@@ -420,94 +300,67 @@ class DesktopVideoBottomBar extends StatelessWidget {
             ),
           ),
         if (chewieController.allowFullScreen)
-          _ExpandButton(
-            barHeight: rowHeight,
-            hideStuff: hideStuff,
-            isFullScreen: isFullScreen,
+          _BarActionButton(
             onTap: onExpandCollapse,
-            compact: compactHeight,
-            iconSize: iconSize,
+            height: rowHeight + (isFullScreen && !compactHeight ? 15.0 : 0),
+            fadeWhenHidden: hideStuff,
+            margin: EdgeInsets.only(right: compactHeight ? 6.0 : 12.0),
+            padding:
+                EdgeInsets.symmetric(horizontal: compactHeight ? 4.0 : 8.0),
+            child: Center(
+              child: Icon(
+                isFullScreen ? Icons.fullscreen_exit : Icons.fullscreen,
+                color: Colors.white,
+                size: iconSize,
+              ),
+            ),
           ),
       ],
     );
   }
 }
 
-class _PlayPauseButton extends StatelessWidget {
-  final double barHeight;
-  final bool isPlaying;
+class _BarActionButton extends StatelessWidget {
   final VoidCallback onTap;
-  final bool compact;
-  final double? iconSize;
+  final double height;
+  final Color? color;
+  final EdgeInsetsGeometry? margin;
+  final EdgeInsetsGeometry? padding;
+  final bool? fadeWhenHidden;
+  final bool clipRect;
+  final Widget child;
 
-  const _PlayPauseButton({
-    required this.barHeight,
-    required this.isPlaying,
+  const _BarActionButton({
     required this.onTap,
-    this.compact = false,
-    this.iconSize,
+    required this.height,
+    required this.child,
+    this.color,
+    this.margin,
+    this.padding,
+    this.fadeWhenHidden,
+    this.clipRect = false,
   });
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        height: barHeight,
-        color: Colors.transparent,
-        margin: compact
-            ? const EdgeInsets.only(left: 4.0, right: 2.0)
-            : const EdgeInsets.only(left: 8.0, right: 4.0),
-        padding: compact
-            ? const EdgeInsets.only(left: 6.0, right: 6.0)
-            : const EdgeInsets.only(left: 12.0, right: 12.0),
-        child: AnimatedPlayPause(
-          playing: isPlaying,
-          color: Colors.white,
-          size: iconSize,
-        ),
-      ),
+    Widget content = Container(
+      height: height,
+      color: color,
+      margin: margin,
+      padding: padding,
+      child: child,
     );
-  }
-}
-
-class _MuteButton extends StatelessWidget {
-  final double barHeight;
-  final bool hideStuff;
-  final bool isMuted;
-  final VoidCallback onTap;
-  final bool compact;
-  final double? iconSize;
-
-  const _MuteButton({
-    required this.barHeight,
-    required this.hideStuff,
-    required this.isMuted,
-    required this.onTap,
-    this.compact = false,
-    this.iconSize,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: AnimatedOpacity(
-        opacity: hideStuff ? 0.0 : 1.0,
+    if (clipRect) {
+      content = ClipRect(child: content);
+    }
+    if (fadeWhenHidden != null) {
+      content = AnimatedOpacity(
+        opacity: fadeWhenHidden! ? 0.0 : 1.0,
         duration: const Duration(milliseconds: 300),
-        child: ClipRect(
-          child: Container(
-            height: barHeight,
-            padding: EdgeInsets.only(right: compact ? 8.0 : 15.0),
-            child: Icon(
-              isMuted ? Icons.volume_off : Icons.volume_up,
-              color: Colors.white,
-              size: iconSize,
-            ),
-          ),
-        ),
-      ),
-    );
+        child: content,
+      );
+    }
+    return GestureDetector(onTap: onTap, child: content);
   }
 }
 
@@ -527,47 +380,6 @@ class _PositionLabel extends StatelessWidget {
     return Text(
       '${formatDuration(position)} / ${formatDuration(duration)}',
       style: TextStyle(fontSize: fontSize, color: Colors.white),
-    );
-  }
-}
-
-class _ExpandButton extends StatelessWidget {
-  final double barHeight;
-  final bool hideStuff;
-  final bool isFullScreen;
-  final VoidCallback onTap;
-  final bool compact;
-  final double? iconSize;
-
-  const _ExpandButton({
-    required this.barHeight,
-    required this.hideStuff,
-    required this.isFullScreen,
-    required this.onTap,
-    this.compact = false,
-    this.iconSize,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: AnimatedOpacity(
-        opacity: hideStuff ? 0.0 : 1.0,
-        duration: const Duration(milliseconds: 300),
-        child: Container(
-          height: barHeight + (isFullScreen && !compact ? 15.0 : 0),
-          margin: EdgeInsets.only(right: compact ? 6.0 : 12.0),
-          padding: EdgeInsets.symmetric(horizontal: compact ? 4.0 : 8.0),
-          child: Center(
-            child: Icon(
-              isFullScreen ? Icons.fullscreen_exit : Icons.fullscreen,
-              color: Colors.white,
-              size: iconSize,
-            ),
-          ),
-        ),
-      ),
     );
   }
 }

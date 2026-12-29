@@ -1,17 +1,15 @@
-import 'dart:ui';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../providers.dart';
 import '../../spawn_point_data.dart';
+import '../../utils/dialog_route_guards.dart';
 import '../../widgets/app_svg_icon.dart';
+import '../../widgets/responsive_scale_box.dart';
 import 'map_providers.dart';
+import 'map_toolbars.dart';
 
-final Set<Object> _activeSpawnPointSheetContexts = <Object>{};
-
-Object _resolveSpawnSheetLockKey(BuildContext context) =>
-    ModalRoute.of(context) ?? context;
+final _spawnPointSheetLock = RouteContextLock();
 
 Widget _buildSpawnCellLabel(String label, Color color) {
   return FittedBox(
@@ -37,145 +35,134 @@ Future<void> showSpawnPointBottomSheet({
   required int layerId,
   required void Function(Offset ratioPosition, int layerId) onCreateAtSpawn,
   bool isCasual = false,
-}) async {
-  if (!context.mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) {
-    return;
-  }
-  final lockKey = _resolveSpawnSheetLockKey(context);
-  if (!_activeSpawnPointSheetContexts.add(lockKey)) return;
+}) =>
+    _spawnPointSheetLock.run(context, () async {
+      final color = isCT ? Colors.blueAccent : Colors.amber;
+      final teamName = isCT ? "CT" : "T";
+      final label = isCasual ? 'C${spawn.id}' : '${spawn.id}';
+      final title =
+          isCasual ? "$teamName 休闲出生点 $label" : "$teamName 出生点 #$label";
+      final isEditMode = ref.read(isEditModeProvider);
+      final closeGuard = DialogCloseGuard();
 
-  final color = isCT ? Colors.blueAccent : Colors.amber;
-  final teamName = isCT ? "CT" : "T";
-  final label = isCasual ? 'C${spawn.id}' : '${spawn.id}';
-  final title = isCasual ? "$teamName 休闲出生点 $label" : "$teamName 出生点 #$label";
-  final isEditMode = ref.read(isEditModeProvider);
-  var isClosing = false;
-
-  try {
-    await showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: const Color(0xFF1E2126),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (ctx) => SafeArea(
-        top: false,
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Container(
-                    constraints:
-                        const BoxConstraints(minWidth: 32, maxWidth: 96),
-                    height: 32,
-                    padding: const EdgeInsets.symmetric(horizontal: 6),
-                    decoration: BoxDecoration(
-                      color: color.withValues(alpha: 0.3),
-                      borderRadius: BorderRadius.circular(6),
+      await showModalBottomSheet(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: const Color(0xFF1E2126),
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        ),
+        builder: (ctx) => SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      constraints:
+                          const BoxConstraints(minWidth: 32, maxWidth: 96),
+                      height: 32,
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      decoration: BoxDecoration(
+                        color: color.withValues(alpha: 0.3),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Center(
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text(
+                            label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: color,
+                              fontSize: label.length >= 3 ? 12 : 15,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                      ),
                     ),
-                    child: Center(
+                    const SizedBox(width: 12),
+                    Flexible(
                       child: Text(
-                        label,
-                        maxLines: 1,
+                        title,
+                        maxLines: 2,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: color,
-                          fontSize: label.length >= 3 ? 12 : 15,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 18,
                           fontWeight: FontWeight.bold,
                         ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 12),
-                  Flexible(
-                    child: Text(
-                      title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Text(
-                "坐标: (${spawn.x.toStringAsFixed(3)}, ${spawn.y.toStringAsFixed(3)})",
-                style: const TextStyle(color: Colors.grey, fontSize: 12),
-              ),
-              const SizedBox(height: 20),
-              if (isEditMode)
-                SizedBox(
-                  width: double.infinity,
-                  child: ElevatedButton.icon(
-                    onPressed: () {
-                      if (!ctx.mounted ||
-                          isClosing ||
-                          !(ModalRoute.of(ctx)?.isCurrent ?? true)) {
-                        return;
-                      }
-                      isClosing = true;
-                      Navigator.pop(ctx);
-                      onCreateAtSpawn(Offset(spawn.x, spawn.y), layerId);
-                    },
-                    icon: const Icon(Icons.add, size: 20),
-                    label: const Text("在此位置创建道具"),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: color,
-                      foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                    ),
-                  ),
-                )
-              else
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: Colors.grey.withValues(alpha: 0.2),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: const Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      AppSvgIcon(
-                        asset: 'assets/icons/ui_hint.svg',
-                        size: 17,
-                        color: Colors.grey,
-                        semanticsLabel: '提示',
-                      ),
-                      SizedBox(width: 8),
-                      Flexible(
-                        child: Text(
-                          '开启编辑模式可在此位置创建道具',
-                          style: TextStyle(color: Colors.grey, fontSize: 13),
-                          textAlign: TextAlign.center,
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  "坐标: (${spawn.x.toStringAsFixed(3)}, ${spawn.y.toStringAsFixed(3)})",
+                  style: const TextStyle(color: Colors.grey, fontSize: 12),
+                ),
+                const SizedBox(height: 20),
+                if (isEditMode)
+                  SizedBox(
+                    width: double.infinity,
+                    child: ElevatedButton.icon(
+                      onPressed: () {
+                        if (!closeGuard.pop(ctx)) return;
+                        onCreateAtSpawn(Offset(spawn.x, spawn.y), layerId);
+                      },
+                      icon: const Icon(Icons.add, size: 20),
+                      label: const Text("在此位置创建道具"),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: color,
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
                         ),
                       ),
-                    ],
+                    ),
+                  )
+                else
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: Colors.grey.withValues(alpha: 0.2),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: const Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        AppSvgIcon(
+                          asset: 'assets/icons/ui_hint.svg',
+                          size: 17,
+                          color: Colors.grey,
+                          semanticsLabel: '提示',
+                        ),
+                        SizedBox(width: 8),
+                        Flexible(
+                          child: Text(
+                            '开启编辑模式可在此位置创建道具',
+                            style: TextStyle(color: Colors.grey, fontSize: 13),
+                            textAlign: TextAlign.center,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-              const SizedBox(height: 10),
-            ],
+                const SizedBox(height: 10),
+              ],
+            ),
           ),
         ),
-      ),
-    );
-  } finally {
-    _activeSpawnPointSheetContexts.remove(lockKey);
-  }
-}
+      );
+    });
 
 class DesktopSpawnPointCard extends ConsumerWidget {
   final MapSpawnConfig config;
@@ -308,72 +295,29 @@ class DesktopSpawnPointCard extends ConsumerWidget {
   }
 
   Widget _buildTabBody(String activeTab) {
-    if (activeTab == 'CT') {
-      final mainCells = config.ctSpawns
-          .map((s) => _buildDesktopSpawnCell(
-                pointKey: 'ct-${s.id}',
-                label: '${s.id}',
-                color: Colors.blueAccent,
-                outlined: false,
-                onTap: () => onSelectSpawn(s, true, false),
-              ))
-          .toList();
-      final casualCells = (showCasual && config.hasCasualSpawns)
-          ? config.casualCtSpawns
-              .map((s) => _buildDesktopSpawnCell(
-                    pointKey: 'cct-${s.id}',
-                    label: 'C${s.id}',
-                    color: Colors.blueAccent,
-                    outlined: true,
-                    onTap: () => onSelectSpawn(s, true, true),
-                  ))
-              .toList()
-          : const <Widget>[];
-      return Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _buildDesktopSpawnGrid(mainCells),
-          if (casualCells.isNotEmpty) ...[
-            Container(
-              height: 1,
-              margin: const EdgeInsets.symmetric(vertical: 6),
-              color: Colors.white.withValues(alpha: 0.1),
-            ),
-            const Padding(
-              padding: EdgeInsets.only(bottom: 4),
-              child: Text(
-                'CT 休闲',
-                style: TextStyle(
-                  color: Colors.cyanAccent,
-                  fontSize: 10,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
-            _buildDesktopSpawnGrid(casualCells),
-          ],
-        ],
-      );
-    }
-
-    final mainCells = config.tSpawns
+    final isCT = activeTab == 'CT';
+    final teamColor = isCT ? Colors.blueAccent : Colors.amber;
+    final mainSpawns = isCT ? config.ctSpawns : config.tSpawns;
+    final casualSpawns = isCT ? config.casualCtSpawns : config.casualTSpawns;
+    final mainPrefix = isCT ? 'ct' : 't';
+    final casualPrefix = isCT ? 'cct' : 'ct_c';
+    final mainCells = mainSpawns
         .map((s) => _buildDesktopSpawnCell(
-              pointKey: 't-${s.id}',
+              pointKey: '$mainPrefix-${s.id}',
               label: '${s.id}',
-              color: Colors.amber,
+              color: teamColor,
               outlined: false,
-              onTap: () => onSelectSpawn(s, false, false),
+              onTap: () => onSelectSpawn(s, isCT, false),
             ))
         .toList();
     final casualCells = (showCasual && config.hasCasualSpawns)
-        ? config.casualTSpawns
+        ? casualSpawns
             .map((s) => _buildDesktopSpawnCell(
-                  pointKey: 'ct_c-${s.id}',
+                  pointKey: '$casualPrefix-${s.id}',
                   label: 'C${s.id}',
-                  color: Colors.amber,
+                  color: teamColor,
                   outlined: true,
-                  onTap: () => onSelectSpawn(s, false, true),
+                  onTap: () => onSelectSpawn(s, isCT, true),
                 ))
             .toList()
         : const <Widget>[];
@@ -388,12 +332,12 @@ class DesktopSpawnPointCard extends ConsumerWidget {
             margin: const EdgeInsets.symmetric(vertical: 6),
             color: Colors.white.withValues(alpha: 0.1),
           ),
-          const Padding(
-            padding: EdgeInsets.only(bottom: 4),
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
             child: Text(
-              'T 休闲',
+              isCT ? 'CT 休闲' : 'T 休闲',
               style: TextStyle(
-                color: Colors.orangeAccent,
+                color: isCT ? Colors.cyanAccent : Colors.orangeAccent,
                 fontSize: 10,
                 fontWeight: FontWeight.w700,
               ),
@@ -520,9 +464,9 @@ class DesktopSpawnPointCard extends ConsumerWidget {
           if (availableHeight.isFinite && availableHeight <= 0) {
             return const SizedBox.shrink();
           }
-          final textScale = MediaQuery.textScalerOf(context).scale(1.0);
           // 剩余高度不足以容纳固定头部与最小点位区时，切为整卡滚动防止头部溢出
-          final minFixedLayoutHeight = 32.0 + textScale * 36.0 + 16.0;
+          final minFixedLayoutHeight =
+              32.0 + context.effectiveTextScale * 36.0 + 16.0;
           final useWholeScroll = availableHeight.isFinite &&
               availableHeight < minFixedLayoutHeight;
 
@@ -560,106 +504,100 @@ class DesktopSpawnPointCard extends ConsumerWidget {
 
     return ConstrainedBox(
       constraints: BoxConstraints(maxHeight: maxHeight),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(14),
-        child: Container(
-          decoration: BoxDecoration(
-            color: const Color(0xD612151B),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
-          ),
-          child: !isExpanded
-              ? LayoutBuilder(
-                  builder: (context, constraints) {
-                    if (constraints.maxHeight.isFinite &&
-                        constraints.maxHeight <= 0) {
-                      return const SizedBox.shrink();
-                    }
-                    return GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () => onExpandedChanged(true),
-                      child: MouseRegion(
-                        cursor: SystemMouseCursors.click,
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(minWidth: 28),
-                          child: const FittedBox(
-                            fit: BoxFit.scaleDown,
-                            alignment: Alignment.center,
-                            child: Padding(
-                              padding: EdgeInsets.symmetric(
-                                  horizontal: 6, vertical: 10),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(Icons.chevron_left_rounded,
-                                      color: Color(0xFFFF1744), size: 16),
-                                  SizedBox(height: 2),
-                                  Text(
-                                    '出\n生\n点',
-                                    textAlign: TextAlign.center,
-                                    style: TextStyle(
-                                      color: Color(0xFFFF1744),
-                                      fontSize: 10,
-                                      height: 1.25,
-                                      fontWeight: FontWeight.w700,
-                                    ),
+      child: MapCapsuleSurface(
+        radius: 14,
+        useBlur: false,
+        child: !isExpanded
+            ? LayoutBuilder(
+                builder: (context, constraints) {
+                  if (constraints.maxHeight.isFinite &&
+                      constraints.maxHeight <= 0) {
+                    return const SizedBox.shrink();
+                  }
+                  return GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => onExpandedChanged(true),
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.click,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minWidth: 28),
+                        child: const FittedBox(
+                          fit: BoxFit.scaleDown,
+                          alignment: Alignment.center,
+                          child: Padding(
+                            padding: EdgeInsets.symmetric(
+                                horizontal: 6, vertical: 10),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.chevron_left_rounded,
+                                    color: Color(0xFFFF1744), size: 16),
+                                SizedBox(height: 2),
+                                Text(
+                                  '出\n生\n点',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    color: Color(0xFFFF1744),
+                                    fontSize: 10,
+                                    height: 1.25,
+                                    fontWeight: FontWeight.w700,
                                   ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    );
-                  },
-                )
-              : Stack(
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.only(left: 21),
-                      child: SizedBox(
-                        width: 148,
-                        child: buildExpandedContent(context),
-                      ),
-                    ),
-                    Positioned(
-                      left: 0,
-                      top: 0,
-                      bottom: 0,
-                      width: 20,
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: () {
-                          hoveredSpawnKey.value = null;
-                          onExpandedChanged(false);
-                        },
-                        child: const MouseRegion(
-                          cursor: SystemMouseCursors.click,
-                          child: Center(
-                            child: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              child: Icon(
-                                Icons.chevron_right_rounded,
-                                color: Color(0xFFFF1744),
-                                size: 17,
-                              ),
+                                ),
+                              ],
                             ),
                           ),
                         ),
                       ),
                     ),
-                    Positioned(
-                      left: 20,
-                      top: 0,
-                      bottom: 0,
-                      width: 1,
-                      child: ColoredBox(
-                        color: Colors.white.withValues(alpha: 0.1),
+                  );
+                },
+              )
+            : Stack(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(left: 21),
+                    child: SizedBox(
+                      width: 148,
+                      child: buildExpandedContent(context),
+                    ),
+                  ),
+                  Positioned(
+                    left: 0,
+                    top: 0,
+                    bottom: 0,
+                    width: 20,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () {
+                        hoveredSpawnKey.value = null;
+                        onExpandedChanged(false);
+                      },
+                      child: const MouseRegion(
+                        cursor: SystemMouseCursors.click,
+                        child: Center(
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Icon(
+                              Icons.chevron_right_rounded,
+                              color: Color(0xFFFF1744),
+                              size: 17,
+                            ),
+                          ),
+                        ),
                       ),
                     ),
-                  ],
-                ),
-        ),
+                  ),
+                  Positioned(
+                    left: 20,
+                    top: 0,
+                    bottom: 0,
+                    width: 1,
+                    child: ColoredBox(
+                      color: Colors.white.withValues(alpha: 0.1),
+                    ),
+                  ),
+                ],
+              ),
       ),
     );
   }
@@ -787,73 +725,66 @@ class MobileSpawnPointSidebar extends ConsumerWidget {
             maxHeight < minExpandedHeight;
 
         Widget buildExpandedColumn({required bool scrollable}) {
+          List<Widget> buildSpawnGroup({
+            required String label,
+            required Color color,
+            required List<SpawnPoint> spawns,
+            required bool isCT,
+            bool isCasual = false,
+            bool leadingGap = false,
+          }) =>
+              [
+                if (leadingGap) const SizedBox(height: 8),
+                Text(
+                  label,
+                  style: TextStyle(
+                    color: color,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                ...spawns.map(
+                  (spawn) =>
+                      _buildSpawnListItem(spawn, isCT, isCasual: isCasual),
+                ),
+              ];
+
           final listBody = Column(
             mainAxisSize: scrollable ? MainAxisSize.min : MainAxisSize.max,
             children: [
-              const Text(
-                "CT",
-                style: TextStyle(
-                  color: Colors.blueAccent,
-                  fontSize: 10,
-                  fontWeight: FontWeight.w700,
-                ),
+              ...buildSpawnGroup(
+                label: 'CT',
+                color: Colors.blueAccent,
+                spawns: config.ctSpawns,
+                isCT: true,
               ),
-              const SizedBox(height: 4),
-              ...config.ctSpawns.map(
-                (spawn) => _buildSpawnListItem(spawn, true),
-              ),
-              const SizedBox(height: 8),
-              const Text(
-                "T",
-                style: TextStyle(
-                  color: Colors.amber,
-                  fontSize: 10,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 4),
-              ...config.tSpawns.map(
-                (spawn) => _buildSpawnListItem(spawn, false),
+              ...buildSpawnGroup(
+                label: 'T',
+                color: Colors.amber,
+                spawns: config.tSpawns,
+                isCT: false,
+                leadingGap: true,
               ),
               if (showCasual && config.hasCasualSpawns) ...[
-                const SizedBox(height: 8),
-                if (config.casualCtSpawns.isNotEmpty) ...[
-                  const Text(
-                    "CT 休闲",
-                    style: TextStyle(
-                      color: Colors.cyanAccent,
-                      fontSize: 10,
-                      fontWeight: FontWeight.w700,
-                    ),
+                if (config.casualCtSpawns.isNotEmpty)
+                  ...buildSpawnGroup(
+                    label: 'CT 休闲',
+                    color: Colors.cyanAccent,
+                    spawns: config.casualCtSpawns,
+                    isCT: true,
+                    isCasual: true,
+                    leadingGap: true,
                   ),
-                  const SizedBox(height: 4),
-                  ...config.casualCtSpawns.map(
-                    (spawn) => _buildSpawnListItem(
-                      spawn,
-                      true,
-                      isCasual: true,
-                    ),
+                if (config.casualTSpawns.isNotEmpty)
+                  ...buildSpawnGroup(
+                    label: 'T 休闲',
+                    color: Colors.orangeAccent,
+                    spawns: config.casualTSpawns,
+                    isCT: false,
+                    isCasual: true,
+                    leadingGap: true,
                   ),
-                ],
-                if (config.casualTSpawns.isNotEmpty) ...[
-                  if (config.casualCtSpawns.isNotEmpty) const SizedBox(height: 8),
-                  const Text(
-                    "T 休闲",
-                    style: TextStyle(
-                      color: Colors.orangeAccent,
-                      fontSize: 10,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  ...config.casualTSpawns.map(
-                    (spawn) => _buildSpawnListItem(
-                      spawn,
-                      false,
-                      isCasual: true,
-                    ),
-                  ),
-                ],
               ],
             ],
           );
@@ -917,8 +848,8 @@ class MobileSpawnPointSidebar extends ConsumerWidget {
                 children: [
                   ...headerWidgets,
                   Padding(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 6, vertical: 6),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
                     child: listBody,
                   ),
                 ],
@@ -940,53 +871,44 @@ class MobileSpawnPointSidebar extends ConsumerWidget {
           );
         }
 
-        return ClipRRect(
-          borderRadius: BorderRadius.circular(14),
-          child: BackdropFilter(
-            filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-            child: Container(
-              decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: 0.56),
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: () => onExpandedChanged(!isExpanded),
-                    child: SizedBox(
-                      width: 24,
-                      child: Center(
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: Icon(
-                            effectiveExpanded
-                                ? Icons.chevron_right_rounded
-                                : Icons.chevron_left_rounded,
-                            color: const Color(0xFFFF1744),
-                            size: 18,
-                          ),
-                        ),
+        return MapCapsuleSurface(
+          radius: 14,
+          useBlur: true,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => onExpandedChanged(!isExpanded),
+                child: SizedBox(
+                  width: 24,
+                  child: Center(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Icon(
+                        effectiveExpanded
+                            ? Icons.chevron_right_rounded
+                            : Icons.chevron_left_rounded,
+                        color: const Color(0xFFFF1744),
+                        size: 18,
                       ),
                     ),
                   ),
-                  if (effectiveExpanded) ...[
-                    Container(
-                      width: 1,
-                      color: Colors.white.withValues(alpha: 0.1),
-                    ),
-                    SizedBox(
-                      width: 76,
-                      child: buildExpandedColumn(
-                        scrollable: useScrollableExpanded,
-                      ),
-                    ),
-                  ],
-                ],
+                ),
               ),
-            ),
+              if (effectiveExpanded) ...[
+                Container(
+                  width: 1,
+                  color: Colors.white.withValues(alpha: 0.1),
+                ),
+                SizedBox(
+                  width: 76,
+                  child: buildExpandedColumn(
+                    scrollable: useScrollableExpanded,
+                  ),
+                ),
+              ],
+            ],
           ),
         );
       },

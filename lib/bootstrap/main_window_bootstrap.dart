@@ -89,6 +89,9 @@ Future<void> runMainWindow() async {
     ProviderScope(
       overrides: [
         isarProvider.overrideWithValue(isar),
+        showUpperFloorOnLowerProvider.overrideWith(
+          (ref) => globalSettingsService!.getShowUpperFloorOnLower(),
+        ),
       ],
       child: const MainApp(),
     ),
@@ -120,109 +123,39 @@ Future<void> _runStartupMigrations(Isar isar) async {
   }
 
   final tagMigrationSummary = await migrationService.migrateTagUuids();
-  _logTagUuidMigration(tagMigrationSummary);
+  if (tagMigrationSummary.migratedCount > 0) {
+    debugPrint('已为 ${tagMigrationSummary.migratedCount} 个标签补齐 UUID');
+  }
 
   final tagService = TagService(isar);
-  final ensuredSystemTagSummary = await tagService.ensureSystemTagsForAllMaps(
+  final sysSummary = await tagService.ensureSystemTagsForAllMaps(
     cleanupObsoleteSystemTags: true,
   );
-  _logEnsuredSystemTags(ensuredSystemTagSummary);
+  if (sysSummary.addedTags > 0 ||
+      sysSummary.updatedTags > 0 ||
+      sysSummary.removedObsoleteTags > 0) {
+    debugPrint(
+      '已校正系统标签：地图${sysSummary.processedMaps}张，'
+      '新增${sysSummary.addedTags}个，更新${sysSummary.updatedTags}个，'
+      '清理${sysSummary.removedObsoleteTags}个',
+    );
+  }
+  if (sysSummary.keptObsoleteTagsInUse > 0) {
+    debugPrint('检测到${sysSummary.keptObsoleteTagsInUse}个废弃系统标签仍被引用，已跳过清理');
+  }
 
-  final defaultAreaSummary =
+  final areaSummary =
       await tagService.initializeBuiltinAreaMetadataForAllMaps();
-  _logDefaultAreaSummary(defaultAreaSummary);
-}
-
-void _logTagUuidMigration(TagUuidMigrationSummary summary) {
-  if (summary.migratedCount <= 0) return;
-  debugPrint('已为 ${summary.migratedCount} 个标签补齐 UUID');
-  for (final detail in summary.details) {
+  if (areaSummary.addedTags > 0 ||
+      areaSummary.updatedTags > 0 ||
+      areaSummary.addedAreas > 0 ||
+      areaSummary.updatedAreas > 0 ||
+      areaSummary.removedDuplicateAreas > 0) {
     debugPrint(
-      '  标签UUID补齐：地图=${detail.mapName}(id=${detail.mapId})，'
-      '标签=${detail.tagName}(id=${detail.tagId})，'
-      '维度=${detail.dimensionName}，'
-      '系统标签=${detail.isSystem}，'
-      '原因=${detail.reason}',
-    );
-    debugPrint(
-      '  UUID：旧=[${detail.oldUuid.isEmpty ? "空" : detail.oldUuid}] -> '
-      '新=[${detail.newUuid}]',
-    );
-  }
-}
-
-String _summarizeRefs(List<String> refs, {int maxItems = 5}) {
-  if (refs.isEmpty) return '无';
-  final visible = refs.take(maxItems).join('，');
-  if (refs.length <= maxItems) return visible;
-  return '$visible 等${refs.length}项';
-}
-
-void _logEnsuredSystemTags(EnsureSystemTagSummary summary) {
-  if (summary.addedTags > 0 ||
-      summary.updatedTags > 0 ||
-      summary.removedObsoleteTags > 0) {
-    debugPrint(
-      '已校正系统标签：地图${summary.processedMaps}张，'
-      '新增${summary.addedTags}个，'
-      '更新${summary.updatedTags}个，'
-      '清理${summary.removedObsoleteTags}个',
-    );
-  }
-  if (summary.keptObsoleteTagsInUse <= 0) return;
-  debugPrint(
-    '检测到${summary.keptObsoleteTagsInUse}个废弃系统标签仍被引用，已跳过清理',
-  );
-  for (final detail in summary.keptObsoleteTagDetails) {
-    debugPrint(
-      '  来源：地图=${detail.mapName}(id=${detail.mapId})，'
-      '标签=${detail.tagName}(id=${detail.tagId})，'
-      '维度=${detail.dimensionName}，'
-      'UUID=${detail.tagUuid}',
-    );
-    debugPrint(
-      '  引用：道具${detail.grenadeRefs.length}个'
-      ' [${_summarizeRefs(detail.grenadeRefs)}]；'
-      '区域${detail.areaRefs.length}个'
-      ' [${_summarizeRefs(detail.areaRefs)}]',
-    );
-  }
-}
-
-void _logDefaultAreaSummary(DefaultAreaTagReimportSummary summary) {
-  if (summary.addedTags <= 0 &&
-      summary.updatedTags <= 0 &&
-      summary.addedAreas <= 0 &&
-      summary.updatedAreas <= 0 &&
-      summary.removedDuplicateAreas <= 0) {
-    return;
-  }
-  debugPrint(
-    '已初始化默认区域：地图${summary.processedMaps}张，'
-    '区域标签新增${summary.addedTags}个，'
-    '区域标签更新${summary.updatedTags}个，'
-    '区域新增${summary.addedAreas}个，'
-    '区域更新${summary.updatedAreas}个，'
-    '去重${summary.removedDuplicateAreas}个',
-  );
-  for (final detail in summary.addedTagDetails) {
-    debugPrint(
-      '  区域标签新增：地图=${detail.mapName}(id=${detail.mapId})，'
-      '标签=${detail.tagName}，'
-      'UUID=${detail.newTagUuid}，'
-      '颜色=${detail.newColorValue}',
-    );
-  }
-  for (final detail in summary.updatedTagDetails) {
-    debugPrint(
-      '  区域标签更新：地图=${detail.mapName}(id=${detail.mapId})，'
-      '标签=${detail.tagName}(id=${detail.tagId ?? -1})，'
-      '原因=${detail.reasonSummary}',
-    );
-    debugPrint(
-      '  变化：UUID=[${detail.oldTagUuid.isEmpty ? "空" : detail.oldTagUuid}] -> '
-      '[${detail.newTagUuid}]；'
-      '颜色=[${detail.oldColorValue}] -> [${detail.newColorValue}]',
+      '已初始化默认区域：地图${areaSummary.processedMaps}张，'
+      '区域标签新增${areaSummary.addedTags}个，区域标签更新${areaSummary.updatedTags}个，'
+      '区域新增${areaSummary.addedAreas}个，区域更新${areaSummary.updatedAreas}个，'
+      '去重${areaSummary.removedDuplicateAreas}个',
     );
   }
 }

@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_svg/flutter_svg.dart';
 
 import '../models.dart';
+import 'app_svg_icon.dart';
 
 /// 统一的道具类型图标，避免不同页面使用不同图标表现。
 class GrenadeTypeIcon extends StatelessWidget {
@@ -70,11 +70,10 @@ class GrenadeTypeIcon extends StatelessWidget {
     return Center(
       widthFactor: 1,
       heightFactor: 1,
-      child: SvgPicture.asset(
-        assetForType(type),
-        width: size,
-        height: size,
-        colorFilter: ColorFilter.mode(resolvedColor, BlendMode.srcIn),
+      child: AppSvgIcon(
+        asset: assetForType(type),
+        size: size,
+        color: resolvedColor,
         semanticsLabel: _label,
       ),
     );
@@ -99,14 +98,10 @@ class GrenadeFilterIcon extends StatelessWidget {
     if (type != null) {
       return GrenadeTypeIcon(type: type!, size: size, color: color);
     }
-    return SvgPicture.asset(
-      'assets/icons/grenade_all.svg',
-      width: size,
-      height: size,
-      colorFilter: ColorFilter.mode(
-        color ?? IconTheme.of(context).color ?? Colors.grey,
-        BlendMode.srcIn,
-      ),
+    return AppSvgIcon(
+      asset: 'assets/icons/grenade_all.svg',
+      size: size,
+      color: color,
       semanticsLabel: '全部道具类型',
     );
   }

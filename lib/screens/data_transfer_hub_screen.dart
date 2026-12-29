@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../theme/app_design_system.dart';
+import '../utils/dialog_route_guards.dart';
+import '../widgets/responsive_scale_box.dart';
 import 'import_screen.dart';
 import 'lan_sync_screen.dart';
 import 'share_screen.dart';
@@ -38,18 +40,14 @@ class DataTransferHubScreen extends StatefulWidget {
 }
 
 class _DataTransferHubScreenState extends State<DataTransferHubScreen> {
-  bool _isNavigating = false;
+  final RouteContextLock _navLock = RouteContextLock();
 
-  Future<void> _openDestination(Widget destination) async {
-    if (_isNavigating || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
-    _isNavigating = true;
-    try {
+  Future<void> _openDestination(Widget destination) {
+    return _navLock.run(context, () async {
       await Navigator.of(context).push(
         MaterialPageRoute(builder: (_) => destination),
       );
-    } finally {
-      _isNavigating = false;
-    }
+    });
   }
 
   @override
@@ -65,8 +63,8 @@ class _DataTransferHubScreenState extends State<DataTransferHubScreen> {
           final columns = constraints.maxWidth >= 1100
               ? 3
               : (constraints.maxWidth >= 720 ? 2 : 1);
-          final textScale = MediaQuery.textScalerOf(context).scale(1.0);
-          final mainAxisExtent = textScale <= 1.0 ? 180.0 : 180.0 * textScale;
+          final textScale = context.effectiveTextScale;
+          final mainAxisExtent = 180.0 * textScale;
           return GridView.builder(
             padding: AppBreakpoints.isMobile(context)
                 ? AppBreakpoints.withMobileBottomBarClearance(
@@ -158,43 +156,39 @@ class _TransferTileState extends State<_TransferTile> {
                   const SizedBox(height: 12),
                   Expanded(
                     child: LayoutBuilder(
-                      builder: (context, textBox) => Align(
+                      builder: (context, textBox) => ScaleDownBox(
                         alignment: Alignment.bottomLeft,
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          alignment: Alignment.bottomLeft,
-                          child: ConstrainedBox(
-                            constraints: BoxConstraints(
-                              maxWidth: textBox.hasBoundedWidth
-                                  ? textBox.maxWidth
-                                  : double.infinity,
-                            ),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  widget.item.title,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: Theme.of(context)
-                                      .textTheme
-                                      .titleMedium
-                                      ?.copyWith(fontWeight: FontWeight.w700),
-                                ),
-                                const SizedBox(height: 6),
-                                Text(
-                                  widget.item.description,
-                                  maxLines: 3,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: Theme.of(context)
-                                      .textTheme
-                                      .bodySmall
-                                      ?.copyWith(
-                                          color: context.appTheme.mutedText),
-                                ),
-                              ],
-                            ),
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxWidth: textBox.hasBoundedWidth
+                                ? textBox.maxWidth
+                                : double.infinity,
+                          ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                widget.item.title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleMedium
+                                    ?.copyWith(fontWeight: FontWeight.w700),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                widget.item.description,
+                                maxLines: 3,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .bodySmall
+                                    ?.copyWith(
+                                        color: context.appTheme.mutedText),
+                              ),
+                            ],
                           ),
                         ),
                       ),

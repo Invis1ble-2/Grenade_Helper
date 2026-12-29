@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 import 'lan_sync_auth.dart';
+import 'store/lan_sync_store_codec.dart';
 
 /// 同步包上传响应
 class LanSyncTransferResponse {
@@ -147,10 +148,13 @@ class LanSyncCancelToken {
 
 /// 局域网同步 HTTP 客户端
 class LanSyncTransferClient {
-  static const String pairPath = '/v1/pair/request';
-  static const String transferRequestPath = '/v1/transfer/request';
-  static const String transferRequestStatusPath = '/v1/transfer/request_status';
-  static const String transferManifestPath = '/v1/transfer/manifest';
+  static const String pairPath = LanSyncProtocol.pairPath;
+  static const String transferRequestPath = LanSyncProtocol.transferRequestPath;
+  static const String transferRequestStatusPath =
+      LanSyncProtocol.transferRequestStatusPath;
+  static const String transferManifestPath =
+      LanSyncProtocol.transferManifestPath;
+  static const String uploadPath = LanSyncProtocol.uploadPath;
   static const Duration _connectTimeout = Duration(seconds: 10);
   static const Duration _idleTimeout = Duration(seconds: 15);
   static const Duration _controlTimeout = Duration(seconds: 15);
@@ -170,6 +174,16 @@ class LanSyncTransferClient {
     }
   }
 
+  static Future<(int statusCode, String body)> _closeAndReadUtf8Body(
+    HttpClientRequest request, {
+    Duration closeTimeout = _controlTimeout,
+    Duration bodyTimeout = _controlTimeout,
+  }) async {
+    final response = await request.close().timeout(closeTimeout);
+    final body = await utf8.decoder.bind(response).join().timeout(bodyTimeout);
+    return (response.statusCode, body);
+  }
+
   static Future<(int statusCode, String body)> _postJson(
     HttpClient client,
     Uri uri,
@@ -179,9 +193,11 @@ class LanSyncTransferClient {
     final request = await client.postUrl(uri).timeout(timeout);
     request.headers.contentType = ContentType.json;
     request.write(jsonEncode(payload));
-    final response = await request.close().timeout(timeout);
-    final body = await utf8.decoder.bind(response).join().timeout(timeout);
-    return (response.statusCode, body);
+    return _closeAndReadUtf8Body(
+      request,
+      closeTimeout: timeout,
+      bodyTimeout: timeout,
+    );
   }
 
   static List<String> _normalizeStringList(Iterable<Object?> items) {
@@ -191,36 +207,14 @@ class LanSyncTransferClient {
         .toList(growable: false);
   }
 
-  static String? _readStringOrNull(Object? raw) {
-    return raw is String ? raw : null;
-  }
-
-  static String _readTrimmedString(Object? raw, {String fallback = ''}) {
-    return raw is String ? raw.trim() : fallback;
-  }
-
-  static int _readFiniteInt(Object? raw, {int fallback = 0}) {
-    if (raw is int) return raw;
-    if (raw is num && raw.isFinite) return raw.toInt();
-    return fallback;
-  }
-
   static List<String> _readStringListSafe(Object? raw) {
     if (raw is! List) return const [];
     return _normalizeStringList(raw.whereType<String>());
   }
 
-  static Map<String, dynamic> _toStringKeyMap(Object? raw) {
-    if (raw is! Map) return const {};
-    return {
-      for (final entry in raw.entries)
-        if (entry.key is String) entry.key as String: entry.value,
-    };
-  }
-
   static Map<String, dynamic>? _toStringKeyMapOrNull(Object? raw) {
     if (raw is! Map) return null;
-    return _toStringKeyMap(raw);
+    return LanSyncStoreCodec.toStringKeyMap(raw);
   }
 
   static LanSyncTransferRequestResponse _decodeTransferRequestResponse(
@@ -234,13 +228,14 @@ class LanSyncTransferClient {
           ok: (decoded['ok'] == true) && statusCode >= 200 && statusCode < 300,
           statusCode: statusCode,
           body: body,
-          requestId: _readTrimmedString(decoded['requestId']),
-          status: _readTrimmedString(decoded['status']),
-          message: _readStringOrNull(decoded['message']),
-          syncMode: _readTrimmedString(decoded['syncMode']),
-          scopeType: _readTrimmedString(decoded['scopeType']),
+          requestId: LanSyncStoreCodec.readTrimmedString(decoded['requestId']),
+          status: LanSyncStoreCodec.readTrimmedString(decoded['status']),
+          message: LanSyncStoreCodec.readStringOrNull(decoded['message']),
+          syncMode: LanSyncStoreCodec.readTrimmedString(decoded['syncMode']),
+          scopeType: LanSyncStoreCodec.readTrimmedString(decoded['scopeType']),
           scopeMapKeys: _readStringListSafe(decoded['scopeMapKeys']),
-          syncEnvelopeId: _readTrimmedString(decoded['syncEnvelopeId']),
+          syncEnvelopeId:
+              LanSyncStoreCodec.readTrimmedString(decoded['syncEnvelopeId']),
           importSummary: _toStringKeyMapOrNull(decoded['importSummary']),
         );
       }
@@ -281,10 +276,13 @@ class LanSyncTransferClient {
             ok: true,
             statusCode: statusCode,
             body: body,
-            peerId: _readTrimmedString(map['peerId']),
-            sharedSecret: _readTrimmedString(map['sharedSecret']),
-            remoteDeviceId: _readTrimmedString(map['remoteDeviceId']),
-            remoteDeviceName: _readTrimmedString(map['remoteDeviceName']),
+            peerId: LanSyncStoreCodec.readTrimmedString(map['peerId']),
+            sharedSecret:
+                LanSyncStoreCodec.readTrimmedString(map['sharedSecret']),
+            remoteDeviceId:
+                LanSyncStoreCodec.readTrimmedString(map['remoteDeviceId']),
+            remoteDeviceName:
+                LanSyncStoreCodec.readTrimmedString(map['remoteDeviceName']),
           );
         }
       } catch (_) {}
@@ -300,7 +298,7 @@ class LanSyncTransferClient {
     required String host,
     required int port,
     required String filePath,
-    String path = '/v1/transfer/package',
+    String path = uploadPath,
     String? peerId,
     String? sharedSecret,
     String? transferRequestId,
@@ -385,11 +383,12 @@ class LanSyncTransferClient {
           }
         }
 
-        final response = await request.close().timeout(_uploadResponseTimeout);
-        final body =
-            await utf8.decoder.bind(response).join().timeout(_controlTimeout);
+        final (statusCode, body) = await _closeAndReadUtf8Body(
+          request,
+          closeTimeout: _uploadResponseTimeout,
+        );
         return LanSyncTransferResponse(
-          statusCode: response.statusCode,
+          statusCode: statusCode,
           body: body,
         );
       } finally {
@@ -443,13 +442,16 @@ class LanSyncTransferClient {
       if (entry.key is! String || entry.value is! Map) continue;
       final key = (entry.key as String).trim();
       if (key.isEmpty) continue;
-      final value = _toStringKeyMap(entry.value);
-      final digest = _readTrimmedString(value['digest']);
+      final value = LanSyncStoreCodec.toStringKeyMap(entry.value);
+      final digest = LanSyncStoreCodec.readTrimmedString(value['digest']);
       if (digest.isEmpty) continue;
-      final rawMapName = _readStringOrNull(value['mapName']);
+      final rawMapName = LanSyncStoreCodec.readStringOrNull(value['mapName']);
       result[key] = LanSyncRemoteManifestItem(
         digest: digest,
-        updatedAtMs: _readFiniteInt(value['updatedAtMs']),
+        updatedAtMs: LanSyncStoreCodec.readFiniteInt(
+          value['updatedAtMs'],
+          fallback: 0,
+        ),
         mapName: (rawMapName ?? defaultMapName ?? '').trim(),
         meta: _toStringKeyMapOrNull(value['meta']),
       );
@@ -486,21 +488,28 @@ class LanSyncTransferClient {
         final decoded = jsonDecode(body);
         if (decoded is Map) {
           final grenades = <String, LanSyncRemoteManifestItem>{};
-          final grenadesByMap = _toStringKeyMap(decoded['grenadesByMap']);
+          final grenadesByMap =
+              LanSyncStoreCodec.toStringKeyMap(decoded['grenadesByMap']);
           for (final mapEntry in grenadesByMap.entries) {
             grenades.addAll(_decodeManifestItemMap(
               mapEntry.value,
               defaultMapName: mapEntry.key.trim(),
             ));
           }
-          final entities = _toStringKeyMap(decoded['entitiesByType']);
+          final entities =
+              LanSyncStoreCodec.toStringKeyMap(decoded['entitiesByType']);
           return LanSyncRemoteManifestResponse(
             ok: (decoded['ok'] == true) && isOk,
             statusCode: statusCode,
             body: body,
-            manifestSchemaVersion:
-                _readFiniteInt(decoded['manifestSchemaVersion']),
-            generatedAtMs: _readFiniteInt(decoded['generatedAtMs']),
+            manifestSchemaVersion: LanSyncStoreCodec.readFiniteInt(
+              decoded['manifestSchemaVersion'],
+              fallback: 0,
+            ),
+            generatedAtMs: LanSyncStoreCodec.readFiniteInt(
+              decoded['generatedAtMs'],
+              fallback: 0,
+            ),
             grenades: grenades,
             tags: _decodeManifestItemMap(entities['tag']),
             areas: _decodeManifestItemMap(entities['area']),
@@ -533,10 +542,8 @@ class LanSyncTransferClient {
     );
     return _withClient((client) async {
       final request = await client.getUrl(uri).timeout(_controlTimeout);
-      final response = await request.close().timeout(_controlTimeout);
-      final body =
-          await utf8.decoder.bind(response).join().timeout(_controlTimeout);
-      return _decodeTransferRequestResponse(response.statusCode, body);
+      final (statusCode, body) = await _closeAndReadUtf8Body(request);
+      return _decodeTransferRequestResponse(statusCode, body);
     });
   }
 }

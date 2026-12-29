@@ -8,8 +8,10 @@ import '../../data/builtin_maps.dart';
 import '../../models.dart';
 import '../../models/map_area.dart';
 import '../../models/tag.dart';
+import '../favorite_folder_service.dart';
 import '../lan_sync/lan_sync_local_store.dart';
 import '../map_management_service.dart';
+import '../tag/tag_preset_resolver.dart';
 import '../tag_uuid_service.dart';
 import 'data_package_models.dart';
 import 'lan_sync_package_builder.dart';
@@ -217,7 +219,7 @@ class PackagePreviewParser {
               if (raw is! Map) continue;
               final tag =
                   PackageTagData.fromJson(Map<String, dynamic>.from(raw));
-              if (tag.tagUuid.isEmpty) continue;
+              if (tag.tagUuid.isEmpty || tag.name.isEmpty) continue;
               tagsByUuid[tag.tagUuid] = tag;
               final scopedKey = scopedTagUuidKey(tag.mapName, tag.tagUuid);
               final previous = tagsByScopedKey[scopedKey];
@@ -238,12 +240,22 @@ class PackagePreviewParser {
           }
           final favoriteFoldersRaw = decodedMap['favoriteFolders'];
           if (favoriteFoldersRaw is List) {
+            final defaultFolderKey = normalizeFolderNameKey(
+              FavoriteFolderService.defaultFolderName,
+            );
             for (final raw in favoriteFoldersRaw) {
               if (raw is! Map) continue;
               final folder = PackageFavoriteFolderData.fromJson(
                 Map<String, dynamic>.from(raw),
               );
-              if (folder.mapName.isEmpty || folder.nameKey.isEmpty) continue;
+              final folderKey = normalizeFolderNameKey(folder.nameKey);
+              if (folder.mapName.isEmpty ||
+                  folderKey.isEmpty ||
+                  (folderKey != defaultFolderKey &&
+                      normalizeFolderNameKey(folder.name) ==
+                          defaultFolderKey)) {
+                continue;
+              }
               favoriteFolders.add(folder);
             }
           }
@@ -251,12 +263,13 @@ class PackagePreviewParser {
           if (impactGroupsRaw is List) {
             for (final raw in impactGroupsRaw) {
               if (raw is! Map) continue;
-              final group = PackageImpactGroupData.fromJson(
-                Map<String, dynamic>.from(raw),
-              );
-              if (group.mapName.isEmpty ||
-                  group.layerName.isEmpty ||
-                  group.name.isEmpty) {
+              final rawMap = Map<String, dynamic>.from(raw);
+              final rawX = readOptionalJsonDouble(rawMap['impactXRatio']);
+              final rawY = readOptionalJsonDouble(rawMap['impactYRatio']);
+              final rawType = readOptionalJsonInt(rawMap['type']);
+              if (rawX == null || rawY == null || rawType == null) continue;
+              final group = PackageImpactGroupData.fromJson(rawMap);
+              if (!isValidPackageImpactGroup(group)) {
                 continue;
               }
               impactGroups.add(group);
@@ -355,6 +368,10 @@ class PackagePreviewParser {
             final local =
                 await findGameMapByNameIgnoreCase(isar, mapData.mapName);
             if (local != null && isBuiltinAssetMap(local)) continue;
+            if (local == null &&
+                !mapData.layers.any((layer) => layer.name.trim().isNotEmpty)) {
+              continue;
+            }
             filteredMaps.add(mapData);
           }
           maps
@@ -381,23 +398,45 @@ class PackagePreviewParser {
         final grenadesByMap = <String, List<GrenadePreviewItem>>{};
         final displayMapNameByNorm = <String, String>{};
         final seenPreviewUniqueIds = <String>{};
+        final dedupedGrenadesData = <Map<String, dynamic>>[];
+        final indexByUniqueId = <String, int>{};
+        final updatedAtMsByUniqueId = <String, int>{};
 
         for (final rawItem in grenadesData) {
           if (rawItem is! Map) continue;
           final item = Map<String, dynamic>.from(rawItem);
-          final rawMapName = readTrimmedJsonString(item['mapName']);
-          final requestedMapName = rawMapName.isEmpty ? 'Unknown' : rawMapName;
-          final rawLayerName = readTrimmedJsonString(item['layerName']);
-          final layerName = rawLayerName.isEmpty ? 'Default' : rawLayerName;
-          final title = readJsonString(item['title']);
-          final type = readOptionalJsonInt(item['type']) ?? GrenadeType.smoke;
-          final author = readOptionalJsonString(item['author']);
           final rawUniqueId = readTrimmedJsonString(item['uniqueId']);
-          final importedUniqueId = rawUniqueId.isEmpty ? null : rawUniqueId;
-          final xRatio = readOptionalJsonDouble(item['x']) ?? 0.0;
-          final yRatio = readOptionalJsonDouble(item['y']) ?? 0.0;
-          final updatedAtMs = readOptionalJsonInt(item['updatedAt']);
-          final importedUpdatedAt = readSafeDateTimeFromMs(updatedAtMs);
+          if (rawUniqueId.isEmpty) {
+            dedupedGrenadesData.add(item);
+            continue;
+          }
+          final updatedAtMs = readComparableTimestampMs(item['updatedAt']);
+          final prevIdx = indexByUniqueId[rawUniqueId];
+          if (prevIdx == null) {
+            indexByUniqueId[rawUniqueId] = dedupedGrenadesData.length;
+            updatedAtMsByUniqueId[rawUniqueId] = updatedAtMs;
+            dedupedGrenadesData.add(item);
+          } else if (updatedAtMs >= updatedAtMsByUniqueId[rawUniqueId]!) {
+            dedupedGrenadesData[prevIdx] = item;
+            updatedAtMsByUniqueId[rawUniqueId] = updatedAtMs;
+          }
+        }
+
+        for (final item in dedupedGrenadesData) {
+          final lookup = parseImportedGrenadeLookupFields(item);
+          final requestedMapName = lookup.mapName;
+          final layerName = lookup.layerName;
+          final title = lookup.title;
+          final type = normalizeImportedGrenadeType(
+            readOptionalJsonInt(item['type']),
+          );
+          final author = readOptionalJsonString(item['author']);
+          final importedUniqueId = lookup.importedUniqueId;
+          final xRatio = lookup.xRatio;
+          final yRatio = lookup.yRatio;
+          final updatedAtMs = readComparableTimestampMs(item['updatedAt']);
+          final importedUpdatedAt =
+              DateTime.fromMillisecondsSinceEpoch(updatedAtMs);
 
           final map = await findGameMapByNameIgnoreCase(isar, requestedMapName);
           final normMapKey = normalizeMapNameKey(requestedMapName);
@@ -568,12 +607,11 @@ class PackagePreviewParser {
     };
     final previewTagContext = await buildLocalTagContext(isar, tagMapNames);
     final allTags = await isar.tags.where().findAll();
-    final protectedRoleTagsByMapId = <int, List<Tag>>{};
-    for (final tag in allTags) {
-      if (isProtectedBuiltinRoleTag(tag)) {
-        protectedRoleTagsByMapId.putIfAbsent(tag.mapId, () => <Tag>[]).add(tag);
-      }
-    }
+    final indexed = indexLocalTagOwnershipAndRoles(allTags);
+    final protectedRoleTagsByMapId = indexed.protectedRoleTagsByMapId;
+    final tagMapIdsByUuid = indexed.tagMapIdsByUuid;
+    final byMap = <String, int>{};
+    var changedTags = 0;
     final creatableTagsByScopedUuid = <String, PackageTagData>{};
     final creatableTagsByMapAndSemantic = <String, PackageTagData>{};
     final resolvedTagDimensionByScopedKey = <String, int>{};
@@ -601,12 +639,20 @@ class PackagePreviewParser {
       }
       final isTamperingProtectedRole =
           isTamperingProtectedBuiltinRoleTag(localByUuid, tag);
-      final rejectedByNewerLocal =
-          tag.updatedAt < localByUuid.updatedAt.millisecondsSinceEpoch;
+      final contentDifferent = isTagDifferent(localByUuid, tag);
       final willApplyShared = !isTamperingProtectedRole &&
-          !rejectedByNewerLocal &&
           tag.updatedAt > localByUuid.updatedAt.millisecondsSinceEpoch &&
-          isTagDifferent(localByUuid, tag);
+          contentDifferent;
+      if (!isTamperingProtectedRole &&
+          (requiresManualConflictResolution(
+                sharedUpdatedAtMs: tag.updatedAt,
+                localUpdatedAtMs: localByUuid.updatedAt.millisecondsSinceEpoch,
+                contentDifferent: contentDifferent,
+              ) ||
+              willApplyShared)) {
+        changedTags++;
+        _recordMapMetadataChange(byMap, tag.mapName);
+      }
       final finalDim = willApplyShared ? tag.dimension : localByUuid.dimension;
       resolvedTagDimensionByScopedKey[scopedKey] = finalDim;
       finalDimensionByTagId[localByUuid.id] = finalDim;
@@ -639,11 +685,14 @@ class PackagePreviewParser {
     for (final tag in unmatchedTags) {
       final normMap = normalizeMapNameKey(tag.mapName);
       final uuid = tag.tagUuid.trim();
+      final normUuid = normalizeTagUuid(uuid);
       final scopedKey = scopedTagUuidKey(normMap, uuid);
       final normalizedName = TagUuidService.normalizeName(tag.name);
       final map = previewTagContext.mapByName[tag.mapName.trim()];
       if (map == null) {
         if (!creatableMapNames.contains(normMap)) continue;
+        changedTags++;
+        _recordMapMetadataChange(byMap, tag.mapName);
         resolvedTagDimensionByScopedKey[scopedKey] = tag.dimension;
         creatableTagsByScopedUuid[scopedKey] = tag;
         if (normalizedName.isNotEmpty) {
@@ -656,22 +705,28 @@ class PackagePreviewParser {
       final semanticTag = previewTagContext
           .localBySemantic[semanticTagKey(map.id, tag.dimension, tag.name)];
       if (semanticTag != null) {
-        if (isProtectedBuiltinRoleTag(semanticTag)) {
+        if (isProtectedBuiltinRoleTag(semanticTag) ||
+            claimedLocalTagIds.contains(semanticTag.id)) {
           resolvedTagDimensionByScopedKey[scopedKey] =
               finalDimensionByTagId[semanticTag.id] ?? semanticTag.dimension;
           continue;
         }
-        if (claimedLocalTagIds.contains(semanticTag.id)) {
-          resolvedTagDimensionByScopedKey[scopedKey] =
-              finalDimensionByTagId[semanticTag.id] ?? semanticTag.dimension;
-          continue;
-        }
-        final rejectedByNewerLocal =
-            tag.updatedAt < semanticTag.updatedAt.millisecondsSinceEpoch;
-        if (rejectedByNewerLocal) {
-          resolvedTagDimensionByScopedKey[scopedKey] =
-              finalDimensionByTagId[semanticTag.id] ?? semanticTag.dimension;
-          continue;
+        final canAdoptSharedUuid =
+            canAdoptIncomingSharedTagUuid(tagMapIdsByUuid, normUuid, map.id);
+        final contentDiffForCount = isSemanticTagDifferentOrAdoptable(
+          semanticTag,
+          tag,
+          canAdoptSharedUuid: canAdoptSharedUuid,
+        );
+        if (requiresManualConflictResolution(
+              sharedUpdatedAtMs: tag.updatedAt,
+              localUpdatedAtMs: semanticTag.updatedAt.millisecondsSinceEpoch,
+              contentDifferent: contentDiffForCount,
+            ) ||
+            (tag.updatedAt > semanticTag.updatedAt.millisecondsSinceEpoch &&
+                contentDiffForCount)) {
+          changedTags++;
+          _recordMapMetadataChange(byMap, tag.mapName);
         }
         final willApplyShared =
             tag.updatedAt > semanticTag.updatedAt.millisecondsSinceEpoch &&
@@ -693,6 +748,8 @@ class PackagePreviewParser {
         continue;
       }
 
+      changedTags++;
+      _recordMapMetadataChange(byMap, tag.mapName);
       resolvedTagDimensionByScopedKey[scopedKey] = tag.dimension;
       creatableTagsByScopedUuid[scopedKey] = tag;
       if (normalizedName.isNotEmpty) {
@@ -701,18 +758,12 @@ class PackagePreviewParser {
       }
     }
 
-    final byMap = <String, int>{};
-    final changedTags = await _countChangedPreviewTags(
-      tags,
-      byMap,
-      creatableMapNames: creatableMapNames,
-      allTags: allTags,
-      protectedRoleTagsByMapId: protectedRoleTagsByMapId,
-    );
     final changedAreas = await _countChangedPreviewAreas(
       areas,
       tags,
       byMap,
+      tagContext: previewTagContext,
+      simResult: simResult,
       creatableMapNames: creatableMapNames,
       creatableLayersByMap: creatableLayersByMap,
       creatableTagsByScopedUuid: creatableTagsByScopedUuid,
@@ -757,119 +808,12 @@ class PackagePreviewParser {
     byMap[normKey] = (byMap[normKey] ?? 0) + 1;
   }
 
-  Future<int> _countChangedPreviewTags(
-    List<PackageTagData> tags,
-    Map<String, int> byMap, {
-    required Set<String> creatableMapNames,
-    required List<Tag> allTags,
-    required Map<int, List<Tag>> protectedRoleTagsByMapId,
-  }) async {
-    if (tags.isEmpty) return 0;
-    final mapNames =
-        tags.map((e) => e.mapName.trim()).where((e) => e.isNotEmpty).toSet();
-    final context = await buildLocalTagContext(isar, mapNames);
-    final tagMapIdsByUuid = <String, Set<int>>{};
-    for (final tag in allTags) {
-      final uuid = tag.tagUuid.trim();
-      if (uuid.isEmpty) continue;
-      tagMapIdsByUuid.putIfAbsent(uuid, () => <int>{}).add(tag.mapId);
-    }
-    var count = 0;
-    final claimedLocalTagIds = <int>{};
-    final unmatchedTags = <PackageTagData>[];
-    final pendingSlotSyncs = <SimulatedTagSlotUpdate>[];
-    for (final shared in tags) {
-      final sharedUuid = shared.tagUuid.trim();
-      final normMap = normalizeMapNameKey(shared.mapName);
-      if (sharedUuid.isEmpty || normMap.isEmpty) {
-        continue;
-      }
-      final map = context.mapByName[shared.mapName.trim()];
-      final localByUuid =
-          map == null ? null : context.findByMapAndUuid(map.id, sharedUuid);
-      if (map == null || localByUuid == null) {
-        unmatchedTags.add(shared);
-        continue;
-      }
-      if (localByUuid.id != Isar.autoIncrement) {
-        claimedLocalTagIds.add(localByUuid.id);
-      }
-      if (isTamperingProtectedBuiltinRoleTag(localByUuid, shared)) {
-        continue;
-      }
-      final contentDifferent = isTagDifferent(localByUuid, shared);
-      final willUpdate =
-          shared.updatedAt > localByUuid.updatedAt.millisecondsSinceEpoch &&
-              contentDifferent;
-      if (requiresManualConflictResolution(
-            sharedUpdatedAtMs: shared.updatedAt,
-            localUpdatedAtMs: localByUuid.updatedAt.millisecondsSinceEpoch,
-            contentDifferent: contentDifferent,
-          ) ||
-          willUpdate) {
-        count++;
-        _recordMapMetadataChange(byMap, shared.mapName);
-      }
-      if (willUpdate) {
-        pendingSlotSyncs.add((
-          mapId: map.id,
-          localByUuid: localByUuid,
-          shared: shared,
-        ));
-      }
-    }
-    simulateTagSlotSyncAndMerges(context, pendingSlotSyncs);
-
-    for (final shared in unmatchedTags) {
-      final sharedUuid = shared.tagUuid.trim();
-      final normMap = normalizeMapNameKey(shared.mapName);
-      final map = context.mapByName[shared.mapName.trim()];
-      if (map == null) {
-        if (creatableMapNames.contains(normMap)) {
-          count++;
-          _recordMapMetadataChange(byMap, shared.mapName);
-        }
-        continue;
-      }
-      final semanticTag = context.localBySemantic[
-          semanticTagKey(map.id, shared.dimension, shared.name)];
-      if (semanticTag != null) {
-        if (isProtectedBuiltinRoleTag(semanticTag)) continue;
-        if (claimedLocalTagIds.contains(semanticTag.id)) continue;
-        final owners = tagMapIdsByUuid[sharedUuid];
-        final canAdoptSharedUuid =
-            !(owners != null && owners.any((id) => id != map.id));
-        final contentDifferent = isTagDifferent(semanticTag, shared) ||
-            (canAdoptSharedUuid && semanticTag.tagUuid != sharedUuid);
-        if (requiresManualConflictResolution(
-              sharedUpdatedAtMs: shared.updatedAt,
-              localUpdatedAtMs: semanticTag.updatedAt.millisecondsSinceEpoch,
-              contentDifferent: contentDifferent,
-            ) ||
-            (shared.updatedAt > semanticTag.updatedAt.millisecondsSinceEpoch &&
-                contentDifferent)) {
-          count++;
-          _recordMapMetadataChange(byMap, shared.mapName);
-        }
-        continue;
-      }
-      if (findProtectedBuiltinRoleTagForShared(
-            protectedRoleTagsByMapId[map.id] ?? const <Tag>[],
-            shared,
-          ) !=
-          null) {
-        continue;
-      }
-      count++;
-      _recordMapMetadataChange(byMap, shared.mapName);
-    }
-    return count;
-  }
-
   Future<int> _countChangedPreviewAreas(
     List<PackageAreaData> areas,
     List<PackageTagData> tags,
     Map<String, int> byMap, {
+    required LocalTagContext tagContext,
+    required SimulatedTagMergeState simResult,
     required Set<String> creatableMapNames,
     required Map<String, Set<String>> creatableLayersByMap,
     required Map<String, PackageTagData> creatableTagsByScopedUuid,
@@ -878,58 +822,12 @@ class PackagePreviewParser {
     required Map<int, int> finalDimensionByTagId,
   }) async {
     if (areas.isEmpty) return 0;
-    final dedupedShared = <String, PackageAreaData>{};
-    for (final area in areas) {
-      final key =
-          '${scopedTagUuidKey(area.mapName, area.tagUuid)}|${area.layerName.trim().toLowerCase()}';
-      final previous = dedupedShared[key];
-      if (previous == null || area.updatedAt >= previous.updatedAt) {
-        dedupedShared[key] = area;
-      }
-    }
-
+    final dedupedShared = dedupePackageAreasByScopedLayer(areas);
     final sharedTagByScopedKey = <String, PackageTagData>{
       for (final tag in tags) scopedTagUuidKey(tag.mapName, tag.tagUuid): tag,
     };
-    final mapNames = <String>{
-      for (final area in dedupedShared.values)
-        if (area.mapName.trim().isNotEmpty) area.mapName.trim(),
-      for (final tag in tags)
-        if (tag.mapName.trim().isNotEmpty) tag.mapName.trim(),
-    };
-    final tagContext = await buildLocalTagContext(isar, mapNames);
-    final pendingSlotSyncs = <SimulatedTagSlotUpdate>[];
-    for (final shared in tags) {
-      final uuid = shared.tagUuid.trim();
-      final map = tagContext.mapByName[shared.mapName.trim()];
-      if (uuid.isEmpty || map == null) continue;
-      final localByUuid = tagContext.findByMapAndUuid(map.id, uuid);
-      if (localByUuid == null) continue;
-      if (!isTamperingProtectedBuiltinRoleTag(localByUuid, shared) &&
-          shared.updatedAt > localByUuid.updatedAt.millisecondsSinceEpoch &&
-          isTagDifferent(localByUuid, shared)) {
-        pendingSlotSyncs.add((
-          mapId: map.id,
-          localByUuid: localByUuid,
-          shared: shared,
-        ));
-      }
-    }
-    final simResult =
-        simulateTagSlotSyncAndMerges(tagContext, pendingSlotSyncs);
-    final layerIdByMapAndName = <String, int>{};
-    final layerIdByNormMapAndLowerName = <String, int>{};
-    final seenMapIds = <int>{};
-    for (final map in tagContext.mapByName.values) {
-      if (!seenMapIds.add(map.id)) continue;
-      final normMap = normalizeMapNameKey(map.name);
-      await map.layers.load();
-      for (final layer in map.layers) {
-        layerIdByMapAndName['$normMap|${layer.name.trim()}'] = layer.id;
-        layerIdByNormMapAndLowerName[
-            '$normMap|${layer.name.trim().toLowerCase()}'] = layer.id;
-      }
-    }
+    final layerIndex =
+        await PackageLayerIndex.build(tagContext.mapByName.values);
 
     final existingAreasByMapAndTag = <String, List<MapArea>>{};
     final resolvedAreaCandidates = <String,
@@ -944,23 +842,11 @@ class PackagePreviewParser {
       final map = tagContext.mapByName[shared.mapName.trim()];
       final scopedKey = scopedTagUuidKey(shared.mapName, shared.tagUuid);
       final sharedTag = sharedTagByScopedKey[scopedKey];
-      Tag? localTag = map == null
-          ? null
-          : tagContext.findByMapAndUuid(map.id, shared.tagUuid);
-      if (localTag == null && map != null) {
-        if (sharedTag != null) {
-          localTag = tagContext.localBySemantic[
-              semanticTagKey(map.id, sharedTag.dimension, sharedTag.name)];
-        } else if (TagUuidService.normalizeName(shared.name).isNotEmpty) {
-          localTag = tagContext.localBySemantic[
-              semanticTagKey(map.id, TagDimension.area, shared.name)];
-        }
-      }
+      final localTag =
+          resolveLocalTagForSharedArea(tagContext, map, shared, sharedTag);
       final normMap = normalizeMapNameKey(shared.mapName);
-      final trimmedLayer = shared.layerName.trim();
-      final lowerLayer = trimmedLayer.toLowerCase();
-      final layerId = layerIdByMapAndName['$normMap|$trimmedLayer'] ??
-          layerIdByNormMapAndLowerName['$normMap|$lowerLayer'];
+      final lowerLayer = shared.layerName.trim().toLowerCase();
+      final layerId = layerIndex.resolveId(shared.mapName, shared.layerName);
       if (map == null || localTag == null || layerId == null) {
         final mapAvailable = map != null || creatableMapNames.contains(normMap);
         final layerAvailable = layerId != null ||
@@ -995,12 +881,11 @@ class PackagePreviewParser {
       }
       final tripleKey = '${map.id}|${resolvedTag.id}|$layerId';
       final previous = resolvedAreaCandidates[tripleKey];
-      final shouldReplace = previous == null ||
-          shared.updatedAt > previous.shared.updatedAt ||
-          (shared.updatedAt == previous.shared.updatedAt &&
-              shared.tagUuid.trim() == resolvedTag.tagUuid.trim() &&
-              previous.shared.tagUuid.trim() != resolvedTag.tagUuid.trim());
-      if (shouldReplace) {
+      if (shouldPreferSharedAreaCandidate(
+        candidate: shared,
+        previous: previous?.shared,
+        targetTagUuid: resolvedTag.tagUuid,
+      )) {
         resolvedAreaCandidates[tripleKey] = (
           shared: shared,
           map: map,
@@ -1012,34 +897,19 @@ class PackagePreviewParser {
 
     for (final candidate in resolvedAreaCandidates.values) {
       final shared = candidate.shared;
-      final map = candidate.map;
       final resolvedTag = candidate.resolvedTag;
-      final layerId = candidate.layerId;
-      final existing = <MapArea>[];
-      for (final memberTagId in simResult.mergedGroupIds(resolvedTag.id)) {
-        final cacheKey = '${map.id}|$memberTagId';
-        final list = existingAreasByMapAndTag[cacheKey] ??
-            await isar.mapAreas
-                .filter()
-                .mapIdEqualTo(map.id)
-                .tagIdEqualTo(memberTagId)
-                .findAll();
-        existingAreasByMapAndTag[cacheKey] = list;
-        existing.addAll(list);
-      }
-      final sameLayer =
-          existing.where((a) => a.layerId == layerId).toList(growable: false);
-      if (sameLayer.isEmpty) {
+      final target = await findLatestLocalMergedAreaOnLayer(
+        isar,
+        mapId: candidate.map.id,
+        layerId: candidate.layerId,
+        mergedTagIds: simResult.mergedGroupIds(resolvedTag.id),
+        cache: existingAreasByMapAndTag,
+      );
+      if (target == null) {
         count++;
         _recordMapMetadataChange(byMap, shared.mapName);
         continue;
       }
-      sameLayer.sort((a, b) {
-        if (a.updatedAt.isAfter(b.updatedAt)) return -1;
-        if (a.updatedAt.isBefore(b.updatedAt)) return 1;
-        return b.id.compareTo(a.id);
-      });
-      final target = sameLayer.first;
       if (isSharedAreaGeometryEquivalent(target, shared)) {
         continue;
       }
@@ -1064,9 +934,7 @@ class PackagePreviewParser {
     if (favoriteFolders.isEmpty) return 0;
     final sharedByKey = <String, PackageFavoriteFolderData>{};
     for (final folder in favoriteFolders) {
-      final nameKey = folder.nameKey.trim().isEmpty
-          ? normalizeFolderNameKey(folder.name)
-          : normalizeFolderNameKey(folder.nameKey);
+      final nameKey = effectiveFolderNameKey(folder.name, folder.nameKey);
       if (folder.mapName.trim().isEmpty || nameKey.isEmpty) continue;
       final key = favoriteFolderRefKey(
         mapName: folder.mapName,
@@ -1082,19 +950,10 @@ class PackagePreviewParser {
       isar,
       sharedByKey.values.map((e) => e.mapName),
     );
-    final localByMapIdAndNameKey = <String, FavoriteFolder>{};
-    final seenMapIds = <int>{};
-    for (final map in mapByNormName.values) {
-      if (!seenMapIds.add(map.id)) continue;
-      final folders =
-          await isar.favoriteFolders.filter().mapIdEqualTo(map.id).findAll();
-      for (final folder in folders) {
-        final nameKey = folder.nameKey.trim().isEmpty
-            ? normalizeFolderNameKey(folder.name)
-            : normalizeFolderNameKey(folder.nameKey);
-        localByMapIdAndNameKey['${map.id}|$nameKey'] = folder;
-      }
-    }
+    final localByMapIdAndNameKey = await loadLocalFavoriteFoldersByMapAndKey(
+      isar,
+      mapByNormName.values,
+    );
 
     var count = 0;
     for (final entry in sharedByKey.entries) {
@@ -1108,19 +967,19 @@ class PackagePreviewParser {
         }
         continue;
       }
-      final normalizedNameKey = shared.nameKey.trim().isEmpty
-          ? normalizeFolderNameKey(shared.name)
-          : normalizeFolderNameKey(shared.nameKey);
+      final normalizedNameKey =
+          effectiveFolderNameKey(shared.name, shared.nameKey);
       final local = localByMapIdAndNameKey['${map.id}|$normalizedNameKey'];
       if (local == null) {
         count++;
         _recordMapMetadataChange(byMap, shared.mapName);
         continue;
       }
-      final nextName = shared.name.isEmpty ? local.name : shared.name;
-      final contentDifferent = local.name != nextName ||
-          local.nameKey != normalizedNameKey ||
-          local.sortOrder != shared.sortOrder;
+      final contentDifferent = isFavoriteFolderContentDifferent(
+        local,
+        shared,
+        normalizedNameKey,
+      );
       if (contentDifferent &&
           shouldApplyIncomingUpdate(
             sharedUpdatedAtMs: shared.updatedAt,
@@ -1161,55 +1020,22 @@ class PackagePreviewParser {
       isar,
       sharedByKey.values.map((e) => e.mapName),
     );
-    final layerByMapAndName = <String, MapLayer>{};
-    final layerByNormMapAndLowerName = <String, MapLayer>{};
-    for (final map in mapByNormName.values) {
-      final normMap = normalizeMapNameKey(map.name);
-      await map.layers.load();
-      for (final layer in map.layers) {
-        layerByMapAndName['$normMap|${layer.name.trim()}'] = layer;
-        layerByNormMapAndLowerName[
-            '$normMap|${layer.name.trim().toLowerCase()}'] = layer;
-      }
-    }
-
-    MapLayer? resolveLayer(String mapName, String layerName) {
-      final normMap = normalizeMapNameKey(mapName);
-      final trimmedLayer = layerName.trim();
-      return layerByMapAndName['$normMap|$trimmedLayer'] ??
-          layerByNormMapAndLowerName['$normMap|${trimmedLayer.toLowerCase()}'];
-    }
-
-    final localBySemanticKey = <String, ImpactGroup>{};
-    final neededLayerIds = <int>{};
-    for (final shared in sharedByKey.values) {
-      final layer = resolveLayer(shared.mapName, shared.layerName);
-      if (layer != null) neededLayerIds.add(layer.id);
-    }
-    for (final layerId in neededLayerIds) {
-      final groups =
-          await isar.impactGroups.filter().layerIdEqualTo(layerId).findAll();
-      final layer = await isar.mapLayers.get(layerId);
-      if (layer == null) continue;
-      await layer.map.load();
-      final map = layer.map.value;
-      if (map == null) continue;
-      for (final group in groups) {
-        final key = impactGroupSemanticKey(
-          mapName: map.name,
-          layerName: layer.name,
-          type: group.type,
-          name: group.name,
-          impactXRatio: group.impactXRatio,
-          impactYRatio: group.impactYRatio,
-        );
-        localBySemanticKey[key] = group;
-      }
-    }
+    final layerIndex = await PackageLayerIndex.build(mapByNormName.values);
+    final neededLayerIds = <int>{
+      for (final shared in sharedByKey.values)
+        if (layerIndex.resolveId(shared.mapName, shared.layerName)
+            case final layerId?)
+          layerId,
+    };
+    final localBySemanticKey = await loadLocalImpactGroupsBySemanticKey(
+      isar,
+      neededLayerIds,
+    );
 
     var count = 0;
     for (final entry in sharedByKey.entries) {
-      final layer = resolveLayer(entry.value.mapName, entry.value.layerName);
+      final layer =
+          layerIndex.resolve(entry.value.mapName, entry.value.layerName);
       if (layer == null) {
         final normMap = normalizeMapNameKey(entry.value.mapName);
         final lowerLayerName = entry.value.layerName.trim().toLowerCase();
@@ -1232,9 +1058,7 @@ class PackagePreviewParser {
         continue;
       }
       final shared = entry.value;
-      final contentDifferent = local.name != shared.name ||
-          local.impactXRatio != shared.impactXRatio ||
-          local.impactYRatio != shared.impactYRatio;
+      final contentDifferent = isImpactGroupContentDifferent(local, shared);
       if (contentDifferent &&
           shouldApplyIncomingUpdate(
             sharedUpdatedAtMs: shared.updatedAt,

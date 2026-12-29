@@ -8,6 +8,9 @@ import '../models/grenade_tag.dart';
 import '../models/tag.dart';
 import '../services/tag/system_tag_ensurer.dart';
 import '../services/tag_service.dart';
+import '../utils/async_serial_locks.dart';
+import '../utils/dialog_route_guards.dart';
+import '../utils/isar_lifecycle_guards.dart';
 import 'tag_editor/tag_editor_widgets.dart';
 import 'tag_editor/tag_role_helpers.dart';
 
@@ -50,8 +53,8 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
   Set<int> _selectedTagIds = {};
   bool _isLoading = true;
   bool _showAllTags = false;
-  bool _isQuickCreatingTag = false;
-  Future<void>? _activeWrite;
+  final RouteContextLock _quickTagLock = RouteContextLock();
+  final SerialActionQueue _writeQueue = SerialActionQueue();
   int _loadGeneration = 0;
   int _loadDataCounter = 0;
   StreamSubscription<void>? _tagsWatchSub;
@@ -75,33 +78,26 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
     final grenadeTagsSub = _grenadeTagsWatchSub;
     _tagsWatchSub = null;
     _grenadeTagsWatchSub = null;
-    if (tagsSub == null && grenadeTagsSub == null) return;
-    // 在根 Zone 取消监听，避免 FakeAsync 下阻塞 isar.close()。
-    Zone.root.run(() {
-      if (tagsSub != null) unawaited(tagsSub.cancel().catchError((_) {}));
-      if (grenadeTagsSub != null) {
-        unawaited(grenadeTagsSub.cancel().catchError((_) {}));
-      }
-    });
+    cancelSubscriptionsInRootZone([tagsSub, grenadeTagsSub]);
   }
 
   void _subscribeTagChanges() {
-    final callerZone = Zone.current;
     _cancelTagWatchSubscriptions();
     final isar = widget.tagService.isar;
     if (!isar.isOpen) return;
-    Zone.root.run(() {
-      _tagsWatchSub = isar.tags
-          .filter()
-          .mapIdEqualTo(widget.mapId)
-          .watchLazy()
-          .listen((_) => callerZone.run(_handleWatchedDbChange));
-      _grenadeTagsWatchSub = isar.grenadeTags
+    _tagsWatchSub = watchLazyInRootZone(
+      () => isar.tags.filter().mapIdEqualTo(widget.mapId).watchLazy(),
+      _handleWatchedDbChange,
+      isAlive: () => mounted && widget.tagService.isar.isOpen,
+    );
+    _grenadeTagsWatchSub = watchLazyInRootZone(
+      () => isar.grenadeTags
           .filter()
           .grenadeIdEqualTo(widget.grenadeId)
-          .watchLazy()
-          .listen((_) => callerZone.run(_handleWatchedDbChange));
-    });
+          .watchLazy(),
+      _handleWatchedDbChange,
+      isAlive: () => mounted && widget.tagService.isar.isOpen,
+    );
   }
 
   void _handleWatchedDbChange() {
@@ -128,80 +124,70 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
     }
     // 使此前发起但尚未完成的异步读取失效，避免旧快照覆盖最新写入
     _loadGeneration++;
-    final prev = _activeWrite;
-    late final Future<void> current;
-    Future<void> guardedAction() async {
+    return _writeQueue.run(() async {
       if (!widget.tagService.isar.isOpen) return;
       await action();
-    }
-
-    current = (prev == null
-            ? Future<void>.sync(guardedAction)
-            : prev.catchError((_) {}).then((_) => guardedAction()))
-        .whenComplete(() {
-      if (identical(_activeWrite, current)) {
-        _activeWrite = null;
-      }
     });
-    _activeWrite = current;
-    return current;
   }
 
-  void _showTagActionError(String prefix, Object error) {
+  bool _isTargetAlive(int targetGrenadeId) =>
+      widget.tagService.isar.isOpen && widget.grenadeId == targetGrenadeId;
+
+  void _showTagActionError(
+    String prefix,
+    Object error, {
+    bool prefixStateError = true,
+  }) {
     if (!mounted) return;
     final messenger = ScaffoldMessenger.maybeOf(context);
     if (messenger == null) return;
-    final detail = error is StateError ? error.message : '$error';
+    final text = error is StateError
+        ? (prefixStateError ? '$prefix: ${error.message}' : error.message)
+        : '$prefix: $error';
     messenger.showSnackBar(
-      SnackBar(content: Text('$prefix: $detail'), backgroundColor: Colors.red),
+      SnackBar(content: Text(text), backgroundColor: Colors.red),
     );
   }
 
-  Future<bool> _hasGrenadeTagLink(Isar isar, int grenadeId, int tagId) async {
-    if (!isar.isOpen) return false;
-    return SystemTagEnsurer.runIsarInRootZone(() async {
-      if (!isar.isOpen) return false;
-      try {
-        final link = await isar.grenadeTags
-            .filter()
-            .grenadeIdEqualTo(grenadeId)
-            .and()
-            .tagIdEqualTo(tagId)
-            .findFirst();
-        return link != null;
-      } on IsarError {
-        if (isar.isOpen) rethrow;
-        return false;
-      }
-    });
+  Future<GrenadeTag?> _findGrenadeTagLink(
+          Isar isar, int grenadeId, int tagId) =>
+      isar.grenadeTags
+          .filter()
+          .grenadeIdEqualTo(grenadeId)
+          .and()
+          .tagIdEqualTo(tagId)
+          .findFirst();
+
+  Future<bool> _hasGrenadeTagLink(Isar isar, int grenadeId, int tagId) {
+    return runIsarGuarded(
+      isar,
+      () => runInRootZonePreservingLocks(() async {
+        if (!isar.isOpen) return false;
+        return await _findGrenadeTagLink(isar, grenadeId, tagId) != null;
+      }),
+      onClosed: () => false,
+    );
   }
 
   Future<({bool grenadeExists, bool tagExists, bool linkExists})?>
-      _verifyTagTogglePersisted(Isar isar, int grenadeId, int tagId) async {
-    if (!isar.isOpen) return null;
-    return SystemTagEnsurer.runIsarInRootZone(() async {
-      if (!isar.isOpen) return null;
-      try {
+      _verifyTagTogglePersisted(Isar isar, int grenadeId, int tagId) {
+    return runIsarGuarded(
+      isar,
+      () => runInRootZonePreservingLocks(() async {
+        if (!isar.isOpen) return null;
         final grenade = await isar.grenades.get(grenadeId);
         if (!isar.isOpen) return null;
         final tag = await isar.tags.get(tagId);
         if (!isar.isOpen) return null;
-        final link = await isar.grenadeTags
-            .filter()
-            .grenadeIdEqualTo(grenadeId)
-            .and()
-            .tagIdEqualTo(tagId)
-            .findFirst();
+        final link = await _findGrenadeTagLink(isar, grenadeId, tagId);
         return (
           grenadeExists: grenade != null,
           tagExists: tag != null,
           linkExists: link != null,
         );
-      } on IsarError {
-        if (isar.isOpen) rethrow;
-        return null;
-      }
-    });
+      }),
+      onClosed: () => null,
+    );
   }
 
   Future<void> _loadData({bool showLoading = true}) async {
@@ -219,18 +205,19 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
       setState(() => _isLoading = true);
     }
     try {
-      while (true) {
-        final pendingWrite = _activeWrite;
-        if (pendingWrite == null) break;
+      while (_writeQueue.isBusy) {
+        final pendingWrite = _writeQueue.currentTail;
         try {
           await pendingWrite;
         } catch (_) {}
         if (!mounted || generation != _loadGeneration || !isar.isOpen) return;
+        if (identical(pendingWrite, _writeQueue.currentTail)) break;
       }
       if (!isar.isOpen) return;
-      final snapshot = await SystemTagEnsurer.runIsarInRootZone(() async {
-        if (!isar.isOpen) return null;
-        try {
+      final snapshot = await runIsarGuarded(
+        isar,
+        () => runInRootZonePreservingLocks(() async {
+          if (!isar.isOpen) return null;
           final allTags = await widget.tagService.getAllTags(widget.mapId);
           if (!isar.isOpen) return null;
           final selectedIds =
@@ -242,11 +229,9 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
             selectedIds: selectedIds,
             grenadeTeam: grenade?.team,
           );
-        } on IsarError {
-          if (isar.isOpen) rethrow;
-          return null;
-        }
-      });
+        }),
+        onClosed: () => null,
+      );
       if (snapshot == null ||
           !mounted ||
           generation != _loadGeneration ||
@@ -264,10 +249,6 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
         _selectedTagIds = resolvedSelection;
         _isLoading = false;
       });
-    } on IsarError catch (e) {
-      if (isar.isOpen) {
-        _showTagActionError('加载标签失败', e);
-      }
     } catch (e) {
       if (isar.isOpen) {
         _showTagActionError('加载标签失败', e);
@@ -290,9 +271,7 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
     }
     return _enqueueWrite(() async {
       final isar = widget.tagService.isar;
-      if (!isar.isOpen || widget.grenadeId != targetGrenadeId) {
-        return;
-      }
+      if (!_isTargetAlive(targetGrenadeId)) return;
       try {
         final clickedTeam = roleTagToTeamType(tag);
         if (clickedTeam != null) {
@@ -305,18 +284,13 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
           targetGrenadeId,
           tag.id,
         );
-        if (!isar.isOpen || widget.grenadeId != targetGrenadeId) {
-          return;
-        }
+        if (!_isTargetAlive(targetGrenadeId)) return;
         if (wasSelected) {
-          await widget.tagService
-              .removeTagFromGrenade(targetGrenadeId, tag.id);
+          await widget.tagService.removeTagFromGrenade(targetGrenadeId, tag.id);
         } else {
           await widget.tagService.addTagToGrenade(targetGrenadeId, tag.id);
         }
-        if (!isar.isOpen || widget.grenadeId != targetGrenadeId) {
-          return;
-        }
+        if (!_isTargetAlive(targetGrenadeId)) return;
         final stateAfter = await _verifyTagTogglePersisted(
           isar,
           targetGrenadeId,
@@ -324,40 +298,22 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
         );
         if (stateAfter == null ||
             !stateAfter.grenadeExists ||
-            !isar.isOpen ||
-            widget.grenadeId != targetGrenadeId) {
+            !_isTargetAlive(targetGrenadeId)) {
           return;
         }
-        if (wasSelected) {
-          if (stateAfter.linkExists) return;
-          if (!hadLinkBefore) {
-            _selectedTagIds = Set<int>.from(_selectedTagIds)..remove(tag.id);
-            if (mounted) setState(() {});
-            return;
-          }
-        } else {
-          if (!stateAfter.tagExists || !stateAfter.linkExists) return;
-          if (hadLinkBefore) {
-            _selectedTagIds = Set<int>.from(_selectedTagIds)..add(tag.id);
-            if (mounted) setState(() {});
-            return;
-          }
+        if (wasSelected
+            ? stateAfter.linkExists
+            : (!stateAfter.tagExists || !stateAfter.linkExists)) {
+          return;
         }
         final newSelection = Set<int>.from(_selectedTagIds);
-        if (wasSelected) {
-          newSelection.remove(tag.id);
-        } else {
-          newSelection.add(tag.id);
-        }
-        // 同步内存选中态以支撑连续排队切换，仅组件挂载时触发局部刷新。
+        wasSelected ? newSelection.remove(tag.id) : newSelection.add(tag.id);
         _selectedTagIds = newSelection;
         if (mounted) {
           setState(() {});
         }
-        widget.onTagsChanged?.call();
-      } on IsarError catch (e) {
-        if (widget.tagService.isar.isOpen) {
-          _showTagActionError('切换标签失败', e);
+        if (wasSelected == hadLinkBefore) {
+          widget.onTagsChanged?.call();
         }
       } catch (e) {
         if (widget.tagService.isar.isOpen) {
@@ -373,7 +329,7 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
     int targetGrenadeId,
   ) async {
     final isar = widget.tagService.isar;
-    if (!isar.isOpen || widget.grenadeId != targetGrenadeId) return;
+    if (!_isTargetAlive(targetGrenadeId)) return;
 
     final roleTags = _allTags.where(isRoleTeamTag).toList();
     final isCurrentlySelected = _selectedTagIds.contains(tag.id);
@@ -398,7 +354,7 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
       final outcome = await SystemTagEnsurer.runSerializedForMap(
         isar,
         widget.mapId,
-        () => SystemTagEnsurer.runIsarInRootZone(() async {
+        () => runInRootZonePreservingLocks(() async {
           if (!isar.isOpen) return (applied: false, changed: false);
 
           // 历史脏数据下点击「通用」也需校验库内实际关联，仅在库已一致时跳过写库。
@@ -419,8 +375,8 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
                 ? persistedRoleIds.isEmpty
                 : (persistedRoleIds.length == 1 &&
                     persistedRoleIds.first == targetTagId);
-            final targetTagExists = targetTagId == null ||
-                await isar.tags.get(targetTagId) != null;
+            final targetTagExists =
+                targetTagId == null || await isar.tags.get(targetTagId) != null;
             if (!isar.isOpen) return (applied: false, changed: false);
             if (linksAlreadyClean &&
                 targetTagExists &&
@@ -469,7 +425,10 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
             }
             if (persistedChanged || grenade.team != targetTeam) {
               grenade.team = targetTeam;
-              grenade.updatedAt = now;
+              grenade.updatedAt = resolveMonotonicTimestamp(
+                candidate: now,
+                strictlyAfterMs: [grenade.updatedAt.millisecondsSinceEpoch],
+              );
               grenade.hasLocalEdits = true;
               await isar.grenades.put(grenade);
               persistedChanged = true;
@@ -479,12 +438,11 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
         }),
       );
 
-      if (!outcome.applied ||
-          !isar.isOpen ||
-          widget.grenadeId != targetGrenadeId) {
+      if (!outcome.applied || !_isTargetAlive(targetGrenadeId)) {
         return;
       }
-      final newSelection = Set<int>.from(_selectedTagIds)..removeAll(roleTagIds);
+      final newSelection = Set<int>.from(_selectedTagIds)
+        ..removeAll(roleTagIds);
       if (targetTag != null) {
         newSelection.add(targetTag.id);
       }
@@ -499,88 +457,67 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
         }
         widget.onTagsChanged?.call();
       }
-    } on IsarError {
-      if (widget.tagService.isar.isOpen) rethrow;
+    } on IsarError catch (e) {
+      if (!isClosedIsarError(e, widget.tagService.isar)) rethrow;
     }
   }
 
-  Future<void> _createQuickTag() async {
-    if (_isQuickCreatingTag ||
-        !widget.tagService.isar.isOpen ||
-        !(ModalRoute.of(context)?.isCurrent ?? true)) {
-      return;
-    }
-    _isQuickCreatingTag = true;
-    try {
-      final targetGrenadeId = widget.grenadeId;
-      final targetMapId = widget.mapId;
-      final result = await showDialog<QuickTagDraft>(
-        context: context,
-        builder: (_) => const QuickCreateTagDialog(),
-      );
-      if (result == null ||
-          !widget.tagService.isar.isOpen ||
-          widget.grenadeId != targetGrenadeId) {
-        return;
-      }
-      var wroteQuickTag = false;
-      await _enqueueWrite(() async {
-        if (!widget.tagService.isar.isOpen ||
-            widget.grenadeId != targetGrenadeId) {
-          return;
-        }
+  Future<void> _createQuickTag() {
+    return _quickTagLock.run(
+      context,
+      () async {
         try {
-          final tag = await widget.tagService
-              .createTag(targetMapId, result.name, result.color);
-          if (!widget.tagService.isar.isOpen ||
-              widget.grenadeId != targetGrenadeId) {
-            return;
-          }
-          await widget.tagService.addTagToGrenade(targetGrenadeId, tag.id);
-          if (!widget.tagService.isar.isOpen ||
-              widget.grenadeId != targetGrenadeId) {
-            return;
-          }
-          final verified = await _verifyTagTogglePersisted(
-            widget.tagService.isar,
-            targetGrenadeId,
-            tag.id,
+          final targetGrenadeId = widget.grenadeId;
+          final targetMapId = widget.mapId;
+          final result = await showDialog<QuickTagDraft>(
+            context: context,
+            builder: (_) => const QuickCreateTagDialog(),
           );
-          if (verified == null ||
-              !verified.grenadeExists ||
-              !verified.tagExists ||
-              !verified.linkExists) {
+          if (result == null || !_isTargetAlive(targetGrenadeId)) {
             return;
           }
-          wroteQuickTag = true;
-        } on IsarError {
-          if (widget.tagService.isar.isOpen) rethrow;
+          var wroteQuickTag = false;
+          await _enqueueWrite(() async {
+            if (!_isTargetAlive(targetGrenadeId)) return;
+            try {
+              final tag = await widget.tagService
+                  .createTag(targetMapId, result.name, result.color);
+              if (!_isTargetAlive(targetGrenadeId)) return;
+              await widget.tagService.addTagToGrenade(targetGrenadeId, tag.id);
+              if (!_isTargetAlive(targetGrenadeId)) return;
+              final verified = await _verifyTagTogglePersisted(
+                widget.tagService.isar,
+                targetGrenadeId,
+                tag.id,
+              );
+              if (verified == null ||
+                  !verified.grenadeExists ||
+                  !verified.tagExists ||
+                  !verified.linkExists) {
+                return;
+              }
+              wroteQuickTag = true;
+            } on IsarError catch (e) {
+              if (!isClosedIsarError(e, widget.tagService.isar)) rethrow;
+            }
+          });
+          if (!wroteQuickTag || !_isTargetAlive(targetGrenadeId)) {
+            return;
+          }
+          if (mounted) {
+            await _loadData(showLoading: false);
+          }
+          if (!_isTargetAlive(targetGrenadeId)) return;
+          widget.onTagsChanged?.call();
+        } on IsarError catch (e) {
+          if (!isClosedIsarError(e, widget.tagService.isar)) rethrow;
+        } catch (e) {
+          if (!widget.tagService.isar.isOpen) return;
+          _showTagActionError('创建标签失败', e, prefixStateError: false);
         }
-      });
-      if (!wroteQuickTag ||
-          !widget.tagService.isar.isOpen ||
-          widget.grenadeId != targetGrenadeId) {
-        return;
-      }
-      if (mounted) {
-        await _loadData(showLoading: false);
-      }
-      if (!widget.tagService.isar.isOpen ||
-          widget.grenadeId != targetGrenadeId) {
-        return;
-      }
-      widget.onTagsChanged?.call();
-    } on IsarError {
-      if (widget.tagService.isar.isOpen) rethrow;
-    } catch (e) {
-      if (!mounted || !widget.tagService.isar.isOpen) return;
-      final message = e is StateError ? e.message : '创建标签失败: $e';
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(message), backgroundColor: Colors.red),
-      );
-    } finally {
-      _isQuickCreatingTag = false;
-    }
+      },
+      extraCanOpen: () => widget.tagService.isar.isOpen,
+    );
   }
 
   @override
@@ -659,14 +596,10 @@ class _GrenadeTagEditorState extends State<GrenadeTagEditor> {
                         tag: tag,
                         selected: _selectedTagIds.contains(tag.id),
                         onTap: () {
-                          if (!mounted || !widget.tagService.isar.isOpen) return;
-                          unawaited(
-                            _toggleTag(tag).catchError((Object e, StackTrace _) {
-                              if (widget.tagService.isar.isOpen) {
-                                _showTagActionError('切换标签失败', e);
-                              }
-                            }),
-                          );
+                          if (!mounted || !widget.tagService.isar.isOpen) {
+                            return;
+                          }
+                          unawaited(_toggleTag(tag));
                         },
                       ),
                     )

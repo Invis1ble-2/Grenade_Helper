@@ -110,3 +110,42 @@ class MapIcon extends StatelessWidget {
     );
   }
 }
+
+// 通用地图下拉菜单图标与单行省略标题组件
+class MapDropdownLabel extends StatelessWidget {
+  final String? iconPath;
+  final Widget? leading;
+  final String text;
+  final double? maxTextWidth;
+
+  const MapDropdownLabel({
+    super.key,
+    this.iconPath,
+    this.leading,
+    required this.text,
+    this.maxTextWidth = 220,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final textWidget = Text(
+      text,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+    );
+    return Row(
+      children: [
+        leading ?? MapIcon(path: iconPath ?? '', size: 20),
+        const SizedBox(width: 10),
+        Flexible(
+          child: maxTextWidth == null
+              ? textWidget
+              : ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: maxTextWidth!),
+                  child: textWidget,
+                ),
+        ),
+      ],
+    );
+  }
+}

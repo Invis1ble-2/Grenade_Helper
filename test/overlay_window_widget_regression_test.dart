@@ -3559,8 +3559,7 @@ void main() {
       expect(find.text('投掷点 1/1'), findsOneWidget);
     });
 
-    testWidgets(
-        'bindOverlayClientWhenMounted 等待首帧挂载就绪后再绑定指令并发送 ready，早期指令不丢失',
+    testWidgets('bindOverlayClientWhenMounted 等待首帧挂载就绪后再绑定指令并发送 ready，早期指令不丢失',
         (tester) async {
       tester.view.physicalSize = const Size(1200, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -3861,7 +3860,8 @@ void main() {
 
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
       addTearDown(() {
-        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        tester.binding
+            .handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       });
       expect(tester.binding.framesEnabled, isFalse);
 
@@ -3882,8 +3882,8 @@ void main() {
       await bindFuture;
 
       expect(bindCompleted, isTrue);
-      expect(overlayAppKey.currentState?.overlayWindowKey.currentState,
-          isNotNull);
+      expect(
+          overlayAppKey.currentState?.overlayWindowKey.currentState, isNotNull);
       expect(ipcClient.onCommand, isNotNull);
       expect(sentEvents.where((e) => e['event'] == 'ready').length, 1);
 
@@ -3982,7 +3982,8 @@ void main() {
       expect(titleText.overflow, TextOverflow.ellipsis);
       expect(speedText.maxLines, 1);
       expect(speedText.overflow, TextOverflow.ellipsis);
-      expect(tester.getRect(find.byType(OverlayTitleBar)).right <= 496.0, isTrue);
+      expect(
+          tester.getRect(find.byType(OverlayTitleBar)).right <= 496.0, isTrue);
 
       // 常规短地图名与常规热键在 500px 宽度下应完整显示而不被截断
       await tester.pumpWidget(
@@ -4014,10 +4015,8 @@ void main() {
       expect(find.text('速度:3/5 (-/=)'), findsOneWidget);
     });
 
-    testWidgets('R5-UI-02 OverlayFooter 在 500px 窄窗下长步骤名截断不溢出',
-        (tester) async {
-      const longStepTitle =
-          '这是一个非常非常非常长的投掷步骤名称用于在500像素窄悬浮窗中验证截断不溢出';
+    testWidgets('R5-UI-02 OverlayFooter 在 500px 窄窗下长步骤名截断不溢出', (tester) async {
+      const longStepTitle = '这是一个非常非常非常长的投掷步骤名称用于在500像素窄悬浮窗中验证截断不溢出';
       const longStepGrenade = OverlayGrenadeItem(
         id: 10,
         title: '长步骤测试道具',
@@ -4117,14 +4116,20 @@ void main() {
         );
       }
 
-      await dispatch('start_navigation', {'direction': 'left', 'isRepeat': false});
-      expect(state.activeNavigationDirections, equals({NavigationDirection.left}));
+      await dispatch(
+          'start_navigation', {'direction': 'left', 'isRepeat': false});
+      expect(
+          state.activeNavigationDirections, equals({NavigationDirection.left}));
 
-      await dispatch('start_navigation', {'direction': 'right', 'isRepeat': false});
-      expect(state.activeNavigationDirections, equals({NavigationDirection.right}));
+      await dispatch(
+          'start_navigation', {'direction': 'right', 'isRepeat': false});
+      expect(state.activeNavigationDirections,
+          equals({NavigationDirection.right}));
 
-      await dispatch('start_navigation', {'direction': 'left', 'isRepeat': true});
-      expect(state.activeNavigationDirections, equals({NavigationDirection.right}));
+      await dispatch(
+          'start_navigation', {'direction': 'left', 'isRepeat': true});
+      expect(state.activeNavigationDirections,
+          equals({NavigationDirection.right}));
 
       await dispatch('stop_all_navigation');
       expect(state.activeNavigationDirections, isEmpty);
@@ -4189,7 +4194,8 @@ void main() {
       await tester.pump();
 
       expect(tester.takeException(), isNull);
-      expect(tester.getRect(find.byType(OverlayTitleBar)).right <= 300.0, isTrue);
+      expect(
+          tester.getRect(find.byType(OverlayTitleBar)).right <= 300.0, isTrue);
 
       final mapText = tester.widget<Text>(find.text(longMapName));
       final titleText = tester.widget<Text>(find.text(longGrenadeTitle));
@@ -4264,7 +4270,8 @@ void main() {
       expect(tester.takeException(), isNull);
       expect(find.text('Mirage'), findsOneWidget);
       expect(find.text('速度:3/5 (-/=)'), findsOneWidget);
-      expect(tester.getRect(find.byType(OverlayTitleBar)).right <= 300.0, isTrue);
+      expect(
+          tester.getRect(find.byType(OverlayTitleBar)).right <= 300.0, isTrue);
       await tester.tap(
         find.byWidgetPredicate(
           (w) => w is GrenadeTypeIcon && w.type == GrenadeType.wallbang,
@@ -4275,6 +4282,63 @@ void main() {
       expect(toggledTypes, equals([GrenadeType.wallbang]));
       expect(closeCount, 1);
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('R23-2 OverlayTitleBar 在 300px 与 316px 窄窗高倍字号下为道具标题保留充足可读宽度',
+        (tester) async {
+      const longTitle = '这是一颗非常长的投掷物标题用于在窄宽下验证不被挤没';
+      final hotkeys = _createTestHotkeys();
+      for (final scenario in const [
+        (width: 300.0, textScale: 1.0, minTitleWidth: 55.0),
+        (width: 316.0, textScale: 3.0, minTitleWidth: 55.0),
+        (width: 460.0, textScale: 3.0, minTitleWidth: 75.0),
+      ]) {
+        var closeCount = 0;
+        final toggled = <int>[];
+        await tester.pumpWidget(
+          MaterialApp(
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler: TextScaler.linear(scenario.textScale),
+              ),
+              child: child!,
+            ),
+            home: Scaffold(
+              body: Align(
+                alignment: Alignment.topLeft,
+                child: SizedBox(
+                  width: scenario.width,
+                  child: OverlayTitleBar(
+                    mapName: 'Overpass',
+                    grenadeTitle: longTitle,
+                    navSpeedLevel: 3,
+                    activeFilters: const {GrenadeType.smoke},
+                    hotkeys: hotkeys,
+                    onStartDrag: () {},
+                    onClose: () => closeCount++,
+                    onToggleFilter: toggled.add,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(
+          tester.getSize(find.text(longTitle)).width,
+          greaterThanOrEqualTo(scenario.minTitleWidth),
+        );
+        await tester.tap(
+          find.byWidgetPredicate(
+            (w) => w is GrenadeTypeIcon && w.type == GrenadeType.smoke,
+          ),
+        );
+        await tester.tap(find.byType(OverlayWindowButton));
+        await tester.pump();
+        expect(toggled, [GrenadeType.smoke]);
+        expect(closeCount, 1);
+      }
     });
 
     testWidgets(
@@ -4783,7 +4847,9 @@ void main() {
         expect(widgetsWithDirtyAnchor.whereType<Positioned>().length, 1);
 
         final widgetsWithNanCenter = buildRadarPointWidgets(
-          clusters: const [GrenadeCluster([validGrenade])],
+          clusters: const [
+            GrenadeCluster([validGrenade])
+          ],
           currentGrenade: null,
           isSnapped: false,
           centerX: double.nan,
@@ -5102,10 +5168,8 @@ void main() {
               ],
             );
 
-        final stateA = OverlayStateService()
-          ..applyMapSnapshot(makeSnap('道具A'));
-        final stateB = OverlayStateService()
-          ..applyMapSnapshot(makeSnap('道具B'));
+        final stateA = OverlayStateService()..applyMapSnapshot(makeSnap('道具A'));
+        final stateB = OverlayStateService()..applyMapSnapshot(makeSnap('道具B'));
         addTearDown(() {
           stateA.dispose();
           stateB.dispose();
@@ -5176,7 +5240,8 @@ void main() {
   });
 
   group('R58 OverlayWindow 退场 dispose 与隐藏态尺寸补偿竞态回归', () {
-    testWidgets('R58-3 OverlayWindow 退出全屏期间卸载并 dispose 状态后不触发尺寸补偿', (tester) async {
+    testWidgets('R58-3 OverlayWindow 退出全屏期间卸载并 dispose 状态后不触发尺寸补偿',
+        (tester) async {
       tester.view.physicalSize = const Size(1200, 900);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -5265,7 +5330,8 @@ void main() {
       await tester.pump();
       expect(state.isFullscreenPreviewActive, isTrue);
 
-      final exitFuture = overlayKey.currentState!.toggleMediaFullscreenPreview();
+      final exitFuture =
+          overlayKey.currentState!.toggleMediaFullscreenPreview();
       await restoreBoundsStarted.future.timeout(const Duration(seconds: 2));
 
       // 恢复窗口 bounds 期间修改尺寸并卸载组件、销毁 OverlayStateService
@@ -5300,7 +5366,8 @@ void main() {
         }
         if (call.method == 'setFullScreen') {
           final args = call.arguments;
-          final isFull = args is Map ? args['isFullScreen'] == true : args == true;
+          final isFull =
+              args is Map ? args['isFullScreen'] == true : args == true;
           if (isFull) {
             if (!enterFullscreenStarted.isCompleted) {
               enterFullscreenStarted.complete();
@@ -5385,7 +5452,8 @@ void main() {
       );
       await tester.pump();
 
-      final enterFuture = overlayKey.currentState!.toggleMediaFullscreenPreview();
+      final enterFuture =
+          overlayKey.currentState!.toggleMediaFullscreenPreview();
       await enterFullscreenStarted.future.timeout(const Duration(seconds: 2));
 
       // 保持 mounted 仅将浮窗切为不可见，同时在全屏期间更新尺寸索引
@@ -5403,6 +5471,409 @@ void main() {
       expect(recordedSetSizes.single['height'], 950.0);
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets(
+      'R8-4: OverlayFullscreenPreview 在 900x425 与 800x600 @ 3.0x 下提示栏局部滚动且无溢出',
+      (tester) async {
+        addTearDown(tester.view.reset);
+
+        const validPng = <int>[
+          0x89,
+          0x50,
+          0x4E,
+          0x47,
+          0x0D,
+          0x0A,
+          0x1A,
+          0x0A,
+          0x00,
+          0x00,
+          0x00,
+          0x0D,
+          0x49,
+          0x48,
+          0x44,
+          0x52,
+          0x00,
+          0x00,
+          0x00,
+          0x01,
+          0x00,
+          0x00,
+          0x00,
+          0x01,
+          0x08,
+          0x06,
+          0x00,
+          0x00,
+          0x00,
+          0x1F,
+          0x15,
+          0xC4,
+          0x89,
+          0x00,
+          0x00,
+          0x00,
+          0x0A,
+          0x49,
+          0x44,
+          0x41,
+          0x54,
+          0x78,
+          0x9C,
+          0x63,
+          0x00,
+          0x01,
+          0x00,
+          0x00,
+          0x05,
+          0x00,
+          0x01,
+          0x0D,
+          0x0A,
+          0x2D,
+          0xB4,
+          0x00,
+          0x00,
+          0x00,
+          0x00,
+          0x49,
+          0x45,
+          0x4E,
+          0x44,
+          0xAE,
+          0x42,
+          0x60,
+          0x82,
+        ];
+
+        late Directory tempDir;
+        late File imageFile;
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_r8_4_ovl_');
+          imageFile = File(p.join(tempDir.path, 'step.png'))
+            ..writeAsBytesSync(validPng, flush: true);
+        });
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            if (await tempDir.exists()) {
+              for (var i = 0; i < 10; i++) {
+                try {
+                  await tempDir.delete(recursive: true);
+                  break;
+                } catch (_) {
+                  await Future<void>.delayed(const Duration(milliseconds: 30));
+                }
+              }
+            }
+          });
+        });
+
+        final state = OverlayStateService();
+        addTearDown(state.dispose);
+        state.applyMapSnapshot(
+          OverlayMapSnapshot(
+            mapId: 1,
+            mapName: 'Mirage',
+            layerId: 10,
+            layerAssetPath: '',
+            grenades: [
+              OverlayGrenadeItem(
+                id: 1,
+                title: 'R8极端矮屏全屏预览烟',
+                type: GrenadeType.smoke,
+                xRatio: 0.4,
+                yRatio: 0.4,
+                steps: [
+                  OverlayStepItem(
+                    stepIndex: 0,
+                    title: '对准屋檐参考点',
+                    description: '长步骤描述文本用于验证矮屏与 3.0x 下媒体与描述、提示栏不溢出',
+                    medias: [
+                      OverlayMediaItem(
+                        localPath: imageFile.path,
+                        type: MediaType.image,
+                        sortOrder: 0,
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+
+        final videoKey = GlobalKey<VideoPlayerWidgetState>();
+        final scrollController = ScrollController();
+        addTearDown(scrollController.dispose);
+        final mediaItem = OverlayMediaItem(
+          localPath: imageFile.path,
+          type: MediaType.image,
+          sortOrder: 0,
+        );
+
+        final flutterErrors = <FlutterErrorDetails>[];
+        final prevOnError = FlutterError.onError;
+        FlutterError.onError = (details) {
+          flutterErrors.add(details);
+        };
+        try {
+          for (final viewport in const [Size(900, 425), Size(800, 600)]) {
+            tester.view.physicalSize = viewport;
+            tester.view.devicePixelRatio = 1.0;
+            for (final mediaList in [
+              [mediaItem],
+              [mediaItem, mediaItem],
+            ]) {
+              await tester.pumpWidget(
+                MaterialApp(
+                  builder: (ctx, child) => MediaQuery(
+                    data: MediaQuery.of(ctx).copyWith(
+                      size: viewport,
+                      textScaler: const TextScaler.linear(3.0),
+                    ),
+                    child: child!,
+                  ),
+                  home: Scaffold(
+                    body: SizedBox.expand(
+                      child: OverlayFullscreenPreview(
+                        overlayState: state,
+                        hotkeys: _createTestHotkeys(),
+                        medias: mediaList,
+                        videoPlayerKey: videoKey,
+                        scrollController: scrollController,
+                        onToggleFullscreen: () {},
+                      ),
+                    ),
+                  ),
+                ),
+              );
+              for (var i = 0; i < 20; i++) {
+                await tester.runAsync(
+                  () => Future<void>.delayed(const Duration(milliseconds: 20)),
+                );
+                await tester.pump();
+                if (find.byType(Image).evaluate().length == mediaList.length) {
+                  break;
+                }
+              }
+              await tester.pump(const Duration(milliseconds: 50));
+            }
+          }
+          expect(flutterErrors, isEmpty);
+          expect(tester.takeException(), isNull);
+        } finally {
+          FlutterError.onError = prevOnError;
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          PaintingBinding.instance.imageCache.clear();
+          PaintingBinding.instance.imageCache.clearLiveImages();
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)),
+          );
+        }
+      },
+    );
+
+    testWidgets(
+      'R9-1: OverlayFullscreenPreview 在 320x568 与 900x425 @ 3.0x 下长道具标题单行截断且无溢出',
+      (tester) async {
+        addTearDown(tester.view.reset);
+
+        const validPng = <int>[
+          0x89,
+          0x50,
+          0x4E,
+          0x47,
+          0x0D,
+          0x0A,
+          0x1A,
+          0x0A,
+          0x00,
+          0x00,
+          0x00,
+          0x0D,
+          0x49,
+          0x48,
+          0x44,
+          0x52,
+          0x00,
+          0x00,
+          0x00,
+          0x01,
+          0x00,
+          0x00,
+          0x00,
+          0x01,
+          0x08,
+          0x06,
+          0x00,
+          0x00,
+          0x00,
+          0x1F,
+          0x15,
+          0xC4,
+          0x89,
+          0x00,
+          0x00,
+          0x00,
+          0x0A,
+          0x49,
+          0x44,
+          0x41,
+          0x54,
+          0x78,
+          0x9C,
+          0x63,
+          0x00,
+          0x01,
+          0x00,
+          0x00,
+          0x05,
+          0x00,
+          0x01,
+          0x0D,
+          0x0A,
+          0x2D,
+          0xB4,
+          0x00,
+          0x00,
+          0x00,
+          0x00,
+          0x49,
+          0x45,
+          0x4E,
+          0x44,
+          0xAE,
+          0x42,
+          0x60,
+          0x82,
+        ];
+
+        late Directory tempDir;
+        late File imageFile;
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_r9_1_ovl_title_');
+          imageFile = File(p.join(tempDir.path, 'step.png'))
+            ..writeAsBytesSync(validPng, flush: true);
+        });
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            if (await tempDir.exists()) {
+              for (var i = 0; i < 10; i++) {
+                try {
+                  await tempDir.delete(recursive: true);
+                  break;
+                } catch (_) {
+                  await Future<void>.delayed(const Duration(milliseconds: 30));
+                }
+              }
+            }
+          });
+        });
+
+        const longTitle = '中路VIP超长标题一线跳投烟雾弹参考点位测试';
+        final state = OverlayStateService();
+        addTearDown(state.dispose);
+        state.applyMapSnapshot(
+          OverlayMapSnapshot(
+            mapId: 1,
+            mapName: 'Mirage',
+            layerId: 10,
+            layerAssetPath: '',
+            grenades: [
+              OverlayGrenadeItem(
+                id: 1,
+                title: longTitle,
+                type: GrenadeType.smoke,
+                xRatio: 0.4,
+                yRatio: 0.4,
+                steps: [
+                  OverlayStepItem(
+                    stepIndex: 0,
+                    title: '对准屋檐参考点',
+                    description: '长标题回归验证',
+                    medias: [
+                      OverlayMediaItem(
+                        localPath: imageFile.path,
+                        type: MediaType.image,
+                        sortOrder: 0,
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+
+        final videoKey = GlobalKey<VideoPlayerWidgetState>();
+        final scrollController = ScrollController();
+        addTearDown(scrollController.dispose);
+        final mediaItem = OverlayMediaItem(
+          localPath: imageFile.path,
+          type: MediaType.image,
+          sortOrder: 0,
+        );
+
+        final flutterErrors = <FlutterErrorDetails>[];
+        final prevOnError = FlutterError.onError;
+        FlutterError.onError = (details) {
+          flutterErrors.add(details);
+        };
+        try {
+          for (final viewport in const [Size(320, 568), Size(900, 425)]) {
+            tester.view.physicalSize = viewport;
+            tester.view.devicePixelRatio = 1.0;
+            await tester.pumpWidget(
+              MaterialApp(
+                builder: (ctx, child) => MediaQuery(
+                  data: MediaQuery.of(ctx).copyWith(
+                    size: viewport,
+                    textScaler: const TextScaler.linear(3.0),
+                  ),
+                  child: child!,
+                ),
+                home: Scaffold(
+                  body: SizedBox.expand(
+                    child: OverlayFullscreenPreview(
+                      overlayState: state,
+                      hotkeys: _createTestHotkeys(),
+                      medias: [mediaItem],
+                      videoPlayerKey: videoKey,
+                      scrollController: scrollController,
+                      onToggleFullscreen: () {},
+                    ),
+                  ),
+                ),
+              ),
+            );
+            for (var i = 0; i < 20; i++) {
+              await tester.runAsync(
+                () => Future<void>.delayed(const Duration(milliseconds: 20)),
+              );
+              await tester.pump();
+              if (find.byType(Image).evaluate().isNotEmpty) break;
+            }
+            await tester.pump(const Duration(milliseconds: 50));
+            final titleWidget =
+                tester.widget<Text>(find.textContaining(longTitle).first);
+            expect(titleWidget.maxLines, 1);
+          }
+          expect(flutterErrors, isEmpty);
+          expect(tester.takeException(), isNull);
+        } finally {
+          FlutterError.onError = prevOnError;
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          PaintingBinding.instance.imageCache.clear();
+          PaintingBinding.instance.imageCache.clearLiveImages();
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)),
+          );
+        }
+      },
+    );
   });
 }
 

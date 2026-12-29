@@ -3,6 +3,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 
 import '../../theme/app_design_system.dart';
+import '../../widgets/responsive_scale_box.dart';
 
 // 移动端液态玻璃底部导航栏
 class LiquidGlassNavigationBar extends StatefulWidget {
@@ -27,14 +28,18 @@ class _LiquidGlassNavigationBarState extends State<LiquidGlassNavigationBar> {
   ui.ImageFilter? _barFilter;
   ui.ImageFilter? _indicatorFilter;
 
+  void _ensureFallbackBlurFilters() {
+    _barFilter ??= ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14);
+    _indicatorFilter ??= ui.ImageFilter.blur(sigmaX: 10, sigmaY: 10);
+  }
+
   @override
   void initState() {
     super.initState();
     if (ui.ImageFilter.isShaderFilterSupported) {
       _glassProgram = ui.FragmentProgram.fromAsset('shaders/liquid_glass.frag');
     } else {
-      _barFilter = ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14);
-      _indicatorFilter = ui.ImageFilter.blur(sigmaX: 10, sigmaY: 10);
+      _ensureFallbackBlurFilters();
     }
   }
 
@@ -60,8 +65,7 @@ class _LiquidGlassNavigationBarState extends State<LiquidGlassNavigationBar> {
       future: _glassProgram,
       builder: (context, snapshot) {
         if (snapshot.hasError) {
-          _barFilter ??= ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14);
-          _indicatorFilter ??= ui.ImageFilter.blur(sigmaX: 10, sigmaY: 10);
+          _ensureFallbackBlurFilters();
           return _buildBar(context);
         }
         final program = snapshot.data;
@@ -280,31 +284,28 @@ class _LiquidGlassNavigationItem extends StatelessWidget {
           height: AppBreakpoints.mobileBottomBarHeight,
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-            child: Center(
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(selected ? selectedIcon : icon,
-                        size: 22, color: selected ? primary : muted),
-                    const SizedBox(height: 3),
-                    Text(
-                      label,
-                      maxLines: 1,
-                      softWrap: false,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11,
-                        height: 1,
-                        fontWeight:
-                            selected ? FontWeight.w700 : FontWeight.w500,
-                        color: selected ? primary : muted,
-                      ),
+            child: ScaleDownBox(
+              alignment: Alignment.center,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(selected ? selectedIcon : icon,
+                      size: 22, color: selected ? primary : muted),
+                  const SizedBox(height: 3),
+                  Text(
+                    label,
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11,
+                      height: 1,
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                      color: selected ? primary : muted,
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
             ),
           ),

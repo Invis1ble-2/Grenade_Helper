@@ -3,8 +3,10 @@ import 'dart:async';
 import 'package:isar_community/isar.dart';
 
 import '../models.dart';
+import '../utils/async_serial_locks.dart';
+import '../utils/isar_lifecycle_guards.dart';
+import 'data/package_sync_helpers.dart';
 import 'lan_sync/lan_sync_local_store.dart';
-import 'tag/system_tag_ensurer.dart';
 
 enum FavoriteFolderDeleteStrategy {
   moveToDefault,
@@ -22,116 +24,82 @@ class FolderWithGrenades {
 }
 
 class FavoriteFolderService {
-  static const String defaultFolderName = '默认收藏夹';
-  static final Map<String, Future<void>> _favQueues = {};
-  static final Object _favLockZoneKey = Object();
+  static const String defaultFolderName = kDefaultFavoriteFolderName;
+  static final _favLock = KeyedReentrantLock<String>();
 
   final Isar isar;
 
   const FavoriteFolderService(this.isar);
 
-  static String _buildIsarMapLockKey(Isar isar, int mapId) {
-    try {
-      return '${isar.name}::${isar.directory ?? ''}::$mapId';
-    } catch (_) {
-      return '${identityHashCode(isar)}::$mapId';
-    }
-  }
-
   static Future<T> _runSerializedForMap<T>(
     Isar isar,
     int mapId,
     Future<T> Function() action,
-  ) {
-    final key = _buildIsarMapLockKey(isar, mapId);
-    if (Zone.current[_favLockZoneKey] == key) {
-      return action();
-    }
-    final previous = _favQueues[key] ?? Future<void>.value();
-    final completer = Completer<void>();
-    final ownerZone = Zone.current;
-    _favQueues[key] = completer.future;
+  ) =>
+      _favLock.run(buildIsarLockKey(isar, mapId), action);
 
-    return (() async {
-      try {
-        await previous;
-      } catch (_) {}
-      try {
-        return await runZoned(action, zoneValues: {_favLockZoneKey: key});
-      } finally {
-        if (identical(_favQueues[key], completer.future)) {
-          _favQueues.remove(key);
-        }
-        if (!completer.isCompleted) {
-          ownerZone.run(completer.complete);
-        }
-      }
-    })();
+  Future<T> _runRootZoneGuarded<T>(
+    Future<T> Function() action, {
+    required T Function() onClosed,
+  }) {
+    return runIsarGuarded(
+      isar,
+      () => runInRootZonePreservingLocks(
+        () => isar.isOpen ? action() : Future.value(onClosed()),
+      ),
+      onClosed: onClosed,
+    );
   }
 
-  String normalizeFolderName(String value) => value.trim().toLowerCase();
+  Future<T?> _readRootZoneOrNull<T>(Future<T?> Function() action) =>
+      !isar.isOpen
+          ? Future<T?>.value(null)
+          : runInRootZonePreservingLocks(
+              () => isar.isOpen ? action() : Future<T?>.value(null),
+            );
 
-  String _buildFolderEntityKey(String mapName, String nameKey) =>
-      '${mapName.trim().toLowerCase()}|${normalizeFolderName(nameKey)}';
+  Future<void> _writeTxnInRootZone(Future<void> Function() txn) =>
+      runInRootZonePreservingLocks(() async {
+        if (!isar.isOpen) return;
+        await isar.writeTxn(txn);
+      });
+
+  Future<T> _runSerializedMapGuarded<T>(
+    int mapId,
+    Future<T> Function() action, {
+    required T Function() onClosed,
+  }) {
+    return runIsarGuarded(
+      isar,
+      () => _runSerializedForMap(
+        isar,
+        mapId,
+        () => isar.isOpen ? action() : Future.value(onClosed()),
+      ),
+      onClosed: onClosed,
+    );
+  }
+
+  String normalizeFolderName(String value) => normalizeFolderNameKey(value);
+
+  static int _compareFolders(FavoriteFolder a, FavoriteFolder b) {
+    final byOrder = a.sortOrder.compareTo(b.sortOrder);
+    return byOrder != 0 ? byOrder : a.createdAt.compareTo(b.createdAt);
+  }
 
   // 按毫秒单调递增解析时间戳，避免时钟回调倒退或同毫秒撞毫导致远端误判
   DateTime _nextMonotonicTimestamp({
     DateTime? candidate,
-    Iterable<DateTime?> minDates = const [],
-    Iterable<int?> minMs = const [],
     Iterable<DateTime?> strictlyAfterDates = const [],
     Iterable<int?> strictlyAfterMs = const [],
-  }) {
-    final base = candidate ?? DateTime.now();
-    var targetMs = base.millisecondsSinceEpoch;
-    DateTime? floorDate;
-
-    for (final ms in minMs) {
-      if (ms != null && ms > targetMs) {
-        targetMs = ms;
-        floorDate = null;
-      }
-    }
-    for (final dt in minDates) {
-      if (dt == null) continue;
-      final dtMs = dt.millisecondsSinceEpoch;
-      if (dtMs > targetMs) {
-        targetMs = dtMs;
-        floorDate = dt;
-      } else if (dtMs == targetMs &&
-          (floorDate == null || dt.isAfter(floorDate))) {
-        floorDate = dt;
-      }
-    }
-    for (final ms in strictlyAfterMs) {
-      if (ms != null && ms + 1 > targetMs) {
-        targetMs = ms + 1;
-        floorDate = null;
-      }
-    }
-    for (final dt in strictlyAfterDates) {
-      if (dt == null) continue;
-      final nextMs = dt.millisecondsSinceEpoch + 1;
-      if (nextMs > targetMs) {
-        targetMs = nextMs;
-        floorDate = null;
-      }
-    }
-
-    if (targetMs > base.millisecondsSinceEpoch) {
-      if (floorDate != null && floorDate.millisecondsSinceEpoch == targetMs) {
-        return floorDate;
-      }
-      return DateTime.fromMillisecondsSinceEpoch(
-        targetMs,
-        isUtc: base.isUtc,
+  }) =>
+      resolveMonotonicTimestamp(
+        candidate: candidate,
+        strictlyAfterMs: [
+          ...strictlyAfterMs,
+          for (final dt in strictlyAfterDates) dt?.millisecondsSinceEpoch,
+        ],
       );
-    }
-    if (floorDate != null && base.isBefore(floorDate)) {
-      return floorDate;
-    }
-    return base;
-  }
 
   Future<int?> _loadExistingFolderTombstoneDeletedAtMs({
     required String? mapName,
@@ -140,23 +108,17 @@ class FavoriteFolderService {
     final trimmedMap = (mapName ?? '').trim();
     final normalizedKey = normalizeFolderName(nameKey);
     if (trimmedMap.isEmpty || normalizedKey.isEmpty) return null;
-    final entityKey = _buildFolderEntityKey(trimmedMap, normalizedKey);
-    try {
-      final tombstones = await LanSyncLocalStore().loadEntityTombstones(
-        entityTypes: const [LanSyncEntityTombstoneType.favoriteFolder],
-        entityKeys: [entityKey],
-        mapKeys: [trimmedMap],
-      );
-      int? latestDeletedAt;
-      for (final entry in tombstones.values) {
-        if (latestDeletedAt == null || entry.deletedAt > latestDeletedAt) {
-          latestDeletedAt = entry.deletedAt;
-        }
-      }
-      return latestDeletedAt;
-    } catch (_) {
-      return null;
-    }
+    final entityKey = favoriteFolderRefKey(
+      mapName: trimmedMap,
+      nameKey: normalizedKey,
+    );
+    final maxByKey = await LanSyncLocalStore().loadEntityTombstoneMaxMsByKey(
+      mapName: trimmedMap,
+      entityTypes: const [LanSyncEntityTombstoneType.favoriteFolder],
+      entityKeys: [entityKey],
+    );
+    return maxByKey[
+        '${LanSyncEntityTombstoneType.favoriteFolder}::${entityKey.toLowerCase()}'];
   }
 
   Future<void> _clearFolderTombstone({
@@ -167,7 +129,10 @@ class FavoriteFolderService {
     final trimmedMap = (mapName ?? '').trim();
     final normalizedKey = normalizeFolderName(nameKey);
     if (trimmedMap.isEmpty || normalizedKey.isEmpty) return;
-    final entityKey = _buildFolderEntityKey(trimmedMap, normalizedKey);
+    final entityKey = favoriteFolderRefKey(
+      mapName: trimmedMap,
+      nameKey: normalizedKey,
+    );
     try {
       await LanSyncLocalStore().removeEntityTombstones(
         [
@@ -182,9 +147,11 @@ class FavoriteFolderService {
     } catch (_) {}
   }
 
-  bool isDefaultFolder(FavoriteFolder folder) =>
-      normalizeFolderName(folder.name) ==
-      normalizeFolderName(defaultFolderName);
+  bool isDefaultFolder(FavoriteFolder folder) {
+    final defaultKey = normalizeFolderName(defaultFolderName);
+    return effectiveFolderNameKey(folder.name, folder.nameKey) == defaultKey ||
+        normalizeFolderName(folder.name) == defaultKey;
+  }
 
   FavoriteFolder _buildUnpersistedFolder(
     int mapId,
@@ -202,23 +169,16 @@ class FavoriteFolderService {
     );
   }
 
-  Future<List<FavoriteFolder>> getFoldersByMap(int mapId) async {
-    if (!isar.isOpen) return <FavoriteFolder>[];
-    try {
-      final folders = await SystemTagEnsurer.runIsarInRootZone(
-        () => isar.isOpen
-            ? isar.favoriteFolders.filter().mapIdEqualTo(mapId).findAll()
-            : Future.value(<FavoriteFolder>[]),
-      );
-      folders.sort((a, b) {
-        final byOrder = a.sortOrder.compareTo(b.sortOrder);
-        return byOrder != 0 ? byOrder : a.createdAt.compareTo(b.createdAt);
-      });
-      return folders;
-    } on IsarError {
-      if (isar.isOpen) rethrow;
-      return <FavoriteFolder>[];
-    }
+  Future<List<FavoriteFolder>> getFoldersByMap(int mapId) {
+    return _runRootZoneGuarded(
+      () async {
+        final folders =
+            await isar.favoriteFolders.filter().mapIdEqualTo(mapId).findAll();
+        folders.sort(_compareFolders);
+        return folders;
+      },
+      onClosed: () => <FavoriteFolder>[],
+    );
   }
 
   Future<FavoriteFolder?> _findByNameKeyInTxn(int mapId, String nameKey) async {
@@ -226,77 +186,41 @@ class FavoriteFolderService {
     final folders =
         await isar.favoriteFolders.filter().mapIdEqualTo(mapId).findAll();
     for (final folder in folders) {
-      final effectiveKey = folder.nameKey.trim().isEmpty
-          ? normalizeFolderName(folder.name)
-          : normalizeFolderName(folder.nameKey);
-      if (effectiveKey == normalizedTarget) return folder;
+      if (effectiveFolderNameKey(folder.name, folder.nameKey) ==
+          normalizedTarget) {
+        return folder;
+      }
     }
     return null;
   }
 
-  Future<FavoriteFolder?> _findByNameKey(int mapId, String nameKey) {
-    if (!isar.isOpen) return Future.value(null);
-    return SystemTagEnsurer.runIsarInRootZone(
-      () => isar.isOpen
-          ? _findByNameKeyInTxn(mapId, nameKey)
-          : Future.value(null),
-    );
-  }
+  Future<FavoriteFolder?> _findByNameKey(int mapId, String nameKey) =>
+      _readRootZoneOrNull(() => _findByNameKeyInTxn(mapId, nameKey));
 
-  Future<FavoriteFolder?> getFolderById(int folderId) async {
-    if (!isar.isOpen) return null;
-    try {
-      return await SystemTagEnsurer.runIsarInRootZone(
-        () => isar.isOpen
-            ? isar.favoriteFolders.get(folderId)
-            : Future.value(null),
-      );
-    } on IsarError {
-      if (isar.isOpen) rethrow;
-      return null;
-    }
+  Future<FavoriteFolder?> getFolderById(int folderId) {
+    return _runRootZoneGuarded(
+      () => isar.favoriteFolders.get(folderId),
+      onClosed: () => null,
+    );
   }
 
   Future<FavoriteFolder> getOrCreateDefaultFolder(
     int mapId, {
     DateTime? timestamp,
-  }) async {
-    if (!isar.isOpen) {
-      return _buildUnpersistedFolder(
-        mapId,
-        defaultFolderName,
-        timestamp: timestamp,
-      );
-    }
-    try {
-      return await _runSerializedForMap(isar, mapId, () async {
-        if (!isar.isOpen) {
-          return _buildUnpersistedFolder(
-            mapId,
-            defaultFolderName,
-            timestamp: timestamp,
-          );
-        }
+  }) {
+    FavoriteFolder fallback() =>
+        _buildUnpersistedFolder(mapId, defaultFolderName, timestamp: timestamp);
+    return _runSerializedMapGuarded(
+      mapId,
+      () async {
         final defaultKey = normalizeFolderName(defaultFolderName);
         final existing = await _findByNameKey(mapId, defaultKey);
         if (existing != null) return existing;
-        if (!isar.isOpen) {
-          return _buildUnpersistedFolder(
-            mapId,
-            defaultFolderName,
-            timestamp: timestamp,
-          );
-        }
+        if (!isar.isOpen) return fallback();
         return createFolder(mapId, defaultFolderName, timestamp: timestamp);
-      });
-    } on IsarError {
-      if (isar.isOpen) rethrow;
-      return _buildUnpersistedFolder(
-        mapId,
-        defaultFolderName,
-        timestamp: timestamp,
-      );
-    }
+      },
+      onClosed: fallback,
+    );
   }
 
   ({String displayName, String nameKey}) _validateFolderName(String rawName) {
@@ -326,62 +250,43 @@ class FavoriteFolderService {
     String name, {
     DateTime? timestamp,
   }) async {
-    if (!isar.isOpen) {
-      return _buildUnpersistedFolder(mapId, name, timestamp: timestamp);
-    }
+    FavoriteFolder fallback() =>
+        _buildUnpersistedFolder(mapId, name, timestamp: timestamp);
+    if (!isar.isOpen) return fallback();
     final parsed = _validateFolderName(name);
-    try {
-      return await _runSerializedForMap(isar, mapId, () async {
-        if (!isar.isOpen) {
-          return _buildUnpersistedFolder(mapId, name, timestamp: timestamp);
-        }
-        String? mapName;
-        await SystemTagEnsurer.runIsarInRootZone(() async {
-          if (!isar.isOpen) return;
-          mapName = (await isar.gameMaps.get(mapId))?.name;
-        });
-        if (!isar.isOpen) {
-          return _buildUnpersistedFolder(mapId, name, timestamp: timestamp);
-        }
+    return _runSerializedMapGuarded(
+      mapId,
+      () async {
+        final mapName = await _readRootZoneOrNull(
+            () async => (await isar.gameMaps.get(mapId))?.name);
+        if (!isar.isOpen) return fallback();
         final staleTombstoneDeletedAtMs =
             await _loadExistingFolderTombstoneDeletedAtMs(
           mapName: mapName,
           nameKey: parsed.nameKey,
         );
-        if (!isar.isOpen) {
-          return _buildUnpersistedFolder(mapId, name, timestamp: timestamp);
-        }
+        if (!isar.isOpen) return fallback();
         final now = _nextMonotonicTimestamp(
           candidate: timestamp,
           strictlyAfterMs: [staleTombstoneDeletedAtMs],
         );
         FavoriteFolder? created;
-        await SystemTagEnsurer.runIsarInRootZone(() async {
-          if (!isar.isOpen) return;
-          await isar.writeTxn(() async {
-            await _ensureUniqueNameKeyInTxn(mapId, parsed.nameKey);
-            final existing = await isar.favoriteFolders
-                .filter()
-                .mapIdEqualTo(mapId)
-                .findAll();
-            existing.sort((a, b) {
-              final byOrder = a.sortOrder.compareTo(b.sortOrder);
-              return byOrder != 0
-                  ? byOrder
-                  : a.createdAt.compareTo(b.createdAt);
-            });
-            final sortOrder = existing.isEmpty ? 0 : existing.last.sortOrder + 1;
-            final folder = FavoriteFolder(
-              mapId: mapId,
-              name: parsed.displayName,
-              nameKey: parsed.nameKey,
-              sortOrder: sortOrder,
-              created: now,
-              updated: now,
-            );
-            await isar.favoriteFolders.put(folder);
-            created = folder;
-          });
+        await _writeTxnInRootZone(() async {
+          await _ensureUniqueNameKeyInTxn(mapId, parsed.nameKey);
+          final existing =
+              await isar.favoriteFolders.filter().mapIdEqualTo(mapId).findAll();
+          existing.sort(_compareFolders);
+          final sortOrder = existing.isEmpty ? 0 : existing.last.sortOrder + 1;
+          final folder = FavoriteFolder(
+            mapId: mapId,
+            name: parsed.displayName,
+            nameKey: parsed.nameKey,
+            sortOrder: sortOrder,
+            created: now,
+            updated: now,
+          );
+          await isar.favoriteFolders.put(folder);
+          created = folder;
         });
         if (created != null && isar.isOpen) {
           await _clearFolderTombstone(
@@ -390,71 +295,66 @@ class FavoriteFolderService {
             maxDeletedAtMs: created!.updatedAt.millisecondsSinceEpoch,
           );
         }
-        return created ??
-            _buildUnpersistedFolder(mapId, name, timestamp: timestamp);
-      });
-    } on IsarError {
-      if (isar.isOpen) rethrow;
-      return _buildUnpersistedFolder(mapId, name, timestamp: timestamp);
-    }
+        return created ?? fallback();
+      },
+      onClosed: fallback,
+    );
   }
 
-  Future<void> renameFolder(int folderId, String newName) async {
-    if (!isar.isOpen) return;
-    try {
-      final initial = await getFolderById(folderId);
-      if (initial == null || !isar.isOpen) return;
-      final parsed = _validateFolderName(newName);
+  Future<void> renameFolder(int folderId, String newName) {
+    return runIsarGuarded(
+      isar,
+      () async {
+        final initial = await getFolderById(folderId);
+        if (initial == null || !isar.isOpen) return;
+        final parsed = _validateFolderName(newName);
 
-      await _runSerializedForMap(isar, initial.mapId, () async {
-        if (!isar.isOpen) return;
-        String? initialMapName;
-        String? initialOldNameKey;
-        var shouldProceed = false;
-        await SystemTagEnsurer.runIsarInRootZone(() async {
+        await _runSerializedForMap(isar, initial.mapId, () async {
           if (!isar.isOpen) return;
-          final current = await isar.favoriteFolders.get(folderId);
-          if (current == null) return;
-          if (current.name == parsed.displayName &&
-              current.nameKey == parsed.nameKey) {
-            return;
-          }
-          shouldProceed = true;
-          initialOldNameKey = current.nameKey.trim().isEmpty
-              ? normalizeFolderName(current.name)
-              : normalizeFolderName(current.nameKey);
-          initialMapName = (await isar.gameMaps.get(current.mapId))?.name;
-        });
-        if (!shouldProceed || !isar.isOpen) return;
+          String? initialMapName;
+          String? initialOldNameKey;
+          var shouldProceed = false;
+          await _readRootZoneOrNull(() async {
+            final current = await isar.favoriteFolders.get(folderId);
+            if (current == null ||
+                (current.name == parsed.displayName &&
+                    current.nameKey == parsed.nameKey)) {
+              return null;
+            }
+            shouldProceed = true;
+            initialOldNameKey =
+                effectiveFolderNameKey(current.name, current.nameKey);
+            initialMapName = (await isar.gameMaps.get(current.mapId))?.name;
+            return null;
+          });
+          if (!shouldProceed || !isar.isOpen) return;
 
-        final isInitialCrossKey = initialOldNameKey != null &&
-            initialOldNameKey!.isNotEmpty &&
-            initialOldNameKey != parsed.nameKey;
-        final oldKeyTombstoneDeletedAtMs = isInitialCrossKey
-            ? await _loadExistingFolderTombstoneDeletedAtMs(
-                mapName: initialMapName,
-                nameKey: initialOldNameKey!,
-              )
-            : null;
-        final targetStaleTombstoneDeletedAtMs = isInitialCrossKey
-            ? await _loadExistingFolderTombstoneDeletedAtMs(
-                mapName: initialMapName,
-                nameKey: parsed.nameKey,
-              )
-            : null;
-        if (!isar.isOpen) return;
-
-        final now = DateTime.now();
-        String? tombstoneMapName;
-        String? oldName;
-        String? oldNameKey;
-        int? tombstoneDeletedAtMs;
-        int? nextFolderUpdatedAtMs;
-        var updated = false;
-
-        await SystemTagEnsurer.runIsarInRootZone(() async {
+          final isInitialCrossKey = initialOldNameKey != null &&
+              initialOldNameKey!.isNotEmpty &&
+              initialOldNameKey != parsed.nameKey;
+          final oldKeyTombstoneDeletedAtMs = isInitialCrossKey
+              ? await _loadExistingFolderTombstoneDeletedAtMs(
+                  mapName: initialMapName,
+                  nameKey: initialOldNameKey!,
+                )
+              : null;
+          final targetStaleTombstoneDeletedAtMs = isInitialCrossKey
+              ? await _loadExistingFolderTombstoneDeletedAtMs(
+                  mapName: initialMapName,
+                  nameKey: parsed.nameKey,
+                )
+              : null;
           if (!isar.isOpen) return;
-          await isar.writeTxn(() async {
+
+          final now = DateTime.now();
+          String? tombstoneMapName;
+          String? oldName;
+          String? oldNameKey;
+          int? tombstoneDeletedAtMs;
+          int? nextFolderUpdatedAtMs;
+          var updated = false;
+
+          await _writeTxnInRootZone(() async {
             final folder = await isar.favoriteFolders.get(folderId);
             if (folder == null) return;
             if (folder.name == parsed.displayName &&
@@ -468,9 +368,7 @@ class FavoriteFolderService {
             );
 
             oldName = folder.name;
-            oldNameKey = folder.nameKey.trim().isEmpty
-                ? normalizeFolderName(folder.name)
-                : normalizeFolderName(folder.nameKey);
+            oldNameKey = effectiveFolderNameKey(folder.name, folder.nameKey);
             final map = await isar.gameMaps.get(folder.mapId);
             tombstoneMapName = map?.name;
             final isCrossKeyRename = oldNameKey != null &&
@@ -480,7 +378,10 @@ class FavoriteFolderService {
                 ? _nextMonotonicTimestamp(
                     candidate: now,
                     strictlyAfterDates: [folder.updatedAt],
-                    strictlyAfterMs: [oldKeyTombstoneDeletedAtMs],
+                    strictlyAfterMs: [
+                      oldKeyTombstoneDeletedAtMs,
+                      targetStaleTombstoneDeletedAtMs,
+                    ],
                   )
                 : null;
             final nextFolderUpdatedAt = _nextMonotonicTimestamp(
@@ -515,49 +416,48 @@ class FavoriteFolderService {
             }
             updated = true;
           });
-        });
 
-        if (updated &&
-            tombstoneMapName != null &&
-            oldNameKey != null &&
-            oldNameKey!.isNotEmpty &&
-            oldNameKey != parsed.nameKey) {
-          final entityKey =
-              _buildFolderEntityKey(tombstoneMapName!, oldNameKey!);
-          await LanSyncLocalStore().upsertEntityTombstones([
-            LanSyncEntityTombstoneEntry(
-              entityType: LanSyncEntityTombstoneType.favoriteFolder,
-              entityKey: entityKey,
+          if (updated &&
+              tombstoneMapName != null &&
+              oldNameKey != null &&
+              oldNameKey!.isNotEmpty &&
+              oldNameKey != parsed.nameKey) {
+            final entityKey = favoriteFolderRefKey(
               mapName: tombstoneMapName!,
-              deletedAt: tombstoneDeletedAtMs!,
-              payload: {
-                'name': oldName!,
-                'nameKey': oldNameKey!,
-                'renamedToName': parsed.displayName,
-                'renamedToNameKey': parsed.nameKey,
-              },
-            ),
-          ]);
-          await _clearFolderTombstone(
-            mapName: tombstoneMapName,
-            nameKey: parsed.nameKey,
-            maxDeletedAtMs: nextFolderUpdatedAtMs,
-          );
-        }
-      });
-    } on IsarError {
-      if (isar.isOpen) rethrow;
-    }
-  }
-
-  Future<List<Grenade>> _getFavoriteGrenadesInFolder(int folderId) async {
-    if (!isar.isOpen) return <Grenade>[];
-    return SystemTagEnsurer.runIsarInRootZone(
-      () => isar.isOpen
-          ? isar.grenades.filter().favoriteFolderIdEqualTo(folderId).findAll()
-          : Future.value(<Grenade>[]),
+              nameKey: oldNameKey!,
+            );
+            await LanSyncLocalStore().upsertEntityTombstones([
+              LanSyncEntityTombstoneEntry(
+                entityType: LanSyncEntityTombstoneType.favoriteFolder,
+                entityKey: entityKey,
+                mapName: tombstoneMapName!,
+                deletedAt: tombstoneDeletedAtMs!,
+                payload: {
+                  'name': oldName!,
+                  'nameKey': oldNameKey!,
+                  'renamedToName': parsed.displayName,
+                  'renamedToNameKey': parsed.nameKey,
+                },
+              ),
+            ]);
+            await _clearFolderTombstone(
+              mapName: tombstoneMapName,
+              nameKey: parsed.nameKey,
+              maxDeletedAtMs: nextFolderUpdatedAtMs,
+            );
+          }
+        });
+      },
+      onClosed: () {},
     );
   }
+
+  Future<List<Grenade>> _getFavoriteGrenadesInFolder(int folderId) =>
+      _runRootZoneGuarded(
+        () =>
+            isar.grenades.filter().favoriteFolderIdEqualTo(folderId).findAll(),
+        onClosed: () => <Grenade>[],
+      );
 
   Future<int> _resolveGrenadeMapId(Grenade grenade) async {
     await grenade.layer.load();
@@ -582,55 +482,48 @@ class FavoriteFolderService {
     return layer.map.value?.id;
   }
 
-  Future<List<Grenade>> getMapFavoriteGrenades(int mapId) async {
-    if (!isar.isOpen) return <Grenade>[];
-    try {
-      return await SystemTagEnsurer.runIsarInRootZone(
-        () => isar.isOpen
-            ? isar.grenades
-                .filter()
-                .isFavoriteEqualTo(true)
-                .layer((q) => q.map((m) => m.idEqualTo(mapId)))
-                .findAll()
-            : Future.value(<Grenade>[]),
-      );
-    } on IsarError {
-      if (isar.isOpen) rethrow;
-      return <Grenade>[];
-    }
+  Future<List<Grenade>> getMapFavoriteGrenades(int mapId) {
+    return _runRootZoneGuarded(
+      () => isar.grenades
+          .filter()
+          .isFavoriteEqualTo(true)
+          .layer((q) => q.map((m) => m.idEqualTo(mapId)))
+          .findAll(),
+      onClosed: () => <Grenade>[],
+    );
   }
 
-  Future<List<FolderWithGrenades>> loadMapFavorites(int mapId) async {
-    if (!isar.isOpen) return <FolderWithGrenades>[];
-    try {
-      final folders = await getFoldersByMap(mapId);
-      if (!isar.isOpen) return <FolderWithGrenades>[];
-      final favorites = await getMapFavoriteGrenades(mapId);
-      if (!isar.isOpen) return <FolderWithGrenades>[];
-      final grouped = <int, List<Grenade>>{};
+  Future<List<FolderWithGrenades>> loadMapFavorites(int mapId) {
+    return runIsarGuarded(
+      isar,
+      () async {
+        final folders = await getFoldersByMap(mapId);
+        if (!isar.isOpen) return <FolderWithGrenades>[];
+        final favorites = await getMapFavoriteGrenades(mapId);
+        if (!isar.isOpen) return <FolderWithGrenades>[];
+        final grouped = <int, List<Grenade>>{};
 
-      for (final grenade in favorites) {
-        final folderId = grenade.favoriteFolderId;
-        if (folderId == null) continue;
-        grouped.putIfAbsent(folderId, () => <Grenade>[]).add(grenade);
-      }
+        for (final grenade in favorites) {
+          final folderId = grenade.favoriteFolderId;
+          if (folderId == null) continue;
+          grouped.putIfAbsent(folderId, () => <Grenade>[]).add(grenade);
+        }
 
-      for (final list in grouped.values) {
-        list.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-      }
+        for (final list in grouped.values) {
+          list.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+        }
 
-      return folders
-          .map(
-            (f) => FolderWithGrenades(
-              folder: f,
-              grenades: grouped[f.id] ?? const [],
-            ),
-          )
-          .toList();
-    } on IsarError {
-      if (isar.isOpen) rethrow;
-      return <FolderWithGrenades>[];
-    }
+        return folders
+            .map(
+              (f) => FolderWithGrenades(
+                folder: f,
+                grenades: grouped[f.id] ?? const [],
+              ),
+            )
+            .toList();
+      },
+      onClosed: () => <FolderWithGrenades>[],
+    );
   }
 
   Stream<List<FolderWithGrenades>> watchMapFavorites(int mapId) {
@@ -666,33 +559,30 @@ class FavoriteFolderService {
     controller = StreamController<List<FolderWithGrenades>>(
       onListen: () {
         if (isCancelled || !isar.isOpen || controller.isClosed) return;
-        final callerZone = Zone.current;
-        void onDbChanged(void _) {
-          callerZone.run(() {
-            if (isCancelled || !isar.isOpen || controller.isClosed) return;
-            unawaited(emitSnapshot());
-          });
-        }
-
-        Zone.root.run(() {
-          if (isCancelled || !isar.isOpen || controller.isClosed) return;
-          try {
-            folderSub = isar.favoriteFolders
+        bool isAlive() => !isCancelled && isar.isOpen && !controller.isClosed;
+        void onDbChanged() => unawaited(emitSnapshot());
+        try {
+          folderSub = watchLazyInRootZone(
+            () => isar.favoriteFolders
                 .filter()
                 .mapIdEqualTo(mapId)
-                .watchLazy(fireImmediately: false)
-                .listen(onDbChanged);
-            grenadeSub = isar.grenades
+                .watchLazy(fireImmediately: false),
+            onDbChanged,
+            isAlive: isAlive,
+          );
+          grenadeSub = watchLazyInRootZone(
+            () => isar.grenades
                 .filter()
                 .layer((q) => q.map((m) => m.idEqualTo(mapId)))
-                .watchLazy(fireImmediately: false)
-                .listen(onDbChanged);
-          } on IsarError catch (e, st) {
-            if (isar.isOpen && !controller.isClosed) {
-              callerZone.run(() => controller.addError(e, st));
-            }
+                .watchLazy(fireImmediately: false),
+            onDbChanged,
+            isAlive: isAlive,
+          );
+        } on IsarError catch (e, st) {
+          if (isar.isOpen && !controller.isClosed) {
+            controller.addError(e, st);
           }
-        });
+        }
         unawaited(emitSnapshot());
       },
       onCancel: () async {
@@ -749,26 +639,98 @@ class FavoriteFolderService {
     }
   }
 
+  Future<void> _assignFavoriteFolderInTxn(
+    int grenadeId,
+    int targetFolderId, {
+    required String mismatchMessage,
+  }) =>
+      _writeTxnInRootZone(() async {
+        final grenade = await isar.grenades.get(grenadeId);
+        if (grenade == null) return;
+        final targetFolder = await isar.favoriteFolders.get(targetFolderId);
+        if (targetFolder == null) {
+          throw StateError('目标收藏夹不存在');
+        }
+        final grenadeMapId = await _resolveGrenadeMapId(grenade);
+        if (grenadeMapId != targetFolder.mapId) {
+          throw StateError(mismatchMessage);
+        }
+        await _updateGrenadesFavoriteInTxn(
+          [grenade],
+          favorite: true,
+          folderId: targetFolder.id,
+        );
+      });
+
+  Future<void> _bindGrenadeToFolder(
+    Grenade initialGrenade, {
+    required int? folderId,
+    required String mismatchMessage,
+    bool verifyFolderBeforeLock = false,
+  }) async {
+    int? preCheckedFolderMapId;
+    if (verifyFolderBeforeLock && folderId != null) {
+      final initialTarget = await getFolderById(folderId);
+      if (!isar.isOpen) return;
+      if (initialTarget == null) {
+        throw StateError('目标收藏夹不存在');
+      }
+      preCheckedFolderMapId = initialTarget.mapId;
+    }
+
+    final mapId = await runInRootZonePreservingLocks(
+      () => _resolveGrenadeMapId(initialGrenade),
+    );
+    if (!isar.isOpen) return;
+    if (preCheckedFolderMapId != null && mapId != preCheckedFolderMapId) {
+      throw StateError(mismatchMessage);
+    }
+
+    await _runSerializedForMap(isar, mapId, () async {
+      if (!isar.isOpen) return;
+      int resolvedFolderId;
+      if (verifyFolderBeforeLock && folderId != null) {
+        resolvedFolderId = folderId;
+      } else {
+        final latest = await _readRootZoneOrNull(
+            () => isar.grenades.get(initialGrenade.id));
+        if (latest == null || !isar.isOpen) return;
+        final folder = folderId != null
+            ? await _requireFolderForMap(
+                targetFolderId: folderId,
+                mapId: mapId,
+                mismatchMessage: mismatchMessage,
+              )
+            : await getOrCreateDefaultFolder(mapId);
+        if (!isar.isOpen) return;
+        resolvedFolderId = folder.id;
+      }
+      await _assignFavoriteFolderInTxn(
+        initialGrenade.id,
+        resolvedFolderId,
+        mismatchMessage: mismatchMessage,
+      );
+    });
+  }
+
   Future<void> setFavorite(
     int grenadeId, {
     required bool favorite,
     int? folderId,
-  }) async {
-    if (!isar.isOpen) return;
-    try {
-      final initialGrenade = await SystemTagEnsurer.runIsarInRootZone(
-        () => isar.isOpen ? isar.grenades.get(grenadeId) : Future.value(null),
-      );
-      if (initialGrenade == null || !isar.isOpen) return;
+  }) {
+    return runIsarGuarded(
+      isar,
+      () async {
+        final initialGrenade =
+            await _readRootZoneOrNull(() => isar.grenades.get(grenadeId));
+        if (initialGrenade == null || !isar.isOpen) return;
 
-      if (!favorite) {
-        final mapId = await SystemTagEnsurer.runIsarInRootZone(
-          () => _tryResolveGrenadeMapId(initialGrenade),
-        );
-        if (!isar.isOpen) return;
-        Future<void> runUnfavorite() => SystemTagEnsurer.runIsarInRootZone(() async {
-              if (!isar.isOpen) return;
-              await isar.writeTxn(() async {
+        if (!favorite) {
+          final mapId = await runInRootZonePreservingLocks(
+            () => _tryResolveGrenadeMapId(initialGrenade),
+          );
+          if (!isar.isOpen) return;
+          Future<void> runUnfavorite() => _writeTxnInRootZone(() async {
                 final grenade = await isar.grenades.get(grenadeId);
                 if (grenade == null) return;
                 await _updateGrenadesFavoriteInTxn(
@@ -777,109 +739,40 @@ class FavoriteFolderService {
                   folderId: null,
                 );
               });
-            });
-        if (mapId != null) {
-          await _runSerializedForMap(isar, mapId, runUnfavorite);
-        } else {
-          await runUnfavorite();
+          if (mapId != null) {
+            await _runSerializedForMap(isar, mapId, runUnfavorite);
+          } else {
+            await runUnfavorite();
+          }
+          return;
         }
-        return;
-      }
 
-      final mapId = await SystemTagEnsurer.runIsarInRootZone(
-        () => _resolveGrenadeMapId(initialGrenade),
-      );
-      if (!isar.isOpen) return;
-      await _runSerializedForMap(isar, mapId, () async {
-        if (!isar.isOpen) return;
-        final latestGrenade = await SystemTagEnsurer.runIsarInRootZone(
-          () => isar.isOpen ? isar.grenades.get(grenadeId) : Future.value(null),
+        await _bindGrenadeToFolder(
+          initialGrenade,
+          folderId: folderId,
+          mismatchMessage: '不能跨地图收藏到其他收藏夹',
         );
-        if (latestGrenade == null || !isar.isOpen) return;
-
-        final folder = folderId != null
-            ? await _requireFolderForMap(
-                targetFolderId: folderId,
-                mapId: mapId,
-                mismatchMessage: '不能跨地图收藏到其他收藏夹',
-              )
-            : await getOrCreateDefaultFolder(mapId);
-        if (!isar.isOpen) return;
-
-        await SystemTagEnsurer.runIsarInRootZone(() async {
-          if (!isar.isOpen) return;
-          await isar.writeTxn(() async {
-            final grenadeInTxn = await isar.grenades.get(grenadeId);
-            if (grenadeInTxn == null) return;
-            final grenadeMapId = await _resolveGrenadeMapId(grenadeInTxn);
-            final folderInTxn = await isar.favoriteFolders.get(folder.id);
-            if (folderInTxn == null) {
-              throw StateError('目标收藏夹不存在');
-            }
-            if (folderInTxn.mapId != grenadeMapId) {
-              throw StateError('不能跨地图收藏到其他收藏夹');
-            }
-            await _updateGrenadesFavoriteInTxn(
-              [grenadeInTxn],
-              favorite: true,
-              folderId: folderInTxn.id,
-            );
-          });
-        });
-      });
-    } on IsarError {
-      if (isar.isOpen) rethrow;
-    }
+      },
+      onClosed: () {},
+    );
   }
 
-  Future<void> moveFavorite(int grenadeId, int targetFolderId) async {
-    if (!isar.isOpen) return;
-    try {
-      final initialGrenade = await SystemTagEnsurer.runIsarInRootZone(
-        () => isar.isOpen ? isar.grenades.get(grenadeId) : Future.value(null),
-      );
-      if (initialGrenade == null || !isar.isOpen) return;
-
-      final initialTarget = await getFolderById(targetFolderId);
-      if (!isar.isOpen) return;
-      if (initialTarget == null) {
-        throw StateError('目标收藏夹不存在');
-      }
-
-      final initialMapId = await SystemTagEnsurer.runIsarInRootZone(
-        () => _resolveGrenadeMapId(initialGrenade),
-      );
-      if (!isar.isOpen) return;
-      if (initialMapId != initialTarget.mapId) {
-        throw StateError('不能移动到其他地图收藏夹');
-      }
-
-      await _runSerializedForMap(isar, initialMapId, () async {
-        if (!isar.isOpen) return;
-        await SystemTagEnsurer.runIsarInRootZone(() async {
-          if (!isar.isOpen) return;
-          await isar.writeTxn(() async {
-            final grenade = await isar.grenades.get(grenadeId);
-            if (grenade == null) return;
-            final targetFolder = await isar.favoriteFolders.get(targetFolderId);
-            if (targetFolder == null) {
-              throw StateError('目标收藏夹不存在');
-            }
-            final grenadeMapId = await _resolveGrenadeMapId(grenade);
-            if (grenadeMapId != targetFolder.mapId) {
-              throw StateError('不能移动到其他地图收藏夹');
-            }
-            await _updateGrenadesFavoriteInTxn(
-              [grenade],
-              favorite: true,
-              folderId: targetFolder.id,
-            );
-          });
-        });
-      });
-    } on IsarError {
-      if (isar.isOpen) rethrow;
-    }
+  Future<void> moveFavorite(int grenadeId, int targetFolderId) {
+    return runIsarGuarded(
+      isar,
+      () async {
+        final initialGrenade =
+            await _readRootZoneOrNull(() => isar.grenades.get(grenadeId));
+        if (initialGrenade == null || !isar.isOpen) return;
+        await _bindGrenadeToFolder(
+          initialGrenade,
+          folderId: targetFolderId,
+          mismatchMessage: '不能移动到其他地图收藏夹',
+          verifyFolderBeforeLock: true,
+        );
+      },
+      onClosed: () {},
+    );
   }
 
   Future<void> deleteFolder(
@@ -887,75 +780,71 @@ class FavoriteFolderService {
     FavoriteFolderDeleteStrategy strategy, {
     bool recordSyncTombstone = true,
     bool touchUpdatedAt = true,
-  }) async {
-    if (!isar.isOpen) return;
-    try {
-      final initialFolder = await getFolderById(folderId);
-      if (initialFolder == null || !isar.isOpen) return;
+  }) {
+    return runIsarGuarded(
+      isar,
+      () async {
+        final initialFolder = await getFolderById(folderId);
+        if (initialFolder == null || !isar.isOpen) return;
 
-      await _runSerializedForMap(isar, initialFolder.mapId, () async {
-        if (!isar.isOpen) return;
-        final currentFolder = await getFolderById(folderId);
-        if (currentFolder == null || !isar.isOpen) return;
-
-        final currentGrenades =
-            await _getFavoriteGrenadesInFolder(currentFolder.id);
-        if (!isar.isOpen) return;
-        FavoriteFolder? moveTarget;
-        if (currentGrenades.isNotEmpty &&
-            strategy == FavoriteFolderDeleteStrategy.moveToDefault) {
-          if (isDefaultFolder(currentFolder)) {
-            throw StateError('默认收藏夹不可使用“迁移到默认收藏夹”删除');
-          }
-          moveTarget = await getOrCreateDefaultFolder(currentFolder.mapId);
+        await _runSerializedForMap(isar, initialFolder.mapId, () async {
           if (!isar.isOpen) return;
-        }
+          final currentFolder = await getFolderById(folderId);
+          if (currentFolder == null || !isar.isOpen) return;
 
-        String? mapNameForTombstone;
-        if (recordSyncTombstone ||
-            strategy == FavoriteFolderDeleteStrategy.moveToDefault) {
-          await SystemTagEnsurer.runIsarInRootZone(() async {
+          final currentGrenades =
+              await _getFavoriteGrenadesInFolder(currentFolder.id);
+          if (!isar.isOpen) return;
+          FavoriteFolder? moveTarget;
+          if (currentGrenades.isNotEmpty &&
+              strategy == FavoriteFolderDeleteStrategy.moveToDefault) {
+            if (isDefaultFolder(currentFolder)) {
+              throw StateError('默认收藏夹不可使用“迁移到默认收藏夹”删除');
+            }
+            moveTarget = await getOrCreateDefaultFolder(currentFolder.mapId);
             if (!isar.isOpen) return;
-            mapNameForTombstone =
-                (await isar.gameMaps.get(currentFolder.mapId))?.name;
-          });
+          }
+
+          String? mapNameForTombstone;
+          if (recordSyncTombstone ||
+              strategy == FavoriteFolderDeleteStrategy.moveToDefault) {
+            mapNameForTombstone = await _readRootZoneOrNull(
+              () async => (await isar.gameMaps.get(currentFolder.mapId))?.name,
+            );
+            if (!isar.isOpen) return;
+          }
+
+          final currentNameKey =
+              effectiveFolderNameKey(currentFolder.name, currentFolder.nameKey);
+          final existingTombstoneDeletedAtMs = recordSyncTombstone
+              ? await _loadExistingFolderTombstoneDeletedAtMs(
+                  mapName: mapNameForTombstone,
+                  nameKey: currentNameKey,
+                )
+              : null;
+          final defaultKey = normalizeFolderName(defaultFolderName);
+          final defaultTombstoneDeletedAtMs =
+              strategy == FavoriteFolderDeleteStrategy.moveToDefault &&
+                      moveTarget == null
+                  ? await _loadExistingFolderTombstoneDeletedAtMs(
+                      mapName: mapNameForTombstone,
+                      nameKey: defaultKey,
+                    )
+                  : null;
           if (!isar.isOpen) return;
-        }
 
-        final currentNameKey = currentFolder.nameKey.trim().isEmpty
-            ? normalizeFolderName(currentFolder.name)
-            : normalizeFolderName(currentFolder.nameKey);
-        final existingTombstoneDeletedAtMs = recordSyncTombstone
-            ? await _loadExistingFolderTombstoneDeletedAtMs(
-                mapName: mapNameForTombstone,
-                nameKey: currentNameKey,
-              )
-            : null;
-        final defaultKey = normalizeFolderName(defaultFolderName);
-        final defaultTombstoneDeletedAtMs =
-            strategy == FavoriteFolderDeleteStrategy.moveToDefault &&
-                    moveTarget == null
-                ? await _loadExistingFolderTombstoneDeletedAtMs(
-                    mapName: mapNameForTombstone,
-                    nameKey: defaultKey,
-                  )
-                : null;
-        if (!isar.isOpen) return;
+          final shouldTouchUpdatedAt = touchUpdatedAt && recordSyncTombstone;
+          ({
+            String entityKey,
+            String mapName,
+            int deletedAt,
+            Map<String, dynamic> payload,
+          })? tombstoneData;
+          String? fallbackDefaultMapName;
+          int? createdFallbackDefaultUpdatedAtMs;
+          var deleted = false;
 
-        final shouldTouchUpdatedAt = touchUpdatedAt && recordSyncTombstone;
-        ({
-          String entityKey,
-          String mapName,
-          int deletedAt,
-          Map<String, dynamic> payload,
-        })? tombstoneData;
-        String? fallbackDefaultMapName;
-        int? createdFallbackDefaultUpdatedAtMs;
-        var deleted = false;
-
-        await SystemTagEnsurer.runIsarInRootZone(() async {
-          if (!isar.isOpen) return;
-          await isar.writeTxn(() async {
+          await _writeTxnInRootZone(() async {
             final folder = await isar.favoriteFolders.get(folderId);
             if (folder == null) return;
 
@@ -983,32 +872,17 @@ class FavoriteFolderService {
                   verifiedTarget =
                       await _findByNameKeyInTxn(folder.mapId, defaultKey);
                   if (verifiedTarget == null) {
-                    final siblings = await isar.favoriteFolders
-                        .filter()
-                        .mapIdEqualTo(folder.mapId)
-                        .findAll();
-                    siblings.sort((a, b) {
-                      final byOrder = a.sortOrder.compareTo(b.sortOrder);
-                      return byOrder != 0
-                          ? byOrder
-                          : a.createdAt.compareTo(b.createdAt);
-                    });
-                    final now = _nextMonotonicTimestamp(
-                      strictlyAfterMs: [defaultTombstoneDeletedAtMs],
+                    verifiedTarget = await getOrCreateDefaultFolderInTxn(
+                      isar,
+                      folder.mapId,
+                      minStrictlyAfterMs: defaultTombstoneDeletedAtMs,
                     );
-                    verifiedTarget = FavoriteFolder(
-                      mapId: folder.mapId,
-                      name: defaultFolderName,
-                      nameKey: defaultKey,
-                      sortOrder:
-                          siblings.isEmpty ? 0 : siblings.last.sortOrder + 1,
-                      created: now,
-                      updated: now,
-                    );
-                    await isar.favoriteFolders.put(verifiedTarget);
                     createdFallbackDefaultUpdatedAtMs =
-                        now.millisecondsSinceEpoch;
+                        verifiedTarget.updatedAt.millisecondsSinceEpoch;
                   }
+                }
+                if (verifiedTarget.id == folder.id) {
+                  throw StateError('默认收藏夹不可使用“迁移到默认收藏夹”删除');
                 }
                 await _updateGrenadesFavoriteInTxn(
                   folderGrenades,
@@ -1021,20 +895,21 @@ class FavoriteFolderService {
 
             final needMap = recordSyncTombstone ||
                 createdFallbackDefaultUpdatedAtMs != null;
-            final map =
-                needMap ? await isar.gameMaps.get(folder.mapId) : null;
+            final map = needMap ? await isar.gameMaps.get(folder.mapId) : null;
             fallbackDefaultMapName = map?.name;
             deleted = await isar.favoriteFolders.delete(folder.id);
             if (deleted && recordSyncTombstone && map != null) {
-              final nameKey = folder.nameKey.trim().isEmpty
-                  ? normalizeFolderName(folder.name)
-                  : normalizeFolderName(folder.nameKey);
+              final nameKey =
+                  effectiveFolderNameKey(folder.name, folder.nameKey);
               final deletedAtMs = _nextMonotonicTimestamp(
                 strictlyAfterDates: [folder.updatedAt],
                 strictlyAfterMs: [existingTombstoneDeletedAtMs],
               ).millisecondsSinceEpoch;
               tombstoneData = (
-                entityKey: _buildFolderEntityKey(map.name, nameKey),
+                entityKey: favoriteFolderRefKey(
+                  mapName: map.name,
+                  nameKey: nameKey,
+                ),
                 mapName: map.name,
                 deletedAt: deletedAtMs,
                 payload: {
@@ -1045,29 +920,28 @@ class FavoriteFolderService {
               );
             }
           });
-        });
 
-        if (createdFallbackDefaultUpdatedAtMs != null && isar.isOpen) {
-          await _clearFolderTombstone(
-            mapName: fallbackDefaultMapName,
-            nameKey: defaultKey,
-            maxDeletedAtMs: createdFallbackDefaultUpdatedAtMs,
-          );
-        }
-        if (deleted && tombstoneData != null && isar.isOpen) {
-          await LanSyncLocalStore().upsertEntityTombstones([
-            LanSyncEntityTombstoneEntry(
-              entityType: LanSyncEntityTombstoneType.favoriteFolder,
-              entityKey: tombstoneData!.entityKey,
-              mapName: tombstoneData!.mapName,
-              deletedAt: tombstoneData!.deletedAt,
-              payload: tombstoneData!.payload,
-            ),
-          ]);
-        }
-      });
-    } on IsarError {
-      if (isar.isOpen) rethrow;
-    }
+          if (createdFallbackDefaultUpdatedAtMs != null && isar.isOpen) {
+            await _clearFolderTombstone(
+              mapName: fallbackDefaultMapName,
+              nameKey: defaultKey,
+              maxDeletedAtMs: createdFallbackDefaultUpdatedAtMs,
+            );
+          }
+          if (deleted && tombstoneData != null && isar.isOpen) {
+            await LanSyncLocalStore().upsertEntityTombstones([
+              LanSyncEntityTombstoneEntry(
+                entityType: LanSyncEntityTombstoneType.favoriteFolder,
+                entityKey: tombstoneData!.entityKey,
+                mapName: tombstoneData!.mapName,
+                deletedAt: tombstoneData!.deletedAt,
+                payload: tombstoneData!.payload,
+              ),
+            ]);
+          }
+        });
+      },
+      onClosed: () {},
+    );
   }
 }

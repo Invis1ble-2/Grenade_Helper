@@ -5,6 +5,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../services/settings_service.dart';
 import '../../theme/app_design_system.dart';
+import '../../widgets/responsive_scale_box.dart';
 
 double _safeClampDouble(
         double value, double min, double max, double fallback) =>
@@ -29,11 +30,8 @@ class _ResponsiveTrailingTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final textScale =
-            math.max(1.0, MediaQuery.textScalerOf(context).scale(1.0));
-        final effectiveWidth = constraints.maxWidth / textScale;
+    return EffectiveWidthBuilder(
+      builder: (context, constraints, effectiveWidth, _) {
         if (effectiveWidth >= _narrowBreakpoint) {
           return ListTile(
             title: title,
@@ -43,14 +41,7 @@ class _ResponsiveTrailingTile extends StatelessWidget {
         }
         Widget below = narrowTrailing ?? trailing;
         if (scaleDownOnNarrow) {
-          below = Align(
-            alignment: Alignment.centerLeft,
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              alignment: Alignment.centerLeft,
-              child: below,
-            ),
-          );
+          below = ScaleDownBox(child: below);
         }
         return ListTile(
           title: title,
@@ -70,6 +61,48 @@ class _ResponsiveTrailingTile extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+class _ResponsiveSliderTile extends StatelessWidget {
+  final String title;
+  final String subtitle;
+  final double value;
+  final double min;
+  final double max;
+  final int divisions;
+  final String? label;
+  final double wideWidth;
+  final ValueChanged<double> onChanged;
+
+  const _ResponsiveSliderTile({
+    required this.title,
+    required this.subtitle,
+    required this.value,
+    required this.min,
+    required this.max,
+    required this.divisions,
+    this.label,
+    required this.wideWidth,
+    required this.onChanged,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final slider = Slider(
+      value: value,
+      min: min,
+      max: max,
+      divisions: divisions,
+      label: label,
+      onChanged: onChanged,
+    );
+    return _ResponsiveTrailingTile(
+      title: Text(title),
+      subtitle: Text(subtitle),
+      trailing: SizedBox(width: wideWidth, child: slider),
+      narrowTrailing: slider,
     );
   }
 }
@@ -206,6 +239,14 @@ class DesktopHotkeySection extends StatelessWidget {
     ],
   ];
 
+  static final Map<HotkeyAction, String> _labelsByAction = {
+    for (final group in _hotkeyGroups)
+      for (final (action, label) in group) action: label,
+  };
+
+  static String labelForAction(HotkeyAction action) =>
+      _labelsByAction[action] ?? action.name;
+
   @override
   Widget build(BuildContext context) {
     final children = <Widget>[];
@@ -268,11 +309,8 @@ class DesktopHotkeySection extends StatelessWidget {
       onPressed: () => onEditHotkey(action, label),
     );
 
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final textScale =
-            math.max(1.0, MediaQuery.textScalerOf(context).scale(1.0));
-        final effectiveWidth = constraints.maxWidth / textScale;
+    return EffectiveWidthBuilder(
+      builder: (context, constraints, effectiveWidth, _) {
         if (effectiveWidth < _ResponsiveTrailingTile._narrowBreakpoint) {
           return ListTile(
             title: Text(label),
@@ -333,13 +371,6 @@ class DesktopOverlaySection extends StatelessWidget {
     final safeOverlaySize = overlaySize.clamp(0, 2);
     final safeOverlayNavSpeed = overlayNavSpeed.clamp(1, 5);
 
-    final opacitySlider = Slider(
-      value: safeOverlayOpacity,
-      min: 0.3,
-      max: 1.0,
-      divisions: 14,
-      onChanged: onOverlayOpacityChanged,
-    );
     final sizeSelector = SegmentedButton<int>(
       segments: const [
         ButtonSegment(value: 0, label: Text('小')),
@@ -349,24 +380,20 @@ class DesktopOverlaySection extends StatelessWidget {
       selected: {safeOverlaySize},
       onSelectionChanged: (value) => onOverlaySizeChanged(value.first),
     );
-    final navSpeedSlider = Slider(
-      value: safeOverlayNavSpeed.toDouble(),
-      min: 1,
-      max: 5,
-      divisions: 4,
-      label: '$safeOverlayNavSpeed 档',
-      onChanged: (value) => onOverlayNavSpeedChanged(value.round()),
-    );
 
     return SettingsSectionCard(
       iconAsset: 'assets/icons/settings_overlay.svg',
       title: '悬浮窗设置',
       children: [
-        _ResponsiveTrailingTile(
-          title: const Text('透明度'),
-          subtitle: Text('${(safeOverlayOpacity * 100).toInt()}%'),
-          trailing: SizedBox(width: 200, child: opacitySlider),
-          narrowTrailing: opacitySlider,
+        _ResponsiveSliderTile(
+          title: '透明度',
+          subtitle: '${(safeOverlayOpacity * 100).toInt()}%',
+          value: safeOverlayOpacity,
+          min: 0.3,
+          max: 1.0,
+          divisions: 14,
+          wideWidth: 200,
+          onChanged: onOverlayOpacityChanged,
         ),
         _ResponsiveTrailingTile(
           title: const Text('窗口尺寸'),
@@ -376,11 +403,16 @@ class DesktopOverlaySection extends StatelessWidget {
           trailing: sizeSelector,
           scaleDownOnNarrow: true,
         ),
-        _ResponsiveTrailingTile(
-          title: const Text('导航速度'),
-          subtitle: Text('$safeOverlayNavSpeed 档'),
-          trailing: SizedBox(width: 200, child: navSpeedSlider),
-          narrowTrailing: navSpeedSlider,
+        _ResponsiveSliderTile(
+          title: '导航速度',
+          subtitle: '$safeOverlayNavSpeed 档',
+          value: safeOverlayNavSpeed.toDouble(),
+          min: 1,
+          max: 5,
+          divisions: 4,
+          label: '$safeOverlayNavSpeed 档',
+          wideWidth: 200,
+          onChanged: (value) => onOverlayNavSpeedChanged(value.round()),
         ),
       ],
     );
@@ -455,10 +487,12 @@ class MapDisplaySection extends StatelessWidget {
   final double mapLineOpacity;
   final double impactAreaOpacity;
   final bool mapMarkerUseEmoji;
+  final bool showUpperFloorOnLower;
   final ValueChanged<int> onMapLineColorChanged;
   final ValueChanged<double> onMapLineOpacityChanged;
   final ValueChanged<double> onImpactAreaOpacityChanged;
   final ValueChanged<bool> onMapMarkerUseEmojiChanged;
+  final ValueChanged<bool>? onShowUpperFloorOnLowerChanged;
 
   const MapDisplaySection({
     super.key,
@@ -467,10 +501,12 @@ class MapDisplaySection extends StatelessWidget {
     required this.mapLineOpacity,
     required this.impactAreaOpacity,
     required this.mapMarkerUseEmoji,
+    this.showUpperFloorOnLower = false,
     required this.onMapLineColorChanged,
     required this.onMapLineOpacityChanged,
     required this.onImpactAreaOpacityChanged,
     required this.onMapMarkerUseEmojiChanged,
+    this.onShowUpperFloorOnLowerChanged,
   });
 
   static const List<int> _presetLineColors = [
@@ -522,21 +558,6 @@ class MapDisplaySection extends StatelessWidget {
         );
       }).toList(),
     );
-    final lineOpacitySlider = Slider(
-      value: safeMapLineOpacity,
-      min: 0.1,
-      max: 1.0,
-      divisions: 9,
-      onChanged: onMapLineOpacityChanged,
-    );
-    final impactAreaSlider = Slider(
-      value: safeImpactAreaOpacity,
-      min: 0.1,
-      max: 1.0,
-      divisions: 9,
-      onChanged: onImpactAreaOpacityChanged,
-    );
-
     return SettingsSectionCard(
       iconAsset: 'assets/icons/settings_map.svg',
       title: '地图显示',
@@ -550,27 +571,38 @@ class MapDisplaySection extends StatelessWidget {
                 )
               : colorPicker,
         ),
-        _ResponsiveTrailingTile(
-          title: const Text('连接线透明度'),
-          subtitle: Text('${(safeMapLineOpacity * 100).toInt()}%'),
-          trailing: SizedBox(
-            width: isDesktop ? 200 : 150,
-            child: lineOpacitySlider,
-          ),
-          narrowTrailing: lineOpacitySlider,
+        _ResponsiveSliderTile(
+          title: '连接线透明度',
+          subtitle: '${(safeMapLineOpacity * 100).toInt()}%',
+          value: safeMapLineOpacity,
+          min: 0.1,
+          max: 1.0,
+          divisions: 9,
+          wideWidth: isDesktop ? 200 : 150,
+          onChanged: onMapLineOpacityChanged,
         ),
         if (isDesktop)
-          _ResponsiveTrailingTile(
-            title: const Text('爆点区域透明度'),
-            subtitle: Text('${(safeImpactAreaOpacity * 100).toInt()}%'),
-            trailing: SizedBox(width: 200, child: impactAreaSlider),
-            narrowTrailing: impactAreaSlider,
+          _ResponsiveSliderTile(
+            title: '爆点区域透明度',
+            subtitle: '${(safeImpactAreaOpacity * 100).toInt()}%',
+            value: safeImpactAreaOpacity,
+            min: 0.1,
+            max: 1.0,
+            divisions: 9,
+            wideWidth: 200,
+            onChanged: onImpactAreaOpacityChanged,
           ),
         SwitchListTile(
           title: const Text('使用旧版道具图标'),
           subtitle: const Text('所有界面的道具类型图标统一切换为旧版'),
           value: mapMarkerUseEmoji,
           onChanged: onMapMarkerUseEmojiChanged,
+        ),
+        SwitchListTile(
+          title: const Text('双层地图 F1 同时显示 F2 底图'),
+          subtitle: const Text('在双层地图选择 F1 时，于下方叠加显示 F2 层底图作为参照'),
+          value: showUpperFloorOnLower,
+          onChanged: onShowUpperFloorOnLowerChanged,
         ),
       ],
     );
@@ -634,20 +666,6 @@ class MarkerOperationSection extends StatelessWidget {
       selected: {safeMarkerMoveMode},
       onSelectionChanged: (value) => onMarkerMoveModeChanged(value.first),
     );
-    final joystickOpacitySlider = Slider(
-      value: safeJoystickOpacity,
-      min: 0.1,
-      max: 1.0,
-      divisions: 9,
-      onChanged: onJoystickOpacityChanged,
-    );
-    final joystickSpeedSlider = Slider(
-      value: safeJoystickSpeed.toDouble(),
-      min: 1,
-      max: 5,
-      divisions: 4,
-      onChanged: (value) => onJoystickSpeedChanged(value.toInt()),
-    );
 
     return SettingsSectionCard(
       iconAsset: 'assets/icons/settings_marker.svg',
@@ -684,17 +702,25 @@ class MarkerOperationSection extends StatelessWidget {
             scaleDownOnNarrow: true,
           ),
           if (safeMarkerMoveMode == 1) ...[
-            _ResponsiveTrailingTile(
-              title: const Text('摇杆透明度'),
-              subtitle: Text('${(safeJoystickOpacity * 100).toInt()}%'),
-              trailing: SizedBox(width: 150, child: joystickOpacitySlider),
-              narrowTrailing: joystickOpacitySlider,
+            _ResponsiveSliderTile(
+              title: '摇杆透明度',
+              subtitle: '${(safeJoystickOpacity * 100).toInt()}%',
+              value: safeJoystickOpacity,
+              min: 0.1,
+              max: 1.0,
+              divisions: 9,
+              wideWidth: 150,
+              onChanged: onJoystickOpacityChanged,
             ),
-            _ResponsiveTrailingTile(
-              title: const Text('移动速度'),
-              subtitle: Text('$safeJoystickSpeed 档'),
-              trailing: SizedBox(width: 150, child: joystickSpeedSlider),
-              narrowTrailing: joystickSpeedSlider,
+            _ResponsiveSliderTile(
+              title: '移动速度',
+              subtitle: '$safeJoystickSpeed 档',
+              value: safeJoystickSpeed.toDouble(),
+              min: 1,
+              max: 5,
+              divisions: 4,
+              wideWidth: 150,
+              onChanged: (value) => onJoystickSpeedChanged(value.toInt()),
             ),
           ],
         ],

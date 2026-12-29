@@ -9,7 +9,12 @@ import '../../data/builtin_maps.dart';
 import '../../models.dart';
 import '../../models/map_area.dart';
 import '../../models/tag.dart';
+import '../../utils/isar_lifecycle_guards.dart';
 import '../../widgets/tag_editor/tag_role_helpers.dart';
+import '../favorite_folder_service.dart';
+import '../impact_group_helper.dart';
+import '../lan_sync/lan_sync_local_store.dart';
+import '../tag/tag_preset_resolver.dart';
 import '../tag_uuid_service.dart';
 import 'data_package_models.dart';
 import 'package_archive_codec.dart';
@@ -154,38 +159,58 @@ SimulatedTagMergeState simulateTagSlotSyncAndMerges(
 
 Map<String, IncomingFavoriteIntent> buildIncomingFavoriteIntentByUid(
   PackagePreviewResult preview,
-  Set<String>? selectedUniqueIds,
-) {
+  Set<String>? selectedUniqueIds, {
+  bool includeGrenadeTombstones = false,
+  Set<String>? allowedMapNames,
+}) {
   final result = <String, IncomingFavoriteIntent>{};
-  if (selectedUniqueIds == null || selectedUniqueIds.isEmpty) {
-    return result;
+  if (selectedUniqueIds != null && selectedUniqueIds.isNotEmpty) {
+    for (final mapGrenades in preview.grenadesByMap.values) {
+      for (final item in mapGrenades) {
+        if (!selectedUniqueIds.contains(item.uniqueId)) continue;
+        if (!item.rawData.containsKey('isFavorite') &&
+            !item.rawData.containsKey('favoriteFolderRef')) {
+          continue;
+        }
+        final rawUid = readTrimmedJsonString(item.rawData['uniqueId']);
+        final uid = rawUid.isNotEmpty ? rawUid : item.uniqueId.trim();
+        if (uid.isEmpty) continue;
+        final isFavorite = item.rawData['isFavorite'] == true;
+        final ref = isFavorite ? readFavoriteFolderRef(item.rawData) : null;
+        final folderRefKey = ref == null
+            ? null
+            : favoriteFolderRefKey(
+                mapName: ref.mapName,
+                nameKey: ref.nameKey,
+              );
+        final updatedAtMs = item.rawData.containsKey('updatedAt')
+            ? readComparableTimestampMs(item.rawData['updatedAt'])
+            : readComparableTimestampMs(item.updatedAt.millisecondsSinceEpoch);
+        final previous = result[uid];
+        if (previous == null || updatedAtMs >= previous.updatedAtMs) {
+          result[uid] = (
+            updatedAtMs: updatedAtMs,
+            isFavorite: isFavorite && folderRefKey != null,
+            folderRefKey: folderRefKey,
+          );
+        }
+      }
+    }
   }
-  for (final mapGrenades in preview.grenadesByMap.values) {
-    for (final item in mapGrenades) {
-      if (!selectedUniqueIds.contains(item.uniqueId)) continue;
-      if (!item.rawData.containsKey('isFavorite') &&
-          !item.rawData.containsKey('favoriteFolderRef')) {
+  if (includeGrenadeTombstones && preview.canApplyTombstones) {
+    for (final tombstone in preview.grenadeTombstones) {
+      final uid = tombstone.uniqueId.trim();
+      if (uid.isEmpty || tombstone.deletedAt <= 0) continue;
+      if (allowedMapNames != null &&
+          !isMapNameAllowed(allowedMapNames, tombstone.mapName)) {
         continue;
       }
-      final rawUid = readTrimmedJsonString(item.rawData['uniqueId']);
-      final uid = rawUid.isNotEmpty ? rawUid : item.uniqueId.trim();
-      if (uid.isEmpty) continue;
-      final isFavorite = item.rawData['isFavorite'] == true;
-      final ref = isFavorite ? readFavoriteFolderRef(item.rawData) : null;
-      final folderRefKey = ref == null
-          ? null
-          : favoriteFolderRefKey(
-              mapName: ref.mapName,
-              nameKey: ref.nameKey,
-            );
-      final updatedAtMs = readOptionalJsonInt(item.rawData['updatedAt']) ??
-          item.updatedAt.millisecondsSinceEpoch;
       final previous = result[uid];
-      if (previous == null || updatedAtMs >= previous.updatedAtMs) {
+      if (previous == null || tombstone.deletedAt >= previous.updatedAtMs) {
         result[uid] = (
-          updatedAtMs: updatedAtMs,
-          isFavorite: isFavorite && folderRefKey != null,
-          folderRefKey: folderRefKey,
+          updatedAtMs: tombstone.deletedAt,
+          isFavorite: false,
+          folderRefKey: null,
         );
       }
     }
@@ -276,6 +301,11 @@ String sanitizePackageFileName(
   if (stem.isEmpty) return fallbackFileName;
   return '$stem.cs2pkg';
 }
+
+/// 将日期时间格式化为 YYYY-MM-DD HH:mm
+String formatDateTimeMinute(DateTime date) =>
+    '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')} '
+    '${date.hour.toString().padLeft(2, '0')}:${date.minute.toString().padLeft(2, '0')}';
 
 bool isAssetPath(String path) {
   return path.trim().replaceAll('\\', '/').toLowerCase().startsWith('assets/');
@@ -391,47 +421,65 @@ Map<String, dynamic> normalizePayloadForSyncDigest(
       readJsonList(normalized['steps']),
     );
   }
+  if (normalized['tagUuid'] is String) {
+    normalized['tagUuid'] = normalizeTagUuid(normalized['tagUuid'] as String);
+  }
+  if (normalized['tagUuids'] is List) {
+    final sortedTagUuids = readTagUuids(normalized)
+        .map(normalizeTagUuid)
+        .where((e) => e.isNotEmpty)
+        .toSet()
+        .toList(growable: false)
+      ..sort();
+    normalized['tagUuids'] =
+        sortedTagUuids.isEmpty ? const <String>[] : sortedTagUuids;
+  }
   return normalized;
 }
 
-List<Map<String, dynamic>> normalizeOrderedGrenadeSteps(
-    List<dynamic> rawSteps) {
-  final indexedSteps =
-      <({int originalIndex, int sortKey, Map<String, dynamic> step})>[];
-  for (var i = 0; i < rawSteps.length; i++) {
-    final raw = rawSteps[i];
+List<Map<String, dynamic>> _normalizeOrderedJsonMaps(
+  List<dynamic> rawItems,
+  String sortKeyField, {
+  void Function(Map<String, dynamic> item)? transform,
+}) {
+  final indexed =
+      <({int originalIndex, int sortKey, Map<String, dynamic> item})>[];
+  for (var i = 0; i < rawItems.length; i++) {
+    final raw = rawItems[i];
     if (raw is! Map) continue;
-    final step = Map<String, dynamic>.from(raw);
-    final rawMedias = step['medias'];
-    if (rawMedias is List) {
-      step['medias'] = normalizeOrderedStepMedias(rawMedias);
-    }
-    final sortKey = readJsonInt(step['index'], fallback: i);
-    indexedSteps.add((originalIndex: i, sortKey: sortKey, step: step));
+    final item = Map<String, dynamic>.from(raw);
+    transform?.call(item);
+    indexed.add((
+      originalIndex: i,
+      sortKey: readJsonInt(item[sortKeyField], fallback: i),
+      item: item,
+    ));
   }
-  indexedSteps.sort((a, b) {
+  indexed.sort((a, b) {
     final c = a.sortKey.compareTo(b.sortKey);
     return c != 0 ? c : a.originalIndex.compareTo(b.originalIndex);
   });
-  return indexedSteps.map((e) => e.step).toList(growable: false);
+  return indexed.map((e) => e.item).toList(growable: false);
 }
 
-List<Map<String, dynamic>> normalizeOrderedStepMedias(List<dynamic> rawMedias) {
-  final indexedMedias =
-      <({int originalIndex, int sortKey, Map<String, dynamic> media})>[];
-  for (var i = 0; i < rawMedias.length; i++) {
-    final raw = rawMedias[i];
-    if (raw is! Map) continue;
-    final media = Map<String, dynamic>.from(raw);
-    final sortKey = readJsonInt(media['sortOrder'], fallback: i);
-    indexedMedias.add((originalIndex: i, sortKey: sortKey, media: media));
-  }
-  indexedMedias.sort((a, b) {
-    final c = a.sortKey.compareTo(b.sortKey);
-    return c != 0 ? c : a.originalIndex.compareTo(b.originalIndex);
-  });
-  return indexedMedias.map((e) => e.media).toList(growable: false);
-}
+List<Map<String, dynamic>> normalizeOrderedGrenadeSteps(
+  List<dynamic> rawSteps,
+) =>
+    _normalizeOrderedJsonMaps(
+      rawSteps,
+      'index',
+      transform: (step) {
+        final rawMedias = step['medias'];
+        if (rawMedias is List) {
+          step['medias'] = normalizeOrderedStepMedias(rawMedias);
+        }
+      },
+    );
+
+List<Map<String, dynamic>> normalizeOrderedStepMedias(
+  List<dynamic> rawMedias,
+) =>
+    _normalizeOrderedJsonMaps(rawMedias, 'sortOrder');
 
 Map<String, dynamic> normalizeGrenadePayloadForSync(
   Map<String, dynamic> value,
@@ -458,67 +506,21 @@ bool isSharedAreaGeometryEquivalent(MapArea local, PackageAreaData shared) {
       normalizeStructuredJsonString(shared.strokes);
 }
 
-bool isSharedAreaEquivalent(MapArea local, PackageAreaData shared) {
-  return local.name == shared.name &&
-      local.colorValue == shared.colorValue &&
-      isSharedAreaGeometryEquivalent(local, shared);
-}
-
 String? resolvePackageArchiveFileKey(
   String rawPathOrFileName,
   Iterable<String> candidateKeys,
 ) {
   final trimmed = rawPathOrFileName.trim();
   if (trimmed.isEmpty) return null;
-  final fileName = extractArchiveFileNameFromPackagePath(trimmed);
-  if (fileName.isEmpty) return null;
-
+  if (extractArchiveFileNameFromPackagePath(trimmed).isEmpty) return null;
   if (candidateKeys is Set<String> && candidateKeys.contains(trimmed)) {
     return trimmed;
   }
-
-  final trimmedNorm = normalizePackageArchivePath(trimmed);
-  final trimmedNormLower = trimmedNorm.toLowerCase();
-  final targetLower = fileName.toLowerCase();
-
-  String? normalizedFullPathMatch;
-  String? exactFileNameMatch;
-  String? exactBasenameMatch;
-  String? lowerMatch;
-  var lowerCount = 0;
-
-  for (final key in candidateKeys) {
-    if (key == trimmed) return key;
-    final keyNorm = normalizePackageArchivePath(key);
-    if (normalizedFullPathMatch == null &&
-        trimmedNorm.isNotEmpty &&
-        keyNorm == trimmedNorm) {
-      normalizedFullPathMatch = key;
-    }
-    if (exactFileNameMatch == null &&
-        (key == fileName || keyNorm == fileName)) {
-      exactFileNameMatch = key;
-    }
-    final keyBase = extractArchiveFileNameFromPackagePath(key);
-    if (exactBasenameMatch == null && keyBase == fileName) {
-      exactBasenameMatch = key;
-    }
-    final keyLower = key.toLowerCase();
-    final keyNormLower = keyNorm.toLowerCase();
-    final keyBaseLower = keyBase.toLowerCase();
-    if ((trimmedNormLower.isNotEmpty && keyNormLower == trimmedNormLower) ||
-        keyLower == targetLower ||
-        keyBaseLower == targetLower) {
-      if (lowerCount == 0) lowerMatch = key;
-      lowerCount++;
-    }
-  }
-
-  if (normalizedFullPathMatch != null) return normalizedFullPathMatch;
-  if (exactFileNameMatch != null) return exactFileNameMatch;
-  if (exactBasenameMatch != null) return exactBasenameMatch;
-  // 仅当大小写无关候选唯一时才回退，防止同目录下大小写混用条目互相串用
-  return lowerCount == 1 ? lowerMatch : null;
+  return resolveArchivePathCandidate<String>(
+    trimmed,
+    candidateKeys,
+    (key) => key,
+  );
 }
 
 MapEntry<String, T>? resolvePackageArchiveFileEntry<T>(
@@ -544,6 +546,7 @@ Future<bool> isLocalFileEquivalentToPackagePath({
   required Map<String, String> packageFileHashes,
   Set<String>? availablePackageFiles,
   bool treatMissingPackageFileAsNoop = false,
+  bool treatDisallowedAssetPathAsNoop = false,
 }) async {
   final normalizedShared = normalizeLegacyBuiltinAssetPath(sharedRawPath);
   final rawLocal = localPath.trim();
@@ -552,15 +555,18 @@ Future<bool> isLocalFileEquivalentToPackagePath({
       : rawLocal;
   if (normalizedShared.isEmpty) return normalizedLocal.isEmpty;
   if (isAssetPath(normalizedShared)) {
-    return normalizedLocal == normalizedShared;
+    return treatDisallowedAssetPathAsNoop ||
+        normalizedLocal == normalizedShared;
   }
   final fileName = extractArchiveFileNameFromPackagePath(normalizedShared);
+  final extension = p.extension(fileName).toLowerCase();
   final resolvedAvailableKey = availablePackageFiles != null
       ? resolvePackageArchiveFileKey(normalizedShared, availablePackageFiles)
       : null;
   if (treatMissingPackageFileAsNoop &&
-      fileName.isNotEmpty &&
-      resolvedAvailableKey == null) {
+      (fileName.isEmpty ||
+          !trackedMediaExtensions.contains(extension) ||
+          resolvedAvailableKey == null)) {
     return true;
   }
   if (normalizedLocal.isEmpty) return false;
@@ -590,6 +596,7 @@ Future<bool> isSharedMapEquivalentToLocal(
     packageFileHashes: packageFileHashes,
     availablePackageFiles: availablePackageFiles,
     treatMissingPackageFileAsNoop: treatMissingPackageFileAsNoop,
+    treatDisallowedAssetPathAsNoop: treatMissingPackageFileAsNoop,
   )) {
     return false;
   }
@@ -604,19 +611,16 @@ Future<bool> isSharedMapEquivalentToLocal(
   }
 
   await local.layers.load();
-  final localLayerByName = <String, MapLayer>{
-    for (final layer in local.layers)
-      if (layer.name.trim().isNotEmpty) layer.name.trim(): layer,
-  };
-  final localLayerByLowerName = <String, MapLayer>{
-    for (final layer in local.layers)
-      if (layer.name.trim().isNotEmpty) layer.name.trim().toLowerCase(): layer,
-  };
-  for (final sharedLayer in shared.layers) {
+  final sortedSharedLayers = shared.layers.toList(growable: false)
+    ..sort((a, b) =>
+        compareLayerOrderAndName(a.sortOrder, a.name, b.sortOrder, b.name));
+  final seenLayerNames = <String>{};
+  for (final sharedLayer in sortedSharedLayers) {
     final layerName = sharedLayer.name.trim();
-    if (layerName.isEmpty) continue;
-    final localLayer = localLayerByName[layerName] ??
-        localLayerByLowerName[layerName.toLowerCase()];
+    if (layerName.isEmpty || !seenLayerNames.add(layerName.toLowerCase())) {
+      continue;
+    }
+    final localLayer = findMapLayerByName(local.layers, layerName);
     if (localLayer == null) return false;
     if (localLayer.sortOrder != sharedLayer.sortOrder) return false;
     if (!await isLocalFileEquivalentToPackagePath(
@@ -734,8 +738,11 @@ PackageImpactGroupRef? readImpactGroupRef(Map<String, dynamic> item) {
       layerName.isEmpty ||
       name.isEmpty ||
       type == null ||
+      !isValidImpactGroupType(type) ||
       x == null ||
-      y == null) {
+      y == null ||
+      !isUnitRatio(x) ||
+      !isUnitRatio(y)) {
     return null;
   }
   return PackageImpactGroupRef(
@@ -749,7 +756,7 @@ PackageImpactGroupRef? readImpactGroupRef(Map<String, dynamic> item) {
 }
 
 String scopedTagUuidKey(String mapName, String tagUuid) {
-  return '${mapName.trim().toLowerCase()}|${tagUuid.trim()}';
+  return '${mapName.trim().toLowerCase()}|${normalizeTagUuid(tagUuid)}';
 }
 
 List<PackageTagData> collectEffectivePreviewTags(PackagePreviewResult preview) {
@@ -766,28 +773,6 @@ List<PackageTagData> collectEffectivePreviewTags(PackagePreviewResult preview) {
     }
   }
   return deduped.values.toList(growable: false);
-}
-
-PackageTagData? findSharedTagByMapAndUuid(
-  PackagePreviewResult preview, {
-  required String mapName,
-  required String tagUuid,
-}) {
-  final normalizedUuid = tagUuid.trim();
-  if (normalizedUuid.isEmpty) return null;
-  final normalizedMap = mapName.trim().toLowerCase();
-  final source =
-      preview.tags.isNotEmpty ? preview.tags : preview.tagsByUuid.values;
-  if (normalizedMap.isNotEmpty) {
-    for (final tag in source) {
-      if (tag.tagUuid.trim() == normalizedUuid &&
-          tag.mapName.trim().toLowerCase() == normalizedMap) {
-        return tag;
-      }
-    }
-    return null;
-  }
-  return preview.tagsByUuid[normalizedUuid];
 }
 
 String normalizeMapNameKey(String value) {
@@ -934,13 +919,15 @@ List<PackageTagData> collectScopedImportTags(
   Set<String>? allowedMapNames,
 }) {
   if (selectedTagUuids.isEmpty) return const [];
+  final normalizedSelected =
+      selectedTagUuids.map(normalizeTagUuid).where((e) => e.isNotEmpty).toSet();
   final effectiveTags = collectEffectivePreviewTags(preview);
   final result = <PackageTagData>[];
   for (final tag in effectiveTags) {
-    final uuid = tag.tagUuid.trim();
+    final uuid = normalizeTagUuid(tag.tagUuid);
     final mapName = tag.mapName.trim();
-    if (uuid.isEmpty || mapName.isEmpty) continue;
-    if (!selectedTagUuids.contains(uuid)) continue;
+    if (uuid.isEmpty || mapName.isEmpty || tag.name.trim().isEmpty) continue;
+    if (!normalizedSelected.contains(uuid)) continue;
     if (!isMapNameAllowed(allowedMapNames, mapName)) {
       continue;
     }
@@ -974,7 +961,7 @@ Future<LocalTagContext> buildLocalTagContext(
   for (final map in uniqueMaps.values) {
     final tags = await isar.tags.filter().mapIdEqualTo(map.id).findAll();
     for (final tag in tags) {
-      final uuid = tag.tagUuid.trim();
+      final uuid = normalizeTagUuid(tag.tagUuid);
       if (uuid.isNotEmpty) {
         localByUuid[uuid] = tag;
         localByMapAndUuid['${map.id}|$uuid'] = tag;
@@ -1021,6 +1008,38 @@ double readJsonDouble(Object? value, {double fallback = 0.0}) {
   return readOptionalJsonDouble(value) ?? fallback;
 }
 
+bool isValidGrenadeType(int value) =>
+    value >= GrenadeType.smoke && value <= GrenadeType.wallbang;
+
+int normalizeImportedGrenadeType(
+  int? value, {
+  int fallback = GrenadeType.smoke,
+}) {
+  if (value != null && isValidGrenadeType(value)) return value;
+  return isValidGrenadeType(fallback) ? fallback : GrenadeType.smoke;
+}
+
+bool isValidImpactGroupType(int value) =>
+    value >= GrenadeType.smoke && value <= GrenadeType.he;
+
+bool isUnitRatio(double value) =>
+    value.isFinite && value >= 0.0 && value <= 1.0;
+
+double clampUnitRatio(double? value, {double fallback = 0.0}) {
+  if (value == null || !value.isFinite) {
+    return fallback.isFinite ? fallback.clamp(0.0, 1.0).toDouble() : 0.0;
+  }
+  return value.clamp(0.0, 1.0).toDouble();
+}
+
+bool isValidPackageImpactGroup(PackageImpactGroupData group) =>
+    group.mapName.trim().isNotEmpty &&
+    group.layerName.trim().isNotEmpty &&
+    group.name.trim().isNotEmpty &&
+    isValidImpactGroupType(group.type) &&
+    isUnitRatio(group.impactXRatio) &&
+    isUnitRatio(group.impactYRatio);
+
 List<dynamic> readJsonList(Object? value) {
   return value is List ? value : const [];
 }
@@ -1035,6 +1054,17 @@ List<Map<String, dynamic>> readJsonMapList(Object? value) {
       .whereType<Map>()
       .map((e) => Map<String, dynamic>.from(e))
       .toList(growable: false);
+}
+
+// 读取可比较的毫秒时间戳，缺失或越界统一归零避免抬升为当前时间
+int readComparableTimestampMs(Object? value) {
+  final ms = readOptionalJsonInt(value);
+  if (ms == null ||
+      ms < -_maxDateTimeMilliseconds ||
+      ms > _maxDateTimeMilliseconds) {
+    return 0;
+  }
+  return ms;
 }
 
 DateTime readSafeDateTimeFromMs(int? ms, {DateTime? fallback}) {
@@ -1068,9 +1098,9 @@ String buildSharedGrenadeDigest(
     normalized.remove('isFavorite');
     normalized.remove('favoriteFolderRef');
   }
-  final sortedTagUuids = readTagUuids(normalized).toList()..sort();
-  normalized['tagUuids'] =
-      sortedTagUuids.isEmpty ? const <String>[] : sortedTagUuids;
+  if (normalized['tagUuids'] is! List) {
+    normalized['tagUuids'] = const <String>[];
+  }
   final sharedSteps = readJsonMapList(normalized['steps']);
   for (var i = 0; i < sharedSteps.length; i++) {
     final medias = readJsonMapList(sharedSteps[i]['medias']);
@@ -1114,19 +1144,8 @@ Future<MapLayer?> resolveTargetLayerForImport(
   String layerName,
 ) async {
   await map.layers.load();
-  final target = layerName.trim();
-  for (final l in map.layers) {
-    if (l.name.trim() == target) {
-      return l;
-    }
-  }
-  final targetLower = target.toLowerCase();
-  for (final l in map.layers) {
-    if (l.name.trim().toLowerCase() == targetLower) {
-      return l;
-    }
-  }
-  return map.layers.isNotEmpty ? map.layers.first : null;
+  return findMapLayerByName(map.layers, layerName) ??
+      (map.layers.isNotEmpty ? map.layers.first : null);
 }
 
 Future<Grenade?> findExistingGrenadeByUniqueId(
@@ -1134,8 +1153,7 @@ Future<Grenade?> findExistingGrenadeByUniqueId(
   String? importedUniqueId,
 ) async {
   if (importedUniqueId == null || importedUniqueId.isEmpty) return null;
-  final allGrenades = await isar.grenades.where().findAll();
-  return allGrenades.where((g) => g.uniqueId == importedUniqueId).firstOrNull;
+  return isar.grenades.where().uniqueIdEqualTo(importedUniqueId).findFirst();
 }
 
 Future<Grenade?> findExistingGrenadeForImport(
@@ -1147,8 +1165,7 @@ Future<Grenade?> findExistingGrenadeForImport(
   required double yRatio,
 }) async {
   if (importedUniqueId != null && importedUniqueId.isNotEmpty) {
-    final matched =
-        await findExistingGrenadeByUniqueId(isar, importedUniqueId);
+    final matched = await findExistingGrenadeByUniqueId(isar, importedUniqueId);
     if (matched != null) return matched;
   }
   if (importedUniqueId == null) {
@@ -1161,4 +1178,545 @@ Future<Grenade?> findExistingGrenadeForImport(
         .firstOrNull;
   }
   return null;
+}
+
+const String kDefaultFavoriteFolderName = '默认收藏夹';
+
+// 解析收藏夹生效规范键（空 nameKey 时回退 name）
+String effectiveFolderNameKey(String name, String nameKey) {
+  return nameKey.trim().isEmpty
+      ? normalizeFolderNameKey(name)
+      : normalizeFolderNameKey(nameKey);
+}
+
+// 地图楼层名称双表索引（精确名优先、小写回退）
+class PackageLayerIndex {
+  final Map<String, MapLayer> _byExactKey;
+  final Map<String, MapLayer> _byLowerKey;
+
+  PackageLayerIndex._(this._byExactKey, this._byLowerKey);
+
+  static Future<PackageLayerIndex> build(Iterable<GameMap> maps) async {
+    final byExact = <String, MapLayer>{};
+    final byLower = <String, MapLayer>{};
+    final seenMapIds = <int>{};
+    for (final map in maps) {
+      if (!seenMapIds.add(map.id)) continue;
+      final normMap = normalizeMapNameKey(map.name);
+      await map.layers.load();
+      for (final layer in map.layers) {
+        final trimmed = layer.name.trim();
+        byExact['$normMap|$trimmed'] = layer;
+        byLower['$normMap|${trimmed.toLowerCase()}'] = layer;
+      }
+    }
+    return PackageLayerIndex._(byExact, byLower);
+  }
+
+  MapLayer? resolve(String mapName, String layerName) {
+    final normMap = normalizeMapNameKey(mapName);
+    final trimmed = layerName.trim();
+    return _byExactKey['$normMap|$trimmed'] ??
+        _byLowerKey['$normMap|${trimmed.toLowerCase()}'];
+  }
+
+  int? resolveId(String mapName, String layerName) =>
+      resolve(mapName, layerName)?.id;
+}
+
+// 按精确名称优先、忽略大小写次之查找地图楼层
+MapLayer? findMapLayerByName(Iterable<MapLayer> layers, String layerName) {
+  final target = layerName.trim();
+  if (target.isEmpty) return null;
+  for (final layer in layers) {
+    if (layer.name.trim() == target) return layer;
+  }
+  final lower = target.toLowerCase();
+  for (final layer in layers) {
+    if (layer.name.trim().toLowerCase() == lower) return layer;
+  }
+  return null;
+}
+
+// 加载指定地图集合的本地收藏夹索引（键为 mapId|nameKey）
+Future<Map<String, FavoriteFolder>> loadLocalFavoriteFoldersByMapAndKey(
+  Isar isar,
+  Iterable<GameMap> maps,
+) async {
+  final result = <String, FavoriteFolder>{};
+  final seenMapIds = <int>{};
+  for (final map in maps) {
+    if (!seenMapIds.add(map.id)) continue;
+    final folders =
+        await isar.favoriteFolders.filter().mapIdEqualTo(map.id).findAll();
+    for (final folder in folders) {
+      result['${map.id}|${effectiveFolderNameKey(folder.name, folder.nameKey)}'] =
+          folder;
+    }
+  }
+  return result;
+}
+
+// 加载指定图层集合的本地爆点分组语义索引
+Future<Map<String, ImpactGroup>> loadLocalImpactGroupsBySemanticKey(
+  Isar isar,
+  Iterable<int> layerIds,
+) async {
+  final result = <String, ImpactGroup>{};
+  for (final layerId in layerIds.toSet()) {
+    final scope = await loadImpactGroupLayerScope(isar, layerId);
+    if (scope == null) continue;
+    final groups =
+        await isar.impactGroups.filter().layerIdEqualTo(layerId).findAll();
+    for (final group in groups) {
+      final key = impactGroupSemanticKey(
+        mapName: scope.mapName,
+        layerName: scope.layerName,
+        type: group.type,
+        name: group.name,
+        impactXRatio: group.impactXRatio,
+        impactYRatio: group.impactYRatio,
+      );
+      result[key] = group;
+    }
+  }
+  return result;
+}
+
+// 事务内获取或创建指定地图的默认收藏夹，可选推高时间戳晚于历史墓碑
+Future<FavoriteFolder> getOrCreateDefaultFolderInTxn(
+  Isar isar,
+  int mapId, {
+  DateTime? timestamp,
+  int? minStrictlyAfterMs,
+  Map<int, FavoriteFolder>? cacheByMapId,
+}) async {
+  Future<FavoriteFolder> ensureMonotonicOnExisting(
+    FavoriteFolder folder,
+  ) async {
+    final nextUpdatedAt = resolveMonotonicTimestamp(
+      candidate: folder.updatedAt,
+      strictlyAfterMs: [minStrictlyAfterMs],
+    );
+    if (nextUpdatedAt != folder.updatedAt) {
+      folder.updatedAt = nextUpdatedAt;
+      await isar.favoriteFolders.put(folder);
+    }
+    return folder;
+  }
+
+  final cached = cacheByMapId?[mapId];
+  if (cached != null) {
+    return ensureMonotonicOnExisting(cached);
+  }
+  final defaultKey = normalizeFolderNameKey(kDefaultFavoriteFolderName);
+  final folders =
+      await isar.favoriteFolders.filter().mapIdEqualTo(mapId).findAll();
+  for (final folder in folders) {
+    if (effectiveFolderNameKey(folder.name, folder.nameKey) == defaultKey) {
+      await ensureMonotonicOnExisting(folder);
+      if (cacheByMapId != null) cacheByMapId[mapId] = folder;
+      return folder;
+    }
+  }
+  folders.sort((a, b) {
+    final byOrder = a.sortOrder.compareTo(b.sortOrder);
+    return byOrder != 0 ? byOrder : a.createdAt.compareTo(b.createdAt);
+  });
+  final now = resolveMonotonicTimestamp(
+    candidate: timestamp,
+    strictlyAfterMs: [minStrictlyAfterMs],
+  );
+  final created = FavoriteFolder(
+    mapId: mapId,
+    name: kDefaultFavoriteFolderName,
+    nameKey: defaultKey,
+    sortOrder: folders.isEmpty ? 0 : folders.last.sortOrder + 1,
+    created: now,
+    updated: now,
+  );
+  await isar.favoriteFolders.put(created);
+  if (cacheByMapId != null) cacheByMapId[mapId] = created;
+  return created;
+}
+
+// 按作用域标签与楼层对共享区域去重保留最新版本
+Map<String, PackageAreaData> dedupePackageAreasByScopedLayer(
+  Iterable<PackageAreaData> areas, {
+  Set<String>? allowedMapNames,
+  Set<String>? normalizedUsedUuids,
+  bool requireNonEmptyFields = false,
+}) {
+  final deduped = <String, PackageAreaData>{};
+  for (final area in areas) {
+    final mapName = area.mapName.trim();
+    final tagUuid = area.tagUuid.trim();
+    final layerName = area.layerName.trim();
+    if (requireNonEmptyFields &&
+        (mapName.isEmpty || tagUuid.isEmpty || layerName.isEmpty)) {
+      continue;
+    }
+    if (allowedMapNames != null &&
+        !isMapNameAllowed(allowedMapNames, mapName)) {
+      continue;
+    }
+    if (normalizedUsedUuids != null &&
+        !normalizedUsedUuids.contains(normalizeTagUuid(tagUuid))) {
+      continue;
+    }
+    final key =
+        '${scopedTagUuidKey(mapName, tagUuid)}|${layerName.toLowerCase()}';
+    final previous = deduped[key];
+    if (previous == null || area.updatedAt >= previous.updatedAt) {
+      deduped[key] = area;
+    }
+  }
+  return deduped;
+}
+
+// 按 UUID 优先、语义回退解析共享区域对应的本地标签
+Tag? resolveLocalTagForSharedArea(
+  LocalTagContext context,
+  GameMap? map,
+  PackageAreaData area,
+  PackageTagData? sharedTag,
+) {
+  if (map == null) return null;
+  final byUuid = context.findByMapAndUuid(map.id, area.tagUuid);
+  if (byUuid != null) return byUuid;
+  if (sharedTag != null) {
+    return context.localBySemantic[
+        semanticTagKey(map.id, sharedTag.dimension, sharedTag.name)];
+  }
+  if (TagUuidService.normalizeName(area.name).isNotEmpty) {
+    return context
+        .localBySemantic[semanticTagKey(map.id, TagDimension.area, area.name)];
+  }
+  return null;
+}
+
+// 从同层区域候选中选取更新时间最新（次选 ID 最大）的记录
+MapArea selectLatestMapArea(List<MapArea> sameLayerAreas) {
+  var best = sameLayerAreas.first;
+  for (var i = 1; i < sameLayerAreas.length; i++) {
+    final current = sameLayerAreas[i];
+    if (current.updatedAt.isAfter(best.updatedAt) ||
+        (current.updatedAt == best.updatedAt && current.id > best.id)) {
+      best = current;
+    }
+  }
+  return best;
+}
+
+// 构建标签删除同步墓碑条目
+LanSyncEntityTombstoneEntry buildTagTombstoneEntry({
+  required String tagUuid,
+  required String tagName,
+  required String mapName,
+  required int dimension,
+  required int colorValue,
+  required bool deleteRelatedAreas,
+  required int deletedAtMs,
+}) {
+  final normalizedUuid = normalizeTagUuid(tagUuid);
+  return LanSyncEntityTombstoneEntry(
+    entityType: LanSyncEntityTombstoneType.tag,
+    entityKey: normalizedUuid,
+    mapName: mapName,
+    deletedAt: deletedAtMs,
+    payload: {
+      'tagUuid': normalizedUuid,
+      'tagName': tagName,
+      'dimension': dimension,
+      'colorValue': colorValue,
+      'deleteRelatedAreas': deleteRelatedAreas,
+    },
+  );
+}
+
+// 构建区域删除同步墓碑条目
+LanSyncEntityTombstoneEntry buildAreaTombstoneEntry({
+  required String tagUuid,
+  required String tagName,
+  required String mapName,
+  required String layerName,
+  required int deletedAtMs,
+}) {
+  final normalizedUuid = normalizeTagUuid(tagUuid);
+  return LanSyncEntityTombstoneEntry(
+    entityType: LanSyncEntityTombstoneType.area,
+    entityKey: buildAreaTombstoneKey(
+      tagUuid: normalizedUuid,
+      layerName: layerName,
+    ),
+    mapName: mapName,
+    deletedAt: deletedAtMs,
+    payload: {
+      'tagUuid': normalizedUuid,
+      'tagName': tagName,
+      'layerName': layerName,
+    },
+  );
+}
+
+int compareGrenadeSteps(GrenadeStep a, GrenadeStep b) {
+  final byIndex = a.stepIndex.compareTo(b.stepIndex);
+  return byIndex != 0 ? byIndex : a.id.compareTo(b.id);
+}
+
+int compareStepMedias(StepMedia a, StepMedia b) {
+  final byOrder = a.sortOrder.compareTo(b.sortOrder);
+  return byOrder != 0 ? byOrder : a.id.compareTo(b.id);
+}
+
+Future<void> deleteFileQuietly(String? path) async {
+  final trimmed = path?.trim() ?? '';
+  if (trimmed.isEmpty) return;
+  try {
+    final file = File(trimmed);
+    if (await file.exists()) {
+      await file.delete();
+    }
+  } catch (_) {}
+}
+
+// 判断本地收藏夹中某个较新收藏道具是否已被入包意图覆盖移除
+bool isGrenadeFavoriteOverriddenByIncoming(
+  Grenade localGrenade, {
+  required Map<String, IncomingFavoriteIntent> incomingIntentByUid,
+  required String currentFolderRefKey,
+}) {
+  final uid = (localGrenade.uniqueId ?? '').trim();
+  if (uid.isEmpty) return false;
+  final incoming = incomingIntentByUid[uid];
+  if (incoming == null) return false;
+  return incoming.updatedAtMs >=
+          localGrenade.updatedAt.millisecondsSinceEpoch &&
+      (!incoming.isFavorite || incoming.folderRefKey != currentFolderRefKey);
+}
+
+int compareLayerOrderAndName(
+  int aOrder,
+  String aName,
+  int bOrder,
+  String bName,
+) {
+  final orderCompare = aOrder.compareTo(bOrder);
+  return orderCompare != 0 ? orderCompare : aName.compareTo(bName);
+}
+
+// 按时间升序排序实体墓碑，同毫秒收藏夹改名优先于纯删除以保证链式顺序一致
+int compareEntityTombstonesForApply({
+  required int aDeletedAt,
+  required bool aIsFavoriteRename,
+  required int bDeletedAt,
+  required bool bIsFavoriteRename,
+}) {
+  final timeCmp = aDeletedAt.compareTo(bDeletedAt);
+  if (timeCmp != 0) return timeCmp;
+  if (aIsFavoriteRename == bIsFavoriteRename) return 0;
+  return aIsFavoriteRename ? -1 : 1;
+}
+
+// 按作用域键优先、原始 UUID 与规范化 UUID 依次回退查找标签映射值
+T? lookupScopedTagMapValue<T>(
+  Map<String, T> map,
+  String mapName,
+  String rawUuid,
+) {
+  final trimmed = rawUuid.trim();
+  final norm = normalizeTagUuid(trimmed);
+  if (norm.isEmpty) return null;
+  return map[scopedTagUuidKey(mapName, norm)] ?? map[trimmed] ?? map[norm];
+}
+
+// 同时注册作用域键、规范化 UUID 与原始 UUID 映射项
+void registerScopedTagMapValue<T>(
+  Map<String, T> map,
+  String mapName,
+  String rawUuid,
+  T value,
+) {
+  final trimmed = rawUuid.trim();
+  final norm = normalizeTagUuid(trimmed);
+  if (norm.isEmpty) return;
+  map[scopedTagUuidKey(mapName, norm)] = value;
+  map.putIfAbsent(norm, () => value);
+  if (trimmed != norm) {
+    map.putIfAbsent(trimmed, () => value);
+  }
+}
+
+// 索引全量本地标签的跨图 UUID 归属集合及按地图分组的内置角色保护标签
+({
+  Map<String, Set<int>> tagMapIdsByUuid,
+  Map<int, List<Tag>> protectedRoleTagsByMapId,
+}) indexLocalTagOwnershipAndRoles(Iterable<Tag> allTags) {
+  final tagMapIdsByUuid = <String, Set<int>>{};
+  final protectedRoleTagsByMapId = <int, List<Tag>>{};
+  for (final tag in allTags) {
+    final uuid = normalizeTagUuid(tag.tagUuid);
+    if (uuid.isNotEmpty) {
+      tagMapIdsByUuid.putIfAbsent(uuid, () => <int>{}).add(tag.mapId);
+    }
+    if (isProtectedBuiltinRoleTag(tag)) {
+      protectedRoleTagsByMapId.putIfAbsent(tag.mapId, () => <Tag>[]).add(tag);
+    }
+  }
+  return (
+    tagMapIdsByUuid: tagMapIdsByUuid,
+    protectedRoleTagsByMapId: protectedRoleTagsByMapId,
+  );
+}
+
+// 带缓存按合并标签组批量读取同地图已有区域记录
+Future<List<MapArea>> loadMergedTagAreasCached(
+  Isar isar,
+  int mapId,
+  Iterable<int> memberTagIds,
+  Map<String, List<MapArea>> cache,
+) async {
+  final result = <MapArea>[];
+  for (final memberTagId in memberTagIds) {
+    final cacheKey = '$mapId|$memberTagId';
+    final list = cache[cacheKey] ??
+        await isar.mapAreas
+            .filter()
+            .mapIdEqualTo(mapId)
+            .tagIdEqualTo(memberTagId)
+            .findAll();
+    cache[cacheKey] = list;
+    result.addAll(list);
+  }
+  return result;
+}
+
+// 比较同地图同标签同层共享区域候选的优先级（更新时间戳 > 显式决策 > UUID 精确命中）
+bool shouldPreferSharedAreaCandidate({
+  required PackageAreaData candidate,
+  required PackageAreaData? previous,
+  required String targetTagUuid,
+  bool candidateHasResolution = false,
+  bool previousHasResolution = false,
+}) {
+  if (previous == null) return true;
+  if (candidate.updatedAt != previous.updatedAt) {
+    return candidate.updatedAt > previous.updatedAt;
+  }
+  if (candidateHasResolution != previousHasResolution) {
+    return candidateHasResolution;
+  }
+  final targetNorm = normalizeTagUuid(targetTagUuid);
+  return normalizeTagUuid(candidate.tagUuid) == targetNorm &&
+      normalizeTagUuid(previous.tagUuid) != targetNorm;
+}
+
+// 判断目标地图是否可领用共享标签 UUID（未被其他地图占用）
+bool canAdoptIncomingSharedTagUuid(
+  Map<String, Set<int>> tagMapIdsByUuid,
+  String rawUuid,
+  int mapId,
+) {
+  final owners = tagMapIdsByUuid[normalizeTagUuid(rawUuid)];
+  return !(owners != null && owners.any((id) => id != mapId));
+}
+
+// 判断本地同语义标签与共享标签是否存在属性差异或可领用的新 UUID
+bool isSemanticTagDifferentOrAdoptable(
+  Tag semanticTag,
+  PackageTagData shared, {
+  required bool canAdoptSharedUuid,
+}) =>
+    isTagDifferent(semanticTag, shared) ||
+    (canAdoptSharedUuid &&
+        normalizeTagUuid(semanticTag.tagUuid) !=
+            normalizeTagUuid(shared.tagUuid));
+
+// 带缓存读取指定合并标签组在目标图层上的最新本地画区
+Future<MapArea?> findLatestLocalMergedAreaOnLayer(
+  Isar isar, {
+  required int mapId,
+  required int layerId,
+  required Set<int> mergedTagIds,
+  required Map<String, List<MapArea>> cache,
+}) async {
+  final existing = await loadMergedTagAreasCached(
+    isar,
+    mapId,
+    mergedTagIds,
+    cache,
+  );
+  final sameLayer =
+      existing.where((a) => a.layerId == layerId).toList(growable: false);
+  return sameLayer.isEmpty ? null : selectLatestMapArea(sameLayer);
+}
+
+// 解析导入收藏夹应使用的展示名称（默认收藏夹强制锁定标准名）
+String resolveImportedFavoriteFolderName(
+  PackageFavoriteFolderData shared,
+  String normalizedNameKey, {
+  String? fallbackName,
+}) {
+  final defaultKey =
+      normalizeFolderNameKey(FavoriteFolderService.defaultFolderName);
+  if (normalizedNameKey == defaultKey) {
+    return FavoriteFolderService.defaultFolderName;
+  }
+  return shared.name.isEmpty
+      ? (fallbackName ?? normalizedNameKey)
+      : shared.name;
+}
+
+// 判断本地收藏夹与导入收藏夹内容是否不同
+bool isFavoriteFolderContentDifferent(
+  FavoriteFolder local,
+  PackageFavoriteFolderData shared,
+  String normalizedNameKey,
+) {
+  final nextName = resolveImportedFavoriteFolderName(
+    shared,
+    normalizedNameKey,
+    fallbackName: local.name,
+  );
+  return local.name != nextName ||
+      local.nameKey != normalizedNameKey ||
+      local.sortOrder != shared.sortOrder;
+}
+
+// 判断本地爆点分组与导入爆点分组内容是否不同
+bool isImpactGroupContentDifferent(
+  ImpactGroup local,
+  PackageImpactGroupData shared,
+) =>
+    local.name != shared.name ||
+    local.impactXRatio != shared.impactXRatio ||
+    local.impactYRatio != shared.impactYRatio;
+
+// 解析导入道具原始 JSON 的定位与匹配核心字段
+({
+  String mapName,
+  String layerName,
+  String? importedUniqueId,
+  String title,
+  double xRatio,
+  double yRatio,
+}) parseImportedGrenadeLookupFields(
+  Map<String, dynamic> rawData, {
+  String fallbackMapName = '',
+  String fallbackLayerName = '',
+  String fallbackTitle = '',
+}) {
+  final rawMapName =
+      readJsonString(rawData['mapName'], fallback: fallbackMapName).trim();
+  final rawLayerName =
+      readJsonString(rawData['layerName'], fallback: fallbackLayerName).trim();
+  final rawUniqueId = readTrimmedJsonString(rawData['uniqueId']);
+  return (
+    mapName: rawMapName.isEmpty ? 'Unknown' : rawMapName,
+    layerName: rawLayerName.isEmpty ? 'Default' : rawLayerName,
+    importedUniqueId: rawUniqueId.isEmpty ? null : rawUniqueId,
+    title: readJsonString(rawData['title'], fallback: fallbackTitle),
+    xRatio: clampUnitRatio(readOptionalJsonDouble(rawData['x'])),
+    yRatio: clampUnitRatio(readOptionalJsonDouble(rawData['y'])),
+  );
 }

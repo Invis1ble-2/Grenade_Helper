@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../models.dart';
 import '../../models/overlay_snapshot.dart';
 import '../../services/grenade_cluster_service.dart';
+import '../responsive_scale_box.dart';
 
 /// 雷达小地图上除当前吸附点之外的聚类标记渲染。
 List<Widget> buildRadarPointWidgets({
@@ -119,7 +120,8 @@ class _RadarPointMarker extends StatelessWidget {
             : null,
       ),
       child: isCluster
-          ? Center(
+          ? ScaleDownBox(
+              alignment: Alignment.center,
               child: Text(
                 '$count',
                 style: const TextStyle(

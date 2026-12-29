@@ -4,11 +4,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:isar_community/isar.dart';
 
-import '../main.dart' show globalWindowService, sendOverlayCommand;
+import '../main.dart' show sendOverlayCommand;
 import '../models.dart';
 import '../providers.dart';
 import '../services/data_service.dart';
 import '../services/map_management_service.dart';
+import '../utils/dialog_route_guards.dart';
+import '../utils/isar_lifecycle_guards.dart';
+import '../widgets/grenade_selection_bars.dart';
 import '../widgets/map_icon.dart';
 import '../widgets/selectable_grenade_list_item.dart';
 import 'grenade_detail_screen.dart';
@@ -34,8 +37,6 @@ class _GrenadeSelectDeleteScreenState
   int _loadGen = 0;
 
   bool get _isBusy => _isLoading || _isDeleting || _isOpeningPreview;
-  bool get _isCurrentRoute => ModalRoute.of(context)?.isCurrent ?? true;
-  bool get _isActiveRoute => ModalRoute.of(context)?.isActive ?? true;
 
   @override
   void initState() {
@@ -52,8 +53,8 @@ class _GrenadeSelectDeleteScreenState
       final maps = await isar.gameMaps.where().findAll();
       if (!mounted || !isar.isOpen) return;
       setState(() => _maps = maps);
-    } on IsarError {
-      if (isar.isOpen) rethrow;
+    } on IsarError catch (e) {
+      if (!isClosedIsarError(e, isar)) rethrow;
     }
   }
 
@@ -94,8 +95,8 @@ class _GrenadeSelectDeleteScreenState
         }
         _isLoading = false;
       });
-    } on IsarError {
-      if (isar.isOpen) rethrow;
+    } on IsarError catch (e) {
+      if (!isClosedIsarError(e, isar)) rethrow;
     } finally {
       if (mounted && gen == _loadGen && _isLoading) {
         setState(() => _isLoading = false);
@@ -104,7 +105,7 @@ class _GrenadeSelectDeleteScreenState
   }
 
   void _toggleSelection(int id) {
-    if (_isBusy || !_isCurrentRoute) return;
+    if (_isBusy || !context.isCurrentRoute) return;
     setState(() {
       if (_selectedIds.contains(id)) {
         _selectedIds.remove(id);
@@ -115,7 +116,7 @@ class _GrenadeSelectDeleteScreenState
   }
 
   void _selectAll() {
-    if (_isBusy || !_isCurrentRoute) return;
+    if (_isBusy || !context.isCurrentRoute) return;
     setState(() {
       if (_selectedIds.length == _grenades.length) {
         _selectedIds.clear();
@@ -126,22 +127,14 @@ class _GrenadeSelectDeleteScreenState
   }
 
   Future<void> _deleteSelected() async {
-    if (_isBusy || _selectedIds.isEmpty || !_isCurrentRoute) return;
+    if (_isBusy || _selectedIds.isEmpty || !context.isCurrentRoute) return;
     final initialIsar = ref.read(isarProvider);
     if (!initialIsar.isOpen) return;
     setState(() => _isDeleting = true);
 
     try {
-      if (!mounted || !_isCurrentRoute) return;
-      var isClosingConfirmDialog = false;
-      void closeConfirmDialog(BuildContext ctx, bool result) {
-        if (isClosingConfirmDialog || !ctx.mounted) return;
-        final route = ModalRoute.of(ctx);
-        if (route != null && (!route.isActive || !route.isCurrent)) return;
-        isClosingConfirmDialog = true;
-        Navigator.pop(ctx, result);
-      }
-
+      if (!context.isCurrentRoute) return;
+      final closeGuard = DialogCloseGuard();
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
@@ -150,11 +143,11 @@ class _GrenadeSelectDeleteScreenState
           content: Text('确定要删除选中的 ${_selectedIds.length} 个道具吗？\n\n此操作不可撤销！'),
           actions: [
             TextButton(
-              onPressed: () => closeConfirmDialog(ctx, false),
+              onPressed: () => closeGuard.pop(ctx, false),
               child: const Text('取消'),
             ),
             ElevatedButton(
-              onPressed: () => closeConfirmDialog(ctx, true),
+              onPressed: () => closeGuard.pop(ctx, true),
               style: ElevatedButton.styleFrom(
                 backgroundColor: Colors.red,
                 foregroundColor: Colors.white,
@@ -165,7 +158,7 @@ class _GrenadeSelectDeleteScreenState
         ),
       );
 
-      if (confirmed != true || !mounted || !_isCurrentRoute) return;
+      if (confirmed != true || !mounted || !context.isCurrentRoute) return;
 
       final isar = ref.read(isarProvider);
       if (!isar.isOpen) return;
@@ -177,7 +170,7 @@ class _GrenadeSelectDeleteScreenState
           aliveTargets.add(fresh);
         }
       }
-      if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
+      if (!mounted || !isar.isOpen || !context.isCurrentRoute) return;
       if (aliveTargets.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
@@ -189,56 +182,24 @@ class _GrenadeSelectDeleteScreenState
         return;
       }
 
-      final progressNav = Navigator.of(context, rootNavigator: true);
-      final progressRoute = DialogRoute<void>(
-        context: context,
-        barrierDismissible: false,
-        builder: (_) => const PopScope(
-          canPop: false,
-          child: AlertDialog(
-            scrollable: true,
-            content: Row(
-              children: [
-                CircularProgressIndicator(),
-                SizedBox(width: 16),
-                Flexible(child: Text('正在删除...')),
-              ],
-            ),
-          ),
-        ),
-      );
-      unawaited(progressNav.push(progressRoute));
-
-      final closeCompleter = Completer<void>();
-      final windowService = globalWindowService;
-      Future<void> waitBeforeCloseHook() => closeCompleter.future;
-      windowService?.addBeforeCloseDatabaseHook(waitBeforeCloseHook);
+      final closeProgress = showBlockingProgressDialog(context, '正在删除...');
 
       var deletedCount = 0;
       Object? deleteError;
       try {
-        if (!isar.isOpen) return;
-        final dataService = DataService(isar);
-        deletedCount = await dataService.deleteGrenades(aliveTargets);
-        sendOverlayCommand('reload_data');
+        await runWithBeforeCloseDatabaseHook(() async {
+          if (!isar.isOpen) return;
+          final dataService = DataService(isar);
+          deletedCount = await dataService.deleteGrenades(aliveTargets);
+          sendOverlayCommand('reload_data');
+        });
       } catch (e) {
         deleteError = e;
       } finally {
-        if (!closeCompleter.isCompleted) {
-          closeCompleter.complete();
-        }
-        windowService?.removeBeforeCloseDatabaseHook(waitBeforeCloseHook);
-        // 同步推入后按路由状态精确关闭进度框，防止快速删除或早抛错时锁死界面
-        if (progressRoute.isActive && progressNav.mounted) {
-          if (progressRoute.isCurrent) {
-            progressNav.pop();
-          } else {
-            progressNav.removeRoute(progressRoute);
-          }
-        }
+        closeProgress();
       }
 
-      if (!mounted || !_isActiveRoute) return;
+      if (!mounted || !context.isActiveRoute) return;
       if (deleteError != null) {
         if (!isar.isOpen && deleteError is IsarError) return;
         if (!isar.isOpen) return;
@@ -269,7 +230,7 @@ class _GrenadeSelectDeleteScreenState
   }
 
   Future<void> _previewGrenade(Grenade grenade) async {
-    if (_isBusy || !_isCurrentRoute) return;
+    if (_isBusy || !context.isCurrentRoute) return;
     if (!ref.read(isarProvider).isOpen) return;
     setState(() => _isOpeningPreview = true);
     try {
@@ -280,7 +241,7 @@ class _GrenadeSelectDeleteScreenState
               GrenadeDetailScreen(grenadeId: grenade.id, isEditing: false),
         ),
       );
-      if (mounted && _isCurrentRoute && ref.read(isarProvider).isOpen) {
+      if (mounted && context.isCurrentRoute && ref.read(isarProvider).isOpen) {
         await _loadGrenades();
       }
     } finally {
@@ -305,13 +266,9 @@ class _GrenadeSelectDeleteScreenState
           title: const Text('选择删除道具'),
           actions: [
             if (!_isLoading && _grenades.isNotEmpty)
-              TextButton.icon(
+              GrenadeSelectAllAppBarAction(
+                allSelected: allSelected,
                 onPressed: isBusy ? null : _selectAll,
-                icon: Icon(
-                  allSelected ? Icons.deselect : Icons.select_all,
-                  size: 20,
-                ),
-                label: Text(allSelected ? '取消全选' : '全选'),
               ),
           ],
         ),
@@ -343,7 +300,7 @@ class _GrenadeSelectDeleteScreenState
         items: _maps.map((map) {
           return DropdownMenuItem(
             value: map,
-            child: _DeleteMapDropdownLabel(
+            child: MapDropdownLabel(
               iconPath: map.iconPath,
               text: map.name,
             ),
@@ -352,7 +309,7 @@ class _GrenadeSelectDeleteScreenState
         onChanged: isBusy
             ? null
             : (value) {
-                if (_isBusy || !_isCurrentRoute) return;
+                if (_isBusy || !context.isCurrentRoute) return;
                 final changedMap = value?.id != _selectedMap?.id;
                 setState(() => _selectedMap = value);
                 _loadGrenades(clearSelection: changedMap);
@@ -363,18 +320,7 @@ class _GrenadeSelectDeleteScreenState
 
   Widget _buildDeleteBottomBar(BuildContext context) {
     final isBusy = _isBusy;
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surface,
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.1),
-            blurRadius: 4,
-            offset: const Offset(0, -2),
-          ),
-        ],
-      ),
+    return ResponsiveBottomActionBar(
       child: SafeArea(
         child: ElevatedButton.icon(
           onPressed: isBusy ? null : _deleteSelected,
@@ -435,36 +381,6 @@ class _GrenadeSelectDeleteScreenState
           Text(message, style: const TextStyle(color: Colors.grey)),
         ],
       ),
-    );
-  }
-}
-
-class _DeleteMapDropdownLabel extends StatelessWidget {
-  final String iconPath;
-  final String text;
-
-  const _DeleteMapDropdownLabel({
-    required this.iconPath,
-    required this.text,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: [
-        MapIcon(path: iconPath, size: 20),
-        const SizedBox(width: 10),
-        Flexible(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 220),
-            child: Text(
-              text,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-        ),
-      ],
     );
   }
 }

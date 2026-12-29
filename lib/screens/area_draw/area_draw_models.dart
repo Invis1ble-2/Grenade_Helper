@@ -3,18 +3,19 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../../models.dart' show GrenadeType;
+import '../../utils/map_canvas_geometry.dart';
 import '../../widgets/square_brush.dart';
 
 const double kDefaultAreaBrushRatio = 0.018;
 const double kMinAreaBrushRatio = 0.004;
 const double kMaxAreaBrushRatio = 0.08;
 
-typedef DrawImageBounds = ({
-  double width,
-  double height,
-  double offsetX,
-  double offsetY,
-});
+typedef DrawImageBounds = SquareImageBounds;
+
+// 爆点范围绘制与只读预览使用的道具颜色映射
+Color resolveImpactDrawColor(int grenadeType) =>
+    grenadeType == GrenadeType.molotov ? Colors.orange : Colors.white;
 
 /// 区域与爆点绘图工具枚举
 enum DrawTool {
@@ -60,6 +61,19 @@ class LayerDraft {
     required this.strokes,
     this.redoStack = const [],
   });
+
+  LayerDraft copyWith({
+    String? name,
+    int? colorValue,
+    List<DrawStroke>? strokes,
+    List<Object>? redoStack,
+  }) =>
+      LayerDraft(
+        name: name ?? this.name,
+        colorValue: colorValue ?? this.colorValue,
+        strokes: strokes ?? this.strokes,
+        redoStack: redoStack ?? this.redoStack,
+      );
 }
 
 /// 笔触编解码与几何辅助工具
@@ -201,32 +215,8 @@ class AreaDrawCodec {
   static DrawImageBounds computeImageBounds(
     double containerWidth,
     double containerHeight,
-  ) {
-    if (containerWidth <= 0 || containerHeight <= 0) {
-      return (width: 0.0, height: 0.0, offsetX: 0.0, offsetY: 0.0);
-    }
-    const double imageAspectRatio = 1.0;
-    final double containerAspectRatio = containerWidth / containerHeight;
-
-    if (containerAspectRatio > imageAspectRatio) {
-      final imageHeight = containerHeight;
-      final imageWidth = containerHeight * imageAspectRatio;
-      return (
-        width: imageWidth,
-        height: imageHeight,
-        offsetX: (containerWidth - imageWidth) / 2,
-        offsetY: 0.0,
-      );
-    }
-    final imageWidth = containerWidth;
-    final imageHeight = containerWidth / imageAspectRatio;
-    return (
-      width: imageWidth,
-      height: imageHeight,
-      offsetX: 0.0,
-      offsetY: (containerHeight - imageHeight) / 2,
-    );
-  }
+  ) =>
+      computeSquareImageBounds(containerWidth, containerHeight);
 
   static List<Offset> generateCirclePoints(
     Offset center,
@@ -258,8 +248,7 @@ class AreaDrawCodec {
   }
 
   static Offset computePolygonCenter(List<Offset> points) {
-    final finite =
-        points.where((p) => p.dx.isFinite && p.dy.isFinite).toList();
+    final finite = points.where((p) => p.dx.isFinite && p.dy.isFinite).toList();
     if (finite.isEmpty) return const Offset(0.5, 0.5);
     var minX = finite.first.dx;
     var maxX = finite.first.dx;

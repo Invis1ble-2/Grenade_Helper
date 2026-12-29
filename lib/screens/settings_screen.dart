@@ -2,13 +2,15 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../main.dart' show globalHotkeyService, sendOverlayCommand;
 import '../providers.dart';
+import '../services/settings/hotkey_models.dart'
+    show encodeHotkeyBindings, findConflictingHotkeyAction;
 import '../services/settings_service.dart';
 import '../theme/app_design_system.dart';
+import '../utils/dialog_route_guards.dart';
 import '../widgets/grenade_type_icon.dart';
 import 'grenade_select_delete_screen.dart';
 import 'settings/hotkey_editor_dialog.dart';
@@ -38,61 +40,32 @@ class SettingsScreen extends ConsumerStatefulWidget {
 class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   int _selectedCategory = 0;
 
-  static const Map<HotkeyAction, String> _hotkeyActionLabels = {
-    HotkeyAction.toggleOverlay: '显示/隐藏悬浮窗',
-    HotkeyAction.navigateUp: '向上导航点位',
-    HotkeyAction.navigateDown: '向下导航点位',
-    HotkeyAction.navigateLeft: '向左导航点位',
-    HotkeyAction.navigateRight: '向右导航点位',
-    HotkeyAction.prevGrenade: '上一个道具',
-    HotkeyAction.nextGrenade: '下一个道具',
-    HotkeyAction.prevStep: '上一个步骤',
-    HotkeyAction.nextStep: '下一个步骤',
-    HotkeyAction.toggleSmoke: '烟雾弹过滤开关',
-    HotkeyAction.toggleFlash: '闪光弹过滤开关',
-    HotkeyAction.toggleMolotov: '燃烧弹过滤开关',
-    HotkeyAction.toggleHE: '手雷过滤开关',
-    HotkeyAction.toggleWallbang: '穿点过滤开关',
-    HotkeyAction.hideOverlay: '隐藏悬浮窗',
-    HotkeyAction.togglePlayPause: '悬浮窗播放/暂停视频',
-    HotkeyAction.toggleMediaFullscreenPreview: '媒体全屏预览',
-    HotkeyAction.increaseNavSpeed: '增加导航速度',
-    HotkeyAction.decreaseNavSpeed: '减少导航速度',
-    HotkeyAction.scrollUp: '向上滚动',
-    HotkeyAction.scrollDown: '向下滚动',
-  };
-
-  late Map<HotkeyAction, HotkeyConfig> _hotkeys;
-  late double _overlayOpacity;
-  late int _overlaySize;
-  late bool _closeToTray;
-  late int _overlayNavSpeed;
-  late int _mapLineColor;
-  late double _mapLineOpacity;
-  late double _impactAreaOpacity;
-  late int _markerMoveMode;
-  late int _grenadeCreateMode;
-  late bool _showMapGrenadeList;
-  late bool _highDensityClusterMode;
-  late bool _mapMarkerUseEmoji;
-  late double _joystickOpacity;
-  late int _joystickSpeed;
+  Map<HotkeyAction, HotkeyConfig> _hotkeys = {};
+  double _overlayOpacity = 0.9;
+  int _overlaySize = 1;
+  bool _closeToTray = true;
+  int _overlayNavSpeed = 3;
+  int _mapLineColor = 0xFFE040FB;
+  double _mapLineOpacity = 0.6;
+  double _impactAreaOpacity = 0.4;
+  int _markerMoveMode = 0;
+  int _grenadeCreateMode = 0;
+  bool _showMapGrenadeList = false;
+  bool _highDensityClusterMode = true;
+  bool _mapMarkerUseEmoji = false;
+  bool _showUpperFloorOnLower = false;
+  double _joystickOpacity = 0.8;
+  int _joystickSpeed = 3;
   String _currentDataPath = '';
   String _defaultDataPath = '';
   int _mutationEpoch = 0;
   int _dataPathEpoch = 0;
-  bool _isSwitchingDataDirectory = false;
-  bool _isOpeningDataDialog = false;
-  bool _isUpdatingHotkeys = false;
+  final RouteContextLock _hotkeyDialogLock = RouteContextLock(
+    useRouteKey: false,
+    requireVisible: true,
+  );
 
   bool get _isDesktop => SettingsService.isDesktop;
-
-  bool get _canPresentSettingsDialog =>
-      mounted &&
-      context.mounted &&
-      (ModalRoute.of(context)?.isCurrent ?? true) &&
-      Visibility.of(context) &&
-      TickerMode.valuesOf(context).enabled;
 
   @override
   void initState() {
@@ -132,36 +105,23 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     }
   }
 
-  void _syncVisualProviders(SettingsService service) {
-    GrenadeTypeIcon.useLegacy = _mapMarkerUseEmoji;
-    void applyProviders() {
-      if (!mounted) return;
-      final nextTheme = service.getThemeMode();
-      if (ref.read(themeModeProvider) != nextTheme) {
-        ref.read(themeModeProvider.notifier).state = nextTheme;
-      }
-      if (ref.read(mapLineColorProvider) != _mapLineColor) {
-        ref.read(mapLineColorProvider.notifier).state = _mapLineColor;
-      }
-      if (ref.read(mapLineOpacityProvider) != _mapLineOpacity) {
-        ref.read(mapLineOpacityProvider.notifier).state = _mapLineOpacity;
-      }
-      if (ref.read(impactAreaOpacityProvider) != _impactAreaOpacity) {
-        ref.read(impactAreaOpacityProvider.notifier).state = _impactAreaOpacity;
-      }
-    }
+  void _syncVisualProviders(SettingsService service) =>
+      syncVisualSettingsToProviders(
+        ref: ref,
+        service: service,
+        isMounted: () => mounted,
+      );
 
-    if (SchedulerBinding.instance.schedulerPhase ==
-        SchedulerPhase.persistentCallbacks) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => applyProviders());
-    } else {
-      applyProviders();
-    }
-  }
-
-  void _updateStateSetting(VoidCallback apply) {
+  Future<void> _updateAndPersistSetting(
+    VoidCallback applyState,
+    Future<void>? saveFuture, {
+    VoidCallback? afterState,
+    VoidCallback? onSuccess,
+  }) async {
     _mutationEpoch++;
-    setState(apply);
+    setState(applyState);
+    afterState?.call();
+    await _persistSetting(saveFuture, onSuccess: onSuccess);
   }
 
   Future<void> _persistSetting(
@@ -226,32 +186,16 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     _showMapGrenadeList = service.getShowMapGrenadeList();
     _highDensityClusterMode = service.getHighDensityClusterMode();
     _mapMarkerUseEmoji = service.getMapMarkerUseEmoji();
+    _showUpperFloorOnLower = service.getShowUpperFloorOnLower();
     _joystickOpacity = service.getJoystickOpacity();
     _joystickSpeed = service.getJoystickSpeed();
   }
 
   void _loadSettings() {
     final service = widget.settingsService;
-    if (service != null) {
-      _applyServiceValues(service);
-      unawaited(_reloadSettingsFromService(service));
-    } else {
-      _hotkeys = {};
-      _overlayOpacity = 0.9;
-      _overlaySize = 1;
-      _closeToTray = true;
-      _overlayNavSpeed = 3;
-      _mapLineColor = 0xFFE040FB;
-      _mapLineOpacity = 0.6;
-      _impactAreaOpacity = 0.4;
-      _markerMoveMode = 0;
-      _grenadeCreateMode = 0;
-      _showMapGrenadeList = false;
-      _highDensityClusterMode = true;
-      _mapMarkerUseEmoji = false;
-      _joystickOpacity = 0.8;
-      _joystickSpeed = 3;
-    }
+    if (service == null) return;
+    _applyServiceValues(service);
+    unawaited(_reloadSettingsFromService(service));
   }
 
   Future<void> _reloadSettingsFromService(SettingsService service) async {
@@ -458,14 +402,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             onThemeModeChanged: (value) async {
               _mutationEpoch++;
               ref.read(themeModeProvider.notifier).state = value;
-              await _persistSetting(widget.settingsService?.setThemeMode(value));
-            },
-            onCloseToTrayChanged: (value) async {
-              _updateStateSetting(() => _closeToTray = value);
               await _persistSetting(
-                widget.settingsService?.setCloseToTray(value),
-              );
+                  widget.settingsService?.setThemeMode(value));
             },
+            onCloseToTrayChanged: (value) => _updateAndPersistSetting(
+              () => _closeToTray = value,
+              widget.settingsService?.setCloseToTray(value),
+            ),
           ),
           MapDisplaySection(
             isDesktop: _isDesktop,
@@ -473,36 +416,43 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             mapLineOpacity: _mapLineOpacity,
             impactAreaOpacity: _impactAreaOpacity,
             mapMarkerUseEmoji: _mapMarkerUseEmoji,
-            onMapLineColorChanged: (colorValue) async {
-              _updateStateSetting(() => _mapLineColor = colorValue);
-              ref.read(mapLineColorProvider.notifier).state = colorValue;
-              await _persistSetting(
-                widget.settingsService?.setMapLineColor(colorValue),
-              );
-            },
-            onMapLineOpacityChanged: (value) async {
-              _updateStateSetting(() => _mapLineOpacity = value);
-              ref.read(mapLineOpacityProvider.notifier).state = value;
-              await _persistSetting(
-                widget.settingsService?.setMapLineOpacity(value),
-              );
-            },
-            onImpactAreaOpacityChanged: (value) async {
-              _updateStateSetting(() => _impactAreaOpacity = value);
-              ref.read(impactAreaOpacityProvider.notifier).state = value;
-              await _persistSetting(
-                widget.settingsService?.setImpactAreaOpacity(value),
-              );
-            },
-            onMapMarkerUseEmojiChanged: (value) async {
-              _updateStateSetting(() => _mapMarkerUseEmoji = value);
-              GrenadeTypeIcon.useLegacy = value;
-              await _persistSetting(
-                widget.settingsService?.setMapMarkerUseEmoji(value),
-                onSuccess: () =>
-                    sendOverlayCommand('set_legacy_icons', {'value': value}),
-              );
-            },
+            showUpperFloorOnLower: _showUpperFloorOnLower,
+            onMapLineColorChanged: (colorValue) => _updateAndPersistSetting(
+              () => _mapLineColor = colorValue,
+              widget.settingsService?.setMapLineColor(colorValue),
+              afterState: () =>
+                  ref.read(mapLineColorProvider.notifier).state = colorValue,
+            ),
+            onMapLineOpacityChanged: (value) => _updateAndPersistSetting(
+              () => _mapLineOpacity = value,
+              widget.settingsService?.setMapLineOpacity(value),
+              afterState: () =>
+                  ref.read(mapLineOpacityProvider.notifier).state = value,
+            ),
+            onImpactAreaOpacityChanged: (value) => _updateAndPersistSetting(
+              () => _impactAreaOpacity = value,
+              widget.settingsService?.setImpactAreaOpacity(value),
+              afterState: () =>
+                  ref.read(impactAreaOpacityProvider.notifier).state = value,
+            ),
+            onMapMarkerUseEmojiChanged: (value) => _updateAndPersistSetting(
+              () => _mapMarkerUseEmoji = value,
+              widget.settingsService?.setMapMarkerUseEmoji(value),
+              afterState: () => GrenadeTypeIcon.useLegacy = value,
+              onSuccess: () =>
+                  sendOverlayCommand('set_legacy_icons', {'value': value}),
+            ),
+            onShowUpperFloorOnLowerChanged: (value) => _updateAndPersistSetting(
+              () => _showUpperFloorOnLower = value,
+              widget.settingsService?.setShowUpperFloorOnLower(value),
+              afterState: () => ref
+                  .read(showUpperFloorOnLowerProvider.notifier)
+                  .state = value,
+              onSuccess: () => sendOverlayCommand(
+                'set_show_upper_on_lower',
+                {'value': value},
+              ),
+            ),
           ),
           MarkerOperationSection(
             isDesktop: _isDesktop,
@@ -512,42 +462,31 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             markerMoveMode: _markerMoveMode,
             joystickOpacity: _joystickOpacity,
             joystickSpeed: _joystickSpeed,
-            onGrenadeCreateModeChanged: (value) async {
-              _updateStateSetting(() => _grenadeCreateMode = value);
-              await _persistSetting(
-                widget.settingsService?.setGrenadeCreateMode(value),
-              );
-            },
-            onShowMapGrenadeListChanged: (value) async {
-              _updateStateSetting(() => _showMapGrenadeList = value);
-              await _persistSetting(
-                widget.settingsService?.setShowMapGrenadeList(value),
-              );
-            },
-            onHighDensityClusterModeChanged: (value) async {
-              _updateStateSetting(() => _highDensityClusterMode = value);
-              await _persistSetting(
-                widget.settingsService?.setHighDensityClusterMode(value),
-              );
-            },
-            onMarkerMoveModeChanged: (value) async {
-              _updateStateSetting(() => _markerMoveMode = value);
-              await _persistSetting(
-                widget.settingsService?.setMarkerMoveMode(value),
-              );
-            },
-            onJoystickOpacityChanged: (value) async {
-              _updateStateSetting(() => _joystickOpacity = value);
-              await _persistSetting(
-                widget.settingsService?.setJoystickOpacity(value),
-              );
-            },
-            onJoystickSpeedChanged: (value) async {
-              _updateStateSetting(() => _joystickSpeed = value);
-              await _persistSetting(
-                widget.settingsService?.setJoystickSpeed(value),
-              );
-            },
+            onGrenadeCreateModeChanged: (value) => _updateAndPersistSetting(
+              () => _grenadeCreateMode = value,
+              widget.settingsService?.setGrenadeCreateMode(value),
+            ),
+            onShowMapGrenadeListChanged: (value) => _updateAndPersistSetting(
+              () => _showMapGrenadeList = value,
+              widget.settingsService?.setShowMapGrenadeList(value),
+            ),
+            onHighDensityClusterModeChanged: (value) =>
+                _updateAndPersistSetting(
+              () => _highDensityClusterMode = value,
+              widget.settingsService?.setHighDensityClusterMode(value),
+            ),
+            onMarkerMoveModeChanged: (value) => _updateAndPersistSetting(
+              () => _markerMoveMode = value,
+              widget.settingsService?.setMarkerMoveMode(value),
+            ),
+            onJoystickOpacityChanged: (value) => _updateAndPersistSetting(
+              () => _joystickOpacity = value,
+              widget.settingsService?.setJoystickOpacity(value),
+            ),
+            onJoystickSpeedChanged: (value) => _updateAndPersistSetting(
+              () => _joystickSpeed = value,
+              widget.settingsService?.setJoystickSpeed(value),
+            ),
           ),
         ],
       ),
@@ -565,32 +504,27 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               overlayOpacity: _overlayOpacity,
               overlaySize: _overlaySize,
               overlayNavSpeed: _overlayNavSpeed,
-              onOverlayOpacityChanged: (value) async {
-                _updateStateSetting(() => _overlayOpacity = value);
-                await _persistSetting(
-                  widget.settingsService?.setOverlayOpacity(value),
-                  onSuccess: () =>
-                      sendOverlayCommand('update_opacity', {'opacity': value}),
-                );
-              },
-              onOverlaySizeChanged: (newSize) async {
-                _updateStateSetting(() => _overlaySize = newSize);
-                await _persistSetting(
-                  widget.settingsService?.setOverlaySize(newSize),
-                  onSuccess: () =>
-                      sendOverlayCommand('update_size', {'sizeIndex': newSize}),
-                );
-              },
-              onOverlayNavSpeedChanged: (speedLevel) async {
-                _updateStateSetting(() => _overlayNavSpeed = speedLevel);
-                await _persistSetting(
-                  widget.settingsService?.setOverlayNavSpeed(speedLevel),
-                  onSuccess: () => sendOverlayCommand(
-                    'update_nav_speed',
-                    {'speed': speedLevel},
-                  ),
-                );
-              },
+              onOverlayOpacityChanged: (value) => _updateAndPersistSetting(
+                () => _overlayOpacity = value,
+                widget.settingsService?.setOverlayOpacity(value),
+                onSuccess: () =>
+                    sendOverlayCommand('update_opacity', {'opacity': value}),
+              ),
+              onOverlaySizeChanged: (newSize) => _updateAndPersistSetting(
+                () => _overlaySize = newSize,
+                widget.settingsService?.setOverlaySize(newSize),
+                onSuccess: () =>
+                    sendOverlayCommand('update_size', {'sizeIndex': newSize}),
+              ),
+              onOverlayNavSpeedChanged: (speedLevel) =>
+                  _updateAndPersistSetting(
+                () => _overlayNavSpeed = speedLevel,
+                widget.settingsService?.setOverlayNavSpeed(speedLevel),
+                onSuccess: () => sendOverlayCommand(
+                  'update_nav_speed',
+                  {'speed': speedLevel},
+                ),
+              ),
             ),
           ],
         ),
@@ -602,46 +536,42 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             DesktopDataStorageSection(
               currentDataPath: _currentDataPath,
               defaultDataPath: _defaultDataPath,
-              onResetToDefaultPath: () => _runDataDirectorySwitch(
-                () => SettingsDataActions.resetToDefaultPath(
-                  context: context,
-                  settingsService: widget.settingsService!,
-                  currentDataPath: _currentDataPath,
-                  defaultDataPath: _defaultDataPath,
-                  onPathUpdated: _updateDataPath,
-                  ref: ref,
-                ),
+              onResetToDefaultPath: () =>
+                  SettingsDataActions.resetToDefaultPath(
+                context: context,
+                settingsService: widget.settingsService!,
+                currentDataPath: _currentDataPath,
+                defaultDataPath: _defaultDataPath,
+                onPathUpdated: _updateDataPath,
+                ref: ref,
               ),
-              onChangeDataDirectory: () => _runDataDirectorySwitch(
-                () => SettingsDataActions.changeDataDirectory(
-                  context: context,
-                  settingsService: widget.settingsService!,
-                  currentDataPath: _currentDataPath,
-                  onPathUpdated: _updateDataPath,
-                  ref: ref,
-                ),
+              onChangeDataDirectory: () =>
+                  SettingsDataActions.changeDataDirectory(
+                context: context,
+                settingsService: widget.settingsService!,
+                currentDataPath: _currentDataPath,
+                onPathUpdated: _updateDataPath,
+                ref: ref,
               ),
             ),
           DataManagementSection(
-            onInitializeBuiltinAreaMetadata: () => _runDataDialog(
-              () => SettingsDataActions.initializeBuiltinAreaMetadataForAllMaps(
-                context: context,
-                ref: ref,
-              ),
+            onInitializeBuiltinAreaMetadata: () =>
+                SettingsDataActions.initializeBuiltinAreaMetadataForAllMaps(
+              context: context,
+              ref: ref,
             ),
-            onDeleteMapGrenades: () => _runDataDialog(
-              () => SettingsDataActions.showDeleteMapGrenadesDialog(
-                context: context,
-                ref: ref,
-              ),
+            onDeleteMapGrenades: () =>
+                SettingsDataActions.showDeleteMapGrenadesDialog(
+              context: context,
+              ref: ref,
             ),
-            onDeleteCustomMaps: () => _runDataDialog(
-              () => SettingsDataActions.showDeleteCustomMapsDialog(
-                context: context,
-                ref: ref,
-              ),
+            onDeleteCustomMaps: () =>
+                SettingsDataActions.showDeleteCustomMapsDialog(
+              context: context,
+              ref: ref,
             ),
-            onBatchSelectDelete: () => _runDataDialog(
+            onBatchSelectDelete: () => SettingsDataActions.runGuarded(
+              context,
               () => Navigator.push(
                 context,
                 MaterialPageRoute(
@@ -649,11 +579,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 ),
               ),
             ),
-            onCleanupOrphanMediaFiles: () => _runDataDialog(
-              () => SettingsDataActions.scanAndCleanupOrphanMediaFiles(
-                context: context,
-                ref: ref,
-              ),
+            onCleanupOrphanMediaFiles: () =>
+                SettingsDataActions.scanAndCleanupOrphanMediaFiles(
+              context: context,
+              ref: ref,
             ),
           ),
         ],
@@ -676,38 +605,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     return result;
   }
 
-  Future<void> _runDataDirectorySwitch(Future<void> Function() action) async {
-    if (_isSwitchingDataDirectory ||
-        _isOpeningDataDialog ||
-        !_canPresentSettingsDialog) {
-      return;
-    }
-    _isSwitchingDataDirectory = true;
-    try {
-      await action();
-    } finally {
-      _isSwitchingDataDirectory = false;
-    }
-  }
-
-  Future<void> _runDataDialog(Future<void> Function() action) async {
-    if (_isOpeningDataDialog ||
-        _isSwitchingDataDirectory ||
-        !_canPresentSettingsDialog) {
-      return;
-    }
-    _isOpeningDataDialog = true;
-    try {
-      await action();
-    } finally {
-      _isOpeningDataDialog = false;
-    }
-  }
-
-  Future<void> _resetHotkeysToDefault() async {
-    if (_isUpdatingHotkeys || !_canPresentSettingsDialog) return;
-    _isUpdatingHotkeys = true;
-    try {
+  Future<void> _resetHotkeysToDefault() {
+    return _hotkeyDialogLock.run(context, () async {
       final closeGuard = DialogCloseGuard();
       final confirmed = await showDialog<bool>(
         context: context,
@@ -767,89 +666,72 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           }
         }
       }
-    } finally {
-      _isUpdatingHotkeys = false;
-    }
+    });
   }
 
-  Future<void> _showHotkeyEditor(HotkeyAction action, String label) async {
-    if (_isUpdatingHotkeys || !_canPresentSettingsDialog) return;
-    _isUpdatingHotkeys = true;
-    final pauseToken = globalHotkeyService?.acquireRecordingPause();
-    try {
-      await showDialog<void>(
-        context: context,
-        builder: (_) => HotkeyEditorDialog(
-          action: action,
-          label: label,
-          currentConfig: _hotkeys[action],
-          onSave: (newConfig) async {
-            final conflictAction = _findConflictingAction(action, newConfig);
-            if (conflictAction != null) {
-              final conflictLabel = _hotkeyLabel(conflictAction);
-              final conflictConfig = _hotkeys[conflictAction];
-              final display = conflictConfig?.toDisplayString() ?? '';
-              return display.isNotEmpty
-                  ? '与“$conflictLabel”（$display）冲突，请更换按键'
-                  : '与“$conflictLabel”冲突，请更换按键';
-            }
-
-            try {
-              _mutationEpoch++;
-              await widget.settingsService!.saveHotkey(action, newConfig);
-              final hotkeys = widget.settingsService!.getHotkeys();
-
-              if (mounted) {
-                setState(() => _hotkeys = hotkeys);
-              } else {
-                _hotkeys = hotkeys;
+  Future<void> _showHotkeyEditor(HotkeyAction action, String label) {
+    return _hotkeyDialogLock.run(context, () async {
+      final pauseToken = globalHotkeyService?.acquireRecordingPause();
+      try {
+        await showDialog<void>(
+          context: context,
+          builder: (_) => HotkeyEditorDialog(
+            action: action,
+            label: label,
+            currentConfig: _hotkeys[action],
+            onSave: (newConfig) async {
+              final conflictAction =
+                  findConflictingHotkeyAction(_hotkeys, action, newConfig);
+              if (conflictAction != null) {
+                final conflictLabel = _hotkeyLabel(conflictAction);
+                final conflictConfig = _hotkeys[conflictAction];
+                final display = conflictConfig?.toDisplayString() ?? '';
+                return display.isNotEmpty
+                    ? '与“$conflictLabel”（$display）冲突，请更换按键'
+                    : '与“$conflictLabel”冲突，请更换按键';
               }
 
-              if (widget.onHotkeyChanged != null) {
-                await widget.onHotkeyChanged!(action, newConfig);
-              }
+              try {
+                _mutationEpoch++;
+                await widget.settingsService!.saveHotkey(action, newConfig);
+                final hotkeys = widget.settingsService!.getHotkeys();
 
-              _notifyOverlayReloadHotkeys(hotkeys);
-              debugPrint(
-                  '[Settings] Hotkey changed, notified overlay to reload');
-              return null;
-            } on HotkeyConflictException catch (e) {
-              return '与“${_hotkeyLabel(e.conflictingAction)}”冲突，请更换按键';
-            } catch (e) {
-              debugPrint('[Settings] Failed to save hotkey: $e');
-              return '保存失败，请重试';
-            }
-          },
-        ),
-      );
-    } finally {
-      globalHotkeyService?.releaseRecordingPause(pauseToken);
-      _isUpdatingHotkeys = false;
-    }
+                if (mounted) {
+                  setState(() => _hotkeys = hotkeys);
+                } else {
+                  _hotkeys = hotkeys;
+                }
+
+                if (widget.onHotkeyChanged != null) {
+                  await widget.onHotkeyChanged!(action, newConfig);
+                }
+
+                _notifyOverlayReloadHotkeys(hotkeys);
+                debugPrint(
+                    '[Settings] Hotkey changed, notified overlay to reload');
+                return null;
+              } on HotkeyConflictException catch (e) {
+                return '与“${_hotkeyLabel(e.conflictingAction)}”冲突，请更换按键';
+              } catch (e) {
+                debugPrint('[Settings] Failed to save hotkey: $e');
+                return '保存失败，请重试';
+              }
+            },
+          ),
+        );
+      } finally {
+        globalHotkeyService?.releaseRecordingPause(pauseToken);
+      }
+    });
   }
 
   void _notifyOverlayReloadHotkeys(Map<HotkeyAction, HotkeyConfig> hotkeys) {
-    final hotkeysJson = <String, dynamic>{};
-    for (final entry in hotkeys.entries) {
-      hotkeysJson[entry.key.name] = entry.value.toJson();
-    }
-    sendOverlayCommand('reload_hotkeys', {'hotkeys': hotkeysJson});
+    sendOverlayCommand(
+      'reload_hotkeys',
+      {'hotkeys': encodeHotkeyBindings(hotkeys)},
+    );
   }
 
-  HotkeyAction? _findConflictingAction(
-    HotkeyAction currentAction,
-    HotkeyConfig newConfig,
-  ) {
-    for (final entry in _hotkeys.entries) {
-      if (entry.key == currentAction) continue;
-      if (entry.value.conflictsWith(newConfig)) {
-        return entry.key;
-      }
-    }
-    return null;
-  }
-
-  String _hotkeyLabel(HotkeyAction action) {
-    return _hotkeyActionLabels[action] ?? action.name;
-  }
+  String _hotkeyLabel(HotkeyAction action) =>
+      DesktopHotkeySection.labelForAction(action);
 }

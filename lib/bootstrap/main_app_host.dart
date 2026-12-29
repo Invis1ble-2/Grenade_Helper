@@ -2,33 +2,23 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../models/cloud_package.dart' show tryNormalizeHttpUrl;
 import '../providers.dart';
 import '../screens/app_shell.dart';
-import '../screens/settings/settings_data_dialogs.dart' show DialogCloseGuard;
 import '../services/media_handle_service.dart';
 import '../services/settings_service.dart';
 import '../services/update_service.dart';
 import '../theme/app_design_system.dart';
-import '../widgets/grenade_type_icon.dart';
+import '../utils/dialog_route_guards.dart' show DialogCloseGuard;
+import '../widgets/responsive_scale_box.dart' show ScaleDownBox;
 import 'app_globals.dart';
 
 // 解析更新弹窗官方下载地址（优先使用合法的 http/https 更新链接）
-String resolveUpdateDownloadUrl(String downloadUrl, String platform) {
-  final trimmed = downloadUrl.trim();
-  if (trimmed.isNotEmpty) {
-    final uri = Uri.tryParse(trimmed);
-    if (uri != null &&
-        (uri.scheme == 'http' || uri.scheme == 'https') &&
-        uri.host.isNotEmpty) {
-      return trimmed;
-    }
-  }
-  return DownloadLinks.getOfficialUrl(platform);
-}
+String resolveUpdateDownloadUrl(String downloadUrl, String platform) =>
+    tryNormalizeHttpUrl(downloadUrl) ?? DownloadLinks.getOfficialUrl(platform);
 
 // 主窗口根组件
 class MainApp extends ConsumerStatefulWidget {
@@ -46,7 +36,7 @@ class _MainAppState extends ConsumerState<MainApp> {
   void initState() {
     super.initState();
     _boundSettingsService = globalSettingsService;
-    _boundSettingsService?.addListener(_onGlobalSettingsChanged);
+    _boundSettingsService?.addListener(_syncGlobalVisualSettings);
     _initDesktopServices();
     // 延迟启动检查链以确保 MaterialApp 已完成挂载且更新与赞助弹窗串行不重叠
     Future.delayed(const Duration(seconds: 1), () async {
@@ -58,47 +48,18 @@ class _MainAppState extends ConsumerState<MainApp> {
     });
     // 延后到首帧后读取全局设置以避开 build 生命周期修改 provider
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        _loadGlobalSettings();
-      }
+      if (mounted) _syncGlobalVisualSettings();
     });
-  }
-
-  void _onGlobalSettingsChanged() {
-    _syncGlobalVisualSettings();
   }
 
   void _syncGlobalVisualSettings() {
     final service = _boundSettingsService ?? globalSettingsService;
     if (!mounted || service == null) return;
-    GrenadeTypeIcon.useLegacy = service.getMapMarkerUseEmoji();
-
-    void applyProviders() {
-      if (!mounted) return;
-      final nextTheme = service.getThemeMode();
-      if (ref.read(themeModeProvider) != nextTheme) {
-        ref.read(themeModeProvider.notifier).state = nextTheme;
-      }
-      final nextLineColor = service.getMapLineColor();
-      if (ref.read(mapLineColorProvider) != nextLineColor) {
-        ref.read(mapLineColorProvider.notifier).state = nextLineColor;
-      }
-      final nextLineOpacity = service.getMapLineOpacity();
-      if (ref.read(mapLineOpacityProvider) != nextLineOpacity) {
-        ref.read(mapLineOpacityProvider.notifier).state = nextLineOpacity;
-      }
-      final nextImpactOpacity = service.getImpactAreaOpacity();
-      if (ref.read(impactAreaOpacityProvider) != nextImpactOpacity) {
-        ref.read(impactAreaOpacityProvider.notifier).state = nextImpactOpacity;
-      }
-    }
-
-    if (SchedulerBinding.instance.schedulerPhase ==
-        SchedulerPhase.persistentCallbacks) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => applyProviders());
-    } else {
-      applyProviders();
-    }
+    syncVisualSettingsToProviders(
+      ref: ref,
+      service: service,
+      isMounted: () => mounted,
+    );
   }
 
   Future<void> _checkDonationReminder() async {
@@ -199,10 +160,6 @@ class _MainAppState extends ConsumerState<MainApp> {
     );
   }
 
-  Future<void> _loadGlobalSettings() async {
-    _syncGlobalVisualSettings();
-  }
-
   Future<void> _initDesktopServices() async {
     if (!SettingsService.isDesktop) return;
 
@@ -219,9 +176,7 @@ class _MainAppState extends ConsumerState<MainApp> {
     await globalHotkeyService?.init();
   }
 
-  Future<void> _toggleOverlay() async {
-    await globalWindowService?.toggleOverlay();
-  }
+  Future<void> _toggleOverlay() async => globalWindowService?.toggleOverlay();
 
   Future<void> _showOverlay() async {
     final server = globalOverlayServer;
@@ -241,9 +196,7 @@ class _MainAppState extends ConsumerState<MainApp> {
     }
   }
 
-  void _hideOverlay() {
-    globalOverlayServer?.hideOverlay();
-  }
+  void _hideOverlay() => globalOverlayServer?.hideOverlay();
 
   Future<void> _onExitApp() async {
     MediaHandleService.externalReleaser = null;
@@ -254,7 +207,7 @@ class _MainAppState extends ConsumerState<MainApp> {
 
   @override
   void dispose() {
-    _boundSettingsService?.removeListener(_onGlobalSettingsChanged);
+    _boundSettingsService?.removeListener(_syncGlobalVisualSettings);
     _boundSettingsService = null;
     _hideOverlay();
     globalHotkeyService?.dispose();
@@ -348,8 +301,8 @@ class _MainAppState extends ConsumerState<MainApp> {
                     Icon(Icons.cloud_download, size: 18),
                     SizedBox(width: 4),
                     Flexible(
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
+                      child: ScaleDownBox(
+                        alignment: Alignment.center,
                         child: Text('网盘下载'),
                       ),
                     ),

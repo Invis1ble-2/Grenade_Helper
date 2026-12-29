@@ -57,6 +57,10 @@ class _AboutScreenState extends State<AboutScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
+    final footerStyle = TextStyle(
+      fontSize: 12,
+      color: theme.colorScheme.onSurface.withValues(alpha: 0.4),
+    );
 
     return Scaffold(
       appBar: AppBar(title: const Text('关于')),
@@ -238,21 +242,9 @@ class _AboutScreenState extends State<AboutScreen> {
               ],
             ),
             const SizedBox(height: 24),
-            Text(
-              '© 2025 Grenade Helper. MIT License.',
-              style: TextStyle(
-                fontSize: 12,
-                color: theme.colorScheme.onSurface.withValues(alpha: 0.4),
-              ),
-            ),
+            Text('© 2025 Grenade Helper. MIT License.', style: footerStyle),
             const SizedBox(height: 8),
-            Text(
-              'Made with ❤️ using Flutter',
-              style: TextStyle(
-                fontSize: 12,
-                color: theme.colorScheme.onSurface.withValues(alpha: 0.4),
-              ),
-            ),
+            Text('Made with ❤️ using Flutter', style: footerStyle),
           ],
         ),
       ),
@@ -378,8 +370,8 @@ class _DeveloperTile extends StatelessWidget {
               children: [
                 Text(
                   name,
-                  style:
-                      const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                  style: const TextStyle(
+                      fontSize: 16, fontWeight: FontWeight.w600),
                 ),
                 Text(
                   role,

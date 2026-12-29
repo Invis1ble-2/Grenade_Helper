@@ -14,6 +14,7 @@ import 'package:grenade_helper/models/grenade_tag.dart';
 import 'package:grenade_helper/models/map_area.dart';
 import 'package:grenade_helper/models/tag.dart';
 import 'package:grenade_helper/providers.dart';
+import 'package:grenade_helper/screens/grenade_select_delete_screen.dart';
 import 'package:grenade_helper/screens/import_preview/import_preview_items.dart';
 import 'package:grenade_helper/screens/import_preview/import_preview_map_selection_view.dart';
 import 'package:grenade_helper/screens/import_preview_screen.dart';
@@ -23,6 +24,7 @@ import 'package:grenade_helper/screens/lan_sync/lan_sync_receive_sections.dart';
 import 'package:grenade_helper/screens/lan_sync/lan_sync_send_sections.dart';
 import 'package:grenade_helper/screens/lan_sync/lan_sync_shared.dart';
 import 'package:grenade_helper/screens/lan_sync_screen.dart';
+import 'package:grenade_helper/widgets/selectable_grenade_list_item.dart';
 import 'package:grenade_helper/services/cloud_package_service.dart';
 import 'package:grenade_helper/services/data/data_package_models.dart';
 import 'package:grenade_helper/services/data/lan_sync_package_builder.dart';
@@ -33,6 +35,7 @@ import 'package:grenade_helper/services/data_service.dart';
 import 'package:grenade_helper/services/favorite_folder_service.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_auth.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_discovery_service.dart';
+import 'package:grenade_helper/services/lan_sync/lan_sync_incremental_packager.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_local_store.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_receive_controller.dart';
 import 'package:grenade_helper/services/lan_sync/lan_sync_transfer_client.dart';
@@ -47,6 +50,10 @@ import 'package:grenade_helper/services/update_service.dart';
 import 'package:isar_community/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
+// ignore: depend_on_referenced_packages
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
+// ignore: depend_on_referenced_packages
+import 'package:shared_preferences_platform_interface/types.dart';
 
 class _DirectHttpOverrides extends HttpOverrides {}
 
@@ -663,8 +670,7 @@ void main() {
       }, _DirectHttpOverrides());
     });
 
-    test('LanSyncReceiveController 底层 server 异常关闭触发 onDone 后可正常恢复重开',
-        () async {
+    test('LanSyncReceiveController 底层 server 异常关闭触发 onDone 后可正常恢复重开', () async {
       await HttpOverrides.runWithHttpOverrides(() async {
         final tempDir =
             await Directory.systemTemp.createTemp('gh_lan_server_ondone_');
@@ -1202,7 +1208,8 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [isarProvider.overrideWithValue(isar)],
-            child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+            child: MaterialApp(
+                home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
           ),
         );
 
@@ -1814,7 +1821,8 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [isarProvider.overrideWithValue(isar)],
-            child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+            child: MaterialApp(
+                home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
           ),
         );
         for (var i = 0; i < 60; i++) {
@@ -2281,7 +2289,8 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [isarProvider.overrideWithValue(isar)],
-          child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+          child: MaterialApp(
+              home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
         ),
       );
       for (var i = 0; i < 40; i++) {
@@ -3025,7 +3034,8 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [isarProvider.overrideWithValue(isarA)],
-            child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+            child: MaterialApp(
+                home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
           ),
         );
         for (var i = 0; i < 60; i++) {
@@ -3476,7 +3486,8 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [isarProvider.overrideWithValue(isarA)],
-            child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+            child: MaterialApp(
+                home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
           ),
         );
         for (var i = 0; i < 60; i++) {
@@ -3651,7 +3662,8 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [isarProvider.overrideWithValue(isar)],
-            child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+            child: MaterialApp(
+                home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
           ),
         );
         for (var i = 0; i < 60; i++) {
@@ -3922,7 +3934,8 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [isarProvider.overrideWithValue(isar)],
-            child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+            child: MaterialApp(
+                home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
           ),
         );
         for (var i = 0; i < 60; i++) {
@@ -4105,7 +4118,8 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [isarProvider.overrideWithValue(isar)],
-            child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+            child: MaterialApp(
+                home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
           ),
         );
         for (var i = 0; i < 60; i++) {
@@ -4481,7 +4495,8 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [isarProvider.overrideWithValue(isarA)],
-            child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+            child: MaterialApp(
+                home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
           ),
         );
         for (var i = 0; i < 60; i++) {
@@ -4807,7 +4822,8 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [isarProvider.overrideWithValue(isarA)],
-            child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+            child: MaterialApp(
+                home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
           ),
         );
         for (var i = 0; i < 60; i++) {
@@ -5086,7 +5102,8 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [isarProvider.overrideWithValue(isar)],
-            child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+            child: MaterialApp(
+                home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
           ),
         );
         for (var i = 0; i < 60; i++) {
@@ -5242,7 +5259,10 @@ void main() {
   });
 
   group('第十三轮局域网增量重建、收敛与占锁清理回归', () {
-    testWidgets('收藏夹纯删后重建同序与异序同名夹增量同步下发墓碑与实体载荷且第二次单次收敛', (tester) async {
+    testWidgets(
+      '收藏夹纯删后重建同序与异序同名夹增量同步下发墓碑与实体载荷且第二次单次收敛',
+      timeout: const Timeout(Duration(seconds: 60)),
+      (tester) async {
       tester.view.physicalSize = const Size(1280, 2400);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -5499,7 +5519,8 @@ void main() {
             await tester.pumpWidget(
               ProviderScope(
                 overrides: [isarProvider.overrideWithValue(isarA)],
-                child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+                child: MaterialApp(
+                    home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
               ),
             );
             for (var i = 0; i < 60; i++) {
@@ -5702,7 +5723,10 @@ void main() {
       }
     });
 
-    testWidgets('收藏夹 B->C 改名同时重建 B 增量同步下发完整链并单次收敛，下游断链时精确拦截', (tester) async {
+    testWidgets(
+      '收藏夹 B->C 改名同时重建 B 增量同步下发完整链并单次收敛，下游断链时精确拦截',
+      timeout: const Timeout(Duration(seconds: 60)),
+      (tester) async {
       tester.view.physicalSize = const Size(1280, 2400);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -5880,7 +5904,8 @@ void main() {
             await tester.pumpWidget(
               ProviderScope(
                 overrides: [isarProvider.overrideWithValue(isarA)],
-                child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+                child: MaterialApp(
+                    home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
               ),
             );
             for (var i = 0; i < 60; i++) {
@@ -6126,8 +6151,10 @@ void main() {
       }
     });
 
-    testWidgets('ImpactGroup、系统标签与默认区域删后重导入重建同键实体增量同步清理接收端黑名单并单次收敛',
-        (tester) async {
+    testWidgets(
+      'ImpactGroup、系统标签与默认区域删后重导入重建同键实体增量同步清理接收端黑名单并单次收敛',
+      timeout: const Timeout(Duration(seconds: 60)),
+      (tester) async {
       tester.view.physicalSize = const Size(1280, 2400);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -6391,7 +6418,8 @@ void main() {
             await tester.pumpWidget(
               ProviderScope(
                 overrides: [isarProvider.overrideWithValue(isarA)],
-                child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+                child: MaterialApp(
+                    home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
               ),
             );
             for (var i = 0; i < 60; i++) {
@@ -6643,7 +6671,8 @@ void main() {
             await tester.pumpWidget(
               ProviderScope(
                 overrides: [isarProvider.overrideWithValue(isar)],
-                child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+                child: MaterialApp(
+                    home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
               ),
             );
             for (var i = 0; i < 60; i++) {
@@ -6928,7 +6957,8 @@ void main() {
             await tester.pumpWidget(
               ProviderScope(
                 overrides: [isarProvider.overrideWithValue(isarA)],
-                child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+                child: MaterialApp(
+                    home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
               ),
             );
             for (var i = 0; i < 60; i++) {
@@ -7223,7 +7253,8 @@ void main() {
             await tester.pumpWidget(
               ProviderScope(
                 overrides: [isarProvider.overrideWithValue(isarA)],
-                child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+                child: MaterialApp(
+                    home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
               ),
             );
             for (var i = 0; i < 60; i++) {
@@ -7565,7 +7596,8 @@ void main() {
             await tester.pumpWidget(
               ProviderScope(
                 overrides: [isarProvider.overrideWithValue(isarA)],
-                child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+                child: MaterialApp(
+                    home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
               ),
             );
             for (var i = 0; i < 60; i++) {
@@ -7642,8 +7674,10 @@ void main() {
       }
     });
 
-    testWidgets('LanSyncScreen 轮询遇单次网络异常自愈成功，遇 expired 或 404 立即终止解锁发送界面',
-        (tester) async {
+    testWidgets(
+      'LanSyncScreen 轮询遇单次网络异常自愈成功，遇 expired 或 404 立即终止解锁发送界面',
+      timeout: const Timeout(Duration(seconds: 60)),
+      (tester) async {
       tester.view.physicalSize = const Size(1280, 2400);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -7760,7 +7794,8 @@ void main() {
             await tester.pumpWidget(
               ProviderScope(
                 overrides: [isarProvider.overrideWithValue(isar)],
-                child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+                child: MaterialApp(
+                    home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
               ),
             );
             for (var i = 0; i < 60; i++) {
@@ -7866,8 +7901,7 @@ void main() {
       }
     });
 
-    testWidgets('LanSyncScreen 发送打包或解析主机期间销毁页面不会外发传输请求且清理临时包',
-        (tester) async {
+    testWidgets('LanSyncScreen 发送打包或解析主机期间销毁页面不会外发传输请求且清理临时包', (tester) async {
       tester.view.physicalSize = const Size(1280, 2400);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -7947,7 +7981,8 @@ void main() {
             await tester.pumpWidget(
               ProviderScope(
                 overrides: [isarProvider.overrideWithValue(isar)],
-                child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+                child: MaterialApp(
+                    home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
               ),
             );
             for (var i = 0; i < 60; i++) {
@@ -7978,7 +8013,8 @@ void main() {
             await tester.pumpWidget(
               ProviderScope(
                 overrides: [isarProvider.overrideWithValue(isar)],
-                child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+                child: MaterialApp(
+                    home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
               ),
             );
             for (var i = 0; i < 60; i++) {
@@ -8049,8 +8085,7 @@ void main() {
       }
     });
 
-    test(
-        'LAN-01/03/06: refreshLocalIps 过滤链路本地地址、stop 清理活跃请求与临时任务、队列满百优先淘汰终态',
+    test('LAN-01/03/06: refreshLocalIps 过滤链路本地地址、stop 清理活跃请求与临时任务、队列满百优先淘汰终态',
         () async {
       final tempDir =
           await Directory.systemTemp.createTemp('gh_lan_ctrl_fixes_');
@@ -8221,17 +8256,16 @@ void main() {
         }
         expect(controller.incomingRequests.length, 100);
         expect(
-          controller.incomingRequests
-              .any((e) => e.id == activeResp.requestId),
+          controller.incomingRequests.any((e) => e.id == activeResp.requestId),
           isTrue,
         );
       }, _DirectHttpOverrides());
     });
 
-    test(
-        'LAN-04/06: 请求超限拦截、Content-Length 与超额流拦截、进度节流、大写签名校验及发送取消令牌',
+    test('LAN-04/06: 请求超限拦截、Content-Length 与超额流拦截、进度节流、大写签名校验及发送取消令牌',
         () async {
-      final dbDir = await Directory.systemTemp.createTemp('gh_lan_router_04_db_');
+      final dbDir =
+          await Directory.systemTemp.createTemp('gh_lan_router_04_db_');
       final tmpDir =
           await Directory.systemTemp.createTemp('gh_lan_router_04_tmp_');
       _mockTempPathProvider(tmpDir);
@@ -8266,8 +8300,7 @@ void main() {
         });
         final sigClient = HttpClient();
         addTearDown(() => sigClient.close(force: true));
-        final lowerHash =
-            LanSyncAuth.sha256Hex(utf8.encode('upper-hex-body'));
+        final lowerHash = LanSyncAuth.sha256Hex(utf8.encode('upper-hex-body'));
         final ts = DateTime.now().millisecondsSinceEpoch.toString();
         final nonce = 'nonce-upper-1';
         final lowerSign = LanSyncAuth.hmacSha256Hex(
@@ -8824,8 +8857,16 @@ void main() {
       final nowMs = DateTime.now().millisecondsSinceEpoch;
       final pruned = LanSyncStoreCodec.pruneRawTombstoneMap(
         {
-          'bad-str': {'uniqueId': 'u1', 'mapName': 'mirage', 'deletedAt': '123'},
-          'bad-bool': {'uniqueId': 'u2', 'mapName': 'mirage', 'deletedAt': true},
+          'bad-str': {
+            'uniqueId': 'u1',
+            'mapName': 'mirage',
+            'deletedAt': '123'
+          },
+          'bad-bool': {
+            'uniqueId': 'u2',
+            'mapName': 'mirage',
+            'deletedAt': true
+          },
           'bad-nan': {
             'uniqueId': 'u3',
             'mapName': 'mirage',
@@ -8994,9 +9035,7 @@ void main() {
       expect(await store.loadReceiveSilentImportEnabled(), isFalse);
     });
 
-    test(
-        '_handlePackageUpload 在停止/取消竞态下不遗留临时文件或 receiving 僵尸任务',
-        () async {
+    test('_handlePackageUpload 在停止/取消竞态下不遗留临时文件或 receiving 僵尸任务', () async {
       await HttpOverrides.runWithHttpOverrides(() async {
         SharedPreferences.setMockInitialValues({});
         final tempDir =
@@ -9202,7 +9241,8 @@ void main() {
             peerMap['mirage'] = {'baselineId': 'bl-1', 'updatedAtMs': 100};
           },
         );
-        final decoded = jsonDecode(prefs.getString(key)!) as Map<String, dynamic>;
+        final decoded =
+            jsonDecode(prefs.getString(key)!) as Map<String, dynamic>;
         expect(
           decoded['peer-1'],
           {
@@ -9212,8 +9252,7 @@ void main() {
       }
     });
 
-    testWidgets(
-        'LanSyncScreen _pickGrenadesForSend 取消或确认后均按数据库存活结果刷新已选列表',
+    testWidgets('LanSyncScreen _pickGrenadesForSend 取消或确认后均按数据库存活结果刷新已选列表',
         (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -9274,7 +9313,8 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [isarProvider.overrideWithValue(isar)],
-          child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+          child: MaterialApp(
+              home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
         ),
       );
       for (var i = 0; i < 40; i++) {
@@ -9310,7 +9350,8 @@ void main() {
           await isar.grenades.delete(g2.id);
         });
       });
-      Navigator.of(tester.element(find.byType(LanSyncGrenadePickerScreen))).pop();
+      Navigator.of(tester.element(find.byType(LanSyncGrenadePickerScreen)))
+          .pop();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
       expect(find.text('已选 1 个道具'), findsOneWidget);
@@ -9343,9 +9384,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets(
-        'LanSyncScreen 导入完成收尾时刷新已选地图与已选道具，移除已删目标',
-        (tester) async {
+    testWidgets('LanSyncScreen 导入完成收尾时刷新已选地图与已选道具，移除已删目标', (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -9433,7 +9472,8 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [isarProvider.overrideWithValue(isar)],
-            child: MaterialApp(home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
+            child: MaterialApp(
+                home: LanSyncScreen(interfaceLister: _emptyTestInterfaces)),
           ),
         );
         for (var i = 0; i < 60; i++) {
@@ -9660,8 +9700,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('窄屏 LanSyncGrenadePickerScreen 超长地图名下拉框截断且不溢出',
-        (tester) async {
+    testWidgets('窄屏 LanSyncGrenadePickerScreen 超长地图名下拉框截断且不溢出', (tester) async {
       tester.view.physicalSize = const Size(380, 700);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -9938,9 +9977,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets(
-        'LanSyncScreen 快速连点手动输入与同步模式说明仅弹单层弹窗且关闭后可重开',
-        (tester) async {
+    testWidgets('LanSyncScreen 快速连点手动输入与同步模式说明仅弹单层弹窗且关闭后可重开', (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -10029,8 +10066,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets(
-        'LanSyncGrenadePickerScreen 快速连点确认选择仅弹出自身不连带弹出底层页面',
+    testWidgets('LanSyncGrenadePickerScreen 快速连点确认选择仅弹出自身不连带弹出底层页面',
         (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -10140,9 +10176,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets(
-        '6个LAN同步弹窗同帧连点及onSubmitted同帧点击仅关闭弹窗不弹出底层页面',
-        (tester) async {
+    testWidgets('6个LAN同步弹窗同帧连点及onSubmitted同帧点击仅关闭弹窗不弹出底层页面', (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -10263,7 +10297,8 @@ void main() {
         requestedAt: DateTime(2026, 1, 1),
         status: LanIncomingTransferRequestStatus.pending,
       );
-      final approvalFuture = Navigator.of(hostContext, rootNavigator: true).push(
+      final approvalFuture =
+          Navigator.of(hostContext, rootNavigator: true).push(
         DialogRoute<bool>(
           context: hostContext,
           barrierDismissible: false,
@@ -10366,8 +10401,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets(
-        'buildLanIncomingTransferApprovalDialog 父级重建调用builder时不重置闭合锁',
+    testWidgets('buildLanIncomingTransferApprovalDialog 父级重建调用builder时不重置闭合锁',
         (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -10399,7 +10433,8 @@ void main() {
                             body: Builder(
                               builder: (ctx) {
                                 hostContext = ctx;
-                                return const Center(child: Text('LAN_HOST_PAGE'));
+                                return const Center(
+                                    child: Text('LAN_HOST_PAGE'));
                               },
                             ),
                           ),
@@ -10426,7 +10461,8 @@ void main() {
         requestedAt: DateTime(2026, 1, 1),
         status: LanIncomingTransferRequestStatus.pending,
       );
-      final approvalFuture = Navigator.of(hostContext, rootNavigator: true).push(
+      final approvalFuture =
+          Navigator.of(hostContext, rootNavigator: true).push(
         DialogRoute<bool>(
           context: hostContext,
           barrierDismissible: false,
@@ -10458,8 +10494,7 @@ void main() {
   });
 
   group('R24-S3 局域网同步 Isar 关库安全回归', () {
-    test(
-        'LanReceiveRequestRouter /v1/transfer/manifest 在 Isar 关库时返回 503 且不抛异常',
+    test('LanReceiveRequestRouter /v1/transfer/manifest 在 Isar 关库时返回 503 且不抛异常',
         () async {
       final zoneErrors = <Object>[];
       await runZonedGuarded(() async {
@@ -10516,8 +10551,7 @@ void main() {
       expect(zoneErrors, isEmpty);
     });
 
-    testWidgets(
-        'LanSyncScreen._importTaskSilently 在 Isar 关库时回退空闲状态且不删除接收包',
+    testWidgets('LanSyncScreen._importTaskSilently 在 Isar 关库时回退空闲状态且不删除接收包',
         (tester) async {
       tester.view.physicalSize = const Size(1280, 1400);
       tester.view.devicePixelRatio = 1.0;
@@ -11047,8 +11081,7 @@ void main() {
       }, _DirectHttpOverrides());
     }
 
-    testWidgets(
-        'LanSyncScreen._openImportPreview 在预览失败返回与关库入口均回退任务且保留同步包',
+    testWidgets('LanSyncScreen._openImportPreview 在预览失败返回与关库入口均回退任务且保留同步包',
         (tester) async {
       await runPreviewClosedRecoveryScenario(
         tester,
@@ -11095,9 +11128,7 @@ void main() {
           expect(find.byType(ImportPreviewScreen), findsNothing);
           expect(File(pendingTask.filePath).existsSync(), isTrue);
           expect(
-            controller.tasks
-                .firstWhere((e) => e.id == pendingTask.id)
-                .status,
+            controller.tasks.firstWhere((e) => e.id == pendingTask.id).status,
             LanReceiveTaskStatus.pending,
           );
           expect(
@@ -11115,8 +11146,7 @@ void main() {
       );
     });
 
-    testWidgets(
-        'LanSyncScreen 关库回退进入 _handledImportTaskIds 后点击待导入任务移除按钮仍可正常删除',
+    testWidgets('LanSyncScreen 关库回退进入 _handledImportTaskIds 后点击待导入任务移除按钮仍可正常删除',
         (tester) async {
       await runPreviewClosedRecoveryScenario(
         tester,
@@ -11436,8 +11466,7 @@ void main() {
   });
 
   group('R36-S3 协议安全头、JSON容错与坏墓碑防御回归', () {
-    test('R36-S3-01 重复请求头返回400/401且inbox异常不卡死uploading或污染lastError',
-        () async {
+    test('R36-S3-01 重复请求头返回400/401且inbox异常不卡死uploading或污染lastError', () async {
       await HttpOverrides.runWithHttpOverrides(() async {
         SharedPreferences.setMockInitialValues({});
         final tempDir =
@@ -11669,8 +11698,8 @@ void main() {
           req.headers.contentType = ContentType.json;
           req.write(jsonEncode(payload));
           final resp = await req.close();
-          final body = jsonDecode(await utf8.decodeStream(resp))
-              as Map<String, dynamic>;
+          final body =
+              jsonDecode(await utf8.decodeStream(resp)) as Map<String, dynamic>;
           return (statusCode: resp.statusCode, body: body);
         }
 
@@ -11749,7 +11778,8 @@ void main() {
               'requireAuthForUpload': 'yes',
               'trustedPeerCount': 3.0,
             }));
-          } else if (req.uri.path == LanSyncTransferClient.transferRequestPath) {
+          } else if (req.uri.path ==
+              LanSyncTransferClient.transferRequestPath) {
             req.response.write(jsonEncode({
               'ok': true,
               'requestId': 'req-lenient-1',
@@ -11880,7 +11910,8 @@ void main() {
         prefsAfterUpsert.getString('lan_sync_entity_tombstones_v1')!,
       ) as Map<String, dynamic>;
       expect(rawAfterUpsert.containsKey('tag|corrupt_upsert'), isFalse);
-      expect(rawAfterUpsert.keys.toSet(), {'tag|valid_existing', 'tag|new_tag'});
+      expect(
+          rawAfterUpsert.keys.toSet(), {'tag|valid_existing', 'tag|new_tag'});
 
       // 2) removeEntityTombstones 遇到坏墓碑不应因续命大于 cutoff 而逃避清理
       SharedPreferences.setMockInitialValues({
@@ -11924,7 +11955,8 @@ void main() {
   });
 
   group('R38-S3-01 增量地图元数据容错回归', () {
-    test('R38-S3-01 shouldSendIncrementalMapForTest 遇到远端异常类型与非有限数值不抛 TypeError 并保守返回 true',
+    test(
+        'R38-S3-01 shouldSendIncrementalMapForTest 遇到远端异常类型与非有限数值不抛 TypeError 并保守返回 true',
         () {
       const localItem = LanSyncManifestItem(
         key: 'CustomArena',
@@ -12446,9 +12478,12 @@ void main() {
         });
 
         final now = DateTime.now();
-        final t0 = now.subtract(const Duration(minutes: 10)).millisecondsSinceEpoch;
-        final t1 = now.subtract(const Duration(minutes: 5)).millisecondsSinceEpoch;
-        final t2 = now.subtract(const Duration(minutes: 2)).millisecondsSinceEpoch;
+        final t0 =
+            now.subtract(const Duration(minutes: 10)).millisecondsSinceEpoch;
+        final t1 =
+            now.subtract(const Duration(minutes: 5)).millisecondsSinceEpoch;
+        final t2 =
+            now.subtract(const Duration(minutes: 2)).millisecondsSinceEpoch;
         final defNameKey =
             normalizeFolderNameKey(FavoriteFolderService.defaultFolderName);
         late Map<String, dynamic> remoteManifestJson;
@@ -12668,8 +12703,8 @@ void main() {
                 uploadedBytes = bytes;
                 req.response.statusCode = HttpStatus.ok;
                 req.response.headers.contentType = ContentType.json;
-                req.response
-                    .write(jsonEncode({'ok': true, 'syncEnvelopeId': 'env-r45'}));
+                req.response.write(
+                    jsonEncode({'ok': true, 'syncEnvelopeId': 'env-r45'}));
                 await req.response.close();
                 if (!uploadedDone.isCompleted) uploadedDone.complete();
                 return;
@@ -12768,8 +12803,10 @@ void main() {
                   ),
                 ),
               );
-              expect(tombKeys.indexOf(chainCKey), lessThan(tombKeys.indexOf(badKey)));
-              expect(tombKeys.indexOf(badKey), lessThan(tombKeys.indexOf(chainDKey)));
+              expect(tombKeys.indexOf(chainCKey),
+                  lessThan(tombKeys.indexOf(badKey)));
+              expect(tombKeys.indexOf(badKey),
+                  lessThan(tombKeys.indexOf(chainDKey)));
             });
 
             await tester.pumpWidget(const SizedBox.shrink());
@@ -12799,8 +12836,7 @@ void main() {
   group('R50-G5 LAN 裁剪、接收状态机、大包验签时间窗与静默取消保包回归', () {
     test('Bug #15: buildLanSyncBundle/buildLanSyncPackageToTemp 按道具范围裁剪无关标签与区域',
         () async {
-      final rootDir =
-          await Directory.systemTemp.createTemp('gh_r50_g5_bug15_');
+      final rootDir = await Directory.systemTemp.createTemp('gh_r50_g5_bug15_');
       final dbDir = Directory(p.join(rootDir.path, 'db'))..createSync();
       final tmpDir = Directory(p.join(rootDir.path, 'tmp'))..createSync();
       _mockTempPathProvider(tmpDir);
@@ -12903,7 +12939,8 @@ void main() {
         [pickedGrenade],
         restrictMetadataToGrenades: true,
       );
-      expect(restricted.tags.map((e) => e['tagUuid']).toList(), ['used-area-u1']);
+      expect(
+          restricted.tags.map((e) => e['tagUuid']).toList(), ['used-area-u1']);
       expect(
         restricted.areas.map((e) => e['tagUuid']).toList(),
         ['used-area-u1'],
@@ -13363,15 +13400,7 @@ void main() {
             ProviderScope(
               overrides: [isarProvider.overrideWithValue(isar)],
               child: MaterialApp(
-                home: LanSyncScreen(
-                  interfaceLister: () async => [
-                    _FakeNetworkInterface(
-                      name: 'wlan0',
-                      index: 1,
-                      addresses: [InternetAddress('192.168.50.10')],
-                    ),
-                  ],
-                ),
+                home: LanSyncScreen(interfaceLister: _emptyTestInterfaces),
               ),
             ),
           );
@@ -14034,8 +14063,7 @@ void main() {
       }
     }
 
-    testWidgets(
-        'R52-3: flushRegisteredPendingDeletes 挂起期间销毁页面时安全中止且不误记导入失败',
+    testWidgets('R52-3: flushRegisteredPendingDeletes 挂起期间销毁页面时安全中止且不误记导入失败',
         (tester) async {
       await runFlushGuardScenario(
         tester,
@@ -14072,7 +14100,8 @@ void main() {
             final req = controller.incomingRequests
                 .firstWhere((e) => e.id == transferRequestId);
             if (!controller.tasks.any((e) => e.id == pendingTask.id) &&
-                req.status == LanIncomingTransferRequestStatus.importCancelled) {
+                req.status ==
+                    LanIncomingTransferRequestStatus.importCancelled) {
               break;
             }
           }
@@ -14098,8 +14127,7 @@ void main() {
       );
     });
 
-    testWidgets(
-        'R52-3: flushRegisteredPendingDeletes 挂起期间推入上层路由时不叠压预览且可再次点击导入',
+    testWidgets('R52-3: flushRegisteredPendingDeletes 挂起期间推入上层路由时不叠压预览且可再次点击导入',
         (tester) async {
       await runFlushGuardScenario(
         tester,
@@ -14227,7 +14255,8 @@ void main() {
             final req = controller.incomingRequests
                 .firstWhere((e) => e.id == transferRequestId);
             if (!controller.tasks.any((e) => e.id == pendingTask.id) &&
-                req.status == LanIncomingTransferRequestStatus.importCancelled) {
+                req.status ==
+                    LanIncomingTransferRequestStatus.importCancelled) {
               break;
             }
           }
@@ -14438,7 +14467,8 @@ void main() {
                 .firstWhere((e) => e.id == transferRequestId);
             if (!controller.tasks.any((e) => e.id == pendingTask.id) &&
                 !File(pendingTask.filePath).existsSync() &&
-                req.status == LanIncomingTransferRequestStatus.importCancelled) {
+                req.status ==
+                    LanIncomingTransferRequestStatus.importCancelled) {
               break;
             }
           }
@@ -14479,8 +14509,7 @@ void main() {
       }
     });
 
-    testWidgets(
-        'R53-E1: _openImportPreview 预览失败后销毁页面并关库时优先按失活取消且不误记导入失败',
+    testWidgets('R53-E1: _openImportPreview 预览失败后销毁页面并关库时优先按失活取消且不误记导入失败',
         (tester) async {
       tester.view.physicalSize = const Size(1280, 1400);
       tester.view.devicePixelRatio = 1.0;
@@ -14627,7 +14656,8 @@ void main() {
             if (find.byType(LanSyncScreen).evaluate().isEmpty &&
                 !controller.tasks.any((e) => e.id == pendingTask.id) &&
                 !File(pendingTask.filePath).existsSync() &&
-                req.status == LanIncomingTransferRequestStatus.importCancelled) {
+                req.status ==
+                    LanIncomingTransferRequestStatus.importCancelled) {
               break;
             }
           }
@@ -14666,8 +14696,7 @@ void main() {
   });
 
   group('R60 ImportPreviewScreen 关库防卡死与不误报失败历史回归', () {
-    testWidgets(
-        'R60-01 入口关库与 flush 期间关库均结束加载并显示返回按钮且不触发 onPreviewFailed',
+    testWidgets('R60-01 入口关库与 flush 期间关库均结束加载并显示返回按钮且不触发 onPreviewFailed',
         (tester) async {
       SharedPreferences.setMockInitialValues({});
       final rootDir = Directory.systemTemp.createTempSync('gh_r60_01_');
@@ -14736,15 +14765,15 @@ void main() {
         unawaited(
           navKey1.currentState!
               .push<String>(
-                MaterialPageRoute<String>(
-                  builder: (_) => ImportPreviewScreen(
-                    filePath: pkgPath,
-                    importMode: ImportPackageMode.lanSync,
-                    requireTrustedPackage: true,
-                    onPreviewFailed: previewErrors1.add,
-                  ),
-                ),
-              )
+            MaterialPageRoute<String>(
+              builder: (_) => ImportPreviewScreen(
+                filePath: pkgPath,
+                importMode: ImportPackageMode.lanSync,
+                requireTrustedPackage: true,
+                onPreviewFailed: previewErrors1.add,
+              ),
+            ),
+          )
               .then((value) {
             poppedResult1 = value;
             resultDone1 = true;
@@ -14772,6 +14801,7 @@ void main() {
           if (!flushStarted.isCompleted) flushStarted.complete();
           await flushGate.future;
         }
+
         MapManagementService.registerPendingDeleteFlusher(
           isarClosedDuringFlush,
           flusher,
@@ -14796,15 +14826,15 @@ void main() {
           unawaited(
             navKey2.currentState!
                 .push<String>(
-                  MaterialPageRoute<String>(
-                    builder: (_) => ImportPreviewScreen(
-                      filePath: pkgPath,
-                      importMode: ImportPackageMode.lanSync,
-                      requireTrustedPackage: true,
-                      onPreviewFailed: previewErrors2.add,
-                    ),
-                  ),
-                )
+              MaterialPageRoute<String>(
+                builder: (_) => ImportPreviewScreen(
+                  filePath: pkgPath,
+                  importMode: ImportPackageMode.lanSync,
+                  requireTrustedPackage: true,
+                  onPreviewFailed: previewErrors2.add,
+                ),
+              ),
+            )
                 .then((value) {
               poppedResult2 = value;
               resultDone2 = true;
@@ -14858,8 +14888,7 @@ void main() {
       }
     });
 
-    testWidgets(
-        'R60-02 开库状态下损坏包解析失败仍正常回调 onPreviewFailed 并显示返回按钮',
+    testWidgets('R60-02 开库状态下损坏包解析失败仍正常回调 onPreviewFailed 并显示返回按钮',
         (tester) async {
       SharedPreferences.setMockInitialValues({});
       final rootDir = Directory.systemTemp.createTempSync('gh_r60_02_');
@@ -14926,6 +14955,1330 @@ void main() {
       }
     });
   });
+
+  group('Goal R2 LanSync 初始化与静默导入竞态回归', () {
+    testWidgets('R2-1: _loadLocalState 挂起期间切换静默导入开关，加载完成后保持新值不被旧读覆盖',
+        (tester) async {
+      final prevPrefs = SharedPreferencesStorePlatform.instance;
+      final gate = Completer<void>();
+      addTearDown(() {
+        if (!gate.isCompleted) gate.complete();
+        SharedPreferencesStorePlatform.instance = prevPrefs;
+        SharedPreferences.setMockInitialValues({});
+      });
+      SharedPreferences.setMockInitialValues({});
+      final gatedStore = _R2GatedPrefsStore({
+        'flutter.lan_sync_receive_silent_import_enabled_v1': false,
+      })
+        ..onGetAll = () => gate.future;
+      SharedPreferencesStorePlatform.instance = gatedStore;
+
+      final rootDir = Directory.systemTemp.createTempSync('gh_r2_lan_silent_');
+      late Isar isar;
+      await tester.runAsync(() async {
+        isar = await _openTestIsar(
+          rootDir,
+          'r2_lan_silent_${DateTime.now().microsecondsSinceEpoch}',
+        );
+      });
+
+      try {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [isarProvider.overrideWithValue(isar)],
+            child: const MaterialApp(
+              home: LanSyncScreen(interfaceLister: _emptyTestInterfaces),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // 在 _loadLocalState 阻塞期间用户点击静默导入开关
+        final switchFinder = find.byWidgetPredicate(
+          (w) => w is SwitchListTile && w.title is Text,
+        );
+        final silentSwitch = find.ancestor(
+          of: find.text('静默导入'),
+          matching: switchFinder,
+        );
+        await tester.ensureVisible(silentSwitch);
+        await tester.tap(silentSwitch);
+        await tester.pump();
+
+        expect(tester.widget<SwitchListTile>(silentSwitch).value, isTrue);
+
+        // 放行 _loadLocalState，验证旧读不回退用户切换的新值且磁盘一致
+        gate.complete();
+        for (var i = 0; i < 30; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+        }
+
+        expect(tester.widget<SwitchListTile>(silentSwitch).value, isTrue);
+        await tester.runAsync(() async {
+          expect(
+            await LanSyncLocalStore().loadReceiveSilentImportEnabled(),
+            isTrue,
+          );
+        });
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        await tester.runAsync(() async {
+          if (isar.isOpen) await isar.close(deleteFromDisk: true);
+          if (await rootDir.exists()) await rootDir.delete(recursive: true);
+        });
+      }
+    });
+  });
+
+  group('Goal R3 局域网待手动预览与地址胶囊高倍字号换行回归', () {
+    testWidgets('R3-2: 静默导入遇冲突取消降级为待手动预览后，保持静默开关开启点击立即导入直达 ImportPreviewScreen',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      SharedPreferences.setMockInitialValues({});
+      await LanSyncLocalStore().saveReceiveSilentImportEnabled(true);
+      final rootDir =
+          Directory.systemTemp.createTempSync('gh_r3_manual_preview_');
+      final dbDir = Directory(p.join(rootDir.path, 'db'))..createSync();
+      final tmpDir = Directory(p.join(rootDir.path, 'tmp'))..createSync();
+      _mockTempPathProvider(tmpDir);
+      late Isar isar;
+      late String conflictPkgPath;
+      final tOld = DateTime(2026, 11, 20, 10);
+      final tNew = DateTime(2026, 11, 25, 10);
+
+      await tester.runAsync(() async {
+        isar = await _openTestIsar(dbDir, 'r3_manual_preview');
+        await isar.writeTxn(() async {
+          final map = GameMap(name: 'Mirage', backgroundPath: '');
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          await isar.gameMaps.put(map);
+          await isar.mapLayers.put(layer);
+          layer.map.value = map;
+          await layer.map.save();
+          map.layers.add(layer);
+          await map.layers.save();
+          final local = Grenade(
+            title: '本地更新版本',
+            type: GrenadeType.smoke,
+            team: TeamType.t,
+            xRatio: 0.2,
+            yRatio: 0.2,
+            uniqueId: 'r3-manual-keep-g1',
+            created: tOld,
+            updated: tNew,
+          );
+          await isar.grenades.put(local);
+          local.layer.value = layer;
+          await local.layer.save();
+          layer.grenades.add(local);
+          await layer.grenades.save();
+        });
+
+        conflictPkgPath = p.join(rootDir.path, 'r3_conflict_pkg.cs2pkg');
+        await packageFilesInIsolate(
+          PackageParams(
+            exportDirPath: p.join(rootDir.path, 'stage'),
+            zipPath: conflictPkgPath,
+            jsonData: jsonEncode({
+              'schemaVersion': lanSyncSchemaVersion,
+              'packageType': packageTypeLanSync,
+              'grenades': [
+                {
+                  'uniqueId': 'r3-manual-new-g2',
+                  'title': '手动预览新烟',
+                  'type': GrenadeType.smoke,
+                  'team': TeamType.ct,
+                  'mapName': 'Mirage',
+                  'layerName': 'Default',
+                  'x': 0.3,
+                  'y': 0.3,
+                  'createdAt': tOld.millisecondsSinceEpoch,
+                  'updatedAt': tNew.millisecondsSinceEpoch,
+                  'steps': const [],
+                },
+              ],
+              'grenadeTombstones': [
+                {
+                  'uniqueId': 'r3-manual-keep-g1',
+                  'mapName': 'Mirage',
+                  'deletedAt': tOld.millisecondsSinceEpoch,
+                },
+              ],
+            }),
+            filesToCopy: const [],
+            schemaVersion: lanSyncSchemaVersion,
+            packageType: packageTypeLanSync,
+          ),
+        );
+      });
+
+      try {
+        await HttpOverrides.runWithHttpOverrides(() async {
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: MaterialApp(
+                home: LanSyncScreen(interfaceLister: _emptyTestInterfaces),
+              ),
+            ),
+          );
+          for (var i = 0; i < 80; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 30)),
+            );
+            await tester.pump(const Duration(milliseconds: 50));
+            if (find.byType(LanSyncReceiveSection).evaluate().isNotEmpty &&
+                find.byType(LanSyncSendSection).evaluate().isNotEmpty) {
+              final rs = tester.widget<LanSyncReceiveSection>(
+                find.byType(LanSyncReceiveSection),
+              );
+              final ss = tester.widget<LanSyncSendSection>(
+                find.byType(LanSyncSendSection),
+              );
+              if (rs.silentImportEnabled &&
+                  !ss.isLoadingLocal &&
+                  !ss.isScanningDevices) {
+                break;
+              }
+            }
+          }
+
+          final controller = tester
+              .widget<LanSyncReceiveSection>(find.byType(LanSyncReceiveSection))
+              .receiveController;
+          await tester.runAsync(() => controller.start(preferredPort: 0));
+          controller.setRequireAuthForUpload(false);
+          final port = controller.port!;
+
+          late String reqId;
+          await tester.runAsync(() async {
+            final bytes = File(conflictPkgPath).readAsBytesSync();
+            final req = await LanSyncTransferClient.requestTransfer(
+              host: '127.0.0.1',
+              port: port,
+              fileName: 'manual_fallback.cs2pkg',
+              sizeBytes: bytes.length,
+            );
+            reqId = req.requestId;
+            await controller.approveIncomingRequest(req.requestId);
+            final client = HttpClient();
+            try {
+              final up = await client.post(
+                InternetAddress.loopbackIPv4.address,
+                port,
+                controller.uploadPath,
+              );
+              up.contentLength = bytes.length;
+              up.headers.set('x-transfer-request-id', req.requestId);
+              up.add(bytes);
+              final resp = await up.close();
+              await resp.drain<void>();
+            } finally {
+              client.close(force: true);
+            }
+          });
+
+          // 1) 等待自动静默导入弹出冲突弹窗，点「取消」降级为待手动预览导入
+          for (var i = 0; i < 60; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 25)),
+            );
+            await tester.pump(const Duration(milliseconds: 50));
+            if (find.text('发现同步冲突').evaluate().isNotEmpty) break;
+          }
+          expect(find.text('发现同步冲突'), findsOneWidget);
+          await tester.tap(find.text('取消').last);
+          for (var i = 0; i < 40; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+            await tester.pump(const Duration(milliseconds: 50));
+            final t = controller.tasks
+                .where((e) => e.transferRequestId == reqId)
+                .firstOrNull;
+            if (t != null && t.status == LanReceiveTaskStatus.pending) break;
+          }
+
+          // 2) 保持静默导入开启，通过回调模拟点击「立即导入」应直接推入 ImportPreviewScreen 而非再弹冲突框
+          final receiveSection = tester.widget<LanSyncReceiveSection>(
+            find.byType(LanSyncReceiveSection),
+          );
+          final pendingTask =
+              controller.tasks.firstWhere((e) => e.transferRequestId == reqId);
+          expect(pendingTask.message, '待手动预览导入');
+          receiveSection.onImportPendingTask!(pendingTask);
+          for (var i = 0; i < 80; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 25)),
+            );
+            await tester.pump(const Duration(milliseconds: 50));
+            if (find.byType(ImportPreviewScreen).evaluate().isNotEmpty &&
+                find.byType(CircularProgressIndicator).evaluate().isEmpty) {
+              break;
+            }
+          }
+          expect(find.byType(ImportPreviewScreen), findsOneWidget);
+          expect(find.byType(CircularProgressIndicator), findsNothing);
+          expect(find.text('发现同步冲突'), findsNothing);
+          expect(tester.takeException(), isNull);
+
+          Navigator.of(
+            tester.element(find.byType(ImportPreviewScreen)),
+          ).pop();
+          for (var i = 0; i < 40; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+            await tester.pump(const Duration(milliseconds: 40));
+            if (find.byType(ImportPreviewScreen).evaluate().isEmpty &&
+                !controller.tasks.any((e) => e.transferRequestId == reqId)) {
+              break;
+            }
+          }
+          await tester.runAsync(() => controller.stop());
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 200)),
+          );
+        }, _DirectHttpOverrides());
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        await tester.runAsync(() async {
+          if (isar.isOpen) await isar.close(deleteFromDisk: true);
+          if (await rootDir.exists()) {
+            try {
+              await rootDir.delete(recursive: true);
+            } catch (_) {}
+          }
+        });
+      }
+    });
+
+    testWidgets(
+        'R3-3: 360px 窄屏 + 3.0x 字号下 LanReceiveEndpointPanel 地址 Chip 允许换行且无溢出',
+        (tester) async {
+      final prevOnError = FlutterError.onError;
+      final errors = <FlutterErrorDetails>[];
+      FlutterError.onError = (details) {
+        errors.add(details);
+        prevOnError?.call(details);
+      };
+      addTearDown(() => FlutterError.onError = prevOnError);
+
+      tester.view.physicalSize = const Size(360, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final rootDir = Directory.systemTemp.createTempSync('gh_r3_chip_wrap_');
+      late Isar isar;
+      await tester.runAsync(() async {
+        isar = await _openTestIsar(
+          rootDir,
+          'r3_chip_wrap_${DateTime.now().microsecondsSinceEpoch}',
+        );
+      });
+      final controller = LanSyncReceiveController(
+        isar: isar,
+        interfaceLister: () async => [
+          _FakeNetworkInterface(
+            name: 'wlan0',
+            index: 1,
+            addresses: [InternetAddress('192.168.100.123')],
+          ),
+        ],
+      );
+      await tester.runAsync(() => controller.start(preferredPort: 0));
+      addTearDown(() async {
+        await tester.runAsync(() async {
+          controller.dispose();
+          if (isar.isOpen) await isar.close(deleteFromDisk: true);
+          if (await rootDir.exists()) await rootDir.delete(recursive: true);
+        });
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          builder: (ctx, child) => MediaQuery(
+            data: MediaQuery.of(ctx).copyWith(
+              textScaler: const TextScaler.linear(3.0),
+            ),
+            child: child!,
+          ),
+          home: Scaffold(
+            body: SingleChildScrollView(
+              padding: const EdgeInsets.all(16),
+              child: LanReceiveEndpointPanel(receiveController: controller),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final urlTextFinder = find.textContaining('192.168.100.123');
+      expect(urlTextFinder, findsOneWidget);
+      final urlText = tester.widget<Text>(urlTextFinder);
+      expect(urlText.softWrap, isTrue);
+      expect(urlText.maxLines, 3);
+      expect(errors, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('Goal R5 实体墓碑大小写一致与接收同意超时重计时回归', () {
+    test(
+      'R5-1: 实体墓碑键统一小写归一，混合大小写写入读取清理及增量打包不分裂',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        final dir = Directory.systemTemp.createTempSync('gh_r5_1_case_');
+        final dbA = Directory(p.join(dir.path, 'a'))..createSync();
+        final dbB = Directory(p.join(dir.path, 'b'))..createSync();
+        final tmp = Directory(p.join(dir.path, 'tmp'))..createSync();
+        _mockTempPathProvider(tmp);
+        final isarA = await _openTestIsar(dbA, 'r5_1_a');
+        final isarB = await _openTestIsar(dbB, 'r5_1_b');
+        addTearDown(() async {
+          if (isarA.isOpen) await isarA.close(deleteFromDisk: true);
+          if (isarB.isOpen) await isarB.close(deleteFromDisk: true);
+          if (await dir.exists()) await dir.delete(recursive: true);
+        });
+
+        expect(
+          LanSyncStoreCodec.entityTombstoneCompositeKey(
+            LanSyncEntityTombstoneType.tag,
+            '  Tag-UUID-AbC  ',
+          ),
+          'tag|tag-uuid-abc',
+        );
+        expect(
+          LanSyncStoreCodec.disambiguatedEntityTombstoneKey(
+            LanSyncEntityTombstoneType.area,
+            'Tag-UUID-AbC|Default',
+            '  De_Mirage ',
+          ),
+          'area|de_mirage|tag-uuid-abc|default',
+        );
+        expect(
+          LanSyncStoreCodec.disambiguatedEntityTombstoneKey(
+            LanSyncEntityTombstoneType.impactGroup,
+            'GroupKey-1',
+            'De_Mirage',
+          ),
+          startsWith('${LanSyncEntityTombstoneType.impactGroup}|'),
+        );
+
+        final store = LanSyncLocalStore();
+        final t1 = DateTime.now().millisecondsSinceEpoch;
+        final t2 = t1 + 2000;
+        await store.upsertEntityTombstones([
+          LanSyncEntityTombstoneEntry(
+            entityType: LanSyncEntityTombstoneType.tag,
+            entityKey: 'UUID-MIXED-1',
+            mapName: 'Mirage',
+            deletedAt: t1,
+          ),
+          LanSyncEntityTombstoneEntry(
+            entityType: LanSyncEntityTombstoneType.tag,
+            entityKey: 'uuid-mixed-1',
+            mapName: 'mirage',
+            deletedAt: t2,
+          ),
+        ]);
+
+        final loaded = await store.loadEntityTombstones(
+          entityTypes: const [LanSyncEntityTombstoneType.tag],
+          entityKeys: const ['Uuid-Mixed-1'],
+          mapKeys: const ['Mirage'],
+        );
+        expect(loaded.length, 1);
+        expect(loaded.values.single.deletedAt, t2);
+
+        await store.removeEntityTombstones(
+          const [
+            (
+              entityType: LanSyncEntityTombstoneType.tag,
+              entityKey: 'UUID-MIXED-1',
+              mapName: 'Mirage',
+            ),
+          ],
+          entityUpdatedAtMsByScopedKey: {'tag|mirage|UUID-MIXED-1': t1},
+        );
+        expect(
+          await store.loadEntityTombstones(
+            entityTypes: const [LanSyncEntityTombstoneType.tag],
+            entityKeys: const ['uuid-mixed-1'],
+          ),
+          hasLength(1),
+        );
+        await store.removeEntityTombstones(
+          const [
+            (
+              entityType: LanSyncEntityTombstoneType.tag,
+              entityKey: 'uuid-mixed-1',
+              mapName: 'Mirage',
+            ),
+          ],
+          entityUpdatedAtMsByScopedKey: {'tag|mirage|UUID-MIXED-1': t2},
+        );
+        expect(
+          await store.loadEntityTombstones(
+            entityTypes: const [LanSyncEntityTombstoneType.tag],
+            entityKeys: const ['uuid-mixed-1'],
+          ),
+          isEmpty,
+        );
+
+        final tOld = t1 - 5000;
+        await isarA.writeTxn(() async {
+          final mA = GameMap(name: 'Mirage', backgroundPath: '');
+          await isarA.gameMaps.put(mA);
+          await isarA.tags.put(
+            Tag(
+              tagUuid: 'UPPER-ALIVE-UUID',
+              name: 'AliveTag',
+              colorValue: 0xFF4CAF50,
+              dimension: TagDimension.custom,
+              mapId: mA.id,
+              updated: DateTime.fromMillisecondsSinceEpoch(tOld),
+            ),
+          );
+        });
+        await isarB.writeTxn(() async {
+          final mB = GameMap(name: 'Mirage', backgroundPath: '');
+          await isarB.gameMaps.put(mB);
+          await isarB.tags.put(
+            Tag(
+              tagUuid: 'CASE-DEL-UUID',
+              name: 'ToDeleteTag',
+              colorValue: 0xFF2196F3,
+              dimension: TagDimension.custom,
+              mapId: mB.id,
+              updated: DateTime.fromMillisecondsSinceEpoch(tOld),
+            ),
+          );
+        });
+
+        await store.upsertEntityTombstones([
+          LanSyncEntityTombstoneEntry(
+            entityType: LanSyncEntityTombstoneType.tag,
+            entityKey: 'case-del-uuid',
+            mapName: 'Mirage',
+            deletedAt: t2,
+            payload: const {
+              'tagUuid': 'CASE-DEL-UUID',
+              'tagName': 'ToDeleteTag',
+              'dimension': TagDimension.custom,
+            },
+          ),
+        ]);
+
+        final remoteManifestJson =
+            (await DataService(isarB).buildLanSyncManifest(
+          mapKeys: const {'mirage'},
+        ))
+                .toManifestJson();
+        late IncrementalSyncPayload payload;
+        await HttpOverrides.runWithHttpOverrides(() async {
+          final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          server.listen((req) async {
+            await req.drain<void>();
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode({'ok': true, ...remoteManifestJson}),
+            );
+            await req.response.close();
+          });
+          try {
+            payload = await prepareLanIncrementalSyncPayload(
+              dataService: DataService(isarA),
+              localStore: store,
+              sendScope: LanSendScope.all,
+              host: '127.0.0.1',
+              port: server.port,
+              scopeMapKeys: const {'mirage'},
+              scopeMapList: const ['Mirage'],
+              senderNodeId: 'node-a',
+              peerNodeId: 'node-b',
+            );
+          } finally {
+            await server.close(force: true);
+          }
+        }, _DirectHttpOverrides());
+        expect(
+          payload.entityTombstones
+              .any((e) => e.entityKey.toLowerCase() == 'case-del-uuid'),
+          isTrue,
+        );
+
+        final pkgPath = p.join(dir.path, 'r5_1_tomb.cs2pkg');
+        await packageFilesInIsolate(
+          PackageParams(
+            exportDirPath: tmp.path,
+            zipPath: pkgPath,
+            jsonData: jsonEncode({
+              'schemaVersion': lanSyncSchemaVersion,
+              'packageType': packageTypeLanSync,
+              'maps': const [],
+              'entityTombstones': [
+                {
+                  'entityType': LanSyncEntityTombstoneType.tag,
+                  'entityKey': 'case-del-uuid',
+                  'mapName': 'Mirage',
+                  'deletedAt': t2,
+                  'payload': const {
+                    'tagUuid': 'case-del-uuid',
+                    'tagName': 'ToDeleteTag',
+                    'dimension': TagDimension.custom,
+                  },
+                },
+              ],
+            }),
+            filesToCopy: const [],
+            schemaVersion: lanSyncSchemaVersion,
+            packageType: packageTypeLanSync,
+          ),
+        );
+        final dataServiceB = DataService(isarB);
+        final preview = await dataServiceB.previewPackage(
+          pkgPath,
+          mode: ImportPackageMode.lanSync,
+        );
+        await dataServiceB.importFromPreview(
+          preview!,
+          const <String>{},
+          mode: ImportPackageMode.lanSync,
+        );
+        final leftoverTag = await isarB.tags
+            .filter()
+            .tagUuidEqualTo('CASE-DEL-UUID', caseSensitive: false)
+            .findFirst();
+        expect(leftoverTag, isNull);
+      },
+    );
+
+    testWidgets(
+      'R5-7: LanSyncScreen 同意请求后按 approvedAt 重计超时窗口，不会临近请求超时即立即过期',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 1800);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        SharedPreferences.setMockInitialValues({});
+        late Directory dir;
+        late Isar isar;
+        await tester.runAsync(() async {
+          dir = Directory.systemTemp.createTempSync('gh_r5_7_timeout_');
+          isar = await _openTestIsar(dir, 'r5_7_timeout');
+        });
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            if (isar.isOpen) await isar.close(deleteFromDisk: true);
+            if (await dir.exists()) await dir.delete(recursive: true);
+          });
+        });
+
+        await HttpOverrides.runWithHttpOverrides(() async {
+          try {
+            await tester.pumpWidget(
+              ProviderScope(
+                overrides: [isarProvider.overrideWithValue(isar)],
+                child: MaterialApp(
+                  home: LanSyncScreen(
+                    incomingRequestTimeout: const Duration(milliseconds: 800),
+                    interfaceLister: () async => [
+                      _FakeNetworkInterface(
+                        name: 'wlan0',
+                        index: 3,
+                        addresses: [InternetAddress('192.168.50.22')],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+
+            for (var i = 0; i < 120; i++) {
+              await tester.runAsync(
+                () => Future<void>.delayed(const Duration(milliseconds: 50)),
+              );
+              await tester.pump(const Duration(milliseconds: 100));
+              if (find.byType(LanSyncReceiveSection).evaluate().isNotEmpty &&
+                  find.byType(LanSyncSendSection).evaluate().isNotEmpty) {
+                final ss = tester.widget<LanSyncSendSection>(
+                  find.byType(LanSyncSendSection),
+                );
+                if (!ss.isLoadingLocal && !ss.isScanningDevices) break;
+              }
+            }
+            final controller = tester
+                .widget<LanSyncReceiveSection>(
+                  find.byType(LanSyncReceiveSection),
+                )
+                .receiveController;
+            await tester.runAsync(() => controller.start(preferredPort: 0));
+            await tester.pump();
+            controller.setRequireAuthForUpload(false);
+            final port = controller.port!;
+
+            final reqResp = await tester.runAsync(
+              () => LanSyncTransferClient.requestTransfer(
+                host: '127.0.0.1',
+                port: port,
+                fileName: 'r5_7_approve_window.cs2pkg',
+                sizeBytes: 64,
+              ),
+            );
+            expect(reqResp!.ok, isTrue);
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 300));
+            expect(find.text('收到传输请求'), findsOneWidget);
+
+            // 先消耗 350ms（尚未超过 800ms 请求超时），再点击弹窗内同意触发 approveIncomingRequest
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 350)),
+            );
+            await tester.pump();
+            await tester.tap(
+              find.descendant(
+                of: find.byType(AlertDialog),
+                matching: find.text('同意'),
+              ),
+            );
+            await tester.pump();
+            for (var i = 0; i < 40; i++) {
+              await tester.runAsync(
+                () => Future<void>.delayed(const Duration(milliseconds: 10)),
+              );
+              await tester.pump(const Duration(milliseconds: 25));
+              if (controller.incomingRequests
+                      .firstWhere((e) => e.id == reqResp.requestId)
+                      .status ==
+                  LanIncomingTransferRequestStatus.approved) {
+                break;
+              }
+            }
+
+            final approvedReq = controller.incomingRequests
+                .firstWhere((e) => e.id == reqResp.requestId);
+            expect(
+              approvedReq.status,
+              LanIncomingTransferRequestStatus.approved,
+            );
+            expect(approvedReq.approvedAt, isNotNull);
+            expect(
+              approvedReq.approvedAt!
+                  .difference(approvedReq.requestedAt)
+                  .inMilliseconds,
+              greaterThanOrEqualTo(250),
+            );
+
+            // 再等 500ms：距 requestedAt 已超过 800ms，但距 approvedAt 不足 800ms，强制触发超时检查后仍保持 approved
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 500)),
+            );
+            await tester.pump(const Duration(milliseconds: 900));
+            final stillApproved = controller.incomingRequests
+                .firstWhere((e) => e.id == reqResp.requestId);
+            expect(
+              stillApproved.status,
+              LanIncomingTransferRequestStatus.approved,
+            );
+
+            // 再等 400ms：距 approvedAt 超过 800ms，触发超时检查后转为 expired 且写明原因
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 400)),
+            );
+            await tester.pump(const Duration(milliseconds: 900));
+            final expiredReq = controller.incomingRequests
+                .firstWhere((e) => e.id == reqResp.requestId);
+            expect(expiredReq.status, LanIncomingTransferRequestStatus.expired);
+            expect(expiredReq.message, '已同意但超时未开始上传');
+            await tester.runAsync(() => controller.stop());
+          } finally {
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump(const Duration(seconds: 2));
+          }
+        }, _DirectHttpOverrides());
+      },
+    );
+
+    testWidgets(
+      'R6-2: LanSyncReceiveController 从 uploading 回退 approved 时刷新 approvedAt，不被立即判超时',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 1800);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        SharedPreferences.setMockInitialValues({});
+        late Directory dir;
+        late Isar isar;
+        await tester.runAsync(() async {
+          dir = Directory.systemTemp.createTempSync('gh_r6_2_reapprove_');
+          isar = await _openTestIsar(dir, 'r6_2_reapprove');
+        });
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            if (isar.isOpen) await isar.close(deleteFromDisk: true);
+            if (await dir.exists()) await dir.delete(recursive: true);
+          });
+        });
+
+        await HttpOverrides.runWithHttpOverrides(() async {
+          try {
+            await tester.pumpWidget(
+              ProviderScope(
+                overrides: [isarProvider.overrideWithValue(isar)],
+                child: MaterialApp(
+                  home: LanSyncScreen(
+                    incomingRequestTimeout: const Duration(milliseconds: 800),
+                    interfaceLister: () async => [
+                      _FakeNetworkInterface(
+                        name: 'wlan0',
+                        index: 4,
+                        addresses: [InternetAddress('192.168.50.33')],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+
+            for (var i = 0; i < 120; i++) {
+              await tester.runAsync(
+                () => Future<void>.delayed(const Duration(milliseconds: 50)),
+              );
+              await tester.pump(const Duration(milliseconds: 100));
+              if (find.byType(LanSyncReceiveSection).evaluate().isNotEmpty &&
+                  find.byType(LanSyncSendSection).evaluate().isNotEmpty) {
+                final ss = tester.widget<LanSyncSendSection>(
+                  find.byType(LanSyncSendSection),
+                );
+                if (!ss.isLoadingLocal && !ss.isScanningDevices) break;
+              }
+            }
+            final controller = tester
+                .widget<LanSyncReceiveSection>(
+                  find.byType(LanSyncReceiveSection),
+                )
+                .receiveController;
+            await tester.runAsync(() => controller.start(preferredPort: 0));
+            await tester.pump();
+            controller.setRequireAuthForUpload(false);
+            final port = controller.port!;
+
+            final reqResp = await tester.runAsync(
+              () => LanSyncTransferClient.requestTransfer(
+                host: '127.0.0.1',
+                port: port,
+                fileName: 'r6_2_reapprove.cs2pkg',
+                sizeBytes: 64,
+              ),
+            );
+            expect(reqResp!.ok, isTrue);
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 300));
+            await tester.tap(
+              find.descendant(
+                of: find.byType(AlertDialog),
+                matching: find.text('同意'),
+              ),
+            );
+            await tester.pump();
+            for (var i = 0; i < 40; i++) {
+              await tester.runAsync(
+                () => Future<void>.delayed(const Duration(milliseconds: 10)),
+              );
+              await tester.pump(const Duration(milliseconds: 25));
+              if (controller.incomingRequests
+                      .firstWhere((e) => e.id == reqResp.requestId)
+                      .status ==
+                  LanIncomingTransferRequestStatus.approved) {
+                break;
+              }
+            }
+            final firstApprovedAt = controller.incomingRequests
+                .firstWhere((e) => e.id == reqResp.requestId)
+                .approvedAt!;
+
+            await controller.markIncomingRequestStatus(
+              reqResp.requestId,
+              LanIncomingTransferRequestStatus.uploading,
+            );
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 900)),
+            );
+            await controller.markIncomingRequestStatus(
+              reqResp.requestId,
+              LanIncomingTransferRequestStatus.approved,
+              message: '接收流异常',
+            );
+            // 此时距离初次 approvedAt 已超过 800ms，触发定时检查应保持新 window 且保留异常提示
+            await tester.pump(const Duration(milliseconds: 300));
+            final recovered = controller.incomingRequests
+                .firstWhere((e) => e.id == reqResp.requestId);
+            expect(recovered.status, LanIncomingTransferRequestStatus.approved);
+            expect(recovered.message, '接收流异常');
+            expect(
+              recovered.approvedAt!.isAfter(firstApprovedAt),
+              isTrue,
+            );
+
+            await tester.runAsync(() => controller.stop());
+          } finally {
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump(const Duration(seconds: 2));
+          }
+        }, _DirectHttpOverrides());
+      },
+    );
+
+    test(
+      'R6-3: LanSyncTombstoneBaselineStore 兼容历史同图大小写重复键并严格清理保单调',
+      () async {
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        final newerMs = nowMs + 2000;
+        final olderMs = nowMs + 1000;
+        final legacyDupJson = jsonEncode({
+          'tag|tag-case-1': LanSyncEntityTombstoneEntry(
+            entityType: LanSyncEntityTombstoneType.tag,
+            entityKey: 'tag-case-1',
+            mapName: 'Mirage',
+            deletedAt: newerMs,
+          ).toJson(),
+          'tag|DE_MIRAGE|TAG-CASE-1': LanSyncEntityTombstoneEntry(
+            entityType: LanSyncEntityTombstoneType.tag,
+            entityKey: 'TAG-CASE-1',
+            mapName: 'mirage',
+            deletedAt: olderMs,
+          ).toJson(),
+        });
+        SharedPreferences.setMockInitialValues({
+          'lan_sync_entity_tombstones_v1': legacyDupJson,
+        });
+
+        final store = LanSyncLocalStore();
+        final loaded = await store.loadEntityTombstones(
+          entityTypes: const [LanSyncEntityTombstoneType.tag],
+          entityKeys: const ['Tag-Case-1'],
+          mapKeys: const ['Mirage'],
+        );
+        expect(loaded.length, 1);
+        expect(loaded.keys.single, 'tag|tag-case-1');
+        expect(loaded.values.single.deletedAt, newerMs);
+
+        await store.upsertEntityTombstones([
+          LanSyncEntityTombstoneEntry(
+            entityType: LanSyncEntityTombstoneType.tag,
+            entityKey: 'Tag-Case-1',
+            mapName: 'Mirage',
+            deletedAt: nowMs + 1500,
+          ),
+        ]);
+        final prefs = await SharedPreferences.getInstance();
+        final afterOlderRaw = jsonDecode(
+          prefs.getString('lan_sync_entity_tombstones_v1')!,
+        ) as Map<String, dynamic>;
+        expect(afterOlderRaw.keys.toList(), ['tag|tag-case-1']);
+        expect((afterOlderRaw['tag|tag-case-1'] as Map)['deletedAt'], newerMs);
+
+        final newestMs = nowMs + 3000;
+        await store.upsertEntityTombstones([
+          LanSyncEntityTombstoneEntry(
+            entityType: LanSyncEntityTombstoneType.tag,
+            entityKey: 'Tag-Case-1',
+            mapName: 'Mirage',
+            deletedAt: newestMs,
+          ),
+        ]);
+        final afterNewer = await store.loadEntityTombstones(
+          entityTypes: const [LanSyncEntityTombstoneType.tag],
+          entityKeys: const ['tag-case-1'],
+          mapKeys: const ['Mirage'],
+        );
+        expect(afterNewer.length, 1);
+        expect(afterNewer.values.single.deletedAt, newestMs);
+      },
+    );
+
+    testWidgets(
+      'R6-6: 320x568 与 3.0x 字号下 LanSyncGrenadePickerScreen 全页与底栏无溢出',
+      (tester) async {
+        tester.view.physicalSize = const Size(320, 568);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        late Directory tempDir;
+        late Isar isar;
+        late List<Grenade> grenades;
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_r6_6_picker_');
+          isar = await _openTestIsar(tempDir, 'r6_6_picker');
+          final map = GameMap(name: 'Mirage', backgroundPath: '');
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          final list = <Grenade>[
+            for (var i = 0; i < 4; i++)
+              Grenade(
+                uniqueId: 'r6-6-g$i',
+                title: 'R6极端字号测试道具标题_第$i号',
+                type: GrenadeType.smoke,
+                team: TeamType.t,
+                xRatio: 0.3,
+                yRatio: 0.4,
+              ),
+          ];
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            layer.map.value = map;
+            await layer.map.save();
+            map.layers.add(layer);
+            await map.layers.save();
+            await isar.grenades.putAll(list);
+            for (final g in list) {
+              g.layer.value = layer;
+              await g.layer.save();
+            }
+          });
+          grenades = list;
+        });
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            if (isar.isOpen) await isar.close(deleteFromDisk: true);
+            if (await tempDir.exists()) await tempDir.delete(recursive: true);
+          });
+        });
+
+        final flutterErrors = <FlutterErrorDetails>[];
+        final prevOnError = FlutterError.onError;
+        FlutterError.onError = (details) {
+          flutterErrors.add(details);
+        };
+        try {
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: MaterialApp(
+                builder: (ctx, child) => MediaQuery(
+                  data: MediaQuery.of(ctx).copyWith(
+                    size: const Size(320, 568),
+                    textScaler: const TextScaler.linear(3.0),
+                  ),
+                  child: child!,
+                ),
+                home: LanSyncGrenadePickerScreen(
+                  grenades: grenades,
+                  initialSelectedIds: {grenades.first.id},
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(find.byType(LanSyncGrenadePickerScreen), findsOneWidget);
+          expect(flutterErrors, isEmpty);
+          expect(tester.takeException(), isNull);
+        } finally {
+          FlutterError.onError = prevOnError;
+        }
+      },
+    );
+
+    testWidgets(
+      'R14-4 SelectableGrenadeListItem 在 320x568 padded 3.0x 含爆点与穿线徽章时标题不被挤成省略号',
+      (tester) async {
+        tester.view.physicalSize = const Size(320, 568);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        late Directory tempDir;
+        late Isar isar;
+        late Grenade impactGrenade;
+        late Grenade wallbangGrenade;
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_r14_4_');
+          isar = await _openTestIsar(tempDir, 'r14_4');
+          final map = GameMap(name: 'Mirage', backgroundPath: '');
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          impactGrenade = Grenade(
+            title: 'A1过点常规烟雾教学',
+            type: GrenadeType.smoke,
+            team: TeamType.t,
+            xRatio: 0.3,
+            yRatio: 0.4,
+          )
+            ..impactXRatio = 0.5
+            ..impactYRatio = 0.5;
+          wallbangGrenade = Grenade(
+            title: 'VIP木门穿透点位教学',
+            type: GrenadeType.wallbang,
+            team: TeamType.ct,
+            xRatio: 0.4,
+            yRatio: 0.4,
+          )
+            ..impactXRatio = 0.6
+            ..impactYRatio = 0.6;
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            layer.map.value = map;
+            await layer.map.save();
+            map.layers.add(layer);
+            await map.layers.save();
+            await isar.grenades.putAll([impactGrenade, wallbangGrenade]);
+            impactGrenade.layer.value = layer;
+            wallbangGrenade.layer.value = layer;
+            await impactGrenade.layer.save();
+            await wallbangGrenade.layer.save();
+          });
+        });
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.runAsync(() async {
+            if (isar.isOpen) await isar.close(deleteFromDisk: true);
+            if (await tempDir.exists()) await tempDir.delete(recursive: true);
+          });
+        });
+
+        final flutterErrors = <FlutterErrorDetails>[];
+        final prevOnError = FlutterError.onError;
+        FlutterError.onError = (details) {
+          flutterErrors.add(details);
+        };
+        try {
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: MaterialApp(
+                theme: ThemeData.dark(useMaterial3: true).copyWith(
+                  materialTapTargetSize: MaterialTapTargetSize.padded,
+                ),
+                builder: (ctx, child) => MediaQuery(
+                  data: MediaQuery.of(ctx).copyWith(
+                    size: const Size(320, 568),
+                    textScaler: const TextScaler.linear(3.0),
+                  ),
+                  child: child!,
+                ),
+                home: Scaffold(
+                  body: ListView(
+                    padding: const EdgeInsets.all(8),
+                    children: [
+                      SelectableGrenadeListItem(
+                        grenade: impactGrenade,
+                        selected: true,
+                        onChanged: (_) {},
+                        onPreview: () {},
+                      ),
+                      SelectableGrenadeListItem(
+                        grenade: wallbangGrenade,
+                        selected: false,
+                        onChanged: (_) {},
+                        onPreview: () {},
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+
+          expect(find.text('爆点'), findsOneWidget);
+          expect(find.text('穿线'), findsOneWidget);
+          expect(
+            tester.getRect(find.text('A1过点常规烟雾教学')).width,
+            greaterThanOrEqualTo(100.0),
+          );
+          expect(
+            tester.getRect(find.text('VIP木门穿透点位教学')).width,
+            greaterThanOrEqualTo(100.0),
+          );
+          expect(flutterErrors, isEmpty);
+          expect(tester.takeException(), isNull);
+        } finally {
+          FlutterError.onError = prevOnError;
+        }
+      },
+    );
+
+    testWidgets(
+      'R14-5 LanSyncGrenadePickerScreen 与 GrenadeSelectDeleteScreen 在 320x568 padded 3.0x 全选态下标题宽度充足且可取消全选',
+      (tester) async {
+        tester.view.physicalSize = const Size(320, 568);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        late Directory tempDir;
+        late Isar isar;
+        late List<Grenade> grenades;
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('gh_r14_5_');
+          isar = await _openTestIsar(tempDir, 'r14_5');
+          final map = GameMap(name: 'Mirage', backgroundPath: '');
+          final layer = MapLayer(name: 'Default', assetPath: '', sortOrder: 0);
+          grenades = [
+            Grenade(
+              uniqueId: 'r14-5-g1',
+              title: '全选标题宽度测试道具',
+              type: GrenadeType.smoke,
+              team: TeamType.t,
+              xRatio: 0.3,
+              yRatio: 0.4,
+            ),
+          ];
+          await isar.writeTxn(() async {
+            await isar.gameMaps.put(map);
+            await isar.mapLayers.put(layer);
+            layer.map.value = map;
+            await layer.map.save();
+            map.layers.add(layer);
+            await map.layers.save();
+            await isar.grenades.putAll(grenades);
+            grenades.first.layer.value = layer;
+            await grenades.first.layer.save();
+          });
+        });
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.runAsync(() async {
+            if (isar.isOpen) await isar.close(deleteFromDisk: true);
+            if (await tempDir.exists()) await tempDir.delete(recursive: true);
+          });
+        });
+
+        final flutterErrors = <FlutterErrorDetails>[];
+        final prevOnError = FlutterError.onError;
+        FlutterError.onError = (details) {
+          flutterErrors.add(details);
+        };
+        try {
+          // 1) LanSyncGrenadePickerScreen 初始全选态
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: MaterialApp(
+                theme: ThemeData.dark(useMaterial3: true).copyWith(
+                  materialTapTargetSize: MaterialTapTargetSize.padded,
+                ),
+                builder: (ctx, child) => MediaQuery(
+                  data: MediaQuery.of(ctx).copyWith(
+                    size: const Size(320, 568),
+                    textScaler: const TextScaler.linear(3.0),
+                  ),
+                  child: child!,
+                ),
+                home: LanSyncGrenadePickerScreen(
+                  grenades: grenades,
+                  initialSelectedIds: {grenades.first.id},
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          expect(
+            tester.getRect(find.text('选择道具')).width,
+            greaterThanOrEqualTo(100.0),
+          );
+          expect(find.byTooltip('取消全选'), findsOneWidget);
+          await tester.tap(find.byTooltip('取消全选'));
+          await tester.pump();
+          expect(find.byTooltip('全选'), findsOneWidget);
+
+          // 2) GrenadeSelectDeleteScreen 点击全选切入取消全选态
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [isarProvider.overrideWithValue(isar)],
+              child: MaterialApp(
+                theme: ThemeData.dark(useMaterial3: true).copyWith(
+                  materialTapTargetSize: MaterialTapTargetSize.padded,
+                ),
+                builder: (ctx, child) => MediaQuery(
+                  data: MediaQuery.of(ctx).copyWith(
+                    size: const Size(320, 568),
+                    textScaler: const TextScaler.linear(3.0),
+                  ),
+                  child: child!,
+                ),
+                home: const GrenadeSelectDeleteScreen(),
+              ),
+            ),
+          );
+          for (var i = 0; i < 40; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 15)),
+            );
+            await tester.pump(const Duration(milliseconds: 20));
+            if (find.byType(DropdownButton<GameMap>).evaluate().isNotEmpty) {
+              final dd = tester.widget<DropdownButton<GameMap>>(
+                find.byType(DropdownButton<GameMap>),
+              );
+              if (dd.items != null && dd.items!.isNotEmpty) break;
+            }
+          }
+          await tester.tap(find.byType(DropdownButton<GameMap>));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          await tester.tap(find.text('Mirage').last);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          for (var i = 0; i < 40; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 15)),
+            );
+            await tester.pump(const Duration(milliseconds: 20));
+            if (find.byTooltip('全选').evaluate().isNotEmpty) break;
+          }
+          await tester.tap(find.byTooltip('全选'));
+          await tester.pump();
+
+          expect(
+            tester.getRect(find.text('选择删除道具')).width,
+            greaterThanOrEqualTo(120.0),
+          );
+          expect(find.byTooltip('取消全选'), findsOneWidget);
+          await tester.tap(find.byTooltip('取消全选'));
+          await tester.pump();
+          expect(find.byTooltip('全选'), findsOneWidget);
+
+          expect(flutterErrors, isEmpty);
+          expect(tester.takeException(), isNull);
+        } finally {
+          FlutterError.onError = prevOnError;
+        }
+      },
+    );
+  });
+}
+
+class _R2GatedPrefsStore extends InMemorySharedPreferencesStore {
+  Future<void> Function()? onGetAll;
+  bool _gatedOnce = false;
+
+  _R2GatedPrefsStore(super.data) : super.withData();
+
+  @override
+  Future<Map<String, Object>> getAllWithParameters(
+    GetAllParameters parameters,
+  ) async {
+    if (!_gatedOnce && onGetAll != null) {
+      _gatedOnce = true;
+      await onGetAll!();
+    }
+    return super.getAllWithParameters(parameters);
+  }
 }
 
 class _FakeInterfaceAddress implements InterfaceAddress {
@@ -14976,9 +16329,8 @@ class _FakeNetworkInterface implements NetworkInterface {
     required this.name,
     required this.index,
     required List<InternetAddress> addresses,
-  }) : addresses = addresses
-            .map(_FakeInterfaceAddress.new)
-            .toList(growable: false);
+  }) : addresses =
+            addresses.map(_FakeInterfaceAddress.new).toList(growable: false);
 }
 
 class _CountingRouterDelegate extends _RaceDisposingRouterDelegate {

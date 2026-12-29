@@ -80,6 +80,21 @@ List<Tag> sortTagsForDisplay(List<Tag> tags) {
   return sorted;
 }
 
+({
+  List<Tag> roleTags,
+  int expectedTeam,
+  Tag? targetRoleTag,
+}) _resolveNormalizedRoleState(List<Tag> allTags, int? grenadeTeam) {
+  final roleTags = allTags.where(isRoleTeamTag).toList();
+  final expectedTeam = normalizeRoleTeam(grenadeTeam);
+  return (
+    roleTags: roleTags,
+    expectedTeam: expectedTeam,
+    targetRoleTag:
+        roleTags.isEmpty ? null : findRoleTagByTeam(roleTags, expectedTeam),
+  );
+}
+
 /// 统一解析道具展示的标签 ID，过滤孤儿 ID 并归一化阵营标签而不静默写库。
 Set<int> resolveDisplayedTagIds({
   required List<Tag> allTags,
@@ -88,35 +103,21 @@ Set<int> resolveDisplayedTagIds({
 }) {
   final validTagIds = {for (final tag in allTags) tag.id};
   final validSelectedIds = selectedIds.where(validTagIds.contains).toSet();
-  final roleTags = allTags.where(isRoleTeamTag).toList();
-  if (roleTags.isEmpty) return validSelectedIds;
-  final roleById = {for (final tag in roleTags) tag.id: tag};
+  final roleState = _resolveNormalizedRoleState(allTags, grenadeTeam);
+  if (roleState.roleTags.isEmpty) return validSelectedIds;
+  final roleById = {for (final tag in roleState.roleTags) tag.id: tag};
   final selectedRoleIds = validSelectedIds.where(roleById.containsKey).toSet();
-  final expectedTeam = normalizeRoleTeam(grenadeTeam);
   final singleRole =
       selectedRoleIds.length == 1 ? roleById[selectedRoleIds.first] : null;
-  if (singleRole != null && roleTagToTeamType(singleRole) == expectedTeam) {
+  if (singleRole != null &&
+      roleTagToTeamType(singleRole) == roleState.expectedTeam) {
     return validSelectedIds;
   }
-  final adjusted = validSelectedIds..removeAll(roleById.keys);
-  final targetRoleTag = findRoleTagByTeam(roleTags, expectedTeam);
-  if (targetRoleTag != null) {
-    adjusted.add(targetRoleTag.id);
+  validSelectedIds.removeAll(roleById.keys);
+  if (roleState.targetRoleTag != null) {
+    validSelectedIds.add(roleState.targetRoleTag!.id);
   }
-  return adjusted;
-}
-
-/// 兼容旧调用，转发至 [resolveDisplayedTagIds]。
-Set<int> resolveDisplayedTagSelection({
-  required List<Tag> allTags,
-  required Set<int> selectedIds,
-  required int? grenadeTeam,
-}) {
-  return resolveDisplayedTagIds(
-    allTags: allTags,
-    selectedIds: selectedIds,
-    grenadeTeam: grenadeTeam,
-  );
+  return validSelectedIds;
 }
 
 /// 统一解析只读展示的道具标签列表，与编辑态保持一致。
@@ -125,18 +126,16 @@ List<Tag> resolveDisplayedGrenadeTags({
   required List<Tag> boundTags,
   required int? grenadeTeam,
 }) {
-  final roleTags = allTags.where(isRoleTeamTag).toList();
-  if (roleTags.isEmpty) return sortTagsForDisplay(boundTags);
+  final roleState = _resolveNormalizedRoleState(allTags, grenadeTeam);
+  if (roleState.roleTags.isEmpty) return sortTagsForDisplay(boundTags);
   final boundRoleTags = boundTags.where(isRoleTeamTag).toList();
-  final expectedTeam = normalizeRoleTeam(grenadeTeam);
   if (boundRoleTags.length == 1 &&
-      roleTagToTeamType(boundRoleTags.first) == expectedTeam) {
+      roleTagToTeamType(boundRoleTags.first) == roleState.expectedTeam) {
     return sortTagsForDisplay(boundTags);
   }
   final adjusted = boundTags.where((t) => !isRoleTeamTag(t)).toList();
-  final targetRoleTag = findRoleTagByTeam(roleTags, expectedTeam);
-  if (targetRoleTag != null) {
-    adjusted.add(targetRoleTag);
+  if (roleState.targetRoleTag != null) {
+    adjusted.add(roleState.targetRoleTag!);
   }
   return sortTagsForDisplay(adjusted);
 }

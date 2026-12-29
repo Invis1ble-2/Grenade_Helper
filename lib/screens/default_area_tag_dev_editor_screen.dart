@@ -11,6 +11,8 @@ import '../providers.dart';
 import '../services/area_service.dart';
 import '../services/default_area_export_service.dart';
 import '../services/tag_service.dart';
+import '../utils/dialog_route_guards.dart';
+import '../utils/isar_lifecycle_guards.dart';
 import 'area_auto_tag_preview_screen.dart';
 import 'area_draw_screen.dart';
 
@@ -35,23 +37,12 @@ class _DefaultAreaTagDevEditorScreenState
   List<MapLayer> _layers = [];
   Map<int, List<MapArea>> _areasByTagId = {};
 
-  bool get _isActionBlocked =>
-      _loading || _isLoadingData || _isHandlingAction;
-
-  bool get _isCurrentRoute => ModalRoute.of(context)?.isCurrent ?? true;
+  bool get _isActionBlocked => _loading || _isLoadingData || _isHandlingAction;
 
   @override
   void initState() {
     super.initState();
     _loadData();
-  }
-
-  static bool _isAreaNewer(MapArea a, MapArea b) {
-    if (a.updatedAt.isAfter(b.updatedAt)) return true;
-    if (a.updatedAt.isBefore(b.updatedAt)) return false;
-    if (a.createdAt.isAfter(b.createdAt)) return true;
-    if (a.createdAt.isBefore(b.createdAt)) return false;
-    return a.id > b.id;
   }
 
   Future<List<MapArea>> _dedupeAndCleanupDefaultAreas({
@@ -72,7 +63,7 @@ class _DefaultAreaTagDevEditorScreenState
         continue;
       }
 
-      if (_isAreaNewer(area, previous)) {
+      if (compareMapAreasByRecency(area, previous) < 0) {
         deduped[key] = area;
         obsolete.add(previous);
       } else {
@@ -166,7 +157,7 @@ class _DefaultAreaTagDevEditorScreenState
   }
 
   Future<void> _runLockedAction(Future<void> Function() action) async {
-    if (!mounted || _isActionBlocked || !_isCurrentRoute) return;
+    if (_isActionBlocked || !context.isCurrentRoute) return;
     setState(() => _isHandlingAction = true);
     try {
       await action();
@@ -185,12 +176,10 @@ class _DefaultAreaTagDevEditorScreenState
     final layerOrder = {for (final l in _layers) l.id: l.sortOrder};
     final sorted = List<MapArea>.from(list);
     sorted.sort((a, b) {
-      final aLayer = a.layerId == null
-          ? 1 << 29
-          : (layerOrder[a.layerId] ?? 1 << 30);
-      final bLayer = b.layerId == null
-          ? 1 << 29
-          : (layerOrder[b.layerId] ?? 1 << 30);
+      final aLayer =
+          a.layerId == null ? 1 << 29 : (layerOrder[a.layerId] ?? 1 << 30);
+      final bLayer =
+          b.layerId == null ? 1 << 29 : (layerOrder[b.layerId] ?? 1 << 30);
       if (aLayer != bLayer) return aLayer.compareTo(bLayer);
       if (a.createdAt.isAfter(b.createdAt)) return -1;
       if (a.createdAt.isBefore(b.createdAt)) return 1;
@@ -199,13 +188,9 @@ class _DefaultAreaTagDevEditorScreenState
     return sorted;
   }
 
-  MapLayer? _findLayerById(int? layerId) {
-    if (layerId == null) return null;
-    for (final l in _layers) {
-      if (l.id == layerId) return l;
-    }
-    return null;
-  }
+  MapLayer? _findLayerById(int? layerId) => layerId == null
+      ? null
+      : _layers.where((l) => l.id == layerId).firstOrNull;
 
   String _layerNameById(int? layerId) =>
       layerId == null ? '全楼层' : (_findLayerById(layerId)?.name ?? '未知楼层');
@@ -219,19 +204,9 @@ class _DefaultAreaTagDevEditorScreenState
     final areas = _getAreasForTag(tag.id);
     if (areas.isEmpty) return null;
     if (areas.length == 1) return areas.first;
-    if (!mounted || !_isCurrentRoute) return null;
+    if (!context.isCurrentRoute) return null;
 
-    var isDialogClosing = false;
-    void closeDialog(BuildContext ctx, [MapArea? area]) {
-      if (!ctx.mounted ||
-          isDialogClosing ||
-          !(ModalRoute.of(ctx)?.isCurrent ?? true)) {
-        return;
-      }
-      isDialogClosing = true;
-      Navigator.pop(ctx, area);
-    }
-
+    final closeGuard = DialogCloseGuard();
     return showDialog<MapArea>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -249,7 +224,7 @@ class _DefaultAreaTagDevEditorScreenState
                   subtitle: Text(
                     '创建于 ${areas[i].createdAt.toString().substring(0, 16)}',
                   ),
-                  onTap: () => closeDialog(ctx, areas[i]),
+                  onTap: () => closeGuard.pop(ctx, areas[i]),
                 ),
               ],
             ],
@@ -257,7 +232,7 @@ class _DefaultAreaTagDevEditorScreenState
         ),
         actions: [
           TextButton(
-            onPressed: () => closeDialog(ctx),
+            onPressed: () => closeGuard.pop(ctx),
             child: const Text('取消'),
           ),
         ],
@@ -281,7 +256,7 @@ class _DefaultAreaTagDevEditorScreenState
         final existingArea = _findPrimaryAreaForTag(tag.id);
         final layer = _findLayerById(existingArea?.layerId) ?? _layers.first;
 
-        if (!mounted || !_isCurrentRoute) return;
+        if (!context.isCurrentRoute) return;
         final result = await Navigator.push<bool>(
           context,
           MaterialPageRoute(
@@ -303,21 +278,14 @@ class _DefaultAreaTagDevEditorScreenState
         final isar = ref.read(isarProvider);
         if (!isar.isOpen) return;
         final target = await _pickAreaForTagAction(tag, '选择要删除的楼层区域');
-        if (target == null || !mounted || !isar.isOpen || !_isCurrentRoute) {
+        if (target == null ||
+            !mounted ||
+            !isar.isOpen ||
+            !context.isCurrentRoute) {
           return;
         }
 
-        var isDialogClosing = false;
-        void closeDeleteDialog(BuildContext ctx, bool confirmed) {
-          if (!ctx.mounted ||
-              isDialogClosing ||
-              !(ModalRoute.of(ctx)?.isCurrent ?? true)) {
-            return;
-          }
-          isDialogClosing = true;
-          Navigator.pop(ctx, confirmed);
-        }
-
+        final closeGuard = DialogCloseGuard();
         final confirm = await showDialog<bool>(
           context: context,
           builder: (ctx) => AlertDialog(
@@ -328,18 +296,21 @@ class _DefaultAreaTagDevEditorScreenState
             ),
             actions: [
               TextButton(
-                onPressed: () => closeDeleteDialog(ctx, false),
+                onPressed: () => closeGuard.pop(ctx, false),
                 child: const Text('取消'),
               ),
               TextButton(
-                onPressed: () => closeDeleteDialog(ctx, true),
+                onPressed: () => closeGuard.pop(ctx, true),
                 style: TextButton.styleFrom(foregroundColor: Colors.red),
                 child: const Text('删除'),
               ),
             ],
           ),
         );
-        if (confirm != true || !mounted || !isar.isOpen || !_isCurrentRoute) {
+        if (confirm != true ||
+            !mounted ||
+            !isar.isOpen ||
+            !context.isCurrentRoute) {
           return;
         }
 
@@ -349,7 +320,7 @@ class _DefaultAreaTagDevEditorScreenState
           sendOverlayCommand('reload_data');
           await _loadData();
         } catch (e) {
-          if (e is IsarError && !isar.isOpen) return;
+          if (isClosedIsarError(e, isar)) return;
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
@@ -372,7 +343,10 @@ class _DefaultAreaTagDevEditorScreenState
           tag,
           '选择要预览标注的楼层区域',
         );
-        if (!mounted || target == null || !isar.isOpen || !_isCurrentRoute) {
+        if (target == null ||
+            !mounted ||
+            !isar.isOpen ||
+            !context.isCurrentRoute) {
           return;
         }
         await _openAreaAutoTag(target);
@@ -380,7 +354,7 @@ class _DefaultAreaTagDevEditorScreenState
 
   Future<void> _openAreaAutoTag(MapArea area) async {
     final isar = ref.read(isarProvider);
-    if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
+    if (!isar.isOpen || !context.isCurrentRoute) return;
     await Navigator.push<bool>(
       context,
       MaterialPageRoute(
@@ -402,13 +376,13 @@ class _DefaultAreaTagDevEditorScreenState
           isar: isar,
         );
 
-        if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
+        if (!mounted || !isar.isOpen || !context.isCurrentRoute) return;
         await _showExportCodeDialog(code);
       });
 
   Future<void> _showExportCodeDialog(String code) async {
-    if (!mounted || !_isCurrentRoute) return;
-    var isDialogClosing = false;
+    if (!context.isCurrentRoute) return;
+    final closeGuard = DialogCloseGuard();
     return showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -427,15 +401,7 @@ class _DefaultAreaTagDevEditorScreenState
         ),
         actions: [
           TextButton(
-            onPressed: () {
-              if (!ctx.mounted ||
-                  isDialogClosing ||
-                  !(ModalRoute.of(ctx)?.isCurrent ?? true)) {
-                return;
-              }
-              isDialogClosing = true;
-              Navigator.pop(ctx);
-            },
+            onPressed: () => closeGuard.pop(ctx),
             child: const Text('关闭'),
           ),
           FilledButton.icon(

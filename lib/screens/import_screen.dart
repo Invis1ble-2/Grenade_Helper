@@ -9,7 +9,10 @@ import 'package:isar_community/isar.dart';
 import '../models.dart';
 import '../providers.dart';
 import '../services/cloud_package_service.dart';
+import '../services/data/package_sync_helpers.dart';
 import '../services/map_management_service.dart';
+import '../utils/dialog_route_guards.dart';
+import '../utils/isar_lifecycle_guards.dart';
 import 'cloud_packages_screen.dart';
 import 'import_history_detail_screen.dart';
 import 'import_preview_screen.dart';
@@ -29,7 +32,7 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
   bool _isOpeningPreview = false;
   bool _isPickingFile = false;
   bool _isNavigating = false;
-  int _urlDownloadSeq = 0;
+  static int _urlDownloadSeq = 0;
   String? _activeUrlDownloadKey;
   List<ImportHistory> _histories = [];
   late final TabController _tabController;
@@ -67,8 +70,34 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
           await isar.importHistorys.where().sortByImportedAtDesc().findAll();
       if (!mounted || !isar.isOpen) return;
       setState(() => _histories = histories);
-    } on IsarError {
-      if (isar.isOpen) rethrow;
+    } on IsarError catch (e) {
+      if (!isClosedIsarError(e, isar)) rethrow;
+    }
+  }
+
+  void _showImportSnackBar(String message, {Color? backgroundColor}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), backgroundColor: backgroundColor),
+    );
+  }
+
+  Future<T> _runWithFlag<T>(
+    void Function(bool value) setFlag,
+    Future<T> Function() action,
+  ) async {
+    setState(() {
+      setFlag(true);
+      _isDragging = false;
+    });
+    try {
+      return await action();
+    } finally {
+      if (mounted) {
+        setState(() => setFlag(false));
+      } else {
+        setFlag(false);
+      }
     }
   }
 
@@ -76,23 +105,11 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
     Widget page, {
     Future<void> Function()? onReturned,
   }) async {
-    if (_isBusy || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
-    setState(() {
-      _isNavigating = true;
-      _isDragging = false;
-    });
-    try {
-      await Navigator.push(
-        context,
-        MaterialPageRoute(builder: (_) => page),
-      );
-    } finally {
-      if (mounted) {
-        setState(() => _isNavigating = false);
-      } else {
-        _isNavigating = false;
-      }
-    }
+    if (!mounted || _isBusy || !context.isCurrentRoute) return;
+    await _runWithFlag(
+      (v) => _isNavigating = v,
+      () => Navigator.push(context, MaterialPageRoute(builder: (_) => page)),
+    );
     if (!mounted || onReturned == null) return;
     await onReturned();
   }
@@ -101,20 +118,14 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
     String filePath, {
     bool requireTrustedPackage = false,
   }) async {
-    if (!mounted ||
-        _isOpeningPreview ||
-        !(ModalRoute.of(context)?.isCurrent ?? true)) {
+    if (!mounted || _isOpeningPreview || !context.isCurrentRoute) {
       return false;
     }
-    setState(() {
-      _isOpeningPreview = true;
-      _isDragging = false;
-    });
-    try {
+    return _runWithFlag((v) => _isOpeningPreview = v, () async {
       await MapManagementService.flushRegisteredPendingDeletes(
         ref.read(isarProvider),
       );
-      if (!mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) {
+      if (!mounted || !context.isCurrentRoute) {
         return false;
       }
       final importResult = await Navigator.push<String>(
@@ -128,31 +139,18 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
       );
       if (importResult == null) return false;
       await _loadHistories();
-      if (!mounted) return true;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(importResult),
-          backgroundColor:
-              importResult.contains('成功') ? Colors.green : Colors.orange,
-        ),
+      _showImportSnackBar(
+        importResult,
+        backgroundColor:
+            importResult.contains('成功') ? Colors.green : Colors.orange,
       );
       return true;
-    } finally {
-      if (mounted) {
-        setState(() => _isOpeningPreview = false);
-      } else {
-        _isOpeningPreview = false;
-      }
-    }
+    });
   }
 
   Future<void> _handleImport() async {
-    if (_isBusy || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
-    setState(() {
-      _isPickingFile = true;
-      _isDragging = false;
-    });
-    try {
+    if (!mounted || _isBusy || !context.isCurrentRoute) return;
+    await _runWithFlag((v) => _isPickingFile = v, () async {
       final result = await FilePicker.platform.pickFiles(
         dialogTitle: '选择要导入的 .cs2pkg 文件',
       );
@@ -160,41 +158,24 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
 
       final filePath = result.files.first.path?.trim();
       if (filePath == null || filePath.isEmpty) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('无法获取所选文件路径'),
-            backgroundColor: Colors.orange,
-          ),
-        );
+        _showImportSnackBar('无法获取所选文件路径', backgroundColor: Colors.orange);
         return;
       }
       if (!filePath.toLowerCase().endsWith('.cs2pkg')) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('请选择 .cs2pkg 格式的文件'),
-            backgroundColor: Colors.orange,
-          ),
+        _showImportSnackBar(
+          '请选择 .cs2pkg 格式的文件',
+          backgroundColor: Colors.orange,
         );
         return;
       }
 
       await _openPreviewAndHandleResult(filePath);
-    } finally {
-      if (mounted) {
-        setState(() => _isPickingFile = false);
-      } else {
-        _isPickingFile = false;
-      }
-    }
+    });
   }
 
   Future<void> _handleFileDrop(List<String> filePaths) async {
     for (final filePath in filePaths) {
-      if (!mounted ||
-          _isBusy ||
-          !(ModalRoute.of(context)?.isCurrent ?? true)) {
+      if (!mounted || _isBusy || !context.isCurrentRoute) {
         return;
       }
       if (filePath.toLowerCase().endsWith('.cs2pkg')) {
@@ -204,88 +185,59 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
   }
 
   Future<void> _handleUrlImport() async {
-    if (_isBusy || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
+    if (!mounted || _isBusy || !context.isCurrentRoute) return;
     final url = _urlController.text.trim();
     if (url.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('请输入 URL'),
-          backgroundColor: Colors.orange,
-        ),
-      );
+      _showImportSnackBar('请输入 URL', backgroundColor: Colors.orange);
       return;
     }
     if (!url.startsWith('http://') && !url.startsWith('https://')) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('请输入有效的 URL'),
-          backgroundColor: Colors.orange,
-        ),
-      );
+      _showImportSnackBar('请输入有效的 URL', backgroundColor: Colors.orange);
       return;
     }
 
     final downloadKey = 'import_url_${++_urlDownloadSeq}';
     _activeUrlDownloadKey = downloadKey;
-    setState(() {
-      _isUrlImporting = true;
-      _isDragging = false;
-    });
     String? downloadedFilePath;
 
-    try {
-      final filePath = await CloudPackageService.downloadFromUrl(
-        url,
-        taskKey: downloadKey,
-      );
-      if (_activeUrlDownloadKey == downloadKey) {
-        _activeUrlDownloadKey = null;
-      }
-      if (!mounted) {
+    await _runWithFlag((v) => _isUrlImporting = v, () async {
+      try {
+        final filePath = await CloudPackageService.downloadFromUrl(
+          url,
+          taskKey: downloadKey,
+        );
+        if (_activeUrlDownloadKey == downloadKey) {
+          _activeUrlDownloadKey = null;
+        }
+        if (!mounted) {
+          downloadedFilePath = filePath;
+          return;
+        }
+        if (filePath == null) {
+          _showImportSnackBar('下载失败，请检查 URL', backgroundColor: Colors.red);
+          return;
+        }
         downloadedFilePath = filePath;
-        return;
-      }
-      if (filePath == null) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('下载失败，请检查 URL'),
-            backgroundColor: Colors.red,
-          ),
-        );
-        return;
-      }
-      downloadedFilePath = filePath;
-      if (_isOpeningPreview || !(ModalRoute.of(context)?.isCurrent ?? true)) {
-        return;
-      }
+        if (_isOpeningPreview || !context.isCurrentRoute) {
+          return;
+        }
 
-      final imported = await _openPreviewAndHandleResult(
-        filePath,
-        requireTrustedPackage: true,
-      );
-      if (imported && mounted) {
-        _urlController.clear();
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('导入失败: $e'), backgroundColor: Colors.red),
+        final imported = await _openPreviewAndHandleResult(
+          filePath,
+          requireTrustedPackage: true,
         );
+        if (imported && mounted) {
+          _urlController.clear();
+        }
+      } catch (e) {
+        _showImportSnackBar('导入失败: $e', backgroundColor: Colors.red);
+      } finally {
+        if (_activeUrlDownloadKey == downloadKey) {
+          _activeUrlDownloadKey = null;
+        }
+        await CloudPackageService.cleanupDownloadedFile(downloadedFilePath);
       }
-    } finally {
-      if (_activeUrlDownloadKey == downloadKey) {
-        _activeUrlDownloadKey = null;
-      }
-      await CloudPackageService.cleanupDownloadedFile(downloadedFilePath);
-      if (mounted) {
-        setState(() => _isUrlImporting = false);
-      }
-    }
-  }
-
-  String _formatDate(DateTime date) {
-    return '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')} '
-        '${date.hour.toString().padLeft(2, '0')}:${date.minute.toString().padLeft(2, '0')}';
+    });
   }
 
   @override
@@ -454,8 +406,7 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
 
     if (!_isDesktop) return content;
 
-    final canAcceptDrop =
-        !_isBusy && (ModalRoute.of(context)?.isCurrent ?? true);
+    final canAcceptDrop = !_isBusy && context.isCurrentRoute;
     if (!canAcceptDrop && _isDragging) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _isDragging) {
@@ -558,7 +509,7 @@ class _ImportScreenState extends ConsumerState<ImportScreen>
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  _formatDate(history.importedAt),
+                  formatDateTimeMinute(history.importedAt),
                   style: const TextStyle(fontSize: 12),
                 ),
                 const SizedBox(height: 4),

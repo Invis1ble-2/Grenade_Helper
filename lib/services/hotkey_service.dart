@@ -4,23 +4,13 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../bootstrap/app_globals.dart' show sendOverlayCommand;
+import '../utils/async_serial_locks.dart';
+import 'settings/hotkey_models.dart' show extractHotkeyModifierFlags;
 import 'settings_service.dart';
 import 'windows_navigation_polling_service.dart';
 
 // 协调桌面端全局热键回调注册与悬浮窗热键启停
 class HotkeyService {
-  static final Set<LogicalKeyboardKey> _suppressionBypassModifiers = {
-    LogicalKeyboardKey.alt,
-    LogicalKeyboardKey.altLeft,
-    LogicalKeyboardKey.altRight,
-    LogicalKeyboardKey.control,
-    LogicalKeyboardKey.controlLeft,
-    LogicalKeyboardKey.controlRight,
-    LogicalKeyboardKey.meta,
-    LogicalKeyboardKey.metaLeft,
-    LogicalKeyboardKey.metaRight,
-  };
-
   static final Set<int> _functionKeyIds = {
     LogicalKeyboardKey.f1.keyId,
     LogicalKeyboardKey.f2.keyId,
@@ -62,7 +52,7 @@ class HotkeyService {
   bool _isEditableTextFocused = false;
   bool _focusListenerAttached = false;
   bool _isDisposed = false;
-  Future<void> _syncQueue = Future<void>.value();
+  final _syncQueue = SerialActionQueue();
 
   HotkeyService(this._settings);
 
@@ -114,27 +104,23 @@ class HotkeyService {
     if (focused) {
       _isEditableTextFocused = _hasFocusedEditableText();
     }
-    final suppressed = isTextInputSuppressed;
-    if (suppressed != wasSuppressed) {
-      _onTextInputSuppressionChanged(suppressed: suppressed);
-    }
+    _syncSuppressionState(wasSuppressed);
   }
 
   void _handleFocusManagerChange() {
     if (_isDisposed) return;
     final wasSuppressed = isTextInputSuppressed;
     _isEditableTextFocused = _hasFocusedEditableText();
-    final suppressed = isTextInputSuppressed;
-    if (suppressed != wasSuppressed) {
-      _onTextInputSuppressionChanged(suppressed: suppressed);
-    }
+    _syncSuppressionState(wasSuppressed);
   }
 
-  void _onTextInputSuppressionChanged({required bool suppressed}) {
+  void _syncSuppressionState(bool wasSuppressed) {
+    final suppressed = isTextInputSuppressed;
+    if (suppressed == wasSuppressed) return;
     if (suppressed) {
       sendOverlayCommand('stop_all_navigation');
     }
-    unawaited(_enqueueSync(() => _applyOverlayHotkeyState()));
+    unawaited(_enqueueSync(_applyOverlayHotkeyState));
   }
 
   void registerHandler(HotkeyAction action, void Function() handler) {
@@ -161,38 +147,29 @@ class HotkeyService {
   /// 获取独立的录制暂停作用域令牌，确保多弹窗退场交错时不提前恢复热键。
   Object acquireRecordingPause() {
     final token = Object();
-    if (_isDisposed) return token;
-    final wasPaused = _isRecordingPaused;
-    _recordingPauseTokens.add(token);
-    if (!wasPaused) {
-      _onPauseStateChanged(paused: true);
-    }
+    _setPauseToken(token, paused: true);
     return token;
   }
 
   /// 释放指定的录制暂停作用域令牌，仅当全部令牌释放后才恢复热键响应。
   void releaseRecordingPause(Object? token) {
-    if (token == null || _isDisposed) return;
-    final removed = _recordingPauseTokens.remove(token);
-    if (removed && !_isRecordingPaused) {
-      _onPauseStateChanged(paused: false);
-    }
+    if (token != null) _setPauseToken(token, paused: false);
   }
 
   /// 兼容旧调用的录制暂停开关，使用独立兼容令牌避免干扰其他作用域。
-  void setRecordingPaused(bool paused) {
+  void setRecordingPaused(bool paused) =>
+      _setPauseToken(_legacyPauseToken, paused: paused);
+
+  void _setPauseToken(Object token, {required bool paused}) {
     if (_isDisposed) return;
-    if (paused) {
-      final wasPaused = _isRecordingPaused;
-      final added = _recordingPauseTokens.add(_legacyPauseToken);
-      if (added && !wasPaused) {
-        _onPauseStateChanged(paused: true);
-      }
-    } else {
-      final removed = _recordingPauseTokens.remove(_legacyPauseToken);
-      if (removed && !_isRecordingPaused) {
-        _onPauseStateChanged(paused: false);
-      }
+    final wasPaused = _isRecordingPaused;
+    final changed = paused
+        ? _recordingPauseTokens.add(token)
+        : _recordingPauseTokens.remove(token);
+    if (!changed) return;
+    final nowPaused = _isRecordingPaused;
+    if (nowPaused != wasPaused) {
+      _onPauseStateChanged(paused: nowPaused);
     }
   }
 
@@ -223,11 +200,8 @@ class HotkeyService {
     return _enqueueSync(() => _applyOverlayHotkeyState());
   }
 
-  Future<void> _enqueueSync(Future<void> Function() task) {
-    final next = _syncQueue.then((_) => task());
-    _syncQueue = next.catchError((Object _) {});
-    return next;
-  }
+  Future<void> _enqueueSync(Future<void> Function() task) =>
+      _syncQueue.run(task);
 
   Future<void> _applyOverlayHotkeyState() async {
     final polling = _windowsHotkeyPollingService;
@@ -241,18 +215,20 @@ class HotkeyService {
     _overlayHotkeysRegistered = desired;
   }
 
-  Future<void> reloadFromSettings() async {
+  Future<void> _reloadPollingBindings() async {
     await _enqueueSync(() =>
         _windowsHotkeyPollingService?.reloadBindings() ?? Future<void>.value());
     sendOverlayCommand('stop_all_navigation');
+  }
+
+  Future<void> reloadFromSettings() async {
+    await _reloadPollingBindings();
     debugPrint('[HotkeyService] Hotkeys reloaded from settings');
   }
 
   Future<void> updateHotkey(HotkeyAction action, HotkeyConfig config) async {
     await _settings.saveHotkey(action, config);
-    await _enqueueSync(() =>
-        _windowsHotkeyPollingService?.reloadBindings() ?? Future<void>.value());
-    sendOverlayCommand('stop_all_navigation');
+    await _reloadPollingBindings();
   }
 
   Future<void> dispose() async {
@@ -275,9 +251,8 @@ class HotkeyService {
   bool _isToggleOverlayAllowedDuringTextInput() {
     final binding = _settings.getHotkeys()[HotkeyAction.toggleOverlay];
     if (binding == null) return false;
-    if (binding.modifiers.any(_suppressionBypassModifiers.contains)) {
-      return true;
-    }
+    final mods = extractHotkeyModifierFlags(binding.modifiers);
+    if (mods.alt || mods.ctrl || mods.meta) return true;
     return _functionKeyIds.contains(binding.key.keyId);
   }
 

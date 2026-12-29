@@ -7,6 +7,8 @@ import 'package:isar_community/isar.dart';
 import '../models.dart';
 import '../providers.dart';
 import '../services/map_management_service.dart';
+import '../utils/dialog_route_guards.dart';
+import '../utils/isar_lifecycle_guards.dart';
 import 'export_select_screen.dart';
 
 /// 道具导出与分享入口页
@@ -22,7 +24,7 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
   int _singleGrenadeMapCount = 0;
   int _mapsWithDataCount = 0;
   bool _isInitialized = false;
-  bool _isNavigating = false;
+  final RouteContextLock _navLock = RouteContextLock();
 
   @override
   void initState() {
@@ -50,51 +52,33 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
       return;
     }
     try {
-      final maps = isar.gameMaps.where().findAllSync();
+      final validMapIds =
+          isar.gameMaps.where().findAllSync().map((m) => m.id).toSet();
       final grenades = isar.grenades.where().findAllSync();
-      // 预计算统计数据到内存状态，避免 build 期同步查库
+      // 单遍预计算统计到内存状态，避免 build 期同步查库
       final mapStats = <String, int>{};
+      final mapIdsWithData = <int>{};
       for (final g in grenades) {
         if (!isar.isOpen) {
           _finishInitialized();
           return;
         }
-        if (!g.layer.isLoaded) g.layer.loadSync();
-        final layer = g.layer.isLoaded ? g.layer.value : null;
-        if (layer != null && !layer.map.isLoaded) layer.map.loadSync();
-        final mapName = (layer != null && layer.map.isLoaded)
-            ? (layer.map.value?.name ?? '未知')
-            : '未知';
+        final map = loadGrenadeLayerAndMapSync(g, isar).map;
+        final mapName = map?.name ?? '未知';
         mapStats[mapName] = (mapStats[mapName] ?? 0) + 1;
-      }
-      var mapsWithDataCount = 0;
-      for (final map in maps) {
-        if (!isar.isOpen) {
-          _finishInitialized();
-          return;
-        }
-        if (!map.layers.isLoaded) map.layers.loadSync();
-        for (final layer in map.layers) {
-          if (!isar.isOpen) {
-            _finishInitialized();
-            return;
-          }
-          if (!layer.grenades.isLoaded) layer.grenades.loadSync();
-          if (layer.grenades.isNotEmpty) {
-            mapsWithDataCount++;
-            break;
-          }
+        if (map != null && validMapIds.contains(map.id)) {
+          mapIdsWithData.add(map.id);
         }
       }
       if (!mounted) return;
       setState(() {
         _grenadeCount = grenades.length;
         _singleGrenadeMapCount = mapStats.length;
-        _mapsWithDataCount = mapsWithDataCount;
+        _mapsWithDataCount = mapIdsWithData.length;
         _isInitialized = true;
       });
-    } on IsarError {
-      if (isar.isOpen) rethrow;
+    } on IsarError catch (e) {
+      if (!isClosedIsarError(e, isar)) rethrow;
       _finishInitialized();
     }
   }
@@ -197,25 +181,20 @@ class _ShareScreenState extends ConsumerState<ShareScreen> {
                 const SizedBox(height: 40),
                 ElevatedButton.icon(
                   onPressed: () async {
-                    if (_isNavigating ||
-                        !(ModalRoute.of(context)?.isCurrent ?? true)) {
-                      return;
-                    }
-                    _isNavigating = true;
-                    try {
+                    final navigated = await _navLock.run(context, () async {
                       await Navigator.push(
                         context,
                         MaterialPageRoute(
                           builder: (_) => ExportSelectScreen(mode: exportMode),
                         ),
                       );
-                    } finally {
-                      _isNavigating = false;
-                    }
-                    if (mounted) await _loadData();
+                      return true;
+                    });
+                    if (navigated == true && mounted) await _loadData();
                   },
                   icon: const Icon(Icons.check_box),
-                  label: Text(buttonLabel, style: const TextStyle(fontSize: 16)),
+                  label:
+                      Text(buttonLabel, style: const TextStyle(fontSize: 16)),
                   style: ElevatedButton.styleFrom(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 30,

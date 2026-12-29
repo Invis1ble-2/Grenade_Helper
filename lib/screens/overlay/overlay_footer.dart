@@ -33,38 +33,33 @@ class OverlayFooter extends StatelessWidget {
     required this.onNextStep,
   });
 
+  static final BoxDecoration _footerDecoration = BoxDecoration(
+    color: Colors.black.withValues(alpha: 0.4),
+    borderRadius: const BorderRadius.vertical(bottom: Radius.circular(14)),
+  );
+
   @override
   Widget build(BuildContext context) {
     if (!hasMap || currentGrenade == null) {
       return Container(
-        height: 60,
-        decoration: BoxDecoration(
-          color: Colors.black.withValues(alpha: 0.4),
-          borderRadius:
-              const BorderRadius.vertical(bottom: Radius.circular(14)),
-        ),
+        constraints: const BoxConstraints(minHeight: 60),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: _footerDecoration,
         child: Center(
           child: Text(
             buildOverlayHotkeySummaryText(hotkeys, includeFilterKeys: false),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
             style: const TextStyle(color: Colors.grey, fontSize: 11),
           ),
         ),
       );
     }
 
-    final steps = currentGrenade!.steps;
-    final currentStep =
-        currentStepIndex < steps.length ? steps[currentStepIndex] : null;
-    final stepTitle = currentStep?.title ?? '';
-    final stepLabel = stepTitle.isEmpty ? '步骤' : stepTitle;
-    final stepNumber = steps.isEmpty ? 0 : currentStepIndex + 1;
-
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-      decoration: BoxDecoration(
-        color: Colors.black.withValues(alpha: 0.4),
-        borderRadius: const BorderRadius.vertical(bottom: Radius.circular(14)),
-      ),
+      decoration: _footerDecoration,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -81,7 +76,10 @@ class OverlayFooter extends StatelessWidget {
               ),
               Flexible(
                 child: _OverlayNavStepper(
-                  text: '$stepLabel $stepNumber/${steps.length}',
+                  text: formatOverlayStepProgress(
+                    currentGrenade,
+                    currentStepIndex,
+                  ),
                   onPrev: onPrevStep,
                   onNext: onNextStep,
                   color: Colors.blue,
@@ -99,6 +97,8 @@ class OverlayFooter extends StatelessWidget {
                     hotkeys,
                     includeFilterKeys: true,
                   ),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(color: Colors.grey[600], fontSize: 10),
                 ),
               ),

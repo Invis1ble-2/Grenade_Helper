@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../models/overlay_snapshot.dart';
 import '../../services/overlay_state_service.dart';
 import '../../widgets/radar_mini_map.dart';
+import 'overlay_window_shared.dart';
 
 /// 悬浮窗无地图或无道具时的空状态引导视图。
 class OverlayEmptyPrompt extends StatelessWidget {
@@ -30,26 +31,30 @@ class OverlayEmptyPrompt extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 80, color: Colors.grey[700]),
-          const SizedBox(height: 16),
-          Text(
-            title,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 18,
-              fontWeight: FontWeight.w500,
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 80, color: Colors.grey[700]),
+            const SizedBox(height: 16),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 18,
+                fontWeight: FontWeight.w500,
+              ),
             ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            subtitle,
-            textAlign: TextAlign.center,
-            style: TextStyle(color: Colors.grey[500], fontSize: 14),
-          ),
-        ],
+            const SizedBox(height: 8),
+            Text(
+              subtitle,
+              textAlign: TextAlign.center,
+              style: TextStyle(color: Colors.grey[500], fontSize: 14),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -62,7 +67,8 @@ class OverlayNavigationHint extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      height: 350,
+      constraints: const BoxConstraints(minHeight: 350),
+      padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: Colors.black.withValues(alpha: 0.3),
         borderRadius: BorderRadius.circular(12),
@@ -83,6 +89,7 @@ class OverlayNavigationHint extends StatelessWidget {
             const SizedBox(height: 16),
             const Text(
               '使用方向键移动准星',
+              textAlign: TextAlign.center,
               style: TextStyle(
                 color: Colors.white,
                 fontSize: 16,
@@ -92,6 +99,7 @@ class OverlayNavigationHint extends StatelessWidget {
             const SizedBox(height: 8),
             Text(
               '靠近点位时会自动吸附并显示道具信息',
+              textAlign: TextAlign.center,
               style: TextStyle(
                 color: Colors.grey[500],
                 fontSize: 13,
@@ -126,6 +134,7 @@ class OverlayRadarMap extends StatelessWidget {
 
         return RadarMiniMap(
           mapAssetPath: assetPath,
+          underlayMapAssetPath: overlayState.upperLayerAssetPath,
           currentGrenade: overlayState.currentGrenade,
           allGrenades: overlayState.filteredGrenades,
           crosshairX: overlayState.crosshairX,
@@ -153,12 +162,12 @@ class OverlayStepDescription extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (grenade == null) return const SizedBox.shrink();
-    final steps = grenade!.steps;
-    if (steps.isEmpty) return const SizedBox.shrink();
-
-    final currentStep =
-        currentStepIndex < steps.length ? steps[currentStepIndex] : steps.first;
+    final currentStep = resolveOverlayCurrentStep(
+      grenade,
+      currentStepIndex,
+      fallbackToFirst: true,
+    );
+    if (currentStep == null) return const SizedBox.shrink();
 
     return Container(
       width: double.infinity,

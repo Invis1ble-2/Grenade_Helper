@@ -15,6 +15,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:video_player/video_player.dart';
 
+import '../utils/dialog_route_guards.dart';
 import 'video_controls/desktop_video_bottom_bar.dart';
 import 'video_controls/desktop_video_overlays.dart';
 
@@ -58,7 +59,10 @@ class _FullScreenTransitionGuard {
 
   void _armFallback(VoidCallback onTimeout) {
     _clearFallback();
-    _fallbackTimer = Timer(const Duration(milliseconds: 450), onTimeout);
+    _fallbackTimer = Timer(const Duration(milliseconds: 450), () {
+      _fallbackTimer = null;
+      onTimeout();
+    });
   }
 
   void _detachAnimationListener() {
@@ -147,10 +151,7 @@ class _FullScreenTransitionGuard {
       inlineRoute = currentRoute;
     }
     isEntering = true;
-    _armFallback(() {
-      isEntering = false;
-      _fallbackTimer = null;
-    });
+    _armFallback(() => isEntering = false);
   }
 
   void beginExit(ChewieController chewie, ModalRoute<dynamic>? currentRoute) {
@@ -161,10 +162,7 @@ class _FullScreenTransitionGuard {
         !identical(currentRoute, inlineRoute)) {
       attachRoute(chewie, currentRoute);
     }
-    _armFallback(() {
-      isExiting = false;
-      _fallbackTimer = null;
-    });
+    _armFallback(() => isExiting = false);
   }
 
   void dispose() {
@@ -209,7 +207,7 @@ class _InstantHideDesktopVideoControlsState
   VideoPlayerController? _controller;
   ChewieController? _chewieController;
   late final FocusNode _focusNode;
-  final Set<ModalRoute<dynamic>> _activeModalRoutes = <ModalRoute<dynamic>>{};
+  final TrackedRouteDisposer _modalRoutes = TrackedRouteDisposer();
 
   VideoPlayerController get controller => _controller!;
   ChewieController get chewieController => _chewieController!;
@@ -218,9 +216,11 @@ class _InstantHideDesktopVideoControlsState
       (widget.hostActiveListenable?.value ?? true) &&
       (widget.isHostActive?.call() ?? true);
 
-  bool get _isOnCurrentRoute {
-    final route = ModalRoute.of(context);
-    return route == null || (route.isActive && route.isCurrent);
+  void _requestShortcutFocus({bool onlyIfUnfocused = false}) {
+    if (widget.enableKeyboardShortcuts &&
+        (!onlyIfUnfocused || !_focusNode.hasFocus)) {
+      _focusNode.requestFocus();
+    }
   }
 
   void _setHideStuff(bool value) {
@@ -228,32 +228,17 @@ class _InstantHideDesktopVideoControlsState
     notifier.hideStuff = value;
   }
 
-  void _trackModalRoute(BuildContext sheetContext) {
-    final route = ModalRoute.of(sheetContext);
-    if (route == null || !_activeModalRoutes.add(route)) return;
-    route.completed.whenComplete(() => _activeModalRoutes.remove(route));
-  }
-
-  void _dismissActiveModalRoutes({required bool defer}) {
-    if (_activeModalRoutes.isEmpty) return;
-    final routes = _activeModalRoutes.toList(growable: false);
-    void dismiss() {
-      for (final route in routes.reversed) {
-        if (!route.isActive) continue;
-        final navigator = route.navigator;
-        if (navigator == null || !navigator.mounted) continue;
-        if (route.isCurrent) {
-          navigator.pop();
-        } else {
-          navigator.removeRoute(route);
+  void _safeSetState({bool requireActive = false}) {
+    if (!mounted || (requireActive && !_canMutateNotifier)) return;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      scheduleMicrotask(() {
+        if (mounted && (!requireActive || _canMutateNotifier)) {
+          setState(() {});
         }
-      }
-    }
-
-    if (defer) {
-      Timer.run(dismiss);
+      });
     } else {
-      dismiss();
+      setState(() {});
     }
   }
 
@@ -262,15 +247,8 @@ class _InstantHideDesktopVideoControlsState
     _cancelTimers();
     final isLockedPhase = SchedulerBinding.instance.schedulerPhase ==
         SchedulerPhase.persistentCallbacks;
-    _dismissActiveModalRoutes(defer: isLockedPhase);
-    if (!mounted) return;
-    if (isLockedPhase) {
-      scheduleMicrotask(() {
-        if (mounted) setState(() {});
-      });
-    } else {
-      setState(() {});
-    }
+    _modalRoutes.dismissAll(defer: isLockedPhase);
+    _safeSetState();
   }
 
   @override
@@ -341,7 +319,7 @@ class _InstantHideDesktopVideoControlsState
     widget.hostActiveListenable?.removeListener(_handleHostActiveChanged);
     _releaseGuardWidget(_chewieController);
     _dispose();
-    _dismissActiveModalRoutes(defer: true);
+    _modalRoutes.dismissAll(defer: true);
     _focusNode.dispose();
     super.dispose();
   }
@@ -368,14 +346,7 @@ class _InstantHideDesktopVideoControlsState
     final isFullScreen = _chewieController!.isFullScreen;
     if (isFullScreen == _wasFullScreen) return;
     _wasFullScreen = isFullScreen;
-    if (SchedulerBinding.instance.schedulerPhase ==
-        SchedulerPhase.persistentCallbacks) {
-      scheduleMicrotask(() {
-        if (mounted && _canMutateNotifier) setState(() {});
-      });
-    } else {
-      setState(() {});
-    }
+    _safeSetState(requireActive: true);
   }
 
   void _handleKeyPress(KeyEvent event) {
@@ -412,78 +383,50 @@ class _InstantHideDesktopVideoControlsState
       return const SizedBox.shrink();
     }
 
+    Widget body;
     if (_latestValue.hasError) {
-      final errorControls = _buildErrorControls(context);
-      return widget.enableKeyboardShortcuts
-          ? errorControls
-          : ExcludeFocus(child: errorControls);
-    }
+      body = _buildErrorControls(context);
+    } else {
+      final hideStuff = notifier.hideStuff;
+      final isFinished = _latestValue.position >= _latestValue.duration &&
+          _latestValue.duration.inSeconds > 0;
+      final showPlayButton = widget.showPlayButton && !_dragging && !hideStuff;
 
-    final hideStuff = notifier.hideStuff;
-    final isFinished = _latestValue.position >= _latestValue.duration &&
-        _latestValue.duration.inSeconds > 0;
-    final showPlayButton = widget.showPlayButton && !_dragging && !hideStuff;
-
-    final controls = KeyboardListener(
-      focusNode: _focusNode,
-      onKeyEvent: _handleKeyPress,
-      child: MouseRegion(
-        onHover: (_) {
-          if (!_canMutateNotifier) return;
-          _cancelAndRestartTimer();
-        },
-        child: GestureDetector(
-          onTap: () {
+      body = KeyboardListener(
+        focusNode: _focusNode,
+        onKeyEvent: _handleKeyPress,
+        child: MouseRegion(
+          onHover: (_) {
             if (!_canMutateNotifier) return;
-            if (widget.enableKeyboardShortcuts) {
-              _focusNode.requestFocus();
-            }
-            final wasPlaying = controller.value.isPlaying;
-            _playPause();
-            if (wasPlaying) {
-              _cancelAndRestartTimer();
-            }
+            _cancelAndRestartTimer();
           },
-          child: AbsorbPointer(
-            absorbing: hideStuff,
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final maxWidth = constraints.maxWidth;
-                final maxHeight = constraints.maxHeight;
-                final targetBarHeight =
-                    _barHeight + (chewieController.isFullScreen ? 20.0 : 0.0);
-                final isConstrained = (maxWidth.isFinite && maxWidth < 280) ||
-                    (maxHeight.isFinite && maxHeight < targetBarHeight);
-                if (!isConstrained) {
-                  return _buildStandardControlsStack(
-                    context,
-                    hideStuff: hideStuff,
-                    isFinished: isFinished,
-                    showPlayButton: showPlayButton,
-                  );
-                }
-                if ((maxWidth.isFinite && maxWidth <= 0) ||
-                    (maxHeight.isFinite && maxHeight <= 0)) {
-                  return const SizedBox.shrink();
-                }
-                return _buildConstrainedControlsStack(
+          child: GestureDetector(
+            onTap: () {
+              if (!_canMutateNotifier) return;
+              _requestShortcutFocus();
+              final wasPlaying = controller.value.isPlaying;
+              _playPause();
+              if (wasPlaying) {
+                _cancelAndRestartTimer();
+              }
+            },
+            child: AbsorbPointer(
+              absorbing: hideStuff,
+              child: LayoutBuilder(
+                builder: (context, constraints) => _buildControlsStack(
                   context,
-                  maxWidth: maxWidth,
-                  maxHeight: maxHeight,
-                  targetBarHeight: targetBarHeight,
+                  constraints: constraints,
                   hideStuff: hideStuff,
                   isFinished: isFinished,
                   showPlayButton: showPlayButton,
-                );
-              },
+                ),
+              ),
             ),
           ),
         ),
-      ),
-    );
-    return widget.enableKeyboardShortcuts
-        ? controls
-        : ExcludeFocus(child: controls);
+      );
+    }
+    return widget.enableKeyboardShortcuts ? body : ExcludeFocus(child: body);
   }
 
   Widget _buildErrorControls(BuildContext context) {
@@ -493,10 +436,8 @@ class _InstantHideDesktopVideoControlsState
       child: Listener(
         behavior: HitTestBehavior.translucent,
         onPointerDown: (_) {
-          if (widget.enableKeyboardShortcuts &&
-              _canMutateNotifier &&
-              !_focusNode.hasFocus) {
-            _focusNode.requestFocus();
+          if (_canMutateNotifier) {
+            _requestShortcutFocus(onlyIfUnfocused: true);
           }
         },
         child: LayoutBuilder(
@@ -516,8 +457,8 @@ class _InstantHideDesktopVideoControlsState
                 const Center(
                   child: Icon(Icons.error, color: Colors.white, size: 42),
                 );
-            final showFullScreenExitBar =
-                chewieController.isFullScreen && chewieController.allowFullScreen;
+            final showFullScreenExitBar = chewieController.isFullScreen &&
+                chewieController.allowFullScreen;
             if (!showFullScreenExitBar) {
               return errorWidget;
             }
@@ -551,129 +492,106 @@ class _InstantHideDesktopVideoControlsState
     );
   }
 
-  Widget _buildStandardControlsStack(
+  Widget _buildCenterOverlay(
     BuildContext context, {
+    required bool isFinished,
+    required bool showPlayButton,
+  }) {
+    if (_displayBufferingIndicator) {
+      return _chewieController?.bufferingBuilder?.call(context) ??
+          const Center(child: CircularProgressIndicator());
+    }
+    return DesktopVideoHitArea(
+      isPlaying: controller.value.isPlaying,
+      isFinished: isFinished,
+      showPlayButton: showPlayButton,
+      onTap: _onHitAreaTap,
+      onPressed: () {
+        if (!_canMutateNotifier) return;
+        _requestShortcutFocus();
+        _playPause();
+      },
+    );
+  }
+
+  Widget _buildSubtitleOverlay(bool hideStuff) {
+    return Flexible(
+      child: Transform.translate(
+        offset: Offset(0.0, hideStuff ? _barHeight * 0.8 : 0.0),
+        child: DesktopVideoSubtitleOverlay(
+          subtitles: chewieController.subtitle!,
+          position: _subtitlesPosition,
+          marginSize: _marginSize,
+          subtitleBuilder: chewieController.subtitleBuilder,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildControlsStack(
+    BuildContext context, {
+    required BoxConstraints constraints,
     required bool hideStuff,
     required bool isFinished,
     required bool showPlayButton,
   }) {
-    return Stack(
+    final maxWidth = constraints.maxWidth;
+    final maxHeight = constraints.maxHeight;
+    final targetBarHeight =
+        _barHeight + (chewieController.isFullScreen ? 20.0 : 0.0);
+    final isConstrained = (maxWidth.isFinite && maxWidth < 280) ||
+        (maxHeight.isFinite && maxHeight < targetBarHeight);
+    if (isConstrained &&
+        ((maxWidth.isFinite && maxWidth <= 0) ||
+            (maxHeight.isFinite && maxHeight <= 0))) {
+      return const SizedBox.shrink();
+    }
+
+    final centerOverlay = _buildCenterOverlay(
+      context,
+      isFinished: isFinished,
+      showPlayButton: showPlayButton,
+    );
+    final needsScaleHitArea = isConstrained &&
+        ((maxWidth.isFinite && maxWidth < 56) ||
+            (maxHeight.isFinite && maxHeight < 56));
+    final showSubtitle = _subtitleOn &&
+        (!isConstrained || !maxHeight.isFinite || maxHeight >= targetBarHeight);
+    final bottomBar = _buildBottomBar(hideStuff);
+    final stack = Stack(
       children: [
-        if (_displayBufferingIndicator)
-          _chewieController?.bufferingBuilder?.call(context) ??
-              const Center(child: CircularProgressIndicator())
+        if (needsScaleHitArea)
+          Positioned.fill(
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: SizedBox(width: 56, height: 56, child: centerOverlay),
+            ),
+          )
         else
-          DesktopVideoHitArea(
-            isPlaying: controller.value.isPlaying,
-            isFinished: isFinished,
-            showPlayButton: showPlayButton,
-            onTap: _onHitAreaTap,
-            onPressed: () {
-              if (!_canMutateNotifier) return;
-              if (widget.enableKeyboardShortcuts) {
-                _focusNode.requestFocus();
-              }
-              _playPause();
-            },
-          ),
+          centerOverlay,
         Column(
           mainAxisAlignment: MainAxisAlignment.end,
           children: <Widget>[
-            if (_subtitleOn)
-              Flexible(
-                child: Transform.translate(
-                  offset: Offset(
-                    0.0,
-                    hideStuff ? _barHeight * 0.8 : 0.0,
-                  ),
-                  child: DesktopVideoSubtitleOverlay(
-                    subtitles: chewieController.subtitle!,
-                    position: _subtitlesPosition,
-                    marginSize: _marginSize,
-                    subtitleBuilder: chewieController.subtitleBuilder,
-                  ),
+            if (showSubtitle) _buildSubtitleOverlay(hideStuff),
+            if (isConstrained)
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: maxHeight.isFinite ? maxHeight : targetBarHeight,
                 ),
-              ),
-            _buildBottomBar(hideStuff),
+                child: bottomBar,
+              )
+            else
+              bottomBar,
           ],
         ),
       ],
     );
-  }
-
-  Widget _buildConstrainedControlsStack(
-    BuildContext context, {
-    required double maxWidth,
-    required double maxHeight,
-    required double targetBarHeight,
-    required bool hideStuff,
-    required bool isFinished,
-    required bool showPlayButton,
-  }) {
-    final centerOverlay = _displayBufferingIndicator
-        ? (_chewieController?.bufferingBuilder?.call(context) ??
-            const Center(child: CircularProgressIndicator()))
-        : DesktopVideoHitArea(
-            isPlaying: controller.value.isPlaying,
-            isFinished: isFinished,
-            showPlayButton: showPlayButton,
-            onTap: _onHitAreaTap,
-            onPressed: () {
-              if (!_canMutateNotifier) return;
-              if (widget.enableKeyboardShortcuts) {
-                _focusNode.requestFocus();
-              }
-              _playPause();
-            },
-          );
-    final needsScaleHitArea = (maxWidth.isFinite && maxWidth < 56) ||
-        (maxHeight.isFinite && maxHeight < 56);
-    final showSubtitle =
-        _subtitleOn && (!maxHeight.isFinite || maxHeight >= targetBarHeight);
-
+    if (!isConstrained) return stack;
     return ClipRect(
       child: SizedBox(
         width: maxWidth.isFinite ? maxWidth : null,
         height: maxHeight.isFinite ? maxHeight : null,
-        child: Stack(
-          children: [
-            if (needsScaleHitArea)
-              Positioned.fill(
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: SizedBox(width: 56, height: 56, child: centerOverlay),
-                ),
-              )
-            else
-              centerOverlay,
-            Column(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: <Widget>[
-                if (showSubtitle)
-                  Flexible(
-                    child: Transform.translate(
-                      offset: Offset(
-                        0.0,
-                        hideStuff ? _barHeight * 0.8 : 0.0,
-                      ),
-                      child: DesktopVideoSubtitleOverlay(
-                        subtitles: chewieController.subtitle!,
-                        position: _subtitlesPosition,
-                        marginSize: _marginSize,
-                        subtitleBuilder: chewieController.subtitleBuilder,
-                      ),
-                    ),
-                  ),
-                ConstrainedBox(
-                  constraints: BoxConstraints(
-                    maxHeight: maxHeight.isFinite ? maxHeight : targetBarHeight,
-                  ),
-                  child: _buildBottomBar(hideStuff),
-                ),
-              ],
-            ),
-          ],
-        ),
+        child: stack,
       ),
     );
   }
@@ -724,9 +642,7 @@ class _InstantHideDesktopVideoControlsState
 
   void _onHitAreaTap() {
     if (!_canMutateNotifier || _dragging) return;
-    if (widget.enableKeyboardShortcuts) {
-      _focusNode.requestFocus();
-    }
+    _requestShortcutFocus();
     if (!_latestValue.isPlaying) {
       _playPause();
       if (_canMutateNotifier) {
@@ -763,14 +679,28 @@ class _InstantHideDesktopVideoControlsState
     setState(() => _subtitleOn = !_subtitleOn);
   }
 
+  Future<T?> _showTrackedBottomSheet<T>(Widget Function() buildChild) {
+    return showModalBottomSheet<T>(
+      context: context,
+      isScrollControlled: true,
+      useRootNavigator: chewieController.useRootNavigator,
+      builder: (sheetContext) {
+        _modalRoutes.trackContext(sheetContext);
+        if (!_canMutateNotifier) {
+          _modalRoutes.dismissAll(defer: true);
+          return const SizedBox.shrink();
+        }
+        return buildChild();
+      },
+    );
+  }
+
   Future<void> _onOpenOptions() async {
     if (!_canMutateNotifier || _latestValue.hasError) return;
     final options = <OptionItem>[
       OptionItem(
         onTap: (sheetContext) async {
-          if (!_canMutateNotifier) return;
-          final route = ModalRoute.of(sheetContext);
-          if (route != null && (!route.isActive || !route.isCurrent)) return;
+          if (!_canMutateNotifier || !sheetContext.isCurrentRoute) return;
           Navigator.pop(sheetContext);
           if (!_canMutateNotifier) return;
           _onSpeedButtonTap();
@@ -790,50 +720,27 @@ class _InstantHideDesktopVideoControlsState
     if (chewieController.optionsBuilder != null) {
       await chewieController.optionsBuilder!(context, options);
     } else {
-      await showModalBottomSheet<OptionItem>(
-        context: context,
-        isScrollControlled: true,
-        useRootNavigator: chewieController.useRootNavigator,
-        builder: (sheetContext) {
-          _trackModalRoute(sheetContext);
-          if (!_canMutateNotifier) {
-            _dismissActiveModalRoutes(defer: true);
-            return const SizedBox.shrink();
-          }
-          return OptionsDialog(
-            options: options,
-            cancelButtonText:
-                chewieController.optionsTranslation?.cancelButtonText,
-          );
-        },
+      await _showTrackedBottomSheet<OptionItem>(
+        () => OptionsDialog(
+          options: options,
+          cancelButtonText:
+              chewieController.optionsTranslation?.cancelButtonText,
+        ),
       );
     }
 
-    if (!_canMutateNotifier) return;
-    if (controller.value.isPlaying && !_dragging) {
-      _startHideTimer();
-    }
+    _startHideTimer();
   }
 
   Future<void> _onSpeedButtonTap() async {
     if (!_canMutateNotifier) return;
     _hideTimer?.cancel();
 
-    final chosenSpeed = await showModalBottomSheet<double>(
-      context: context,
-      isScrollControlled: true,
-      useRootNavigator: chewieController.useRootNavigator,
-      builder: (sheetContext) {
-        _trackModalRoute(sheetContext);
-        if (!_canMutateNotifier) {
-          _dismissActiveModalRoutes(defer: true);
-          return const SizedBox.shrink();
-        }
-        return PlaybackSpeedDialog(
-          speeds: chewieController.playbackSpeeds,
-          selected: _latestValue.playbackSpeed,
-        );
-      },
+    final chosenSpeed = await _showTrackedBottomSheet<double>(
+      () => PlaybackSpeedDialog(
+        speeds: chewieController.playbackSpeeds,
+        selected: _latestValue.playbackSpeed,
+      ),
     );
 
     if (!_canMutateNotifier) return;
@@ -841,9 +748,7 @@ class _InstantHideDesktopVideoControlsState
       controller.setPlaybackSpeed(chosenSpeed);
     }
 
-    if (controller.value.isPlaying && !_dragging) {
-      _startHideTimer();
-    }
+    _startHideTimer();
   }
 
   void _cancelAndRestartTimer() {
@@ -900,11 +805,10 @@ class _InstantHideDesktopVideoControlsState
             _controller != targetController) {
           return;
         }
-        if (widget.enableKeyboardShortcuts &&
-            shouldRequestFocus &&
+        if (shouldRequestFocus &&
             targetChewie.isFullScreen &&
-            _isOnCurrentRoute) {
-          _focusNode.requestFocus();
+            context.isCurrentRoute) {
+          _requestShortcutFocus();
         }
         if (shouldHide &&
             (targetController.value.isPlaying || targetChewie.autoPlay)) {
@@ -927,12 +831,8 @@ class _InstantHideDesktopVideoControlsState
   }
 
   void _onExpandCollapse() {
-    if (!_canMutateNotifier) return;
+    if (!_canMutateNotifier || !context.isCurrentRoute) return;
     final currentRoute = ModalRoute.of(context);
-    if (currentRoute != null &&
-        (!currentRoute.isActive || !currentRoute.isCurrent)) {
-      return;
-    }
     final guard = _guardFor(chewieController);
     guard.attachRoute(chewieController, currentRoute);
     if ((widget.isFullScreenTransitioning?.call() ?? false) ||
@@ -1050,14 +950,12 @@ class _InstantHideDesktopVideoControlsState
       final targetChewie = chewieController;
       final targetController = controller;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (widget.enableKeyboardShortcuts &&
-            _canMutateNotifier &&
+        if (_canMutateNotifier &&
             _chewieController == targetChewie &&
             _controller == targetController &&
             targetChewie.isFullScreen &&
-            _isOnCurrentRoute &&
-            !_focusNode.hasFocus) {
-          _focusNode.requestFocus();
+            context.isCurrentRoute) {
+          _requestShortcutFocus(onlyIfUnfocused: true);
         }
       });
     }
@@ -1068,13 +966,9 @@ class _InstantHideDesktopVideoControlsState
     _cancelAndRestartTimer();
     final position = _latestValue.position + relativeSeek;
     final duration = _latestValue.duration;
-
-    if (position < Duration.zero) {
-      controller.seekTo(Duration.zero);
-    } else if (position > duration) {
-      controller.seekTo(duration);
-    } else {
-      controller.seekTo(position);
-    }
+    final target = position < Duration.zero
+        ? Duration.zero
+        : (position > duration ? duration : position);
+    controller.seekTo(target);
   }
 }

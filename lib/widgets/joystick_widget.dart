@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../utils/dialog_route_guards.dart';
 import 'joystick/joystick_pad.dart';
 
 /// 摇杆底部操作面板。
@@ -77,12 +78,7 @@ class JoystickBottomSheet extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: 24),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    JoystickPad(onMove: onMove),
-                  ],
-                ),
+                JoystickPad(onMove: onMove),
                 const SizedBox(height: 8),
                 Text(
                   '按住拖动持续移动',
@@ -95,7 +91,8 @@ class JoystickBottomSheet extends StatelessWidget {
                       child: OutlinedButton(
                         onPressed: onCancel,
                         style: OutlinedButton.styleFrom(
-                          foregroundColor: Colors.grey.withValues(alpha: opacity),
+                          foregroundColor:
+                              Colors.grey.withValues(alpha: opacity),
                           side: BorderSide(
                             color: Colors.grey[600]!.withValues(alpha: opacity),
                           ),
@@ -104,12 +101,7 @@ class JoystickBottomSheet extends StatelessWidget {
                             borderRadius: BorderRadius.circular(10),
                           ),
                         ),
-                        child: Text(
-                          '取消',
-                          style: TextStyle(
-                            color: Colors.grey.withValues(alpha: opacity),
-                          ),
-                        ),
+                        child: const Text('取消'),
                       ),
                     ),
                     const SizedBox(width: 16),
@@ -125,12 +117,7 @@ class JoystickBottomSheet extends StatelessWidget {
                             borderRadius: BorderRadius.circular(10),
                           ),
                         ),
-                        child: Text(
-                          '确认',
-                          style: TextStyle(
-                            color: Colors.white.withValues(alpha: opacity),
-                          ),
-                        ),
+                        child: const Text('确认'),
                       ),
                     ),
                   ],
@@ -156,7 +143,7 @@ Future<void> showJoystickBottomSheet({
   Color barrierColor = Colors.black54,
   void Function(VoidCallback dismiss)? onDismissReady,
 }) {
-  var isClosing = false;
+  final closeGuard = DialogCloseGuard();
   return showModalBottomSheet(
     context: context,
     backgroundColor: Colors.transparent,
@@ -165,15 +152,7 @@ Future<void> showJoystickBottomSheet({
     enableDrag: false,
     isScrollControlled: true,
     builder: (ctx) {
-      final route = ModalRoute.of(ctx);
-      void dismissRoute() {
-        if (!ctx.mounted || route == null || !route.isActive) return;
-        if (route.isCurrent) {
-          Navigator.of(ctx).pop();
-        } else {
-          Navigator.of(ctx).removeRoute(route);
-        }
-      }
+      void dismissRoute() => closeGuard.dismissSelf<void>(ctx);
 
       onDismissReady?.call(dismissRoute);
       return JoystickBottomSheet(
@@ -181,15 +160,11 @@ Future<void> showJoystickBottomSheet({
         speedLevel: speedLevel,
         onMove: onMove,
         onConfirm: () {
-          if (isClosing) return;
-          isClosing = true;
-          dismissRoute();
+          if (!closeGuard.dismissSelf<void>(ctx)) return;
           onConfirm();
         },
         onCancel: () {
-          if (isClosing) return;
-          isClosing = true;
-          dismissRoute();
+          if (!closeGuard.dismissSelf<void>(ctx)) return;
           onCancel();
         },
         clusterName: clusterName,

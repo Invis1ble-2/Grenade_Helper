@@ -9,6 +9,9 @@ import '../models/map_area.dart';
 import '../models/tag.dart';
 import '../providers.dart';
 import '../services/area_service.dart';
+import '../utils/dialog_route_guards.dart';
+import '../utils/isar_lifecycle_guards.dart';
+import '../widgets/responsive_scale_box.dart';
 import 'area_auto_tag_preview_screen.dart';
 import 'area_draw_screen.dart';
 import 'default_area_tag_dev_editor_screen.dart';
@@ -37,20 +40,12 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
   bool get _isActionBlocked =>
       _isLoading || _isAutoTaggingAll || _isHandlingAreaAction;
 
-  bool get _isCurrentRoute => ModalRoute.of(context)?.isCurrent ?? true;
+  bool get _isCurrentRoute => mounted && context.isCurrentRoute;
 
   @override
   void initState() {
     super.initState();
     _loadAreas();
-  }
-
-  static int _compareAreasByRecency(MapArea a, MapArea b) {
-    if (a.updatedAt.isAfter(b.updatedAt)) return -1;
-    if (a.updatedAt.isBefore(b.updatedAt)) return 1;
-    if (a.createdAt.isAfter(b.createdAt)) return -1;
-    if (a.createdAt.isBefore(b.createdAt)) return 1;
-    return b.id.compareTo(a.id);
   }
 
   void _showMessage(String text, {Color? backgroundColor}) {
@@ -103,8 +98,8 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
         }
       }
 
-      customAreas.sort(_compareAreasByRecency);
-      defaultAreas.sort(_compareAreasByRecency);
+      customAreas.sort(compareMapAreasByRecency);
+      defaultAreas.sort(compareMapAreasByRecency);
 
       if (!mounted || generation != _loadGeneration) return;
       setState(() {
@@ -114,7 +109,7 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
         _layerNamesById = layerNamesById;
       });
     } catch (e) {
-      if (e is IsarError && !isar.isOpen) return;
+      if (isClosedIsarError(e, isar)) return;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && generation == _loadGeneration) {
           _showMessage('加载区域失败：$e', backgroundColor: Colors.red);
@@ -131,64 +126,22 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
     }
   }
 
-  Future<MapLayer?> _selectLayer(List<MapLayer> layers) async {
-    if (!mounted || !_isCurrentRoute) return null;
-    var isDialogClosing = false;
-    return showDialog<MapLayer>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        scrollable: true,
-        title: const Text('选择楼层'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: layers
-              .map(
-                (l) => ListTile(
-                  title: Text(l.name),
-                  onTap: () {
-                    if (!ctx.mounted ||
-                        isDialogClosing ||
-                        !(ModalRoute.of(ctx)?.isCurrent ?? true)) {
-                      return;
-                    }
-                    isDialogClosing = true;
-                    Navigator.pop(ctx, l);
-                  },
-                ),
-              )
-              .toList(),
-        ),
-      ),
-    );
-  }
-
-  Future<void> _createArea() async {
+  Future<void> _runAreaAction(
+    Future<void> Function(Isar isar) action, {
+    bool requireOpenIsar = true,
+  }) async {
     final isar = ref.read(isarProvider);
-    if (!mounted || _isActionBlocked || !isar.isOpen || !_isCurrentRoute) {
+    if (!mounted ||
+        _isActionBlocked ||
+        (requireOpenIsar && !isar.isOpen) ||
+        !_isCurrentRoute) {
       return;
     }
     setState(() => _isHandlingAreaAction = true);
     try {
-      await widget.gameMap.layers.load();
-      if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
-      final layers = widget.gameMap.layers.toList();
-      if (layers.isEmpty) return;
-
-      final layer =
-          layers.length == 1 ? layers.first : await _selectLayer(layers);
-      if (layer == null || !mounted || !isar.isOpen || !_isCurrentRoute) {
-        return;
-      }
-
-      final result = await Navigator.push<bool>(
-        context,
-        MaterialPageRoute(
-          builder: (_) => AreaDrawScreen(gameMap: widget.gameMap, layer: layer),
-        ),
-      );
-      if (result == true && mounted && isar.isOpen) await _loadAreas();
-    } on IsarError {
-      if (isar.isOpen) rethrow;
+      await action(isar);
+    } on IsarError catch (e) {
+      if (!isClosedIsarError(e, isar)) rethrow;
     } finally {
       if (mounted) {
         setState(() => _isHandlingAreaAction = false);
@@ -198,193 +151,142 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
     }
   }
 
-  Future<void> _deleteArea(MapArea area) async {
-    final isar = ref.read(isarProvider);
-    if (!mounted || _isActionBlocked || !isar.isOpen || !_isCurrentRoute) {
-      return;
-    }
-    setState(() => _isHandlingAreaAction = true);
-    try {
-      final isDefault = _areaTagsById[area.tagId]?.isSystem == true;
-      final sameTagAreas =
-          await isar.mapAreas.filter().tagIdEqualTo(area.tagId).findAll();
-      if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
-      final hasOtherAreas = sameTagAreas.any((other) => other.id != area.id);
-
-      final String contentText;
-      if (isDefault) {
-        contentText = '确定删除区域 "${area.name}"？\n仅删除区域几何，保留默认标签。';
-      } else if (hasOtherAreas) {
-        contentText = '确定删除区域 "${area.name}"？\n其他楼层仍有同标签区域，将保留标签并仅清理本层绑定。';
-      } else {
-        contentText = '确定删除区域 "${area.name}"？\n关联的标签也会被删除。';
-      }
-
-      var isDialogClosing = false;
-      void closeDeleteDialog(BuildContext ctx, bool confirmed) {
-        if (!ctx.mounted ||
-            isDialogClosing ||
-            !(ModalRoute.of(ctx)?.isCurrent ?? true)) {
-          return;
-        }
-        isDialogClosing = true;
-        Navigator.pop(ctx, confirmed);
-      }
-
-      final confirm = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          scrollable: true,
-          title: const Text('删除区域'),
-          content: Text(contentText),
-          actions: [
-            TextButton(
-              onPressed: () => closeDeleteDialog(ctx, false),
-              child: const Text('取消'),
-            ),
-            TextButton(
-              onPressed: () => closeDeleteDialog(ctx, true),
-              style: TextButton.styleFrom(foregroundColor: Colors.red),
-              child: const Text('删除'),
-            ),
-          ],
-        ),
-      );
-      if (confirm != true || !mounted || !isar.isOpen) return;
-
-      try {
-        await AreaService(isar).deleteArea(area, deleteTag: !isDefault);
-        if (!mounted || !isar.isOpen) return;
-        sendOverlayCommand('reload_data');
-        await _loadAreas();
-      } catch (e) {
-        if (e is IsarError && !isar.isOpen) return;
-        if (mounted) {
-          _showMessage('删除区域失败：$e', backgroundColor: Colors.red);
-        }
-        if (mounted && isar.isOpen) {
-          sendOverlayCommand('reload_data');
-          await _loadAreas();
-        }
-      }
-    } catch (e) {
-      if (e is IsarError && !isar.isOpen) return;
-      if (mounted) {
-        _showMessage('删除区域失败：$e', backgroundColor: Colors.red);
-      }
-      if (mounted && isar.isOpen) {
-        sendOverlayCommand('reload_data');
-        await _loadAreas();
-      }
-    } finally {
-      if (mounted) {
-        setState(() => _isHandlingAreaAction = false);
-      } else {
-        _isHandlingAreaAction = false;
-      }
-    }
-  }
-
-  Future<void> _editArea(MapArea area) async {
-    final isar = ref.read(isarProvider);
-    if (!mounted || _isActionBlocked || !isar.isOpen || !_isCurrentRoute) {
-      return;
-    }
-    setState(() => _isHandlingAreaAction = true);
-    try {
-      final MapLayer? layer;
-      if (area.layerId == null) {
+  Future<void> _createArea() => _runAreaAction((isar) async {
         await widget.gameMap.layers.load();
         if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
-        final layers = widget.gameMap.layers.toList()
-          ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
-        if (layers.isEmpty) {
-          _showMessage('当前地图没有楼层，无法编辑', backgroundColor: Colors.red);
-          return;
-        }
-        layer = layers.length == 1 ? layers.first : await _selectLayer(layers);
+        final layers = widget.gameMap.layers.toList();
+        final layer = await pickOrDefaultMapLayer(context, layers);
         if (layer == null || !mounted || !isar.isOpen || !_isCurrentRoute) {
           return;
         }
-      } else {
-        layer = await isar.mapLayers.get(area.layerId!);
+
+        final result = await Navigator.push<bool>(
+          context,
+          MaterialPageRoute(
+            builder: (_) =>
+                AreaDrawScreen(gameMap: widget.gameMap, layer: layer),
+          ),
+        );
+        if (result == true && mounted && isar.isOpen) await _loadAreas();
+      });
+
+  Future<void> _deleteArea(MapArea area) => _runAreaAction((isar) async {
+        try {
+          final isDefault = _areaTagsById[area.tagId]?.isSystem == true;
+          final sameTagAreas =
+              await isar.mapAreas.filter().tagIdEqualTo(area.tagId).findAll();
+          if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
+          final hasOtherAreas =
+              sameTagAreas.any((other) => other.id != area.id);
+
+          final String contentText;
+          if (isDefault) {
+            contentText = '确定删除区域 "${area.name}"？\n仅删除区域几何，保留默认标签。';
+          } else if (hasOtherAreas) {
+            contentText = '确定删除区域 "${area.name}"？\n其他楼层仍有同标签区域，将保留标签并仅清理本层绑定。';
+          } else {
+            contentText = '确定删除区域 "${area.name}"？\n关联的标签也会被删除。';
+          }
+
+          final closeGuard = DialogCloseGuard();
+          final confirm = await showDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              scrollable: true,
+              title: const Text('删除区域'),
+              content: Text(contentText),
+              actions: [
+                TextButton(
+                  onPressed: () => closeGuard.pop(ctx, false),
+                  child: const Text('取消'),
+                ),
+                TextButton(
+                  onPressed: () => closeGuard.pop(ctx, true),
+                  style: TextButton.styleFrom(foregroundColor: Colors.red),
+                  child: const Text('删除'),
+                ),
+              ],
+            ),
+          );
+          if (confirm != true || !mounted || !isar.isOpen) return;
+
+          await AreaService(isar).deleteArea(area, deleteTag: !isDefault);
+          if (!mounted || !isar.isOpen) return;
+          sendOverlayCommand('reload_data');
+          await _loadAreas();
+        } catch (e) {
+          if (isClosedIsarError(e, isar)) return;
+          if (mounted) {
+            _showMessage('删除区域失败：$e', backgroundColor: Colors.red);
+          }
+          if (mounted && isar.isOpen) {
+            sendOverlayCommand('reload_data');
+            await _loadAreas();
+          }
+        }
+      });
+
+  Future<void> _editArea(MapArea area) => _runAreaAction((isar) async {
+        final MapLayer? layer;
+        if (area.layerId == null) {
+          await widget.gameMap.layers.load();
+          if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
+          final layers = widget.gameMap.layers.toList()
+            ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+          if (layers.isEmpty) {
+            _showMessage('当前地图没有楼层，无法编辑', backgroundColor: Colors.red);
+            return;
+          }
+          layer = await pickOrDefaultMapLayer(context, layers);
+          if (layer == null || !mounted || !isar.isOpen || !_isCurrentRoute) {
+            return;
+          }
+        } else {
+          layer = await isar.mapLayers.get(area.layerId!);
+          if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
+          if (layer == null) {
+            _showMessage('关联楼层不存在', backgroundColor: Colors.red);
+            return;
+          }
+        }
+
+        final result = await Navigator.push<bool>(
+          context,
+          MaterialPageRoute(
+            builder: (_) => AreaDrawScreen(
+              gameMap: widget.gameMap,
+              layer: layer!,
+              area: area,
+              existingTagId: area.tagId,
+            ),
+          ),
+        );
+        if (result == true && mounted && isar.isOpen) await _loadAreas();
+      });
+
+  Future<void> _openAreaAutoTag(MapArea area) => _runAreaAction((isar) async {
+        await widget.gameMap.layers.load();
         if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
-        if (layer == null) {
-          _showMessage('关联楼层不存在', backgroundColor: Colors.red);
+        if (widget.gameMap.layers.isEmpty) {
+          _showMessage('当前地图没有楼层，无法可视化标注', backgroundColor: Colors.red);
           return;
         }
-      }
-
-      final result = await Navigator.push<bool>(
-        context,
-        MaterialPageRoute(
-          builder: (_) => AreaDrawScreen(
-            gameMap: widget.gameMap,
-            layer: layer!,
-            area: area,
-            existingTagId: area.tagId,
+        await Navigator.push<bool>(
+          context,
+          MaterialPageRoute(
+            builder: (_) => AreaAutoTagPreviewScreen(
+              gameMap: widget.gameMap,
+              area: area,
+            ),
           ),
-        ),
-      );
-      if (result == true && mounted && isar.isOpen) await _loadAreas();
-    } on IsarError {
-      if (isar.isOpen) rethrow;
-    } finally {
-      if (mounted) {
-        setState(() => _isHandlingAreaAction = false);
-      } else {
-        _isHandlingAreaAction = false;
-      }
-    }
-  }
-
-  Future<void> _openAreaAutoTag(MapArea area) async {
-    final isar = ref.read(isarProvider);
-    if (!mounted || _isActionBlocked || !isar.isOpen || !_isCurrentRoute) {
-      return;
-    }
-    setState(() => _isHandlingAreaAction = true);
-    try {
-      await widget.gameMap.layers.load();
-      if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
-      if (widget.gameMap.layers.isEmpty) {
-        _showMessage('当前地图没有楼层，无法可视化标注', backgroundColor: Colors.red);
-        return;
-      }
-      await Navigator.push<bool>(
-        context,
-        MaterialPageRoute(
-          builder: (_) => AreaAutoTagPreviewScreen(
-            gameMap: widget.gameMap,
-            area: area,
-          ),
-        ),
-      );
-      if (mounted && isar.isOpen) await _loadAreas();
-    } on IsarError {
-      if (isar.isOpen) rethrow;
-    } finally {
-      if (mounted) {
-        setState(() => _isHandlingAreaAction = false);
-      } else {
-        _isHandlingAreaAction = false;
-      }
-    }
-  }
+        );
+        if (mounted && isar.isOpen) await _loadAreas();
+      });
 
   Future<bool?> _confirmAutoTagMode() async {
-    if (!mounted || !_isCurrentRoute) return null;
+    if (!mounted || !context.isCurrentRoute) return null;
     bool selectedByImpact = _autoTagByImpact;
-    var isDialogClosing = false;
-    void closeModeDialog(BuildContext ctx, [bool? result]) {
-      if (!ctx.mounted ||
-          isDialogClosing ||
-          !(ModalRoute.of(ctx)?.isCurrent ?? true)) {
-        return;
-      }
-      isDialogClosing = true;
-      Navigator.pop(ctx, result);
-    }
+    final closeGuard = DialogCloseGuard();
 
     return showDialog<bool>(
       context: context,
@@ -412,11 +314,11 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
           ),
           actions: [
             TextButton(
-              onPressed: () => closeModeDialog(ctx),
+              onPressed: () => closeGuard.pop<bool>(ctx),
               child: const Text('取消'),
             ),
             FilledButton(
-              onPressed: () => closeModeDialog(ctx, selectedByImpact),
+              onPressed: () => closeGuard.pop<bool>(ctx, selectedByImpact),
               child: const Text('开始'),
             ),
           ],
@@ -464,7 +366,7 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
         backgroundColor: Colors.green,
       );
     } catch (e) {
-      if (e is IsarError && !isar.isOpen) return;
+      if (isClosedIsarError(e, isar)) return;
       _showMessage('全图自动添加失败：$e', backgroundColor: Colors.red);
     } finally {
       if (mounted) {
@@ -475,25 +377,19 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
     }
   }
 
-  Future<void> _openDevEditor() async {
-    if (!mounted || _isActionBlocked || !_isCurrentRoute) return;
-    setState(() => _isHandlingAreaAction = true);
-    try {
-      await Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => DefaultAreaTagDevEditorScreen(gameMap: widget.gameMap),
-        ),
+  Future<void> _openDevEditor() => _runAreaAction(
+        requireOpenIsar: false,
+        (_) async {
+          await Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (_) =>
+                  DefaultAreaTagDevEditorScreen(gameMap: widget.gameMap),
+            ),
+          );
+          if (mounted) await _loadAreas();
+        },
       );
-      if (mounted) await _loadAreas();
-    } finally {
-      if (mounted) {
-        setState(() => _isHandlingAreaAction = false);
-      } else {
-        _isHandlingAreaAction = false;
-      }
-    }
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -532,7 +428,12 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
           : (_customAreas.isEmpty && _defaultAreas.isEmpty)
               ? _buildEmptyState()
               : ListView(
-                  padding: const EdgeInsets.all(16),
+                  padding: EdgeInsets.fromLTRB(
+                    16,
+                    16,
+                    16,
+                    context.scaledSize(96, 16),
+                  ),
                   children: [
                     if (_customAreas.isNotEmpty) ...[
                       _buildSectionHeader('自定义区域', _customAreas.length),
@@ -573,9 +474,11 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
       padding: const EdgeInsets.fromLTRB(4, 4, 4, 8),
       child: Row(
         children: [
-          Text(
-            title,
-            style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
+          Flexible(
+            child: Text(
+              title,
+              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
+            ),
           ),
           const SizedBox(width: 8),
           Text(
@@ -584,6 +487,26 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _compactAreaActionButton({
+    required IconData icon,
+    required Color color,
+    required VoidCallback onPressed,
+    String? tooltip,
+  }) {
+    return IconButton(
+      tooltip: tooltip,
+      onPressed: _isActionBlocked ? null : onPressed,
+      icon: Icon(icon, color: color),
+      visualDensity: VisualDensity.compact,
+      padding: EdgeInsets.zero,
+      style: IconButton.styleFrom(
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        minimumSize: const Size(32, 32),
+      ),
+      constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
     );
   }
 
@@ -611,24 +534,28 @@ class _AreaManagerScreenState extends ConsumerState<AreaManagerScreen> {
           isDefault
               ? '默认标签 · $layerLabel'
               : '自定义 · $layerLabel · 创建于 ${area.createdAt.toString().substring(0, 16)}',
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
           style: const TextStyle(fontSize: 12),
         ),
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            IconButton(
+            _compactAreaActionButton(
               tooltip: '可视化自动添加该区域标签',
-              onPressed: _isActionBlocked ? null : () => _openAreaAutoTag(area),
-              icon: const Icon(Icons.auto_awesome, color: Colors.greenAccent),
-              visualDensity: VisualDensity.compact,
+              icon: Icons.auto_awesome,
+              color: Colors.greenAccent,
+              onPressed: () => _openAreaAutoTag(area),
             ),
-            IconButton(
-              icon: const Icon(Icons.edit_outlined, color: Colors.blueAccent),
-              onPressed: _isActionBlocked ? null : () => _editArea(area),
+            _compactAreaActionButton(
+              icon: Icons.edit_outlined,
+              color: Colors.blueAccent,
+              onPressed: () => _editArea(area),
             ),
-            IconButton(
-              icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
-              onPressed: _isActionBlocked ? null : () => _deleteArea(area),
+            _compactAreaActionButton(
+              icon: Icons.delete_outline,
+              color: Colors.redAccent,
+              onPressed: () => _deleteArea(area),
             ),
           ],
         ),

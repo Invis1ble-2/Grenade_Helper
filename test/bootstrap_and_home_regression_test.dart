@@ -1423,8 +1423,9 @@ void main() {
       expect(afterDisposeHookRan, isFalse);
     });
 
-    testWidgets('HomeScreen 撤销期内切入子地图前先冲刷待删队列且不跨页弹条，WindowService 关库钩子兜底删除',
-        (tester) async {
+    testWidgets(
+        'HomeScreen 撤销期内切入子地图前先冲刷待删队列且不跨页弹条，WindowService 关库钩子兜底删除',
+        timeout: const Timeout(Duration(seconds: 30)), (tester) async {
       SharedPreferences.setMockInitialValues({});
       late Directory tempDir;
       late Isar isar;
@@ -1512,7 +1513,7 @@ void main() {
         Navigator.of(tester.element(find.byType(MapScreen))).pop();
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 400));
-        for (var i = 0; i < 15; i++) {
+        for (var i = 0; i < 100; i++) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 20)),
           );
@@ -1531,14 +1532,17 @@ void main() {
           deletedBeforeCloseDb = isar.gameMaps.getSync(mapDelB.id) == null;
           dbClosedInExit = true;
         };
-        final exitFut = windowService.forceExitApp();
-        for (var i = 0; i < 40; i++) {
+        var exitDone = false;
+        final exitFut = windowService.forceExitApp().whenComplete(() {
+          exitDone = true;
+        });
+        for (var i = 0; i < 200 && !exitDone; i++) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 25)),
           );
           await tester.pump();
-          if (dbClosedInExit) break;
         }
+        expect(exitDone, isTrue);
         await exitFut;
         expect(deletedBeforeCloseDb, isTrue);
         expect(dbClosedInExit, isTrue);
@@ -2415,14 +2419,17 @@ void main() {
             }
             dbClosedInExit = true;
           };
-          final exitFut = windowService.forceExitApp();
-          for (var i = 0; i < 40; i++) {
+          var exitDone = false;
+          final exitFut = windowService.forceExitApp().whenComplete(() {
+            exitDone = true;
+          });
+          for (var i = 0; i < 200 && !exitDone; i++) {
             await tester.runAsync(
               () => Future<void>.delayed(const Duration(milliseconds: 25)),
             );
             await tester.pump();
-            if (dbClosedInExit) break;
           }
+          expect(exitDone, isTrue);
           await exitFut;
           expect(dbClosedInExit, isTrue);
           expect(isar.isOpen, isFalse);

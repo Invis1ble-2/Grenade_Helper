@@ -1,22 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../../models/tag.dart';
+import '../../utils/dialog_route_guards.dart';
 import '../../widgets/color_picker_widget.dart';
-
-class _TagDialogCloseGuard {
-  bool _isClosing = false;
-
-  bool canClose(BuildContext context) =>
-      context.mounted &&
-      !_isClosing &&
-      (ModalRoute.of(context)?.isCurrent ?? true);
-
-  void pop<T>(BuildContext context, [T? result]) {
-    if (!canClose(context)) return;
-    _isClosing = true;
-    Navigator.pop<T>(context, result);
-  }
-}
 
 /// 可复用的地图区域模板选项。
 class AreaTemplateOption {
@@ -49,7 +35,7 @@ class TagEditDialog extends StatefulWidget {
 }
 
 class _TagEditDialogState extends State<TagEditDialog> {
-  final _closeGuard = _TagDialogCloseGuard();
+  final _closeGuard = DialogCloseGuard();
   late TextEditingController _nameController;
   late int _selectedColor;
   late int _selectedDimension;
@@ -294,7 +280,7 @@ Future<Map<String, dynamic>?> showDeleteTagConfirmDialog(
   final deleteRelatedAreas = relatedAreaCount > 0;
   final areaHint =
       deleteRelatedAreas ? '\n关联的 $relatedAreaCount 条区域数据也将一并删除。' : '';
-  final closeGuard = _TagDialogCloseGuard();
+  final closeGuard = DialogCloseGuard();
   return showDialog<Map<String, dynamic>>(
     context: context,
     builder: (ctx) => AlertDialog(
@@ -346,7 +332,7 @@ class _RenameTagGroupDialog extends StatefulWidget {
 }
 
 class _RenameTagGroupDialogState extends State<_RenameTagGroupDialog> {
-  final _closeGuard = _TagDialogCloseGuard();
+  final _closeGuard = DialogCloseGuard();
   late final TextEditingController _controller;
 
   @override

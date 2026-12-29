@@ -6,6 +6,69 @@ import '../../models.dart';
 import '../../theme/app_design_system.dart';
 import '../../widgets/map_icon.dart';
 import '../../widgets/path_image_provider.dart';
+import '../../widgets/responsive_scale_box.dart';
+
+Widget _buildMapCoverImage(String? path) {
+  final provider = path == null ? null : imageProviderFromPath(path);
+  if (provider == null) return Container(color: const Color(0xFF30343A));
+  return Image(
+    image: provider,
+    fit: BoxFit.cover,
+    errorBuilder: (_, __, ___) => Container(color: const Color(0xFF30343A)),
+  );
+}
+
+class _HomeCardFooterRow extends StatelessWidget {
+  final Widget leading;
+  final String title;
+  final String subtitle;
+  final double subtitleAlpha;
+
+  const _HomeCardFooterRow({
+    required this.leading,
+    required this.title,
+    required this.subtitle,
+    this.subtitleAlpha = 0.76,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        leading,
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 21,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              const SizedBox(height: 3),
+              Text(
+                subtitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: Colors.white.withValues(alpha: subtitleAlpha),
+                  fontSize: 12,
+                ),
+              ),
+            ],
+          ),
+        ),
+        const Icon(Icons.arrow_forward_rounded, color: Colors.white),
+      ],
+    );
+  }
+}
 
 // 首页普通地图卡片
 class HomeMapCard extends StatelessWidget {
@@ -26,55 +89,20 @@ class HomeMapCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final imageProvider = imageProviderFromPath(map.backgroundPath);
     return _AnimatedHomeCardFrame(
       index: index,
       onTap: onTap,
       idleOverlayAlpha: 0.38,
       hoverOverlayAlpha: 0.28,
-      background: imageProvider == null
-          ? Container(color: const Color(0xFF30343A))
-          : Image(
-              image: imageProvider,
-              fit: BoxFit.cover,
-              errorBuilder: (_, __, ___) =>
-                  Container(color: const Color(0xFF30343A)),
-            ),
+      background: _buildMapCoverImage(map.backgroundPath),
       badgeLabel: isCustomMap ? '自定义' : null,
-      bottomContent: Row(
-        children: [
-          Hero(
-            tag: 'map-icon-${map.id}',
-            child: MapIcon(path: map.iconPath, size: 40),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  map.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 21,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  '$grenadeCount 个道具',
-                  style: TextStyle(
-                    color: Colors.white.withValues(alpha: 0.76),
-                    fontSize: 12,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const Icon(Icons.arrow_forward_rounded, color: Colors.white),
-        ],
+      bottomContent: _HomeCardFooterRow(
+        leading: Hero(
+          tag: 'map-icon-${map.id}',
+          child: MapIcon(path: map.iconPath, size: 40),
+        ),
+        title: map.name,
+        subtitle: '$grenadeCount 个道具',
       ),
     );
   }
@@ -95,23 +123,12 @@ class ReservePoolFolderCard extends StatelessWidget {
     required this.onTap,
   });
 
-  Widget _buildPreviewTile(GameMap? map) {
-    final provider =
-        map == null ? null : imageProviderFromPath(map.backgroundPath);
-    if (provider == null) {
-      return Container(color: const Color(0xFF30343A));
-    }
-    return Image(
-      image: provider,
-      fit: BoxFit.cover,
-      errorBuilder: (_, __, ___) => Container(color: const Color(0xFF30343A)),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final previewMaps = maps.take(4).toList(growable: false);
-    GameMap? tileAt(int i) => i < previewMaps.length ? previewMaps[i] : null;
+    Widget tileAt(int i) => _buildMapCoverImage(
+          i < previewMaps.length ? previewMaps[i].backgroundPath : null,
+        );
 
     return _AnimatedHomeCardFrame(
       index: index,
@@ -126,9 +143,9 @@ class ReservePoolFolderCard extends StatelessWidget {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Expanded(child: _buildPreviewTile(tileAt(0))),
+                  Expanded(child: tileAt(0)),
                   const SizedBox(width: 2),
-                  Expanded(child: _buildPreviewTile(tileAt(1))),
+                  Expanded(child: tileAt(1)),
                 ],
               ),
             ),
@@ -137,9 +154,9 @@ class ReservePoolFolderCard extends StatelessWidget {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Expanded(child: _buildPreviewTile(tileAt(2))),
+                  Expanded(child: tileAt(2)),
                   const SizedBox(width: 2),
-                  Expanded(child: _buildPreviewTile(tileAt(3))),
+                  Expanded(child: tileAt(3)),
                 ],
               ),
             ),
@@ -147,55 +164,26 @@ class ReservePoolFolderCard extends StatelessWidget {
         ),
       ),
       badgeLabel: '含人质图',
-      bottomContent: Row(
-        children: [
-          Container(
-            width: 40,
-            height: 40,
-            decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.16),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(
-                color: Colors.white.withValues(alpha: 0.24),
-              ),
-            ),
-            child: const Icon(
-              Icons.folder_rounded,
-              color: Colors.white,
-              size: 22,
+      bottomContent: _HomeCardFooterRow(
+        leading: Container(
+          width: 40,
+          height: 40,
+          decoration: BoxDecoration(
+            color: Colors.white.withValues(alpha: 0.16),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: Colors.white.withValues(alpha: 0.24),
             ),
           ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  '非现役地图池',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 21,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  '${maps.length} 张地图 · $totalGrenadeCount 个道具',
-                  style: TextStyle(
-                    color: Colors.white.withValues(alpha: 0.78),
-                    fontSize: 12,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const Icon(
-            Icons.arrow_forward_rounded,
+          child: const Icon(
+            Icons.folder_rounded,
             color: Colors.white,
+            size: 22,
           ),
-        ],
+        ),
+        title: '非现役地图池',
+        subtitle: '${maps.length} 张地图 · $totalGrenadeCount 个道具',
+        subtitleAlpha: 0.78,
       ),
     );
   }
@@ -334,36 +322,34 @@ class AddCustomMapCard extends StatelessWidget {
                   math.max(0.0, constraints.maxWidth - padding * 2);
               return Padding(
                 padding: const EdgeInsets.all(padding),
-                child: Center(
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(maxWidth: maxContentWidth),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.add_photo_alternate_outlined,
-                            size: 32,
-                            color: context.appTheme.mutedText,
-                          ),
-                          const SizedBox(height: 12),
-                          const Text(
-                            '添加自定义地图',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(fontWeight: FontWeight.w600),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            '导入雷达图并建立自己的点位库',
-                            textAlign: TextAlign.center,
-                            style:
-                                Theme.of(context).textTheme.bodySmall?.copyWith(
-                                      color: context.appTheme.mutedText,
-                                    ),
-                          ),
-                        ],
-                      ),
+                child: ScaleDownBox(
+                  alignment: Alignment.center,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: maxContentWidth),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.add_photo_alternate_outlined,
+                          size: 32,
+                          color: context.appTheme.mutedText,
+                        ),
+                        const SizedBox(height: 12),
+                        const Text(
+                          '添加自定义地图',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '导入雷达图并建立自己的点位库',
+                          textAlign: TextAlign.center,
+                          style:
+                              Theme.of(context).textTheme.bodySmall?.copyWith(
+                                    color: context.appTheme.mutedText,
+                                  ),
+                        ),
+                      ],
                     ),
                   ),
                 ),

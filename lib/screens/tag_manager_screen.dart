@@ -9,6 +9,8 @@ import '../models/tag.dart';
 import '../providers.dart';
 import '../services/area_service.dart';
 import '../services/tag_service.dart';
+import '../utils/dialog_route_guards.dart';
+import '../utils/isar_lifecycle_guards.dart';
 import 'area_draw_screen.dart';
 import 'tag_manager/tag_group_list.dart';
 import 'tag_manager/tag_manager_dialogs.dart';
@@ -35,65 +37,38 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
   bool _isHandlingTagDialog = false;
   int _loadGeneration = 0;
 
-  bool get _isCurrentRoute => ModalRoute.of(context)?.isCurrent ?? true;
-
   @override
   void initState() {
     super.initState();
     _tagService = TagService(ref.read(isarProvider));
-    _initService();
+    _loadTags(initializeSystemTags: true);
   }
 
-  Future<void> _initService() async {
+  Future<void> _loadTags({
+    bool initializeSystemTags = false,
+    bool showError = true,
+  }) async {
     if (!mounted) return;
     final generation = ++_loadGeneration;
     if (!_isLoading) {
       setState(() => _isLoading = true);
     }
-    var delegatedToLoadTags = false;
     try {
       final isar = ref.read(isarProvider);
       if (!isar.isOpen) return;
-      await _tagService.initializeSystemTags(widget.mapId, widget.mapName);
-      if (!mounted || generation != _loadGeneration || !isar.isOpen) return;
-      delegatedToLoadTags = true;
-      await _loadTags();
-    } catch (e) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && generation == _loadGeneration) {
-          _showErrorSnackBar('初始化标签失败：${_formatErrorMessage(e)}');
-        }
-      });
-    } finally {
-      if (!delegatedToLoadTags && generation == _loadGeneration) {
-        if (mounted) {
-          setState(() => _isLoading = false);
-        } else {
-          _isLoading = false;
-        }
+      if (initializeSystemTags) {
+        await _tagService.initializeSystemTags(widget.mapId, widget.mapName);
+        if (!mounted || generation != _loadGeneration || !isar.isOpen) return;
       }
-    }
-  }
-
-  Future<void> _loadTags({bool showError = true}) async {
-    if (!mounted) return;
-    final generation = ++_loadGeneration;
-    if (!_isLoading) {
-      setState(() => _isLoading = true);
-    }
-    try {
-      final isar = ref.read(isarProvider);
-      if (!isar.isOpen) return;
       final tags = await _tagService.getAllTags(widget.mapId);
       if (!mounted || generation != _loadGeneration || !isar.isOpen) return;
-      setState(() {
-        _tags = tags;
-      });
+      setState(() => _tags = tags);
     } catch (e) {
       if (showError) {
+        final prefix = initializeSystemTags ? '初始化标签失败' : '加载标签失败';
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted && generation == _loadGeneration) {
-            _showErrorSnackBar('加载标签失败：${_formatErrorMessage(e)}');
+            _showErrorSnackBar('$prefix：${_formatErrorMessage(e)}');
           }
         });
       }
@@ -106,14 +81,6 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
         }
       }
     }
-  }
-
-  static int _compareAreasByRecency(MapArea a, MapArea b) {
-    if (a.updatedAt.isAfter(b.updatedAt)) return -1;
-    if (a.updatedAt.isBefore(b.updatedAt)) return 1;
-    if (a.createdAt.isAfter(b.createdAt)) return -1;
-    if (a.createdAt.isBefore(b.createdAt)) return 1;
-    return b.id.compareTo(a.id);
   }
 
   Future<List<AreaTemplateOption>> _loadAreaTemplateOptions() async {
@@ -134,7 +101,7 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
       }
     }
 
-    final sorted = List<MapArea>.from(areas)..sort(_compareAreasByRecency);
+    final sorted = List<MapArea>.from(areas)..sort(compareMapAreasByRecency);
     return sorted
         .map(
           (area) => AreaTemplateOption(
@@ -146,88 +113,73 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
         .toList(growable: false);
   }
 
-  Future<MapLayer?> _selectLayer(List<MapLayer> layers) async {
-    if (!mounted || !_isCurrentRoute) return null;
-    var isDialogClosing = false;
-    return showDialog<MapLayer>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        scrollable: true,
-        title: const Text('选择楼层'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: layers
-              .map(
-                (l) => ListTile(
-                  title: Text(l.name),
-                  onTap: () {
-                    if (!ctx.mounted ||
-                        isDialogClosing ||
-                        !(ModalRoute.of(ctx)?.isCurrent ?? true)) {
-                      return;
-                    }
-                    isDialogClosing = true;
-                    Navigator.pop(ctx, l);
-                  },
-                ),
-              )
-              .toList(),
-        ),
-      ),
-    );
+  Future<({GameMap gameMap, List<MapLayer> layers})?> _loadMapWithSortedLayers(
+    Isar isar, {
+    required String emptyMessage,
+  }) async {
+    final gameMap = await isar.gameMaps.get(widget.mapId);
+    if (gameMap == null ||
+        !mounted ||
+        !isar.isOpen ||
+        !context.isCurrentRoute) {
+      return null;
+    }
+    await gameMap.layers.load();
+    if (!mounted || !isar.isOpen || !context.isCurrentRoute) return null;
+    final layers = gameMap.layers.toList()
+      ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+    if (layers.isEmpty) {
+      _showErrorSnackBar(emptyMessage);
+      return null;
+    }
+    return (gameMap: gameMap, layers: layers);
   }
 
   Future<MapArea?> _findLatestAreaForTag(
     int tagId, {
     int? layerId,
     bool matchLayer = false,
-  }) async {
+  }) {
     final isar = ref.read(isarProvider);
-    if (!isar.isOpen) return null;
-    try {
-      final areas = await isar.mapAreas
-          .filter()
-          .mapIdEqualTo(widget.mapId)
-          .tagIdEqualTo(tagId)
-          .findAll();
-      final filtered = matchLayer
-          ? areas.where((area) => area.layerId == layerId).toList()
-          : areas;
-      if (filtered.isEmpty) return null;
-      filtered.sort(_compareAreasByRecency);
-      return filtered.first;
-    } on IsarError {
-      if (isar.isOpen) rethrow;
-      return null;
-    }
+    return runIsarGuarded<MapArea?>(
+      isar,
+      () async {
+        final areas = await isar.mapAreas
+            .filter()
+            .mapIdEqualTo(widget.mapId)
+            .tagIdEqualTo(tagId)
+            .findAll();
+        final filtered = matchLayer
+            ? areas.where((area) => area.layerId == layerId).toList()
+            : areas;
+        if (filtered.isEmpty) return null;
+        filtered.sort(compareMapAreasByRecency);
+        return filtered.first;
+      },
+      onClosed: () => null,
+    );
   }
 
   Future<void> _openAreaDrawForTag(Tag tag, {MapArea? area}) async {
     final isar = ref.read(isarProvider);
-    if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
-    final gameMap = await isar.gameMaps.get(widget.mapId);
-    if (gameMap == null || !mounted || !isar.isOpen || !_isCurrentRoute) return;
-
-    await gameMap.layers.load();
-    if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
-    final layers = gameMap.layers.toList()
-      ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
-    if (layers.isEmpty) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text('当前地图没有楼层，无法编辑区域'),
-        backgroundColor: Colors.red,
-      ));
-      return;
-    }
+    if (!isar.isOpen || !context.isCurrentRoute) return;
+    final loaded = await _loadMapWithSortedLayers(
+      isar,
+      emptyMessage: '当前地图没有楼层，无法编辑区域',
+    );
+    if (loaded == null || !mounted) return;
+    final gameMap = loaded.gameMap;
+    final layers = loaded.layers;
 
     MapLayer? layer;
     if (area != null && area.layerId != null) {
       final matched = layers.where((l) => l.id == area.layerId);
       if (matched.isNotEmpty) layer = matched.first;
     }
-    layer ??= layers.length == 1 ? layers.first : await _selectLayer(layers);
-    if (layer == null || !mounted || !isar.isOpen || !_isCurrentRoute) return;
+    layer ??= await pickOrDefaultMapLayer(context, layers);
+    if (layer == null || !mounted || !isar.isOpen || !context.isCurrentRoute) {
+      return;
+    }
     final selectedLayer = layer;
 
     await Navigator.push<bool>(
@@ -260,7 +212,7 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
     final continueEditAfterReuse =
         dialogResult['continueEditAfterReuse'] as bool? ?? false;
 
-    if (!mounted || !ref.read(isarProvider).isOpen || !_isCurrentRoute) return;
+    if (!ref.read(isarProvider).isOpen || !context.isCurrentRoute) return;
     final isar = ref.read(isarProvider);
     final areaService = AreaService(isar);
 
@@ -268,7 +220,7 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
       final sourceAreaId = dialogResult['sourceAreaId'] as int?;
       if (sourceAreaId == null) return;
       final sourceArea = await isar.mapAreas.get(sourceAreaId);
-      if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
+      if (!mounted || !isar.isOpen || !context.isCurrentRoute) return;
       if (sourceArea == null) {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
           content: Text('所选区域模板不存在'),
@@ -279,24 +231,16 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
 
       int? resolvedLayerId = sourceArea.layerId;
       if (resolvedLayerId == null) {
-        final gameMap = await isar.gameMaps.get(widget.mapId);
-        if (gameMap == null || !mounted || !isar.isOpen || !_isCurrentRoute) {
-          return;
-        }
-        await gameMap.layers.load();
-        if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
-        final layers = gameMap.layers.toList()
-          ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
-        if (layers.isEmpty) {
-          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text('当前地图没有楼层，无法复用区域'),
-            backgroundColor: Colors.red,
-          ));
-          return;
-        }
-        final pickedLayer =
-            layers.length == 1 ? layers.first : await _selectLayer(layers);
-        if (pickedLayer == null || !mounted || !isar.isOpen || !_isCurrentRoute) {
+        final loaded = await _loadMapWithSortedLayers(
+          isar,
+          emptyMessage: '当前地图没有楼层，无法复用区域',
+        );
+        if (loaded == null || !mounted) return;
+        final pickedLayer = await pickOrDefaultMapLayer(context, loaded.layers);
+        if (pickedLayer == null ||
+            !mounted ||
+            !isar.isOpen ||
+            !context.isCurrentRoute) {
           return;
         }
         resolvedLayerId = pickedLayer.id;
@@ -307,7 +251,7 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
         layerId: resolvedLayerId,
         matchLayer: true,
       );
-      if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
+      if (!mounted || !isar.isOpen || !context.isCurrentRoute) return;
       final MapArea targetArea;
       if (sameLayerArea != null) {
         await areaService.updateArea(
@@ -334,16 +278,16 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
         content: Text('已复用区域数据'),
         duration: Duration(seconds: 1),
       ));
-      if (continueEditAfterReuse && _isCurrentRoute) {
+      if (continueEditAfterReuse && context.isCurrentRoute) {
         await _openAreaDrawForTag(tag, area: targetArea);
       }
       return;
     }
 
     if (setupMode == 'edit') {
-      if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
+      if (!isar.isOpen || !context.isCurrentRoute) return;
       final latestArea = await _findLatestAreaForTag(tag.id);
-      if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
+      if (!mounted || !isar.isOpen || !context.isCurrentRoute) return;
       await _openAreaDrawForTag(tag, area: latestArea);
     }
   }
@@ -360,169 +304,152 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
     );
   }
 
-  Future<void> _createTag() async {
+  Future<void> _runTagDialogAction(
+    Future<void> Function(Isar isar) action,
+  ) async {
     final isar = ref.read(isarProvider);
-    if (!mounted ||
-        _isLoading ||
+    if (_isLoading ||
         _isHandlingTagDialog ||
         !isar.isOpen ||
-        !_isCurrentRoute) {
+        !context.isCurrentRoute) {
       return;
     }
     setState(() => _isHandlingTagDialog = true);
     try {
-      final templateOptions = await _loadAreaTemplateOptions();
-      if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
-      final result = await showDialog<Map<String, dynamic>>(
-        context: context,
-        builder: (_) => TagEditDialog(areaTemplateOptions: templateOptions),
-      );
-      if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
-      if (result != null && result['action'] == 'save') {
-        var tagCreated = false;
+      await action(isar);
+    } finally {
+      if (mounted) {
+        setState(() => _isHandlingTagDialog = false);
+      } else {
+        _isHandlingTagDialog = false;
+      }
+    }
+  }
+
+  Future<void> _persistTagAndHandlePostSetup(
+    Isar isar, {
+    required Map<String, dynamic> dialogResult,
+    required Future<Tag> Function() persistTag,
+    required bool reloadOnErrorBeforePersist,
+  }) async {
+    var persisted = false;
+    try {
+      final savedTag = await persistTag();
+      persisted = true;
+      if (!mounted || !isar.isOpen) return;
+      await _handleAreaTagPostSetup(savedTag, dialogResult);
+      if (!mounted || !isar.isOpen) return;
+      sendOverlayCommand('reload_data');
+      await _loadTags();
+    } catch (e) {
+      if (!isar.isOpen) return;
+      if (persisted && mounted) {
+        sendOverlayCommand('reload_data');
+      }
+      if (persisted || reloadOnErrorBeforePersist) {
+        await _loadTags(showError: false);
+      }
+      _showErrorSnackBar(_formatErrorMessage(e));
+    }
+  }
+
+  Future<void> _createTag() => _runTagDialogAction((isar) async {
         try {
-          final createdTag = await _tagService.createTag(
-            widget.mapId,
-            result['name'],
-            result['color'],
-            dimension: result['dimension'],
+          final templateOptions = await _loadAreaTemplateOptions();
+          if (!mounted || !isar.isOpen || !context.isCurrentRoute) return;
+          final result = await showDialog<Map<String, dynamic>>(
+            context: context,
+            builder: (_) => TagEditDialog(areaTemplateOptions: templateOptions),
           );
-          tagCreated = true;
-          if (!mounted || !isar.isOpen) return;
-          await _handleAreaTagPostSetup(createdTag, result);
-          if (!mounted || !isar.isOpen) return;
-          sendOverlayCommand('reload_data');
-          await _loadTags();
+          if (!mounted || !isar.isOpen || !context.isCurrentRoute) return;
+          if (result != null && result['action'] == 'save') {
+            await _persistTagAndHandlePostSetup(
+              isar,
+              dialogResult: result,
+              persistTag: () => _tagService.createTag(
+                widget.mapId,
+                result['name'],
+                result['color'],
+                dimension: result['dimension'],
+              ),
+              reloadOnErrorBeforePersist: false,
+            );
+          }
         } catch (e) {
           if (!isar.isOpen) return;
-          if (tagCreated) {
-            if (mounted && isar.isOpen) {
-              sendOverlayCommand('reload_data');
-            }
-            await _loadTags(showError: false);
-          }
           _showErrorSnackBar(_formatErrorMessage(e));
         }
-      }
-    } catch (e) {
-      if (!isar.isOpen) return;
-      _showErrorSnackBar(_formatErrorMessage(e));
-    } finally {
-      if (mounted) {
-        setState(() => _isHandlingTagDialog = false);
-      } else {
-        _isHandlingTagDialog = false;
-      }
-    }
-  }
+      });
 
-  Future<void> _editTag(Tag tag) async {
-    final isar = ref.read(isarProvider);
-    if (!mounted ||
-        _isLoading ||
-        _isHandlingTagDialog ||
-        !isar.isOpen ||
-        !_isCurrentRoute) {
-      return;
-    }
-    setState(() => _isHandlingTagDialog = true);
-    try {
-      // 允许编辑系统标签，但提示可能会影响默认逻辑
-      final templateOptions = await _loadAreaTemplateOptions();
-      if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
-      final result = await showDialog<Map<String, dynamic>>(
-        context: context,
-        builder: (_) => TagEditDialog(
-          initialName: tag.name,
-          initialColor: tag.colorValue,
-          initialDimension: tag.dimension,
-          areaTemplateOptions: templateOptions,
-        ),
-      );
-      if (!mounted || !isar.isOpen || result == null || !_isCurrentRoute) {
-        return;
-      }
-      if (result['action'] == 'delete') {
-        await _performDeleteTag(tag);
-        return;
-      }
-      if (result['action'] == 'save') {
-        final draftTag = Tag(
-          tagUuid: tag.tagUuid,
-          name: result['name'],
-          colorValue: result['color'],
-          dimension: result['dimension'],
-          groupName: tag.groupName,
-          isSystem: tag.isSystem,
-          sortOrder: tag.sortOrder,
-          mapId: tag.mapId,
-          updated: tag.updatedAt,
-        )..id = tag.id;
-        var updatedInDb = false;
+  Future<void> _editTag(Tag tag) => _runTagDialogAction((isar) async {
         try {
-          await _tagService.updateTag(draftTag);
-          updatedInDb = true;
-          if (!mounted || !isar.isOpen) return;
-          await _handleAreaTagPostSetup(draftTag, result);
-          if (!mounted || !isar.isOpen) return;
-          sendOverlayCommand('reload_data');
-          await _loadTags();
+          // 允许编辑系统标签，但提示可能会影响默认逻辑
+          final templateOptions = await _loadAreaTemplateOptions();
+          if (!mounted || !isar.isOpen || !context.isCurrentRoute) return;
+          final result = await showDialog<Map<String, dynamic>>(
+            context: context,
+            builder: (_) => TagEditDialog(
+              initialName: tag.name,
+              initialColor: tag.colorValue,
+              initialDimension: tag.dimension,
+              areaTemplateOptions: templateOptions,
+            ),
+          );
+          if (!mounted ||
+              !isar.isOpen ||
+              result == null ||
+              !context.isCurrentRoute) {
+            return;
+          }
+          if (result['action'] == 'delete') {
+            await _performDeleteTag(tag);
+            return;
+          }
+          if (result['action'] == 'save') {
+            final draftTag = Tag(
+              tagUuid: tag.tagUuid,
+              name: result['name'],
+              colorValue: result['color'],
+              dimension: result['dimension'],
+              groupName: tag.groupName,
+              isSystem: tag.isSystem,
+              sortOrder: tag.sortOrder,
+              mapId: tag.mapId,
+              updated: tag.updatedAt,
+            )..id = tag.id;
+            await _persistTagAndHandlePostSetup(
+              isar,
+              dialogResult: result,
+              persistTag: () async {
+                await _tagService.updateTag(draftTag);
+                return draftTag;
+              },
+              reloadOnErrorBeforePersist: true,
+            );
+          }
         } catch (e) {
           if (!isar.isOpen) return;
-          if (updatedInDb && mounted && isar.isOpen) {
-            sendOverlayCommand('reload_data');
-          }
-          await _loadTags(showError: false);
           _showErrorSnackBar(_formatErrorMessage(e));
         }
-      }
-    } catch (e) {
-      if (!isar.isOpen) return;
-      _showErrorSnackBar(_formatErrorMessage(e));
-    } finally {
-      if (mounted) {
-        setState(() => _isHandlingTagDialog = false);
-      } else {
-        _isHandlingTagDialog = false;
-      }
-    }
-  }
+      });
 
-  Future<void> _deleteTag(Tag tag) async {
-    final isar = ref.read(isarProvider);
-    if (!mounted ||
-        _isLoading ||
-        _isHandlingTagDialog ||
-        !isar.isOpen ||
-        !_isCurrentRoute) {
-      return;
-    }
-    setState(() => _isHandlingTagDialog = true);
-    try {
-      await _performDeleteTag(tag);
-    } finally {
-      if (mounted) {
-        setState(() => _isHandlingTagDialog = false);
-      } else {
-        _isHandlingTagDialog = false;
-      }
-    }
-  }
+  Future<void> _deleteTag(Tag tag) =>
+      _runTagDialogAction((_) => _performDeleteTag(tag));
 
   Future<void> _performDeleteTag(Tag tag) async {
     final isar = ref.read(isarProvider);
-    if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
+    if (!isar.isOpen || !context.isCurrentRoute) return;
     try {
       final relatedAreaCount =
           await isar.mapAreas.filter().tagIdEqualTo(tag.id).count();
-      if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
+      if (!mounted || !isar.isOpen || !context.isCurrentRoute) return;
 
       final result = await showDeleteTagConfirmDialog(
         context,
         tag,
         relatedAreaCount,
       );
-      if (!mounted || !isar.isOpen || !_isCurrentRoute) return;
+      if (!mounted || !isar.isOpen || !context.isCurrentRoute) return;
       if (result?['confirm'] == true) {
         await _tagService.deleteTag(
           tag.id,
@@ -539,37 +466,23 @@ class _TagManagerScreenState extends ConsumerState<TagManagerScreen> {
     }
   }
 
-  Future<void> _renameGroup(int dimension) async {
-    final isar = ref.read(isarProvider);
-    if (!mounted ||
-        _isLoading ||
-        _isHandlingTagDialog ||
-        !isar.isOpen ||
-        !_isCurrentRoute) {
-      return;
-    }
-    setState(() => _isHandlingTagDialog = true);
-    try {
-      final result = await showRenameTagGroupDialog(context, dimension);
-      if (!mounted || !isar.isOpen || result == null || !_isCurrentRoute) {
-        return;
-      }
-      try {
-        await _tagService.saveCustomDimensionName(dimension, result);
-        if (!mounted || !isar.isOpen) return;
-        sendOverlayCommand('reload_data');
-        setState(() {});
-      } catch (e) {
-        _showErrorSnackBar('重命名分组失败：${_formatErrorMessage(e)}');
-      }
-    } finally {
-      if (mounted) {
-        setState(() => _isHandlingTagDialog = false);
-      } else {
-        _isHandlingTagDialog = false;
-      }
-    }
-  }
+  Future<void> _renameGroup(int dimension) => _runTagDialogAction((isar) async {
+        final result = await showRenameTagGroupDialog(context, dimension);
+        if (!mounted ||
+            !isar.isOpen ||
+            result == null ||
+            !context.isCurrentRoute) {
+          return;
+        }
+        try {
+          await _tagService.saveCustomDimensionName(dimension, result);
+          if (!mounted || !isar.isOpen) return;
+          sendOverlayCommand('reload_data');
+          setState(() {});
+        } catch (e) {
+          _showErrorSnackBar('重命名分组失败：${_formatErrorMessage(e)}');
+        }
+      });
 
   @override
   Widget build(BuildContext context) {

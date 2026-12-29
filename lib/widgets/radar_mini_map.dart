@@ -10,6 +10,8 @@ import 'radar/radar_point_layer.dart';
 /// 雷达小地图。
 class RadarMiniMap extends StatefulWidget {
   final String mapAssetPath;
+  final String? underlayMapAssetPath;
+  final double underlayOpacity;
   final OverlayGrenadeItem? currentGrenade;
   final List<OverlayGrenadeItem> allGrenades;
   final double width;
@@ -22,6 +24,8 @@ class RadarMiniMap extends StatefulWidget {
   const RadarMiniMap({
     super.key,
     required this.mapAssetPath,
+    this.underlayMapAssetPath,
+    this.underlayOpacity = 0.55,
     required this.currentGrenade,
     required this.allGrenades,
     required this.crosshairX,
@@ -47,6 +51,7 @@ class _RadarMiniMapState extends State<RadarMiniMap>
   late final Ticker _ticker;
   late List<GrenadeCluster> _cachedClusters;
   ImageProvider? _cachedMapImageProvider;
+  ImageProvider? _cachedUnderlayImageProvider;
 
   double _animatedX = 0.5;
   double _animatedY = 0.5;
@@ -73,7 +78,14 @@ class _RadarMiniMapState extends State<RadarMiniMap>
     _animatedY = _sanitizeRatio(widget.crosshairY);
     _cachedClusters = GrenadeClusterService.buildClusters(widget.allGrenades);
     _cachedMapImageProvider = imageProviderFromPath(widget.mapAssetPath);
+    _cachedUnderlayImageProvider = _resolveUnderlayProvider();
     _ticker = createTicker(_onTick);
+  }
+
+  ImageProvider? _resolveUnderlayProvider() {
+    final path = widget.underlayMapAssetPath?.trim();
+    if (path == null || path.isEmpty) return null;
+    return imageProviderFromPath(path);
   }
 
   @override
@@ -90,6 +102,12 @@ class _RadarMiniMapState extends State<RadarMiniMap>
         (_cachedMapImageProvider == null &&
             widget.mapAssetPath.trim().isNotEmpty)) {
       _cachedMapImageProvider = imageProviderFromPath(widget.mapAssetPath);
+    }
+    if (oldWidget.underlayMapAssetPath != widget.underlayMapAssetPath ||
+        snapshotChanged ||
+        (_cachedUnderlayImageProvider == null &&
+            (widget.underlayMapAssetPath?.trim().isNotEmpty ?? false))) {
+      _cachedUnderlayImageProvider = _resolveUnderlayProvider();
     }
     final targetX = _sanitizeRatio(widget.crosshairX);
     final targetY = _sanitizeRatio(widget.crosshairY);
@@ -127,11 +145,6 @@ class _RadarMiniMapState extends State<RadarMiniMap>
 
     final dx = targetX - _animatedX;
     final dy = targetY - _animatedY;
-    if (!dx.isFinite || !dy.isFinite) {
-      _stopAndResetToTarget(targetX, targetY);
-      return;
-    }
-
     if (dx.abs() < 0.001 && dy.abs() < 0.001) {
       _stopAndResetToTarget(targetX, targetY);
       return;
@@ -139,14 +152,9 @@ class _RadarMiniMapState extends State<RadarMiniMap>
 
     final nextX = _animatedX + dx * _smoothFactor;
     final nextY = _animatedY + dy * _smoothFactor;
-    if (!nextX.isFinite || !nextY.isFinite) {
-      _stopAndResetToTarget(targetX, targetY);
-      return;
-    }
-
     setState(() {
-      _animatedX = _sanitizeRatio(nextX, fallback: targetX);
-      _animatedY = _sanitizeRatio(nextY, fallback: targetY);
+      _animatedX = nextX.clamp(0.0, 1.0);
+      _animatedY = nextY.clamp(0.0, 1.0);
     });
   }
 
@@ -245,14 +253,54 @@ class _RadarMiniMapState extends State<RadarMiniMap>
     double zoomLevel,
   ) {
     final mapSize = innerWidth > innerHeight ? innerWidth : innerHeight;
-    final rawZoomedSize = mapSize * zoomLevel;
-    final zoomedSize =
-        rawZoomedSize.isFinite && rawZoomedSize >= 0 ? rawZoomedSize : mapSize;
-    final rawOffsetX = (0.5 - centerX) * zoomedSize;
-    final rawOffsetY = (0.5 - centerY) * zoomedSize;
-    final offsetX = rawOffsetX.isFinite ? rawOffsetX : 0.0;
-    final offsetY = rawOffsetY.isFinite ? rawOffsetY : 0.0;
+    final zoomedSize = mapSize * zoomLevel;
+    final offsetX = (0.5 - centerX) * zoomedSize;
+    final offsetY = (0.5 - centerY) * zoomedSize;
     final mapImageProvider = _cachedMapImageProvider;
+    final underlayImageProvider = _cachedUnderlayImageProvider;
+    final safeUnderlayOpacity = widget.underlayOpacity.isFinite
+        ? widget.underlayOpacity.clamp(0.0, 1.0).toDouble()
+        : 0.55;
+
+    Widget mapChild;
+    if (mapImageProvider == null) {
+      mapChild = Container(color: Colors.grey[900]);
+    } else {
+      final primaryImage = Image(
+        image: mapImageProvider,
+        fit: BoxFit.cover,
+        width: zoomedSize,
+        height: zoomedSize,
+        errorBuilder: (_, __, ___) => Container(color: Colors.grey[900]),
+      );
+      if (underlayImageProvider == null) {
+        mapChild = primaryImage;
+      } else {
+        mapChild = SizedBox(
+          width: zoomedSize,
+          height: zoomedSize,
+          child: Stack(
+            fit: StackFit.passthrough,
+            children: [
+              ColoredBox(
+                color: Colors.black,
+                child: Opacity(
+                  opacity: safeUnderlayOpacity,
+                  child: Image(
+                    image: underlayImageProvider,
+                    fit: BoxFit.cover,
+                    width: zoomedSize,
+                    height: zoomedSize,
+                    errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                  ),
+                ),
+              ),
+              primaryImage,
+            ],
+          ),
+        );
+      }
+    }
 
     return SizedBox(
       width: innerWidth,
@@ -263,16 +311,7 @@ class _RadarMiniMapState extends State<RadarMiniMap>
           maxHeight: zoomedSize,
           child: Transform.translate(
             offset: Offset(offsetX, offsetY),
-            child: mapImageProvider == null
-                ? Container(color: Colors.grey[900])
-                : Image(
-                    image: mapImageProvider,
-                    fit: BoxFit.cover,
-                    width: zoomedSize,
-                    height: zoomedSize,
-                    errorBuilder: (_, __, ___) =>
-                        Container(color: Colors.grey[900]),
-                  ),
+            child: mapChild,
           ),
         ),
       ),

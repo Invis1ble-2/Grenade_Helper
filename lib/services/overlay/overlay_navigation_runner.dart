@@ -55,8 +55,7 @@ class OverlayNavigationRunner {
     _activeDirections.remove(direction);
     _lastHeartbeat.remove(direction);
     if (_activeDirections.isEmpty) {
-      _stopMoveTimer();
-      _stopHeartbeatTimer();
+      _stopAllTimers();
       onAllStopped();
     } else if (_lastHeartbeat.isEmpty) {
       _stopHeartbeatTimer();
@@ -65,8 +64,7 @@ class OverlayNavigationRunner {
 
   void stopAll({required VoidCallback onStopped}) {
     _activeDirections.clear();
-    _stopMoveTimer();
-    _stopHeartbeatTimer();
+    _stopAllTimers();
     onStopped();
   }
 
@@ -99,8 +97,7 @@ class OverlayNavigationRunner {
           _lastHeartbeat.remove(dir);
         }
         if (_activeDirections.isEmpty) {
-          _stopMoveTimer();
-          _stopHeartbeatTimer();
+          _stopAllTimers();
           onAllStoppedByHeartbeat();
           return;
         }
@@ -118,9 +115,13 @@ class OverlayNavigationRunner {
     _lastHeartbeat.clear();
   }
 
-  void dispose() {
-    _activeDirections.clear();
+  void _stopAllTimers() {
     _stopMoveTimer();
     _stopHeartbeatTimer();
+  }
+
+  void dispose() {
+    _activeDirections.clear();
+    _stopAllTimers();
   }
 }

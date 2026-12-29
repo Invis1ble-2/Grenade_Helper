@@ -5,43 +5,10 @@ import 'package:flutter/services.dart';
 
 import '../../main.dart' show globalHotkeyService;
 import '../../services/settings/hotkey_models.dart'
-    show normalizeHotkeyPrimaryKey;
+    show isHotkeyModifierKey, normalizeHotkeyPrimaryKey;
 import '../../services/settings_service.dart';
 import '../../services/windows_navigation_polling_service.dart';
-import '../../widgets/map_icon.dart';
-import 'settings_data_dialogs.dart' show DialogCloseGuard;
-
-/// 地图选项图标与名称标签
-class SettingsMapDropdownLabel extends StatelessWidget {
-  final String iconPath;
-  final String text;
-
-  const SettingsMapDropdownLabel({
-    super.key,
-    required this.iconPath,
-    required this.text,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: [
-        MapIcon(path: iconPath, size: 20),
-        const SizedBox(width: 10),
-        Flexible(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 220),
-            child: Text(
-              text,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-}
+import '../../utils/dialog_route_guards.dart' show DialogCloseGuard;
 
 /// 快捷键录制与编辑对话框
 class HotkeyEditorDialog extends StatefulWidget {
@@ -132,7 +99,7 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
     }
     if (event is KeyDownEvent) {
       // 监听态消费包括修饰键与 Tab/Esc 在内的所有事件，避免误关弹窗或移走焦点
-      if (_isModifierKey(event.logicalKey)) {
+      if (isHotkeyModifierKey(event.logicalKey)) {
         return KeyEventResult.handled;
       }
       if (Platform.isWindows &&
@@ -319,20 +286,5 @@ class _HotkeyEditorDialogState extends State<HotkeyEditorDialog> {
         ],
       ),
     );
-  }
-
-  bool _isModifierKey(LogicalKeyboardKey key) {
-    return key == LogicalKeyboardKey.alt ||
-        key == LogicalKeyboardKey.altLeft ||
-        key == LogicalKeyboardKey.altRight ||
-        key == LogicalKeyboardKey.control ||
-        key == LogicalKeyboardKey.controlLeft ||
-        key == LogicalKeyboardKey.controlRight ||
-        key == LogicalKeyboardKey.shift ||
-        key == LogicalKeyboardKey.shiftLeft ||
-        key == LogicalKeyboardKey.shiftRight ||
-        key == LogicalKeyboardKey.meta ||
-        key == LogicalKeyboardKey.metaLeft ||
-        key == LogicalKeyboardKey.metaRight;
   }
 }
